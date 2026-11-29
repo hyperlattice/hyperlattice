@@ -63,7 +63,7 @@ The UI depends on `hl-core` and `hl-engine` only. It sends `EngineCommand` value
 | `notices` | `State: Default`, `Msg::{Push, Tick, Command, Mouse}`, `commands`, `update`, `view_overlay` |
 | `theme` | `Role`, `Theme::{dark, load, available, color, fg, bg, pair}` |
 | `clipboard` | `Clip`, `read`, `read_text`, `copy_text` |
-| `keymap` | `KeyCombo`, `When`, `WhenContext`, `Binding`, `Keymap::{defaults, load, resolve, key_for, bindings}` |
+| `keymap` | `KeyCombo` and `When` with `parse` and `Display`, `WhenContext`, `Binding`, `Keymap::{defaults, load, resolve, key_for, bindings}` |
 | `commands` | `Command`, `CommandSpec`, `Registry::{builtin, specs, get, register}` |
 | `layout` | `LayoutInput`, `Layout`, `FooterLabels`, `compute` |
 | `prefs` | `Prefs::{load, save}` |

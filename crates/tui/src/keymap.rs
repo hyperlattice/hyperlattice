@@ -147,6 +147,26 @@ impl When {
     }
 }
 
+impl fmt::Display for When {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            When::Key(key) => write!(f, "{key}"),
+            When::Not(inner) if matches!(**inner, When::Key(_)) => write!(f, "!{inner}"),
+            When::Not(inner) => write!(f, "!({inner})"),
+            When::And(left, right) => {
+                let side = |f: &mut fmt::Formatter<'_>, side: &When| match side {
+                    When::Or(..) => write!(f, "({side})"),
+                    _ => write!(f, "{side}"),
+                };
+                side(f, left)?;
+                write!(f, " && ")?;
+                side(f, right)
+            }
+            When::Or(left, right) => write!(f, "{left} || {right}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
     Key(String),
@@ -436,6 +456,25 @@ mod tests {
         assert!(When::parse("a &&").is_err());
         assert!(When::parse("(a").is_err());
         assert!(When::parse("a & b").is_err());
+    }
+
+    #[test]
+    fn a_when_expression_prints_as_text_that_parses_to_itself() {
+        for text in [
+            "terminalFocus",
+            "!terminalFocus",
+            "a && b || c",
+            "a && (b || c)",
+            "!(a || b) && c",
+            "(a || b) && (c || !d)",
+        ] {
+            let when = When::parse(text).unwrap();
+            assert_eq!(When::parse(&when.to_string()).unwrap(), when, "{text}");
+        }
+        assert_eq!(
+            When::parse("a&&(b||c)").unwrap().to_string(),
+            "a && (b || c)"
+        );
     }
 
     #[test]
