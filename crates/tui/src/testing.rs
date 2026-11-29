@@ -1,0 +1,67 @@
+use crate::app::{Action, AppOptions, AppState, Effect, update, view};
+use crate::keymap::{KeyCombo, Keymap};
+use crate::prefs::Prefs;
+use crate::theme::Theme;
+use chrono::{DateTime, TimeZone, Utc};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+pub fn now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 11, 29, 12, 0, 0).unwrap()
+}
+
+pub fn empty(width: u16, height: u16) -> AppState {
+    let (actions, _) = tokio::sync::mpsc::unbounded_channel();
+    AppState::new(AppOptions {
+        theme: Theme::dark(),
+        keymap: Keymap::defaults(),
+        prefs: Prefs::default(),
+        size: (width, height),
+        now: now(),
+        actions,
+    })
+}
+
+pub fn booted(width: u16, height: u16) -> AppState {
+    let mut state = empty(width, height);
+    for event in hl_engine::fake::fixture(now()).startup_events() {
+        update(&mut state, Action::Engine(event));
+    }
+    state
+}
+
+pub fn press(state: &mut AppState, key: &str) -> Vec<Effect> {
+    let combo = KeyCombo::parse(key).expect("the key parses");
+    update(
+        state,
+        Action::Key(KeyEvent::new(combo.code, combo.modifiers)),
+    )
+}
+
+pub fn type_text(state: &mut AppState, text: &str) -> Vec<Effect> {
+    text.chars()
+        .flat_map(|c| {
+            update(
+                state,
+                Action::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
+            )
+        })
+        .collect()
+}
+
+pub fn render(state: &AppState) -> String {
+    let (width, height) = state.size;
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a test terminal");
+    terminal
+        .draw(|frame| view(state, frame))
+        .expect("the frame draws");
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..height {
+        let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+        screen.push_str(row.trim_end());
+        screen.push('\n');
+    }
+    screen
+}

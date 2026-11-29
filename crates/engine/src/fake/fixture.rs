@@ -1,0 +1,397 @@
+use super::script::{after_permission, turn_events};
+use chrono::{DateTime, Duration, Utc};
+use hl_core::{
+    Account, AccountId, AgentEvent, Capabilities, EngineEvent, Identity, ModeInfo, ModelInfo,
+    Profile, Project, ProjectId, ProviderId, SessionConfig, SessionId, SessionMeta, SessionStatus,
+    SlashCommand, Snapshot, StopReason, UsageState, UsageWindow,
+};
+use std::path::PathBuf;
+
+pub struct Fixture {
+    pub snapshot: Snapshot,
+    pub histories: Vec<(SessionId, Vec<AgentEvent>)>,
+    pub statuses: Vec<(SessionId, SessionStatus)>,
+    pub waiting: SessionId,
+    pub streaming: SessionId,
+}
+
+const CLAUDE_MAIN: AccountId = AccountId::from_u128(0xA1);
+const CODEX_WORK: AccountId = AccountId::from_u128(0xA2);
+const CODEX_PERSONAL: AccountId = AccountId::from_u128(0xA3);
+const DEVIN_TEAM_A: AccountId = AccountId::from_u128(0xA4);
+
+const API: ProjectId = ProjectId::from_u128(0xB1);
+const HYPERLATTICE: ProjectId = ProjectId::from_u128(0xB2);
+const WEBSITE: ProjectId = ProjectId::from_u128(0xB3);
+
+const FIX_AUTH_BUG: SessionId = SessionId::from_u128(0xC01);
+const REFACTOR_DB: SessionId = SessionId::from_u128(0xC02);
+const PERF_PASS: SessionId = SessionId::from_u128(0xC03);
+const TUI_PLAN: SessionId = SessionId::from_u128(0xC04);
+const DEPLOY_PREVIEW: SessionId = SessionId::from_u128(0xC05);
+
+const WEBSITE_TITLES: [&str; 11] = [
+    "landing-copy",
+    "pricing-table",
+    "dark-mode",
+    "image-pipeline",
+    "rss-feed",
+    "a11y-audit",
+    "search-index",
+    "footer-links",
+    "og-images",
+    "redirects",
+    "sitemap",
+];
+
+impl Fixture {
+    pub fn startup_events(self) -> Vec<EngineEvent> {
+        let configs: Vec<EngineEvent> = self
+            .snapshot
+            .sessions
+            .iter()
+            .map(|session| EngineEvent::SessionConfig {
+                session: session.id,
+                config: self
+                    .snapshot
+                    .capabilities
+                    .iter()
+                    .find(|(account, _)| *account == session.account)
+                    .map(|(_, capabilities)| default_config(capabilities))
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let mut events = vec![EngineEvent::Snapshot(self.snapshot)];
+        events.extend(configs);
+        events.extend(
+            self.histories
+                .into_iter()
+                .map(|(session, events)| EngineEvent::History { session, events }),
+        );
+        events.extend(
+            self.statuses
+                .into_iter()
+                .map(|(session, status)| EngineEvent::SessionStatus { session, status }),
+        );
+        events
+    }
+}
+
+pub fn default_config(capabilities: &Capabilities) -> SessionConfig {
+    SessionConfig {
+        model: capabilities.models.first().map(|model| model.id.clone()),
+        effort: capabilities
+            .efforts
+            .get(capabilities.efforts.len() / 2)
+            .cloned(),
+        mode: capabilities.modes.first().map(|mode| mode.id.clone()),
+        permission: capabilities
+            .permission_modes
+            .first()
+            .map(|mode| mode.id.clone()),
+    }
+}
+
+pub fn fixture(now: DateTime<Utc>) -> Fixture {
+    let accounts = vec![
+        account(
+            CLAUDE_MAIN,
+            ProviderId::Claude,
+            "main",
+            "Max",
+            Profile::Adopted,
+        ),
+        account(
+            CODEX_WORK,
+            ProviderId::Codex,
+            "work",
+            "Pro",
+            Profile::Isolated(PathBuf::from("accounts/codex-work")),
+        ),
+        account(
+            CODEX_PERSONAL,
+            ProviderId::Codex,
+            "personal",
+            "Plus",
+            Profile::Isolated(PathBuf::from("accounts/codex-personal")),
+        ),
+        account(
+            DEVIN_TEAM_A,
+            ProviderId::Devin,
+            "team-a",
+            "Team",
+            Profile::ApiKey {
+                secret_ref: "devin-team-a".into(),
+            },
+        ),
+    ];
+    let projects = vec![
+        project(API, "api"),
+        project(HYPERLATTICE, "hyperlattice"),
+        project(WEBSITE, "website"),
+    ];
+
+    let minutes = |count: i64| now - Duration::minutes(count);
+    let mut sessions = vec![
+        session(FIX_AUTH_BUG, CLAUDE_MAIN, API, "fix-auth-bug", minutes(2)),
+        session(REFACTOR_DB, CODEX_WORK, API, "refactor-db", minutes(64)),
+        session(PERF_PASS, CODEX_PERSONAL, API, "perf-pass", minutes(190)),
+        session(
+            TUI_PLAN,
+            DEVIN_TEAM_A,
+            HYPERLATTICE,
+            "tui-plan",
+            minutes(26 * 60),
+        ),
+        session(
+            DEPLOY_PREVIEW,
+            CLAUDE_MAIN,
+            WEBSITE,
+            "deploy-preview",
+            minutes(49 * 60),
+        ),
+    ];
+    let owners = [CODEX_WORK, CLAUDE_MAIN, DEVIN_TEAM_A, CODEX_PERSONAL];
+    for (index, title) in (0u32..).zip(WEBSITE_TITLES) {
+        sessions.push(session(
+            SessionId::from_u128(0xC10 + u128::from(index)),
+            owners[index as usize % owners.len()],
+            WEBSITE,
+            title,
+            minutes(i64::from(index + 3) * 24 * 60),
+        ));
+    }
+
+    let window = |label: &str, used_pct: f32, resets_in: Duration| UsageWindow {
+        label: label.into(),
+        used_pct,
+        resets_at: Some(now + resets_in),
+    };
+    let usage = vec![
+        (
+            CLAUDE_MAIN,
+            UsageState::Fresh(vec![
+                window("5h", 62.0, Duration::minutes(130)),
+                window("7d", 21.0, Duration::hours(97)),
+            ]),
+        ),
+        (
+            CODEX_WORK,
+            UsageState::Fresh(vec![
+                window("5h", 40.0, Duration::minutes(205)),
+                window("7d", 55.0, Duration::hours(50)),
+            ]),
+        ),
+        (
+            CODEX_PERSONAL,
+            UsageState::Stale {
+                windows: vec![
+                    window("5h", 3.0, Duration::minutes(290)),
+                    window("7d", 12.0, Duration::hours(140)),
+                ],
+                as_of: minutes(25),
+            },
+        ),
+        (
+            DEVIN_TEAM_A,
+            UsageState::Fresh(vec![window("wk", 35.0, Duration::hours(80))]),
+        ),
+    ];
+    let capabilities = accounts
+        .iter()
+        .map(|account| (account.id, capabilities(account.provider)))
+        .collect();
+
+    let mut waiting_history = vec![AgentEvent::UserMessage(
+        "add retry to the token refresh".into(),
+    )];
+    waiting_history.extend(turn_events("add retry to the token refresh", 0));
+
+    let mut finished_history = vec![AgentEvent::UserMessage(
+        "split the db module into a reader and a writer".into(),
+    )];
+    finished_history.extend(turn_events("split the db module", 0));
+    finished_history.extend(after_permission(true, 0));
+
+    let mut failed_history = vec![AgentEvent::UserMessage(
+        "why did the preview deploy fail".into(),
+    )];
+    failed_history.extend(turn_events("why did the preview deploy fail", 0));
+
+    let histories = vec![
+        (FIX_AUTH_BUG, waiting_history),
+        (REFACTOR_DB, finished_history),
+        (
+            PERF_PASS,
+            vec![AgentEvent::UserMessage(
+                "profile the request path and remove the slow allocations".into(),
+            )],
+        ),
+        (
+            TUI_PLAN,
+            vec![
+                AgentEvent::UserMessage("draft the plan for the terminal UI".into()),
+                AgentEvent::TextDelta(
+                    "The plan has ten phases. Phase 0 settles the protocol questions and Phase 1 builds the base skeleton against a fake engine.".into(),
+                ),
+                AgentEvent::TurnEnded(StopReason::EndTurn),
+            ],
+        ),
+        (DEPLOY_PREVIEW, failed_history),
+    ];
+
+    Fixture {
+        snapshot: Snapshot {
+            accounts,
+            projects,
+            sessions,
+            usage,
+            capabilities,
+        },
+        histories,
+        statuses: vec![
+            (FIX_AUTH_BUG, SessionStatus::WaitingPermission),
+            (DEPLOY_PREVIEW, SessionStatus::Failed),
+        ],
+        waiting: FIX_AUTH_BUG,
+        streaming: PERF_PASS,
+    }
+}
+
+fn account(
+    id: AccountId,
+    provider: ProviderId,
+    label: &str,
+    plan: &str,
+    profile: Profile,
+) -> Account {
+    Account {
+        id,
+        provider,
+        label: label.into(),
+        identity: Some(Identity {
+            email: format!("{label}@example.com"),
+            plan: Some(plan.into()),
+        }),
+        profile,
+    }
+}
+
+fn project(id: ProjectId, name: &str) -> Project {
+    Project {
+        id,
+        root: PathBuf::from(format!("/home/dev/code/{name}")),
+        name: name.into(),
+    }
+}
+
+fn session(
+    id: SessionId,
+    account: AccountId,
+    project: ProjectId,
+    title: &str,
+    updated_at: DateTime<Utc>,
+) -> SessionMeta {
+    let name = match project {
+        API => "api",
+        HYPERLATTICE => "hyperlattice",
+        _ => "website",
+    };
+    SessionMeta {
+        id,
+        account,
+        project,
+        title: title.into(),
+        cwd: PathBuf::from(format!("/home/dev/code/{name}")),
+        branch: Some("main".into()),
+        updated_at,
+        archived: false,
+    }
+}
+
+fn capabilities(provider: ProviderId) -> Capabilities {
+    let models = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| ModelInfo {
+                id: name.to_string(),
+                label: name.to_string(),
+            })
+            .collect()
+    };
+    let modes = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| ModeInfo {
+                id: name.to_string(),
+                label: name.to_string(),
+            })
+            .collect()
+    };
+    let commands = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(name, description)| SlashCommand {
+                name: name.to_string(),
+                description: description.to_string(),
+            })
+            .collect()
+    };
+    let efforts = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    match provider {
+        ProviderId::Claude => Capabilities {
+            fork: true,
+            steer: true,
+            compact: true,
+            images: true,
+            mentions: true,
+            subagents: true,
+            session_list: true,
+            models: models(&["claude-large", "claude-medium", "claude-small"]),
+            modes: modes(&["build", "plan"]),
+            permission_modes: modes(&["ask", "accept-edits", "bypass"]),
+            efforts: efforts(&["low", "medium", "high"]),
+            slash_commands: commands(&[
+                ("compact", "Summarize the conversation to free context"),
+                ("review", "Review the current changes"),
+                ("context", "Show context usage"),
+                ("mcp", "Show MCP server status"),
+            ]),
+            ..Capabilities::default()
+        },
+        ProviderId::Codex => Capabilities {
+            fork: true,
+            revert: true,
+            steer: true,
+            compact: true,
+            review: true,
+            goals: true,
+            images: true,
+            mentions: true,
+            mcp_status: true,
+            in_app_login: true,
+            session_list: true,
+            models: models(&["codex-large", "codex-small"]),
+            modes: modes(&["build", "plan"]),
+            permission_modes: modes(&["read-only", "auto", "full-access"]),
+            efforts: efforts(&["low", "medium", "high", "xhigh"]),
+            slash_commands: commands(&[
+                ("compact", "Summarize the conversation to free context"),
+                ("review", "Review the current changes"),
+                ("diff", "Show the changes in this session"),
+                ("status", "Show session and account status"),
+            ]),
+            ..Capabilities::default()
+        },
+        ProviderId::Devin => Capabilities {
+            images: true,
+            mentions: true,
+            session_list: true,
+            models: models(&["devin-adaptive", "devin-fast"]),
+            modes: modes(&["build", "plan"]),
+            permission_modes: modes(&["ask", "accept-edits"]),
+            slash_commands: commands(&[("session-stats", "Show statistics for this session")]),
+            ..Capabilities::default()
+        },
+    }
+}

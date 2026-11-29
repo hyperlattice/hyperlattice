@@ -1,0 +1,69 @@
+use hl_core::{ProjectId, SessionId};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub sidebar_open: bool,
+    pub collapsed_projects: Vec<ProjectId>,
+    pub last_session: Option<SessionId>,
+    pub theme: Option<String>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            sidebar_open: true,
+            collapsed_projects: Vec::new(),
+            last_session: None,
+            theme: None,
+        }
+    }
+}
+
+impl Prefs {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let text = toml::to_string(self).map_err(io::Error::other)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_survive_a_save_and_load() {
+        let path = std::env::temp_dir().join(format!("hl-prefs-{}.toml", SessionId::random()));
+        let prefs = Prefs {
+            sidebar_open: false,
+            collapsed_projects: vec![ProjectId::from_u128(7)],
+            last_session: Some(SessionId::from_u128(9)),
+            theme: Some("light".into()),
+        };
+        prefs.save(&path).unwrap();
+        assert_eq!(Prefs::load(&path), prefs);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_missing_or_broken_file_gives_the_defaults() {
+        let path = std::env::temp_dir().join(format!("hl-prefs-{}.toml", SessionId::random()));
+        assert_eq!(Prefs::load(&path), Prefs::default());
+        std::fs::write(&path, "sidebar_open = [").unwrap();
+        assert_eq!(Prefs::load(&path), Prefs::default());
+        std::fs::remove_file(&path).unwrap();
+    }
+}

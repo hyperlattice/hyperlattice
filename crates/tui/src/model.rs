@@ -1,0 +1,209 @@
+use crate::transcript::Transcript;
+use chrono::{DateTime, Utc};
+use hl_core::{
+    Account, AccountId, Capabilities, EngineEvent, Project, ProjectId, SessionConfig, SessionId,
+    SessionMeta, SessionStatus, UsageState,
+};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatusMark {
+    Idle,
+    Running,
+    Waiting,
+    Failed,
+    Unread,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub accounts: Vec<Account>,
+    pub projects: Vec<Project>,
+    pub sessions: Vec<SessionMeta>,
+    pub status: HashMap<SessionId, SessionStatus>,
+    pub unread: HashSet<SessionId>,
+    pub usage: HashMap<AccountId, UsageState>,
+    pub capabilities: HashMap<AccountId, Capabilities>,
+    pub configs: HashMap<SessionId, SessionConfig>,
+    pub transcripts: HashMap<SessionId, Transcript>,
+    pub active: Option<SessionId>,
+    pub now: DateTime<Utc>,
+}
+
+impl Model {
+    pub fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            accounts: Vec::new(),
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            status: HashMap::new(),
+            unread: HashSet::new(),
+            usage: HashMap::new(),
+            capabilities: HashMap::new(),
+            configs: HashMap::new(),
+            transcripts: HashMap::new(),
+            active: None,
+            now,
+        }
+    }
+
+    pub fn apply(&mut self, event: EngineEvent) {
+        match event {
+            EngineEvent::Snapshot(snapshot) => {
+                self.accounts = snapshot.accounts;
+                self.projects = snapshot.projects;
+                self.sessions = snapshot.sessions;
+                self.usage = snapshot.usage.into_iter().collect();
+                self.capabilities = snapshot.capabilities.into_iter().collect();
+                self.forget_missing_sessions();
+            }
+            EngineEvent::AccountUpserted(account) => upsert(&mut self.accounts, account, |a| a.id),
+            EngineEvent::AccountRemoved(account) => {
+                self.accounts.retain(|known| known.id != account);
+                self.usage.remove(&account);
+                self.capabilities.remove(&account);
+            }
+            EngineEvent::ProjectUpserted(project) => upsert(&mut self.projects, project, |p| p.id),
+            EngineEvent::ProjectRemoved(project) => {
+                self.projects.retain(|known| known.id != project);
+            }
+            EngineEvent::SessionUpserted(session) => upsert(&mut self.sessions, session, |s| s.id),
+            EngineEvent::SessionRemoved(session) => {
+                self.sessions.retain(|known| known.id != session);
+                self.forget_missing_sessions();
+            }
+            EngineEvent::SessionStatus { session, status } => {
+                self.status.insert(session, status);
+            }
+            EngineEvent::SessionConfig { session, config } => {
+                self.configs.insert(session, config);
+            }
+            EngineEvent::Capabilities {
+                account,
+                capabilities,
+            } => {
+                self.capabilities.insert(account, capabilities);
+            }
+            EngineEvent::History { session, events } => {
+                let transcript = self.transcripts.entry(session).or_default();
+                for event in &events {
+                    transcript.apply(event);
+                }
+            }
+            EngineEvent::Agent { session, event } => {
+                self.transcripts.entry(session).or_default().apply(&event);
+                if self.active != Some(session) {
+                    self.unread.insert(session);
+                }
+            }
+            EngineEvent::Usage { account, state } => {
+                self.usage.insert(account, state);
+            }
+            EngineEvent::Notice(_) => {}
+        }
+    }
+
+    fn forget_missing_sessions(&mut self) {
+        let known: HashSet<SessionId> = self.sessions.iter().map(|session| session.id).collect();
+        self.status.retain(|session, _| known.contains(session));
+        self.unread.retain(|session| known.contains(session));
+        self.configs.retain(|session, _| known.contains(session));
+        self.transcripts
+            .retain(|session, _| known.contains(session));
+        if self.active.is_some_and(|active| !known.contains(&active)) {
+            self.active = None;
+        }
+    }
+
+    pub fn account(&self, id: AccountId) -> Option<&Account> {
+        self.accounts.iter().find(|account| account.id == id)
+    }
+
+    pub fn project(&self, id: ProjectId) -> Option<&Project> {
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    pub fn session(&self, id: SessionId) -> Option<&SessionMeta> {
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    pub fn active_session(&self) -> Option<&SessionMeta> {
+        self.active.and_then(|id| self.session(id))
+    }
+
+    pub fn active_transcript(&self) -> Option<&Transcript> {
+        self.active.and_then(|id| self.transcripts.get(&id))
+    }
+
+    pub fn status_of(&self, session: SessionId) -> SessionStatus {
+        self.status.get(&session).copied().unwrap_or_default()
+    }
+
+    pub fn turn_running(&self, session: SessionId) -> bool {
+        matches!(
+            self.status_of(session),
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        )
+    }
+
+    pub fn mark(&self, session: SessionId) -> StatusMark {
+        match self.status_of(session) {
+            SessionStatus::WaitingPermission => StatusMark::Waiting,
+            SessionStatus::Failed => StatusMark::Failed,
+            SessionStatus::Running => StatusMark::Running,
+            SessionStatus::Idle if self.unread.contains(&session) => StatusMark::Unread,
+            SessionStatus::Idle => StatusMark::Idle,
+        }
+    }
+
+    pub fn sessions_of(&self, project: ProjectId) -> Vec<&SessionMeta> {
+        let mut sessions: Vec<&SessionMeta> = self
+            .sessions
+            .iter()
+            .filter(|session| session.project == project && !session.archived)
+            .collect();
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.title.cmp(&b.title)));
+        sessions
+    }
+
+    pub fn projects_newest_first(&self) -> Vec<&Project> {
+        let newest = |project: &Project| {
+            self.sessions
+                .iter()
+                .filter(|session| session.project == project.id && !session.archived)
+                .map(|session| session.updated_at)
+                .max()
+        };
+        let mut projects: Vec<&Project> = self.projects.iter().collect();
+        projects.sort_by(|a, b| newest(b).cmp(&newest(a)).then(a.name.cmp(&b.name)));
+        projects
+    }
+
+    pub fn sessions_in_sidebar_order(&self) -> Vec<SessionId> {
+        self.projects_newest_first()
+            .into_iter()
+            .flat_map(|project| self.sessions_of(project.id))
+            .map(|session| session.id)
+            .collect()
+    }
+
+    pub fn usage_summary(&self, account: AccountId) -> String {
+        match self.usage.get(&account) {
+            None => "no reading yet".into(),
+            Some(UsageState::Unavailable(reason)) => reason.clone(),
+            Some(state) => state
+                .windows()
+                .iter()
+                .map(|window| format!("{} {:.0}%", window.label, window.used_pct))
+                .collect::<Vec<_>>()
+                .join("  "),
+        }
+    }
+}
+
+fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> K) {
+    match items.iter_mut().find(|known| key(known) == key(&item)) {
+        Some(known) => *known = item,
+        None => items.push(item),
+    }
+}
