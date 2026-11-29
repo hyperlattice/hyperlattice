@@ -99,6 +99,10 @@ impl Theme {
         (Self::dark(), Vec::new())
     }
 
+    pub fn available(_config_dir: &Path) -> Vec<String> {
+        vec!["dark".into()]
+    }
+
     pub fn color(&self, role: Role) -> Color {
         self.colors[role as usize]
     }

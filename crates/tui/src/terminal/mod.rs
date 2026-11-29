@@ -30,6 +30,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    Layout(Option<Rect>),
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -59,7 +60,9 @@ pub fn update(state: &mut State, msg: Msg, _cx: &UpdateCx) -> Vec<Action> {
                 Focus::Composer
             })]
         }
-        Msg::Command(_) | Msg::Key(_) | Msg::Mouse(_) | Msg::Paste(_) => Vec::new(),
+        Msg::Command(_) | Msg::Key(_) | Msg::Mouse(_) | Msg::Paste(_) | Msg::Layout(_) => {
+            Vec::new()
+        }
     }
 }
 

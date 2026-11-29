@@ -1,5 +1,6 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
+use crate::prefs::Prefs;
 use crate::theme::Role;
 use crate::ui;
 use ratatui::buffer::Buffer;
@@ -54,6 +55,10 @@ pub fn commands() -> Vec<CommandSpec> {
 pub fn captures_input(state: &State) -> bool {
     state.open.is_some()
 }
+
+pub fn apply_prefs(_state: &mut State, _prefs: &Prefs) {}
+
+pub fn write_prefs(_state: &State, _prefs: &mut Prefs) {}
 
 pub fn update(state: &mut State, msg: Msg, _cx: &UpdateCx) -> Vec<Action> {
     match msg {

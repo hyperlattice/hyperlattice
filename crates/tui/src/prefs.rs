@@ -1,4 +1,4 @@
-use hl_core::{ProjectId, SessionId};
+use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
@@ -10,6 +10,7 @@ pub struct Prefs {
     pub collapsed_projects: Vec<ProjectId>,
     pub last_session: Option<SessionId>,
     pub theme: Option<String>,
+    pub default_account: Option<AccountId>,
 }
 
 impl Default for Prefs {
@@ -19,6 +20,7 @@ impl Default for Prefs {
             collapsed_projects: Vec::new(),
             last_session: None,
             theme: None,
+            default_account: None,
         }
     }
 }
@@ -52,6 +54,7 @@ mod tests {
             collapsed_projects: vec![ProjectId::from_u128(7)],
             last_session: Some(SessionId::from_u128(9)),
             theme: Some("light".into()),
+            default_account: Some(AccountId::from_u128(3)),
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);

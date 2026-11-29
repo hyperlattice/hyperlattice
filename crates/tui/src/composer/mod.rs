@@ -1,7 +1,7 @@
 use crate::app::{Action, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::theme::Role;
-use hl_core::SessionId;
+use hl_core::{Attachment, SessionId};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
@@ -21,6 +21,7 @@ pub enum Msg {
     Mouse(MouseEvent),
     Paste(String),
     TurnEnded(SessionId),
+    Attach(Attachment),
     Picked { tag: String, value: String },
 }
 
@@ -58,7 +59,7 @@ fn submit(session: SessionId, text: String) -> Action {
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) if command.id == "composer.clear" => state.input.clear(),
-        Msg::Command(_) | Msg::Mouse(_) | Msg::Picked { .. } => {}
+        Msg::Command(_) | Msg::Mouse(_) | Msg::Attach(_) | Msg::Picked { .. } => {}
         Msg::Paste(text) => state
             .input
             .push_str(&text.replace("\r\n", "\n").replace('\r', "\n")),

@@ -1,3 +1,4 @@
+use crate::clipboard::Clip;
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::keymap::{Keymap, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
@@ -58,6 +59,11 @@ pub enum Action {
         value: String,
     },
     Notify(Notice),
+    Clipboard(Clip),
+    ThemeLoaded {
+        name: String,
+        theme: Theme,
+    },
     Effect(Effect),
 }
 
@@ -69,6 +75,7 @@ pub enum Effect {
     ReadClipboard,
     SavePrefs,
     OpenInEditor(PathBuf),
+    LoadTheme(String),
 }
 
 pub struct UpdateCx<'a> {
@@ -76,12 +83,15 @@ pub struct UpdateCx<'a> {
     pub layout: &'a Layout,
     pub commands: &'a Registry,
     pub keymap: &'a Keymap,
+    pub theme: &'a Theme,
+    pub themes: &'a [String],
     pub focus: Focus,
 }
 
 pub struct ViewCx<'a> {
     pub model: &'a Model,
     pub theme: &'a Theme,
+    pub themes: &'a [String],
     pub layout: &'a Layout,
     pub commands: &'a Registry,
     pub keymap: &'a Keymap,
@@ -90,6 +100,7 @@ pub struct ViewCx<'a> {
 
 pub struct AppOptions {
     pub theme: Theme,
+    pub themes: Vec<String>,
     pub keymap: Keymap,
     pub prefs: Prefs,
     pub size: (u16, u16),
@@ -100,6 +111,7 @@ pub struct AppOptions {
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
+    pub themes: Vec<String>,
     pub keymap: Keymap,
     pub commands: Registry,
     pub layout: Layout,
@@ -126,6 +138,8 @@ macro_rules! cx {
             layout: &$state.layout,
             commands: &$state.commands,
             keymap: &$state.keymap,
+            theme: &$state.theme,
+            themes: &$state.themes,
             focus: $state.focus,
         }
     };
@@ -135,9 +149,12 @@ impl AppState {
     pub fn new(options: AppOptions) -> Self {
         let mut sidebar = sidebar::State::default();
         sidebar::apply_prefs(&mut sidebar, &options.prefs);
+        let mut settings = settings::State::default();
+        settings::apply_prefs(&mut settings, &options.prefs);
         let mut state = Self {
             model: Model::new(options.now),
             theme: options.theme,
+            themes: options.themes,
             keymap: options.keymap,
             commands: Registry::builtin(),
             layout: Layout::default(),
@@ -149,7 +166,7 @@ impl AppState {
             palette: palette::State::default(),
             picker: picker::State::default(),
             terminal: terminal::State::new(options.actions),
-            settings: settings::State::default(),
+            settings,
             notices: notices::State::default(),
             theme_pref: options.prefs.theme,
             restore_session: options.prefs.last_session,
@@ -167,6 +184,7 @@ impl AppState {
             ..Prefs::default()
         };
         sidebar::write_prefs(&self.sidebar, &mut prefs);
+        settings::write_prefs(&self.settings, &mut prefs);
         prefs
     }
 
@@ -274,14 +292,24 @@ pub fn commands() -> Vec<CommandSpec> {
 
 pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
     let mut effects = Vec::new();
+    run(state, action, &mut effects);
+    let terminal_before = state.layout.terminal;
+    state.relayout();
+    if state.layout.terminal != terminal_before {
+        let resized = Action::Terminal(terminal::Msg::Layout(state.layout.terminal));
+        run(state, resized, &mut effects);
+        state.relayout();
+    }
+    effects
+}
+
+fn run(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) {
     let mut queue = VecDeque::from([action]);
     while let Some(action) = queue.pop_front() {
-        for follow_up in step(state, action, &mut effects).into_iter().rev() {
+        for follow_up in step(state, action, effects).into_iter().rev() {
             queue.push_front(follow_up);
         }
     }
-    state.relayout();
-    effects
 }
 
 fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<Action> {
@@ -344,6 +372,16 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Picked { purpose, value } => on_picked(state, purpose, value),
         Action::Notify(notice) => {
             notices::update(&mut state.notices, notices::Msg::Push(notice), &cx!(state))
+        }
+        Action::Clipboard(Clip::Text(text)) => on_paste(state, text),
+        Action::Clipboard(Clip::Image(attachment)) => {
+            vec![Action::Composer(composer::Msg::Attach(attachment))]
+        }
+        Action::ThemeLoaded { name, theme } => {
+            state.theme = theme;
+            state.theme_pref = Some(name);
+            effects.push(Effect::SavePrefs);
+            Vec::new()
         }
         Action::Effect(effect) => {
             effects.push(effect);
@@ -807,6 +845,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
     let cx = ViewCx {
         model: &state.model,
         theme: &state.theme,
+        themes: &state.themes,
         layout,
         commands: &state.commands,
         keymap: &state.keymap,

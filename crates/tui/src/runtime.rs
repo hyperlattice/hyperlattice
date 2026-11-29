@@ -77,6 +77,7 @@ pub async fn run(engine: EngineHandle, paths: Paths) -> Result<()> {
     let size = terminal.size()?;
     let mut state = AppState::new(AppOptions {
         theme,
+        themes: Theme::available(&paths.config),
         keymap,
         prefs,
         size: (size.width, size.height),
@@ -143,13 +144,20 @@ async fn event_loop(
                     None
                 }
                 Effect::CopyText(text) => clipboard::copy_text(&text).err(),
-                Effect::ReadClipboard => match clipboard::read_text() {
-                    Ok(text) => {
-                        let _ = actions.send(Action::Paste(text));
+                Effect::ReadClipboard => match clipboard::read() {
+                    Ok(clip) => {
+                        let _ = actions.send(Action::Clipboard(clip));
                         None
                     }
                     Err(error) => Some(error),
                 },
+                Effect::LoadTheme(name) => {
+                    let (theme, warnings) = Theme::load(&paths.config, Some(&name));
+                    let _ = actions.send(Action::ThemeLoaded { name, theme });
+                    warnings
+                        .into_iter()
+                        .reduce(|all, next| format!("{all} {next}"))
+                }
                 Effect::SavePrefs => state
                     .prefs()
                     .save(&paths.prefs())

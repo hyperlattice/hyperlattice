@@ -15,6 +15,7 @@ pub fn empty(width: u16, height: u16) -> AppState {
     let (actions, _) = tokio::sync::mpsc::unbounded_channel();
     AppState::new(AppOptions {
         theme: Theme::dark(),
+        themes: vec!["dark".into()],
         keymap: Keymap::defaults(),
         prefs: Prefs::default(),
         size: (width, height),

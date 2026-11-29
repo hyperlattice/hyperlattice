@@ -55,13 +55,14 @@ The UI depends on `hl-core` and `hl-engine` only. It sends `EngineCommand` value
 | `sidebar` | `State: Default`, `Msg::{Command, Key, Mouse, Reveal}`, `commands`, `update`, `view`, `view_overlay`, `captures_input`, `is_open`, `apply_prefs`, `write_prefs` |
 | `header` | `Msg::Mouse`, `update`, `view` |
 | `transcript` | `Transcript::{apply, push_user, pending_permission, answer_permission}`, `State: Default`, `Msg::{Command, Key, Mouse, SessionChanged, Follow}`, `commands`, `update`, `view` |
-| `composer` | `State: Default`, `Msg::{Command, Key, Mouse, Paste, TurnEnded, Picked}`, `commands`, `update`, `view`, `view_footer`, `view_overlay`, `captures_input`, `is_empty`, `height`, `queued` |
+| `composer` | `State: Default`, `Msg::{Command, Key, Mouse, Paste, TurnEnded, Attach, Picked}`, `commands`, `update`, `view`, `view_footer`, `view_overlay`, `captures_input`, `is_empty`, `height`, `queued` |
 | `palette` | `State: Default`, `Msg::{Command, Key, Mouse, Paste}`, `commands`, `update`, `view_overlay`, `captures_input` |
 | `picker` | `Spec`, `Kind`, `Item`, `Purpose`, `SettingKind`, `State: Default`, `Msg::{Open, Close, Key, Mouse, Paste}`, `update`, `view_overlay`, `captures_input` |
-| `terminal` | `State::new(ActionSender)`, `Msg::{Command, Key, Mouse, Paste}`, `commands`, `update`, `view`, `is_open`, `preferred_height` |
-| `settings` | `Page`, `State: Default`, `Msg::{Command, Open, Key, Mouse, Paste, Picked}`, `commands`, `update`, `view_overlay`, `captures_input` |
+| `terminal` | `State::new(ActionSender)`, `Msg::{Command, Key, Mouse, Paste, Layout}`, `commands`, `update`, `view`, `is_open`, `preferred_height` |
+| `settings` | `Page`, `State: Default`, `Msg::{Command, Open, Key, Mouse, Paste, Picked}`, `commands`, `update`, `view_overlay`, `captures_input`, `apply_prefs`, `write_prefs` |
 | `notices` | `State: Default`, `Msg::{Push, Tick, Command, Mouse}`, `commands`, `update`, `view_overlay` |
-| `theme` | `Role`, `Theme::{dark, load, color, fg, bg, pair}` |
+| `theme` | `Role`, `Theme::{dark, load, available, color, fg, bg, pair}` |
+| `clipboard` | `Clip`, `read`, `read_text`, `copy_text` |
 | `keymap` | `KeyCombo`, `When`, `WhenContext`, `Binding`, `Keymap::{defaults, load, resolve, key_for, bindings}` |
 | `commands` | `Command`, `CommandSpec`, `Registry::{builtin, specs, get, register}` |
 | `layout` | `LayoutInput`, `Layout`, `FooterLabels`, `compute` |
@@ -90,6 +91,10 @@ Shared helpers:
 - `Action::OpenPicker(picker::Spec)` opens a list or a one-line input. The answer returns as `Action::Picked`. Use `Purpose::Module { owner, tag }` to get the answer back in your own module as `Msg::Picked`.
 - `Action::Notify(Notice)` shows a toast.
 - `Action::Effect(Effect::Engine(..))` sends a command to the engine.
+- `Action::Effect(Effect::LoadTheme(name))` loads a theme and applies it. `cx.themes` lists the theme names.
+- `Action::Effect(Effect::ReadClipboard)` reads the clipboard. Text arrives as a paste. An image arrives in the composer as `Msg::Attach`.
+- `app.rs` sends `terminal::Msg::Layout` each time the terminal drawer's area changes, including when it opens and closes.
+- `Action::Effect(Effect::SavePrefs)` saves `Prefs`. `app.rs` builds them from each module's `write_prefs`.
 - `crate::testing` has `booted(width, height)`, `press`, `type_text` and `render` for tests. `booted` loads the fake engine's fixture: four accounts, two of them Codex, three projects and sixteen sessions.
 
 ## Tests
