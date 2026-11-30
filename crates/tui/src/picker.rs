@@ -1,7 +1,7 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::theme::Role;
 use crate::ui;
-use hl_core::{ProjectId, SessionId};
+use hl_core::{AccountId, LoginMethod, ProjectId, SessionId};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -49,8 +49,47 @@ pub enum Purpose {
     NewSession {
         project: ProjectId,
     },
+    NewWorktreeAccount {
+        project: ProjectId,
+    },
+    NewWorktreeBranch {
+        account: AccountId,
+        project: ProjectId,
+    },
+    ResumeSession,
     RenameSession(SessionId),
     DeleteSession(SessionId),
+    RewindTurn {
+        session: SessionId,
+    },
+    RewindScope {
+        session: SessionId,
+        turn: usize,
+    },
+    ReviewTarget {
+        session: SessionId,
+    },
+    ReviewInput {
+        session: SessionId,
+        kind: ReviewInputKind,
+    },
+    ExportPath {
+        session: SessionId,
+    },
+    GitBranch {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+    },
+    GitNewBranch {
+        session: SessionId,
+        cwd: std::path::PathBuf,
+    },
+    GitCommit {
+        cwd: std::path::PathBuf,
+    },
+    GitPrTitle {
+        cwd: std::path::PathBuf,
+    },
     AddProject,
     RemoveProject(ProjectId),
     SessionSetting {
@@ -61,6 +100,18 @@ pub enum Purpose {
         owner: &'static str,
         tag: String,
     },
+    SignIn(AccountId),
+    SignInValue {
+        account: AccountId,
+        method: LoginMethod,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReviewInputKind {
+    BaseBranch,
+    Commit,
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -244,10 +295,22 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     };
     if open.input_row() {
+        let secret = matches!(
+            open.spec.purpose,
+            Purpose::SignInValue {
+                method: LoginMethod::Token,
+                ..
+            }
+        );
+        let shown = if secret {
+            "•".repeat(open.input.chars().count().min(48))
+        } else {
+            open.input.clone()
+        };
         buf.set_stringn(
             inner.x,
             inner.y,
-            format!("{}_", open.input),
+            format!("{shown}_"),
             inner.width as usize,
             cx.theme.fg(Role::Text),
         );

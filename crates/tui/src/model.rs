@@ -1,8 +1,8 @@
 use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
 use hl_core::{
-    Account, AccountId, Capabilities, EngineEvent, Project, ProjectId, SessionConfig, SessionId,
-    SessionMeta, SessionStatus, UsageState,
+    Account, AccountId, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
+    SessionConfig, SessionId, SessionMeta, SessionStatus, TokenUsage, UsageState,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +27,10 @@ pub struct Model {
     pub capabilities: HashMap<AccountId, Capabilities>,
     pub configs: HashMap<SessionId, SessionConfig>,
     pub transcripts: HashMap<SessionId, Transcript>,
+    pub token_usage: HashMap<SessionId, TokenUsage>,
+    pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
     pub active: Option<SessionId>,
+    pub workspace: Option<ProjectId>,
     pub now: DateTime<Utc>,
 }
 
@@ -44,9 +47,18 @@ impl Model {
             capabilities: HashMap::new(),
             configs: HashMap::new(),
             transcripts: HashMap::new(),
+            token_usage: HashMap::new(),
+            mcp: HashMap::new(),
             active: None,
+            workspace: None,
             now,
         }
+    }
+
+    pub fn hands_off(&self, session: SessionId) -> bool {
+        self.session(session)
+            .and_then(|meta| self.capabilities.get(&meta.account))
+            .is_some_and(|caps| caps.native_handoff)
     }
 
     pub fn apply(&mut self, event: EngineEvent) {
@@ -64,6 +76,7 @@ impl Model {
                     })
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
+                self.workspace = snapshot.workspace;
                 self.forget_missing_sessions();
             }
             EngineEvent::AccountUpserted(account) => upsert(&mut self.accounts, account, |a| a.id),
@@ -72,6 +85,7 @@ impl Model {
                 self.usage.remove(&account);
                 self.usage_read_at.remove(&account);
                 self.capabilities.remove(&account);
+                self.mcp.remove(&account);
             }
             EngineEvent::ProjectUpserted(project) => upsert(&mut self.projects, project, |p| p.id),
             EngineEvent::ProjectRemoved(project) => {
@@ -94,17 +108,43 @@ impl Model {
             } => {
                 self.capabilities.insert(account, capabilities);
             }
+            EngineEvent::SessionReplaced { old, new } => {
+                let id = new.id;
+                self.sessions.retain(|known| known.id != old);
+                upsert(&mut self.sessions, new, |s| s.id);
+                if self.active == Some(old) {
+                    self.active = Some(id);
+                }
+                self.forget_missing_sessions();
+            }
+            EngineEvent::SessionReverted { session, turn } => {
+                if let Some(transcript) = self.transcripts.get_mut(&session) {
+                    transcript.truncate_to_turn(turn);
+                }
+            }
+            EngineEvent::SessionCleared { session } => {
+                self.transcripts.insert(session, Transcript::default());
+                self.token_usage.remove(&session);
+            }
             EngineEvent::History { session, events } => {
-                let transcript = self.transcripts.entry(session).or_default();
+                let mut transcript = Transcript::default();
                 for event in &events {
                     transcript.apply(event);
                 }
+                self.transcripts.insert(session, transcript);
             }
+            EngineEvent::Launch(_) | EngineEvent::LoginLink { .. } => {}
             EngineEvent::Agent { session, event } => {
                 self.transcripts.entry(session).or_default().apply(&event);
                 if self.active != Some(session) {
                     self.unread.insert(session);
                 }
+            }
+            EngineEvent::TokenUsage { session, usage } => {
+                self.token_usage.insert(session, usage);
+            }
+            EngineEvent::McpStatus { account, servers } => {
+                self.mcp.insert(account, servers);
             }
             EngineEvent::Usage { account, state } => {
                 if matches!(state, UsageState::Fresh(_)) {
@@ -125,6 +165,8 @@ impl Model {
         self.configs.retain(|session, _| known.contains(session));
         self.transcripts
             .retain(|session, _| known.contains(session));
+        self.token_usage
+            .retain(|session, _| known.contains(session));
         if self.active.is_some_and(|active| !known.contains(&active)) {
             self.active = None;
         }
@@ -132,6 +174,18 @@ impl Model {
 
     pub fn account(&self, id: AccountId) -> Option<&Account> {
         self.accounts.iter().find(|account| account.id == id)
+    }
+
+    pub fn usage_accounts(&self) -> impl Iterator<Item = &Account> {
+        self.accounts
+            .iter()
+            .filter(|account| self.usage.contains_key(&account.id))
+    }
+
+    pub fn session_accounts(&self) -> impl Iterator<Item = &Account> {
+        self.accounts
+            .iter()
+            .filter(|account| self.capabilities.contains_key(&account.id))
     }
 
     pub fn project(&self, id: ProjectId) -> Option<&Project> {

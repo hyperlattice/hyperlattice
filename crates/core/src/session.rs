@@ -20,6 +20,8 @@ pub struct SessionMeta {
     pub branch: Option<String>,
     pub updated_at: DateTime<Utc>,
     pub archived: bool,
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,4 +39,6 @@ pub struct SessionConfig {
     pub effort: Option<String>,
     pub mode: Option<String>,
     pub permission: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
 }

@@ -13,15 +13,19 @@ cargo test --workspace
 cargo run -p hyperlattice
 ```
 
-`cargo run -p hyperlattice` starts the UI against the fake engine. `Ctrl+Q` quits. Pass `--config-dir` and `--data-dir` to keep a test run away from your real settings.
+`cargo run -p hyperlattice` starts the UI against the live engine. It imports real Codex, Claude Code and Devin chats and reads real usage. `--engine fake` starts the demo engine instead. `Ctrl+Q` quits. Pass `--config-dir` and `--data-dir` to keep a test run away from your real settings. An explicit `--data-dir` also stops the live engine from adopting your existing CLI logins and chat stores.
 
 To look at the UI without an interactive terminal, print one frame as text. The arguments are the width, the height, then keys to press in order. `text:` types a string.
 
 ```
-cargo run -q -p hyperlattice --example frame -- 100 30 alt+2 ctrl+k text:new
+cargo run -q -p hyperlattice --example frame -- 100 30 ctrl+p text:new
 ```
 
 `crates/tui/tests/pty_smoke.rs` starts the real binary in a pseudo terminal, presses keys and reads the screen. Extend it when you add behavior that only the real terminal can prove.
+
+The `frame` example and `crate::testing::booted` use the fake engine's fixture. To check the live engine against real data, spawn `hl_engine::live::spawn` with `adopt: true` and a temporary data directory, feed its events into `app::update`, send the `Effect::Engine` commands back, then `render`.
+
+Sending a message in the live engine emits `EngineEvent::Launch`. `runtime.rs` pauses its input reader, leaves the alternate screen, runs the CLI with inherited stdio, then restores the screen and sends `EngineCommand::LaunchEnded`. The pty test `sending_a_prompt_hands_the_terminal_to_the_cli_and_comes_back` covers this with a fake `codex` script on `PATH`.
 
 Review a changed snapshot with `cargo insta review`, or accept all of them with `INSTA_UPDATE=always cargo test`.
 
@@ -30,7 +34,7 @@ Review a changed snapshot with `cargo insta review`, or accept all of them with 
 | Crate | Path | Holds |
 | --- | --- | --- |
 | `hl-core` | `crates/core` | Domain types and the engine protocol. No IO |
-| `hl-engine` | `crates/engine` | `EngineHandle` and the fake engine in `fake/` |
+| `hl-engine` | `crates/engine` | `EngineHandle`, the live engine in `live.rs`, account profiles, usage and login in `accounts/`, chat import in `history/`, and the fake engine in `fake/` |
 | `hyperlattice` | `crates/tui` | The UI library and the binary |
 
 The UI depends on `hl-core` and `hl-engine` only. It sends `EngineCommand` values and receives `EngineEvent` values. Both types must stay serializable.
@@ -61,12 +65,14 @@ The UI depends on `hl-core` and `hl-engine` only. It sends `EngineCommand` value
 | `terminal` | `State::new(ActionSender)`, `Msg::{Command, Key, Mouse, Paste, Layout}`, `commands`, `update`, `view`, `is_open`, `preferred_height` |
 | `settings` | `Page`, `State: Default`, `Msg::{Command, Open, Key, Mouse, Paste, Picked}`, `commands`, `update`, `view_overlay`, `captures_input`, `apply_prefs`, `write_prefs` |
 | `notices` | `State: Default`, `Msg::{Push, Tick, Command, Mouse}`, `commands`, `update`, `view_overlay` |
+| `help` | `State: Default`, `Msg::{Command, Key, Mouse}`, `commands`, `update`, `view_overlay`, `captures_input` |
 | `theme` | `Role`, `Theme::{dark, load, available, color, fg, bg, pair}` |
 | `clipboard` | `Clip`, `read`, `read_text`, `copy_text` |
 | `keymap` | `KeyCombo` and `When` with `parse` and `Display`, `WhenContext`, `Binding`, `Keymap::{defaults, load, resolve, key_for, bindings}` |
 | `commands` | `Command`, `CommandSpec`, `Registry::{builtin, specs, get, register}` |
 | `layout` | `LayoutInput`, `Layout`, `FooterLabels`, `compute` |
 | `prefs` | `Prefs::{load, save}` |
+| `paths` | `Paths`, `Launch`, `launch_dir`, `is_system_dir`, `display` |
 
 Signatures:
 
@@ -80,7 +86,7 @@ pub fn commands() -> Vec<CommandSpec>;
 
 How input reaches a module:
 
-- A key goes first to the first module whose `captures_input` returns true, in this order: settings, palette, picker, sidebar, composer. Return true only while a modal part such as a menu is open. A key bound to `app.quit` skips this step.
+- A key goes first to the first module whose `captures_input` returns true, in this order: help, settings, palette, picker, sidebar, composer, review. Return true only while a modal part such as a menu is open. A key bound to `app.quit` skips this step.
 - Otherwise the keymap resolves the key to a command. If no rule matches, the key goes to the focused pane as `Msg::Key`.
 - A mouse event goes to the capturing module, or to the pane under the pointer as `Msg::Mouse`. Find your own area in `cx.layout`.
 - `view_overlay` receives the whole screen and draws above every pane.
@@ -95,7 +101,7 @@ Shared helpers:
 - `Action::Effect(Effect::ReadClipboard)` reads the clipboard. Text arrives as a paste. An image arrives in the composer as `Msg::Attach`.
 - `app.rs` sends `terminal::Msg::Layout` each time the terminal drawer's area changes, including when it opens and closes.
 - `Action::Effect(Effect::SavePrefs)` saves `Prefs`. `app.rs` builds them from each module's `write_prefs`.
-- `crate::testing` has `booted(width, height)`, `press`, `type_text` and `render` for tests. `booted` loads the fake engine's fixture: four accounts, two of them Codex, three projects and sixteen sessions.
+- `crate::testing` has `booted(width, height)`, `press`, `type_text` and `render` for tests. `booted` loads the fake engine's fixture: four accounts, two of them Codex, three projects and seventeen sessions.
 
 ## Tests
 

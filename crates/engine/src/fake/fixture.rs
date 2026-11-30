@@ -1,9 +1,10 @@
 use super::script::{after_permission, turn_events};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
-    Account, AccountId, AgentEvent, Capabilities, EngineEvent, Identity, ModeInfo, ModelInfo,
-    Profile, Project, ProjectId, ProviderId, SessionConfig, SessionId, SessionMeta, SessionStatus,
-    SlashCommand, Snapshot, StopReason, UsageState, UsageWindow,
+    Account, AccountId, AgentEvent, Capabilities, EngineEvent, Identity, McpServerStatus, McpState,
+    ModeInfo, ModelInfo, Profile, Project, ProjectId, ProviderId, SessionConfig, SessionId,
+    SessionMeta, SessionStatus, SlashCommand, Snapshot, StopReason, TokenUsage, UsageState,
+    UsageWindow,
 };
 use std::path::PathBuf;
 
@@ -11,6 +12,8 @@ pub struct Fixture {
     pub snapshot: Snapshot,
     pub histories: Vec<(SessionId, Vec<AgentEvent>)>,
     pub statuses: Vec<(SessionId, SessionStatus)>,
+    pub tokens: Vec<(SessionId, TokenUsage)>,
+    pub mcp: Vec<(AccountId, Vec<McpServerStatus>)>,
     pub waiting: SessionId,
     pub streaming: SessionId,
 }
@@ -29,6 +32,7 @@ const REFACTOR_DB: SessionId = SessionId::from_u128(0xC02);
 const PERF_PASS: SessionId = SessionId::from_u128(0xC03);
 const TUI_PLAN: SessionId = SessionId::from_u128(0xC04);
 const DEPLOY_PREVIEW: SessionId = SessionId::from_u128(0xC05);
+const WORKSPACE: SessionId = SessionId::from_u128(0xC06);
 
 const WEBSITE_TITLES: [&str; 11] = [
     "landing-copy",
@@ -73,6 +77,16 @@ impl Fixture {
                 .into_iter()
                 .map(|(session, status)| EngineEvent::SessionStatus { session, status }),
         );
+        events.extend(
+            self.tokens
+                .into_iter()
+                .map(|(session, usage)| EngineEvent::TokenUsage { session, usage }),
+        );
+        events.extend(
+            self.mcp
+                .into_iter()
+                .map(|(account, servers)| EngineEvent::McpStatus { account, servers }),
+        );
         events
     }
 }
@@ -89,6 +103,7 @@ pub fn default_config(capabilities: &Capabilities) -> SessionConfig {
             .permission_modes
             .first()
             .map(|mode| mode.id.clone()),
+        fast: false,
     }
 }
 
@@ -161,6 +176,13 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             minutes(i64::from(index + 3) * 24 * 60),
         ));
     }
+    sessions.push(session(
+        WORKSPACE,
+        CODEX_WORK,
+        HYPERLATTICE,
+        "Workspace",
+        now,
+    ));
 
     let window = |label: &str, used_pct: f32, resets_in: Duration| UsageWindow {
         label: label.into(),
@@ -240,6 +262,74 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
         (DEPLOY_PREVIEW, failed_history),
     ];
 
+    let tokens = vec![
+        (
+            FIX_AUTH_BUG,
+            TokenUsage {
+                input_tokens: 18_400,
+                output_tokens: 2_150,
+                cache_read_tokens: 42_000,
+                cache_write_tokens: 3_600,
+                context_window: 200_000,
+                cost_usd: Some(0.18),
+            },
+        ),
+        (
+            REFACTOR_DB,
+            TokenUsage {
+                input_tokens: 24_100,
+                output_tokens: 4_800,
+                cache_read_tokens: 68_000,
+                cache_write_tokens: 5_200,
+                context_window: 200_000,
+                cost_usd: Some(0.31),
+            },
+        ),
+        (
+            TUI_PLAN,
+            TokenUsage {
+                input_tokens: 6_200,
+                output_tokens: 1_100,
+                cache_read_tokens: 8_400,
+                cache_write_tokens: 0,
+                context_window: 200_000,
+                cost_usd: Some(0.05),
+            },
+        ),
+    ];
+    let mcp = vec![
+        (
+            CLAUDE_MAIN,
+            vec![
+                McpServerStatus {
+                    name: "github".into(),
+                    transport: "stdio".into(),
+                    state: McpState::Connected,
+                    tools: vec![
+                        "list_pull_requests".into(),
+                        "get_issue".into(),
+                        "create_comment".into(),
+                    ],
+                },
+                McpServerStatus {
+                    name: "postgres".into(),
+                    transport: "http".into(),
+                    state: McpState::NeedsAuth,
+                    tools: vec!["query".into(), "list_tables".into()],
+                },
+            ],
+        ),
+        (
+            CODEX_WORK,
+            vec![McpServerStatus {
+                name: "filesystem".into(),
+                transport: "stdio".into(),
+                state: McpState::Connected,
+                tools: vec!["read_file".into(), "search_files".into()],
+            }],
+        ),
+    ];
+
     Fixture {
         snapshot: Snapshot {
             accounts,
@@ -247,12 +337,15 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             sessions,
             usage,
             capabilities,
+            workspace: None,
         },
         histories,
         statuses: vec![
             (FIX_AUTH_BUG, SessionStatus::WaitingPermission),
             (DEPLOY_PREVIEW, SessionStatus::Failed),
         ],
+        tokens,
+        mcp,
         waiting: FIX_AUTH_BUG,
         streaming: PERF_PASS,
     }
@@ -274,6 +367,7 @@ fn account(
             plan: Some(plan.into()),
         }),
         profile,
+        login: Vec::new(),
     }
 }
 
@@ -306,6 +400,7 @@ fn session(
         branch: Some("main".into()),
         updated_at,
         archived: false,
+        worktree: false,
     }
 }
 
@@ -341,11 +436,14 @@ fn capabilities(provider: ProviderId) -> Capabilities {
     match provider {
         ProviderId::Claude => Capabilities {
             fork: true,
+            revert: true,
             steer: true,
             compact: true,
+            review: true,
             images: true,
             mentions: true,
             subagents: true,
+            mcp_status: true,
             session_list: true,
             models: models(&["claude-large", "claude-medium", "claude-small"]),
             modes: modes(&["build", "plan"]),
@@ -356,6 +454,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
                 ("review", "Review the current changes"),
                 ("context", "Show context usage"),
                 ("mcp", "Show MCP server status"),
+                ("insights", "Show provider session insights"),
             ]),
             ..Capabilities::default()
         },
@@ -368,6 +467,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             goals: true,
             images: true,
             mentions: true,
+            subagents: true,
             mcp_status: true,
             in_app_login: true,
             session_list: true,
@@ -380,6 +480,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
                 ("review", "Review the current changes"),
                 ("diff", "Show the changes in this session"),
                 ("status", "Show session and account status"),
+                ("insights", "Show provider session insights"),
             ]),
             ..Capabilities::default()
         },

@@ -2,23 +2,19 @@
 source: crates/tui/src/app.rs
 expression: "render(&booted(60, 30))"
 ---
- fix-auth-bug · claude/main · main
-you  add retry to the token refresh
+ Workspace · Codex work · main
 
-thinking  The token refresh has no retry. I should read src/
-auth.rs before I change it.
+╭──────────────────────────────────────────────────────────╮
+│ ◆ Hyperlattice  v0.1.0                                   │
+│                                                          │
+│ account    Codex work  ·  work@example.com  ·  Pro       │
+│ directory  /home/dev/code/hyperlattice                   │
+╰──────────────────────────────────────────────────────────╯
 
-I'll start by reading src/auth.rs to see how the token refre
-sh works.
-
-  ▸ 5 work rows · Plan · 2/3 complete
-
-The refresh now retries up to three times. Next I'll run the
- tests.
-
-  ▸ ○ $ cargo test
-
-  ? Run `cargo test`?  [y] once [a] always [n] reject
+  Type a message and press Enter to send it
+  / commands  ·  @ mention a file  ·  ? shortcuts
+  Ctrl+N new chat  ·  Ctrl+P search everything  ·  Ctrl+B
+  show or hide chats
 
 
 
@@ -29,6 +25,10 @@ The refresh now retries up to three times. Next I'll run the
 
 
 
-────────────────────────────────────────────────────────────
-> Send a message
-A claude/main M claude-large R I build P ask
+
+
+
+╭──────────────────────────────────────────────────────────╮
+│›  Ask Codex work anything                                │
+╰──────────────────────────────────────────────────────────╯
+ PROMPT  Enter send            Codex work  build  read-only

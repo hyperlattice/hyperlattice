@@ -1,18 +1,20 @@
-use crate::app::{self, Action, ActionSender, AppOptions, AppState, Effect};
+use crate::app::{self, Action, ActionSender, AppOptions, AppState, Effect, GitAction};
 use crate::clipboard;
 use crate::keymap::Keymap;
+use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::theme::Theme;
-use crate::{composer, settings, terminal as shell};
+use crate::{composer, inspector, review, settings, terminal as shell};
 use chrono::Utc;
 use color_eyre::Result;
 use futures::StreamExt;
-use hl_core::{EngineCommand, EngineEvent, Notice, NoticeLevel, ProviderId};
+use hl_core::{EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId};
 use hl_engine::EngineHandle;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyEventKind, KeyboardEnhancementFlags, MouseEventKind,
@@ -24,6 +26,7 @@ use ratatui::crossterm::terminal::{
     supports_keyboard_enhancement,
 };
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, Read, Stdout, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,9 +37,16 @@ const TICK: Duration = Duration::from_millis(200);
 const MAX_BATCH: usize = 512;
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+    enter_modes()?;
+    Terminal::new(CrosstermBackend::new(stdout()))
+}
+
+fn enter_modes() -> io::Result<()> {
     enable_raw_mode()?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
     execute!(
         stdout(),
         EnterAlternateScreen,
@@ -50,17 +60,29 @@ pub fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
         )?;
         KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
     }
-    Terminal::new(CrosstermBackend::new(stdout()))
+    Ok(())
 }
 
 pub fn restore_terminal() {
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
     let _ = execute!(stdout(), DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
     let _ = execute!(stdout(), LeaveAlternateScreen);
+    let _ = execute!(stdout(), Show);
     let _ = disable_raw_mode();
+}
+
+struct TerminalRestore;
+
+impl Drop for TerminalRestore {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
 }
 
 pub fn install_panic_hook() {
@@ -71,13 +93,24 @@ pub fn install_panic_hook() {
     }));
 }
 
-pub async fn run(engine: EngineHandle, paths: Paths) -> Result<()> {
-    let prefs = Prefs::load(&paths.prefs());
+pub async fn run(
+    engine: EngineHandle,
+    paths: Paths,
+    live_usage: bool,
+    launch: Launch,
+) -> Result<()> {
+    let _interrupts = interrupt_guard();
+    let prefs_path = paths.prefs();
+    let mut prefs = Prefs::load(&prefs_path);
+    if live_usage && !prefs_path.exists() {
+        prefs.sidebar_open = true;
+    }
     let (keymap, keymap_warnings) = Keymap::load(&paths.keybindings());
     let (theme, theme_warnings) = Theme::load(&paths.config, prefs.theme.as_deref());
     let true_color = terminal_supports_true_color();
     let (actions, mut inbox) = mpsc::unbounded_channel::<Action>();
 
+    let _restore = TerminalRestore;
     let mut terminal = enter_terminal()?;
     let size = terminal.size()?;
     let mut state = AppState::new(AppOptions {
@@ -95,23 +128,52 @@ pub async fn run(engine: EngineHandle, paths: Paths) -> Result<()> {
             text,
         }));
     }
+    if let Launch::Home {
+        rejected: Some(rejected),
+        home,
+    } = &launch
+    {
+        let _ = actions.send(Action::Notify(Notice {
+            level: NoticeLevel::Warning,
+            text: format!(
+                "Hyperlattice was started in {}, a system folder. It opened {} instead",
+                rejected.display(),
+                home.as_deref()
+                    .map_or_else(|| "no folder".into(), crate::paths::display)
+            ),
+        }));
+    }
 
-    tokio::spawn(pump_input(actions.clone()));
     tokio::spawn(pump_engine(engine.events, actions.clone()));
     tokio::spawn(pump_ticks(actions.clone()));
 
-    let result = event_loop(
+    let (input, input_control) = mpsc::unbounded_channel();
+    let app = event_loop(
         &mut terminal,
         &mut state,
         &mut inbox,
-        &actions,
-        &engine.commands,
+        Channels {
+            actions: &actions,
+            engine: &engine.commands,
+            input: &input,
+        },
         &paths,
         true_color,
     );
-    let result = result.await;
-    restore_terminal();
-    result
+    tokio::select! {
+        result = app => result,
+        result = pump_input(actions.clone(), input_control) => Ok(result?),
+    }
+}
+
+#[cfg(windows)]
+fn interrupt_guard() -> Option<tokio::signal::windows::CtrlC> {
+    tokio::signal::windows::ctrl_c().ok()
+}
+
+#[cfg(unix)]
+fn interrupt_guard() -> Option<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok()
 }
 
 fn terminal_supports_true_color() -> bool {
@@ -121,15 +183,25 @@ fn terminal_supports_true_color() -> bool {
         || std::env::var_os("WT_SESSION").is_some_and(|value| !value.is_empty())
 }
 
+struct Channels<'a> {
+    actions: &'a ActionSender,
+    engine: &'a mpsc::UnboundedSender<EngineCommand>,
+    input: &'a mpsc::UnboundedSender<InputControl>,
+}
+
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut AppState,
     inbox: &mut mpsc::UnboundedReceiver<Action>,
-    actions: &ActionSender,
-    engine: &mpsc::UnboundedSender<EngineCommand>,
+    channels: Channels<'_>,
     paths: &Paths,
     true_color: bool,
 ) -> Result<()> {
+    let Channels {
+        actions,
+        engine,
+        input,
+    } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     loop {
         let size = terminal.size()?;
@@ -160,7 +232,83 @@ async fn event_loop(
                     let _ = engine.send(command);
                     None
                 }
+                Effect::Launch(launch) => {
+                    let result = hand_off(terminal, input, &launch).await;
+                    let _ = engine.send(EngineCommand::LaunchEnded {
+                        id: launch.id,
+                        success: matches!(result, Ok(true)),
+                    });
+                    result.err()
+                }
                 Effect::Terminal(operation) => shell_operation(&mut shells, actions, operation),
+                Effect::Review(request) => {
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result = git_review(&request);
+                        let _ =
+                            actions.send(Action::Review(review::Msg::Loaded(request.id, result)));
+                    });
+                    None
+                }
+                Effect::LoadInspector(request) => {
+                    let actions = actions.clone();
+                    let config_dir = paths.config.clone();
+                    let data_dir = paths.data.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let reply = load_inspector(&request, &config_dir, &data_dir);
+                        let _ = actions
+                            .send(Action::Inspector(inspector::Msg::Loaded(request.id, reply)));
+                    });
+                    None
+                }
+                Effect::RunInTerminal { .. } => None,
+                Effect::RunShellCommand {
+                    session,
+                    cwd,
+                    command,
+                } => {
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (output, exit_code) = run_inline_shell(&cwd, &command);
+                        let _ = actions.send(Action::ShellCompleted {
+                            session,
+                            command,
+                            output,
+                            exit_code,
+                        });
+                    });
+                    None
+                }
+                Effect::EditInExternalEditor { initial } => {
+                    match edit_in_external_editor(terminal, input, &initial).await {
+                        Ok(Some(text)) => {
+                            let _ =
+                                actions.send(Action::Composer(composer::Msg::ExternalEdited(text)));
+                            None
+                        }
+                        Ok(None) => None,
+                        Err(error) => Some(error),
+                    }
+                }
+                Effect::ExportTranscript { path, content } => {
+                    match std::fs::write(&path, content) {
+                        Ok(()) => {
+                            let _ = actions.send(Action::Notify(Notice {
+                                level: NoticeLevel::Success,
+                                text: format!("Exported transcript to {}", path.display()),
+                            }));
+                            None
+                        }
+                        Err(error) => Some(format!("Could not export transcript: {error}")),
+                    }
+                }
+                Effect::Git(git_action) => {
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        run_git_action(git_action, &actions);
+                    });
+                    None
+                }
                 Effect::CopyText(text) => clipboard::copy_text(&text).err(),
                 Effect::ReadClipboard => match clipboard::read() {
                     Ok(clip) => {
@@ -427,6 +575,201 @@ async fn version(provider: ProviderId) -> String {
     }
 }
 
+fn git_command(cwd: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.current_dir(cwd).args([
+        "--no-pager",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
+    command
+}
+
+fn git_error(output: &std::process::Output) -> String {
+    let error = String::from_utf8_lossy(&output.stderr);
+    error
+        .lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .map_or_else(
+            || format!("Git exited with {}.", output.status),
+            str::to_owned,
+        )
+}
+
+fn git_path(bytes: &[u8]) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(PathBuf::from)
+            .map_err(|_| "Git returned a path with invalid UTF-8.".into())
+    }
+}
+
+fn git_review(request: &review::Request) -> Result<review::Reply, String> {
+    match &request.query {
+        review::Query::Status => {
+            let root = git_command(&request.cwd)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .map_err(|error| format!("Could not run Git: {error}"))?;
+            if !root.status.success() {
+                return Err(git_error(&root));
+            }
+            let root_bytes = root.stdout.strip_suffix(b"\n").unwrap_or(&root.stdout);
+            let root = git_path(root_bytes.strip_suffix(b"\r").unwrap_or(root_bytes))?;
+            let output = git_command(&root)
+                .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+                .output()
+                .map_err(|error| format!("Could not read Git changes: {error}"))?;
+            if !output.status.success() {
+                return Err(git_error(&output));
+            }
+            let mut fields = output
+                .stdout
+                .split_inclusive(|byte| *byte == 0)
+                .map(|field| field.strip_suffix(&[0]).unwrap_or(field));
+            let mut files = Vec::new();
+            while let Some(field) = fields.next() {
+                let [staged, unstaged, b' ', path @ ..] = field else {
+                    return Err("Git returned an invalid status entry.".into());
+                };
+                let status = [*staged, *unstaged];
+                let previous = if status.iter().any(|code| matches!(code, b'R' | b'C')) {
+                    Some(git_path(
+                        fields.next().ok_or("Git omitted the previous path.")?,
+                    )?)
+                } else {
+                    None
+                };
+                files.push(review::Change {
+                    status,
+                    path: git_path(path)?,
+                    previous,
+                });
+            }
+            Ok(review::Reply::Status { root, files })
+        }
+        review::Query::Patch(file) => git_patch(&request.cwd, file).map(review::Reply::Patch),
+        review::Query::Stage(path) => {
+            let output = git_command(&request.cwd)
+                .args(["add", "--"])
+                .arg(path)
+                .output()
+                .map_err(|error| format!("Could not stage file: {error}"))?;
+            if !output.status.success() {
+                return Err(git_error(&output));
+            }
+            git_review(&review::Request {
+                id: request.id,
+                cwd: request.cwd.clone(),
+                query: review::Query::Status,
+            })
+        }
+        review::Query::Unstage(path) => {
+            let output = git_command(&request.cwd)
+                .args(["reset", "HEAD", "--"])
+                .arg(path)
+                .output()
+                .map_err(|error| format!("Could not unstage file: {error}"))?;
+            if !output.status.success() {
+                return Err(git_error(&output));
+            }
+            git_review(&review::Request {
+                id: request.id,
+                cwd: request.cwd.clone(),
+                query: review::Query::Status,
+            })
+        }
+        review::Query::Discard(path) => {
+            let output = git_command(&request.cwd)
+                .args(["checkout", "--"])
+                .arg(path)
+                .output()
+                .map_err(|error| format!("Could not discard changes: {error}"))?;
+            if !output.status.success() {
+                return Err(git_error(&output));
+            }
+            git_review(&review::Request {
+                id: request.id,
+                cwd: request.cwd.clone(),
+                query: review::Query::Status,
+            })
+        }
+    }
+}
+
+fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
+    let untracked = file.status == *b"??";
+    let mut sections = Vec::new();
+    for (index, status) in file.status.into_iter().enumerate() {
+        if status == b' ' || (untracked && index == 1) {
+            continue;
+        }
+        let mut args = Vec::<OsString>::new();
+        if untracked {
+            args.push("--no-index".into());
+        } else if index == 0 {
+            args.push("--cached".into());
+        }
+        args.push("--".into());
+        if untracked {
+            args.push("/dev/null".into());
+        }
+        if let Some(previous) = &file.previous {
+            args.push(previous.as_os_str().to_owned());
+        }
+        args.push(file.path.as_os_str().to_owned());
+        let output = git_command(cwd)
+            .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"])
+            .args(args)
+            .output()
+            .map_err(|error| format!("Could not read the patch: {error}"))?;
+        if !(output.status.success() || untracked && output.status.code() == Some(1)) {
+            return Err(git_error(&output));
+        }
+        if !output.stdout.is_empty() {
+            let label = if untracked {
+                "Untracked"
+            } else if index == 0 {
+                "Staged"
+            } else {
+                "Unstaged"
+            };
+            let patch =
+                String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(256 * 1024)]);
+            let mut lines = patch.lines();
+            let mut text = format!("{label}\n\n");
+            for line in lines.by_ref().take(10_000) {
+                for c in line.chars() {
+                    match c {
+                        '\t' => text.push_str("    "),
+                        c if c.is_control() => text.extend(c.escape_default()),
+                        c => text.push(c),
+                    }
+                }
+                text.push('\n');
+            }
+            if lines.next().is_some() || output.stdout.len() > 256 * 1024 {
+                text.push_str("\nPatch truncated.\n");
+            }
+            sections.push(text);
+        }
+    }
+    Ok(if sections.is_empty() {
+        "Git has no textual changes for this file. Press Esc and refresh the list.".into()
+    } else {
+        sections.join("\n")
+    })
+}
+
 fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
     const LIMIT: usize = 4096;
     let git = std::process::Command::new("git")
@@ -489,19 +832,105 @@ fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
     Ok(paths)
 }
 
-async fn pump_input(actions: ActionSender) {
-    let mut events = EventStream::new();
-    while let Some(Ok(event)) = events.next().await {
-        let action = match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => Action::Key(key),
-            Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => Action::Mouse(mouse),
-            Event::Paste(text) => Action::Paste(text),
-            Event::Resize(width, height) => Action::Resize(width, height),
-            _ => continue,
+enum InputControl {
+    Pause(tokio::sync::oneshot::Sender<()>),
+    Resume,
+}
+
+async fn pump_input(
+    actions: ActionSender,
+    mut control: mpsc::UnboundedReceiver<InputControl>,
+) -> io::Result<()> {
+    loop {
+        let mut events = EventStream::new();
+        let paused = loop {
+            tokio::select! {
+                event = events.next() => {
+                    let Some(event) = event else {
+                        return Ok(());
+                    };
+                    let action = match event? {
+                        Event::Key(key) if key.kind != KeyEventKind::Release => Action::Key(key),
+                        Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
+                            Action::Mouse(mouse)
+                        }
+                        Event::Paste(text) => Action::Paste(text),
+                        Event::Resize(width, height) => Action::Resize(width, height),
+                        _ => continue,
+                    };
+                    if actions.send(action).is_err() {
+                        return Ok(());
+                    }
+                }
+                message = control.recv() => match message {
+                    Some(InputControl::Pause(done)) => break done,
+                    Some(InputControl::Resume) => {}
+                    None => return Ok(()),
+                },
+            }
         };
-        if actions.send(action).is_err() {
-            break;
+        drop(events);
+        let _ = paused.send(());
+        loop {
+            match control.recv().await {
+                Some(InputControl::Resume) => break,
+                Some(InputControl::Pause(done)) => {
+                    let _ = done.send(());
+                }
+                None => return Ok(()),
+            }
         }
+    }
+}
+
+fn launch_command(launch: &NativeLaunch) -> tokio::process::Command {
+    let program = executable(&launch.program);
+    let batch = program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    let mut command = tokio::process::Command::new(&program);
+    for arg in &launch.args {
+        if batch {
+            command.arg(arg.replace(['\r', '\n'], " "));
+        } else {
+            command.arg(arg);
+        }
+    }
+    command.envs(launch.env.iter().map(|(key, value)| (key, value)));
+    if let Some(cwd) = &launch.cwd {
+        command.current_dir(cwd);
+    }
+    command
+}
+
+async fn hand_off(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    input: &mpsc::UnboundedSender<InputControl>,
+    launch: &NativeLaunch,
+) -> Result<bool, String> {
+    let (done, paused) = tokio::sync::oneshot::channel();
+    if input.send(InputControl::Pause(done)).is_ok() {
+        let _ = paused.await;
+    }
+    restore_terminal();
+    let mut out = stdout();
+    let _ = writeln!(
+        out,
+        "\n  Hyperlattice → {}\n  Exit the CLI to return to Hyperlattice.\n",
+        launch.title
+    );
+    let _ = out.flush();
+    let status = launch_command(launch).status().await;
+    let entered = enter_modes().and_then(|()| terminal.clear());
+    let _ = input.send(InputControl::Resume);
+    entered.map_err(|error| format!("Could not restore the screen: {error}"))?;
+    match status {
+        Ok(status) => Ok(status.success()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(format!(
+            "Could not find `{}`. Install it or add it to PATH",
+            launch.program
+        )),
+        Err(error) => Err(format!("Could not start {}: {error}", launch.program)),
     }
 }
 
@@ -521,4 +950,546 @@ async fn pump_ticks(actions: ActionSender) {
             break;
         }
     }
+}
+
+fn run_inline_shell(cwd: &Path, command: &str) -> (String, Option<i32>) {
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", command]);
+        c
+    };
+    if cwd.is_dir() {
+        cmd.current_dir(cwd);
+    }
+    match cmd.output() {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let err = String::from_utf8_lossy(&output.stderr);
+            if !err.is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            if text.len() > 64 * 1024 {
+                text.truncate(64 * 1024);
+                text.push_str("\n… output truncated");
+            }
+            (text, output.status.code())
+        }
+        Err(err) => (format!("Could not run command: {err}"), None),
+    }
+}
+
+async fn edit_in_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    input: &mpsc::UnboundedSender<InputControl>,
+    initial: &str,
+) -> Result<Option<String>, String> {
+    let path =
+        std::env::temp_dir().join(format!("hyperlattice-prompt-{}.md", uuid::Uuid::new_v4()));
+    std::fs::write(&path, initial)
+        .map_err(|err| format!("Could not create temp prompt file: {err}"))?;
+    let editor = std::env::var_os("VISUAL")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("EDITOR").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| executable(if cfg!(windows) { "notepad" } else { "vi" }));
+    let (done, paused) = tokio::sync::oneshot::channel();
+    if input.send(InputControl::Pause(done)).is_ok() {
+        let _ = paused.await;
+    }
+    restore_terminal();
+    let status = tokio::process::Command::new(&editor)
+        .arg(&path)
+        .status()
+        .await;
+    let entered = enter_modes().and_then(|()| terminal.clear());
+    let _ = input.send(InputControl::Resume);
+    let content = std::fs::read_to_string(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    entered.map_err(|error| format!("Could not restore the screen: {error}"))?;
+    match status {
+        Ok(status) if status.success() => Ok(content),
+        Ok(_) => Ok(None),
+        Err(error) => Err(format!(
+            "Could not launch editor {}: {error}",
+            editor.display()
+        )),
+    }
+}
+
+fn run_git_action(git_action: GitAction, actions: &ActionSender) {
+    let notify = |level, text: String| {
+        let _ = actions.send(Action::Notify(Notice { level, text }));
+    };
+    match git_action {
+        GitAction::ListBranches { session, cwd } => {
+            let current = git_command(&cwd)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+            let list = git_command(&cwd)
+                .args(["branch", "--format=%(refname:short)"])
+                .output();
+            match list {
+                Ok(out) if out.status.success() => {
+                    let branches: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    let _ = actions.send(Action::GitBranches {
+                        session,
+                        cwd,
+                        current,
+                        branches,
+                    });
+                }
+                Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
+                Err(err) => notify(NoticeLevel::Error, format!("Could not run git: {err}")),
+            }
+        }
+        GitAction::CheckoutBranch {
+            session,
+            cwd,
+            branch,
+            create,
+        } => {
+            let mut cmd = git_command(&cwd);
+            if create {
+                cmd.args(["checkout", "-b", &branch]);
+            } else {
+                cmd.args(["checkout", &branch]);
+            }
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    let _ = actions.send(Action::GitBranchChanged { session, branch });
+                }
+                Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
+                Err(err) => notify(NoticeLevel::Error, format!("Could not run git: {err}")),
+            }
+        }
+        GitAction::Commit { cwd, message } => {
+            match git_command(&cwd).args(["commit", "-m", &message]).output() {
+                Ok(out) if out.status.success() => {
+                    notify(NoticeLevel::Success, "Committed staged changes.".into());
+                }
+                Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
+                Err(err) => notify(NoticeLevel::Error, format!("Could not commit: {err}")),
+            }
+        }
+        GitAction::Push { cwd } => match git_command(&cwd).args(["push"]).output() {
+            Ok(out) if out.status.success() => {
+                notify(NoticeLevel::Success, "Pushed branch to remote.".into());
+            }
+            Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
+            Err(err) => notify(NoticeLevel::Error, format!("Could not push: {err}")),
+        },
+        GitAction::CreatePr { cwd, title } => {
+            let gh = executable("gh");
+            let output = std::process::Command::new(&gh)
+                .current_dir(&cwd)
+                .args(["pr", "create", "--title", &title, "--fill"])
+                .output();
+            match output {
+                Ok(out) if out.status.success() => {
+                    let url = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    notify(
+                        NoticeLevel::Success,
+                        if url.is_empty() {
+                            "Pull request created.".into()
+                        } else {
+                            format!("PR created: {url}")
+                        },
+                    );
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    notify(
+                        NoticeLevel::Warning,
+                        err.lines()
+                            .next()
+                            .unwrap_or("Could not create pull request.")
+                            .to_owned(),
+                    );
+                }
+                Err(err) => notify(NoticeLevel::Error, format!("Could not run gh: {err}")),
+            }
+        }
+    }
+}
+
+fn load_inspector(
+    request: &inspector::Request,
+    config_dir: &Path,
+    data_dir: &Path,
+) -> inspector::Reply {
+    let cwd = request.cwd.as_deref();
+    match request.tab {
+        inspector::Tab::Skills => inspector::Reply::Skills(discover_skills(cwd)),
+        inspector::Tab::Memory => inspector::Reply::Memory(discover_memory(cwd)),
+        inspector::Tab::Hooks => inspector::Reply::Hooks(discover_hooks(cwd)),
+        inspector::Tab::Plugins => inspector::Reply::Plugins(discover_plugins(cwd)),
+        inspector::Tab::Permissions => inspector::Reply::Permissions(discover_permissions(cwd)),
+        inspector::Tab::Doctor => inspector::Reply::Doctor(run_doctor(config_dir, data_dir)),
+        inspector::Tab::Scripts => inspector::Reply::Scripts(discover_scripts(cwd)),
+        inspector::Tab::Context | inspector::Tab::Mcp | inspector::Tab::Tasks => {
+            inspector::Reply::Skills(Vec::new())
+        }
+    }
+}
+
+fn discover_skills(cwd: Option<&Path>) -> Vec<inspector::SkillEntry> {
+    let mut dirs_to_scan = Vec::new();
+    if let Some(dir) = cwd {
+        dirs_to_scan.push(dir.join(".devin").join("skills"));
+        dirs_to_scan.push(dir.join(".claude").join("skills"));
+        dirs_to_scan.push(dir.join(".agents").join("skills"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_scan.push(home.join(".claude").join("skills"));
+        dirs_to_scan.push(home.join(".agents").join("skills"));
+        dirs_to_scan.push(home.join(".codex").join("skills"));
+    }
+    let mut skills = Vec::new();
+    for root in dirs_to_scan {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let skill_file = entry.path().join("SKILL.md");
+            if !skill_file.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if skills
+                .iter()
+                .any(|item: &inspector::SkillEntry| item.name == name)
+            {
+                continue;
+            }
+            let description = std::fs::read_to_string(&skill_file)
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| {
+                            line.strip_prefix("description:")
+                                .map(|val| val.trim().trim_matches('"').to_owned())
+                        })
+                        .or_else(|| {
+                            text.lines()
+                                .map(str::trim)
+                                .find(|line| !line.is_empty() && !line.starts_with("---"))
+                                .map(str::to_owned)
+                        })
+                })
+                .unwrap_or_default();
+            skills.push(inspector::SkillEntry {
+                name,
+                description,
+                path: Some(skill_file),
+            });
+        }
+    }
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
+fn discover_memory(cwd: Option<&Path>) -> Vec<inspector::MemoryEntry> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = cwd {
+        for rel in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            ".claude/CLAUDE.md",
+            "MEMORY.md",
+        ] {
+            candidates.push((rel.to_owned(), dir.join(rel)));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push((
+            "~/.claude/CLAUDE.md".into(),
+            home.join(".claude").join("CLAUDE.md"),
+        ));
+        candidates.push((
+            "~/.codex/AGENTS.md".into(),
+            home.join(".codex").join("AGENTS.md"),
+        ));
+    }
+    let mut entries = Vec::new();
+    for (label, path) in candidates {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let preview = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(64)
+            .collect();
+        entries.push(inspector::MemoryEntry {
+            label,
+            bytes: text.len(),
+            preview,
+            path,
+        });
+    }
+    entries
+}
+
+fn settings_files(cwd: Option<&Path>) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    if let Some(dir) = cwd {
+        files.push(("project".into(), dir.join(".claude").join("settings.json")));
+        files.push((
+            "local".into(),
+            dir.join(".claude").join("settings.local.json"),
+        ));
+    }
+    if let Some(home) = dirs::home_dir() {
+        files.push(("user".into(), home.join(".claude").join("settings.json")));
+    }
+    files
+}
+
+fn discover_hooks(cwd: Option<&Path>) -> Vec<inspector::HookEntry> {
+    let mut hooks = Vec::new();
+    for (source, path) in settings_files(cwd) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(map) = value.get("hooks").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (event, entries) in map {
+            let Some(list) = entries.as_array() else {
+                continue;
+            };
+            for item in list {
+                let matcher = item
+                    .get("matcher")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("*")
+                    .to_owned();
+                if let Some(inner) = item.get("hooks").and_then(|v| v.as_array()) {
+                    for hook in inner {
+                        let command = hook
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        hooks.push(inspector::HookEntry {
+                            event: event.clone(),
+                            matcher: matcher.clone(),
+                            command,
+                            source: source.clone(),
+                        });
+                    }
+                } else if let Some(command) = item.get("command").and_then(|v| v.as_str()) {
+                    hooks.push(inspector::HookEntry {
+                        event: event.clone(),
+                        matcher: matcher.clone(),
+                        command: command.to_owned(),
+                        source: source.clone(),
+                    });
+                }
+            }
+        }
+    }
+    hooks
+}
+
+fn discover_plugins(cwd: Option<&Path>) -> Vec<inspector::PluginEntry> {
+    let mut plugins = Vec::new();
+    for (source, path) in settings_files(cwd) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(enabled) = value.get("enabledPlugins").and_then(|v| v.as_object()) {
+            for (name, on) in enabled {
+                plugins.push(inspector::PluginEntry {
+                    name: name.clone(),
+                    state: if on.as_bool().unwrap_or(false) {
+                        "enabled".into()
+                    } else {
+                        "disabled".into()
+                    },
+                    source: source.clone(),
+                });
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir()
+        && let Ok(entries) = std::fs::read_dir(home.join(".claude").join("plugins"))
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !plugins.iter().any(|p| p.name == name) {
+                plugins.push(inspector::PluginEntry {
+                    name,
+                    state: "installed".into(),
+                    source: "~/.claude/plugins".into(),
+                });
+            }
+        }
+    }
+    plugins
+}
+
+fn discover_permissions(cwd: Option<&Path>) -> Vec<String> {
+    let mut rules = Vec::new();
+    for (source, path) in settings_files(cwd) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(perms) = value.get("permissions").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for kind in ["allow", "ask", "deny"] {
+            if let Some(list) = perms.get(kind).and_then(|v| v.as_array()) {
+                for item in list.iter().filter_map(|v| v.as_str()) {
+                    rules.push(format!("[{kind}] {item} ({source})"));
+                }
+            }
+        }
+    }
+    rules
+}
+
+fn run_doctor(config_dir: &Path, data_dir: &Path) -> Vec<inspector::DoctorCheck> {
+    let mut checks = Vec::new();
+    for tool in ["claude", "codex", "devin", "git", "gh"] {
+        let bin = executable(tool);
+        let out = std::process::Command::new(&bin).arg("--version").output();
+        match out {
+            Ok(output) if output.status.success() => {
+                let ver = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("installed")
+                    .trim()
+                    .to_owned();
+                checks.push(inspector::DoctorCheck {
+                    name: tool.into(),
+                    ok: true,
+                    detail: ver,
+                });
+            }
+            _ => checks.push(inspector::DoctorCheck {
+                name: tool.into(),
+                ok: false,
+                detail: "not found on PATH".into(),
+            }),
+        }
+    }
+    checks.push(inspector::DoctorCheck {
+        name: "true-color".into(),
+        ok: terminal_supports_true_color(),
+        detail: if terminal_supports_true_color() {
+            "24-bit color enabled".into()
+        } else {
+            "16-color fallback".into()
+        },
+    });
+    checks.push(inspector::DoctorCheck {
+        name: "config-dir".into(),
+        ok: config_dir.exists() || config_dir.parent().is_some_and(Path::exists),
+        detail: config_dir.display().to_string(),
+    });
+    checks.push(inspector::DoctorCheck {
+        name: "data-dir".into(),
+        ok: data_dir.exists() || data_dir.parent().is_some_and(Path::exists),
+        detail: data_dir.display().to_string(),
+    });
+    checks
+}
+
+fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
+    let Some(dir) = cwd else {
+        return Vec::new();
+    };
+    let mut scripts = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(dir.join(".hyperlattice.toml"))
+        && let Ok(table) = text.parse::<toml::Table>()
+        && let Some(map) = table.get("scripts").and_then(|v| v.as_table())
+    {
+        for (name, val) in map {
+            if let Some(cmd) = val.as_str() {
+                scripts.push(inspector::ScriptEntry {
+                    name: name.clone(),
+                    command: cmd.to_owned(),
+                    source: ".hyperlattice.toml".into(),
+                });
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("package.json"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(map) = value.get("scripts").and_then(|v| v.as_object())
+    {
+        for (name, _val) in map {
+            scripts.push(inspector::ScriptEntry {
+                name: name.clone(),
+                command: format!("npm run {name}"),
+                source: "package.json".into(),
+            });
+        }
+    }
+    if dir.join("Cargo.toml").is_file() {
+        for (name, cmd) in [
+            ("test", "cargo test --workspace"),
+            ("check", "cargo check --workspace"),
+            (
+                "clippy",
+                "cargo clippy --workspace --all-targets -- -D warnings",
+            ),
+            ("fmt", "cargo fmt --all"),
+        ] {
+            if !scripts.iter().any(|s| s.name == name) {
+                scripts.push(inspector::ScriptEntry {
+                    name: name.into(),
+                    command: cmd.into(),
+                    source: "Cargo.toml".into(),
+                });
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("Makefile")) {
+        for line in text.lines() {
+            if let Some((target, _)) = line.split_once(':')
+                && !target.starts_with('.')
+                && !target.contains(char::is_whitespace)
+                && !target.is_empty()
+                && !scripts.iter().any(|s| s.name == target)
+            {
+                scripts.push(inspector::ScriptEntry {
+                    name: target.to_owned(),
+                    command: format!("make {target}"),
+                    source: "Makefile".into(),
+                });
+            }
+        }
+    }
+    scripts
 }

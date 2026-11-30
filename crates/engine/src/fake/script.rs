@@ -1,6 +1,7 @@
 use hl_core::{
-    AgentEvent, FileDiff, PermissionKind, PermissionOption, PlanItem, PlanStatus, ProviderError,
-    RequestId, StopReason, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    AgentEvent, AgentQuestion, FileDiff, PermissionKind, PermissionOption, PlanDecision, PlanItem,
+    PlanProposal, PlanStatus, ProviderError, QuestionOption, RequestId, ReviewTarget, StopReason,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 use std::path::PathBuf;
 
@@ -84,8 +85,18 @@ fn plan(statuses: [PlanStatus; 3]) -> AgentEvent {
 }
 
 pub fn turn_events(prompt: &str, turn: u32) -> Vec<AgentEvent> {
-    if prompt.to_lowercase().contains("fail") {
+    let lower = prompt.to_lowercase();
+    if lower.contains("fail") {
         return failing_turn(turn);
+    }
+    if lower.contains("question") || lower.contains("ask me") {
+        return question_turn(turn);
+    }
+    if lower.contains("propose plan") || lower.contains("plan mode") {
+        return plan_turn(turn);
+    }
+    if lower.contains("subagent") {
+        return subagent_turn(turn);
     }
     let mut events = vec![
         AgentEvent::ThoughtDelta("The token refresh has no retry. ".into()),
@@ -218,6 +229,132 @@ pub fn after_permission(allowed: bool, turn: u32) -> Vec<AgentEvent> {
             "I did not run the tests. Run `cargo test` yourself to confirm the change.",
         ));
     }
+    events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+    events
+}
+
+fn question_turn(turn: u32) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    events.extend(stream(
+        "Before I make this change, I need a quick decision on the approach.\n\n",
+    ));
+    events.push(AgentEvent::QuestionRequest {
+        id: RequestId::new(format!("turn{turn}-question")),
+        title: "Choose implementation approach".into(),
+        questions: vec![AgentQuestion {
+            header: "Strategy".into(),
+            question: "Which retry strategy should we use?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Exponential backoff".into(),
+                    description: "Double the wait between retries with jitter".into(),
+                },
+                QuestionOption {
+                    label: "Fixed interval".into(),
+                    description: "Wait 500ms between each retry attempt".into(),
+                },
+            ],
+            multi_select: false,
+        }],
+    });
+    events
+}
+
+fn plan_turn(turn: u32) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    events.extend(stream(
+        "I have drafted an implementation plan for review.\n\n",
+    ));
+    events.push(AgentEvent::PlanProposal(PlanProposal {
+        id: RequestId::new(format!("turn{turn}-plan")),
+        title: "Implementation plan".into(),
+        summary:
+            "Refactor token refresh into a dedicated retry helper and cover it with unit tests."
+                .into(),
+        steps: vec![
+            PlanItem {
+                content: "Extract retry policy into src/retry.rs".into(),
+                status: PlanStatus::Pending,
+            },
+            PlanItem {
+                content: "Wire exponential backoff into src/auth.rs".into(),
+                status: PlanStatus::Pending,
+            },
+            PlanItem {
+                content: "Run cargo test and verify retries".into(),
+                status: PlanStatus::Pending,
+            },
+        ],
+    }));
+    events
+}
+
+fn subagent_turn(turn: u32) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    events.extend(stream(
+        "Spawning an exploration subagent to inspect the workspace.\n\n",
+    ));
+    events.push(AgentEvent::SubagentUpdate(SubagentInfo {
+        id: format!("agent-{turn}"),
+        title: "Explore auth module".into(),
+        kind: "explore".into(),
+        status: ToolStatus::InProgress,
+        summary: "Scanning src/auth.rs and tests".into(),
+    }));
+    events.push(AgentEvent::SubagentUpdate(SubagentInfo {
+        id: format!("agent-{turn}"),
+        title: "Explore auth module".into(),
+        kind: "explore".into(),
+        status: ToolStatus::Completed,
+        summary: "Found 2 call sites and 12 unit tests".into(),
+    }));
+    events.extend(stream("The subagent finished scanning the auth module."));
+    events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+    events
+}
+
+pub fn after_question(answers: &[(String, String)]) -> Vec<AgentEvent> {
+    let summary = answers
+        .iter()
+        .map(|(header, answer)| format!("- **{header}**: {answer}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut events = Vec::new();
+    events.extend(stream(&format!(
+        "Got it. Proceeding with your selection:\n\n{summary}\n\nChanges applied and verified."
+    )));
+    events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+    events
+}
+
+pub fn after_plan(decision: &PlanDecision) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    match decision {
+        PlanDecision::Approve | PlanDecision::ApproveAutoAccept => {
+            events.push(plan([PlanStatus::Completed; 3]));
+            events.extend(stream(SUMMARY));
+        }
+        PlanDecision::Revise(feedback) => {
+            events.extend(stream(&format!(
+                "Updated the plan based on your feedback: {feedback}"
+            )));
+        }
+    }
+    events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+    events
+}
+
+pub fn review_events(target: &ReviewTarget) -> Vec<AgentEvent> {
+    let scope = match target {
+        ReviewTarget::Uncommitted => "uncommitted changes".into(),
+        ReviewTarget::BaseBranch(branch) => format!("changes against `{branch}`"),
+        ReviewTarget::Commit(commit) => format!("commit `{commit}`"),
+        ReviewTarget::Custom(note) => note.clone(),
+    };
+    let mut events = Vec::new();
+    events.extend(stream(&format!(
+        "## Code review ({scope})\n\n- **Medium** `src/auth.rs`: add jitter to exponential backoff to avoid synchronized retries.\n- **Low** `src/retry.rs`: consider making `MAX_ATTEMPTS` configurable for tests.\n\nNo blocking issues found."
+    )));
     events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
     events
 }

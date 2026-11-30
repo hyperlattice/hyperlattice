@@ -97,7 +97,7 @@ Keybindings live in `keybindings.toml` in the config directory. Each rule has a 
 
 ```toml
 [[bind]]
-key = "ctrl+j"
+key = "ctrl+t"
 command = "terminal.toggle"
 
 [[bind]]
@@ -435,14 +435,17 @@ These are the defaults. `keybindings.toml` can change any of them.
 | `Ctrl+N` | `session.new` | New session in the active project, with the account picker |
 | `Ctrl+Shift+N` | `project.add` | Add a project directory |
 | `Ctrl+Tab`, `Alt+1..9` | `session.next`, `session.select` | Switch session |
-| `Ctrl+K` | `palette.open` | Command palette |
-| `Ctrl+J` | `terminal.toggle` | Open or close the terminal drawer |
+| `Ctrl+P` | `palette.open` | Command palette |
+| `Ctrl+T` | `terminal.toggle` | Open or close the terminal drawer |
 | `Ctrl+D` | `terminal.split` | Split the terminal, when the terminal has focus |
 | `Ctrl+W` | `terminal.close` | Close the focused terminal |
 | `Ctrl+O` | `project.openInEditor` | Open the project in your editor |
-| `Ctrl+U` | `usage.open` | Full usage screen |
-| `Ctrl+A` | `accounts.open` | Account manager: add, rename, sign in again, remove |
-| `Esc` | `turn.cancel` | Cancel the running turn |
+| `/status` | `usage.open` | Full usage screen |
+| `/accounts` | `accounts.open` | Account manager |
+| `Esc` | `turn.cancel`, `permission.reject` | Close a menu, decline a permission request, or cancel the running turn |
+| `Alt+P` | `composer.model` | Open the model picker |
+| `Shift+Tab` | `composer.permission` | Open the permission picker |
+| `Ctrl+Q` | `app.quit` | Exit Hyperlattice |
 
 The sidebar, pickers and context menus also take mouse input.
 

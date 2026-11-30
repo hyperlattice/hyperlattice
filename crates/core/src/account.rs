@@ -42,6 +42,96 @@ pub enum Profile {
     ApiKey { secret_ref: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LoginMethod {
+    Browser,
+    Terminal,
+    Token,
+    Folder,
+}
+
+impl LoginMethod {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Terminal => "terminal",
+            Self::Token => "token",
+            Self::Folder => "folder",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Browser, Self::Terminal, Self::Token, Self::Folder]
+            .into_iter()
+            .find(|method| method.id() == text)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccountSlot {
+    CodexMain,
+    CodexAlt,
+    DevinMain,
+    DevinAlt,
+    ClaudeMain,
+}
+
+impl AccountSlot {
+    pub const ALL: [Self; 5] = [
+        Self::CodexMain,
+        Self::CodexAlt,
+        Self::DevinMain,
+        Self::DevinAlt,
+        Self::ClaudeMain,
+    ];
+
+    pub const USAGE: [Self; 4] = [
+        Self::CodexMain,
+        Self::CodexAlt,
+        Self::DevinMain,
+        Self::DevinAlt,
+    ];
+
+    pub const fn id(self) -> AccountId {
+        AccountId::from_u128(match self {
+            Self::CodexMain => 0x48594c01,
+            Self::CodexAlt => 0x48594c02,
+            Self::DevinMain => 0x48594c03,
+            Self::DevinAlt => 0x48594c04,
+            Self::ClaudeMain => 0x48594c05,
+        })
+    }
+
+    pub fn for_id(id: AccountId) -> Option<Self> {
+        Self::ALL.into_iter().find(|slot| slot.id() == id)
+    }
+
+    pub fn provider(self) -> ProviderId {
+        match self {
+            Self::CodexMain | Self::CodexAlt => ProviderId::Codex,
+            Self::DevinMain | Self::DevinAlt => ProviderId::Devin,
+            Self::ClaudeMain => ProviderId::Claude,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CodexMain | Self::DevinMain | Self::ClaudeMain => "Main",
+            Self::CodexAlt | Self::DevinAlt => "Alt",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::CodexMain => "codex-main",
+            Self::CodexAlt => "codex-alt",
+            Self::DevinMain => "devin-main",
+            Self::DevinAlt => "devin-alt",
+            Self::ClaudeMain => "claude-main",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub id: AccountId,
@@ -49,6 +139,8 @@ pub struct Account {
     pub label: String,
     pub identity: Option<Identity>,
     pub profile: Profile,
+    #[serde(default)]
+    pub login: Vec<LoginMethod>,
 }
 
 impl Account {
@@ -75,6 +167,7 @@ mod tests {
             label: "Work".into(),
             identity: None,
             profile: Profile::Adopted,
+            login: Vec::new(),
         };
         assert_eq!(account.badge(), "Xw");
         assert_eq!(account.display_name(), "Codex Work");

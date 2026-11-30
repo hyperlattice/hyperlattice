@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use similar::TextDiff;
 use std::sync::LazyLock;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) struct Row {
     pub line: Line<'static>,
@@ -25,7 +25,7 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
             }
             let indent = if group.len() > 1 {
                 let fold = Fold::Group(index);
-                let open = state.expanded.contains(&fold);
+                let open = state.verbose || state.expanded.contains(&fold);
                 let caret = if open { "▾" } else { "▸" };
                 let summary = format!("  {caret} {} work rows · {}", group.len(), work_title(item));
                 push(
@@ -44,7 +44,7 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
             };
             for (index, item) in group {
                 let fold = Fold::Item(index);
-                let open = state.expanded.contains(&fold);
+                let open = state.verbose || state.expanded.contains(&fold);
                 let caret = if open { "▾" } else { "▸" };
                 let summary = format!("  {indent}{caret} {}", work_title(item));
                 push(
@@ -63,8 +63,8 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
             match item {
                 Item::User(text) => plain(
                     &mut rows,
-                    &format!("you  {text}"),
-                    theme.fg(Role::MessageUser),
+                    &format!("› {}", text.replace('\n', "\n  ")),
+                    theme.fg(Role::MessageUser).add_modifier(Modifier::BOLD),
                     width,
                 ),
                 Item::Assistant(text) => {
@@ -72,18 +72,81 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                         push(&mut rows, line, None, width);
                     }
                 }
-                Item::Thought(text) => plain(
-                    &mut rows,
-                    &format!("thinking  {text}"),
-                    theme.fg(Role::MessageThought),
-                    width,
-                ),
+                Item::Thought(text) => {
+                    if !state.show_thinking && !state.verbose {
+                        continue;
+                    }
+                    plain(
+                        &mut rows,
+                        &format!("thinking  {text}"),
+                        theme.fg(Role::MessageThought),
+                        width,
+                    );
+                }
                 Item::Permission(prompt) => {
                     let text = match &prompt.answer {
                         Some(answer) => format!("  ? {}  {answer}", prompt.title),
                         None => format!("  ? {}  [y] once [a] always [n] reject", prompt.title),
                     };
                     plain(&mut rows, &text, theme.fg(Role::StatusWaiting), width);
+                }
+                Item::Question(prompt) => {
+                    let text = match &prompt.answers {
+                        Some(answers) => {
+                            let joined = answers
+                                .iter()
+                                .map(|(header, value)| format!("{header}: {value}"))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            format!("  ? {}  {joined}", prompt.title)
+                        }
+                        None => format!("  ? {}  [waiting for answer]", prompt.title),
+                    };
+                    plain(&mut rows, &text, theme.fg(Role::StatusWaiting), width);
+                }
+                Item::PlanProposal(item) => {
+                    let status = match &item.decision {
+                        Some(hl_core::PlanDecision::Approve) => "approved".to_owned(),
+                        Some(hl_core::PlanDecision::ApproveAutoAccept) => {
+                            "approved (auto-accept)".to_owned()
+                        }
+                        Some(hl_core::PlanDecision::Revise(note)) => format!("revise: {note}"),
+                        None => "awaiting approval".to_owned(),
+                    };
+                    plain(
+                        &mut rows,
+                        &format!(
+                            "  ◆ Plan: {} ({} steps · {status})",
+                            item.proposal.title,
+                            item.proposal.steps.len()
+                        ),
+                        theme.fg(Role::Accent),
+                        width,
+                    );
+                }
+                Item::Compacted {
+                    summary,
+                    before_tokens,
+                    after_tokens,
+                } => {
+                    let counts = match (before_tokens, after_tokens) {
+                        (Some(before), Some(after)) => format!(" ({before} → {after} tokens)"),
+                        _ => String::new(),
+                    };
+                    plain(
+                        &mut rows,
+                        &format!("── Context compacted{counts}: {summary} ──"),
+                        theme.fg(Role::TextMuted),
+                        width,
+                    );
+                }
+                Item::StatusNote(note) => {
+                    plain(
+                        &mut rows,
+                        &format!("  · {note}"),
+                        theme.fg(Role::TextMuted),
+                        width,
+                    );
                 }
                 Item::Error(error) => plain(
                     &mut rows,
@@ -92,13 +155,132 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                     width,
                 ),
                 Item::TurnEnd(_) => continue,
-                Item::Tool(_) | Item::Diff(_) | Item::Plan(_) => {
+                Item::Tool(_)
+                | Item::Diff(_)
+                | Item::Plan(_)
+                | Item::Subagent(_)
+                | Item::Shell { .. } => {
                     unreachable!("work items are grouped")
                 }
             }
         }
         rows.push(blank());
     }
+    rows
+}
+
+pub(super) struct Banner {
+    pub facts: Vec<(&'static str, String)>,
+    pub tips: Vec<String>,
+}
+
+fn fit(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let cells = c.width().unwrap_or(0);
+        if used + cells > width {
+            if let Some(last) = out.pop() {
+                used -= last.width().unwrap_or(0);
+            }
+            if used < width {
+                out.push('…');
+                used += 1;
+            }
+            break;
+        }
+        out.push(c);
+        used += cells;
+    }
+    out.push_str(&" ".repeat(width.saturating_sub(used)));
+    out
+}
+
+pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
+    let row = |line: Line<'static>| Row { line, fold: None };
+    let mut rows = vec![blank()];
+    let title = Span::styled(
+        "◆ Hyperlattice",
+        theme.fg(Role::Accent).add_modifier(Modifier::BOLD),
+    );
+    let version = Span::styled(
+        format!("  v{}", env!("CARGO_PKG_VERSION")),
+        theme.fg(Role::TextMuted),
+    );
+    let border = theme.fg(Role::Border);
+    let inner = usize::from(width.min(76)).saturating_sub(4);
+    if inner < 24 {
+        rows.push(row(Line::from(vec![title, version])));
+        for (label, value) in &banner.facts {
+            push(
+                &mut rows,
+                Line::from(vec![
+                    Span::styled(format!("{label} "), theme.fg(Role::TextMuted)),
+                    Span::styled(value.clone(), theme.fg(Role::Text)),
+                ]),
+                None,
+                width,
+            );
+        }
+    } else {
+        let framed = |content: Vec<Span<'static>>| {
+            let mut spans = vec![Span::styled("│ ", border)];
+            spans.extend(content);
+            spans.push(Span::styled(" │", border));
+            row(Line::from(spans))
+        };
+        rows.push(row(Line::styled(
+            format!("╭{}╮", "─".repeat(inner + 2)),
+            border,
+        )));
+        let heading = format!("◆ Hyperlattice  v{}", env!("CARGO_PKG_VERSION"));
+        let mut head = vec![title, version];
+        head.push(Span::raw(" ".repeat(inner.saturating_sub(heading.width()))));
+        rows.push(framed(head));
+        rows.push(framed(vec![Span::raw(" ".repeat(inner))]));
+        for (label, value) in &banner.facts {
+            let label = format!("{label:<11}");
+            rows.push(framed(vec![
+                Span::styled(label.clone(), theme.fg(Role::TextMuted)),
+                Span::styled(
+                    fit(value, inner.saturating_sub(label.width())),
+                    theme.fg(Role::Text),
+                ),
+            ]));
+        }
+        rows.push(row(Line::styled(
+            format!("╰{}╯", "─".repeat(inner + 2)),
+            border,
+        )));
+    }
+    if !banner.tips.is_empty() {
+        rows.push(blank());
+        let room = usize::from(width).saturating_sub(4).max(8);
+        for tip in &banner.tips {
+            let mut line = String::new();
+            for word in tip.split(' ') {
+                if !line.is_empty() && line.width() + 1 + word.width() > room {
+                    plain(
+                        &mut rows,
+                        &format!("  {}", line.trim()),
+                        theme.fg(Role::TextMuted),
+                        width,
+                    );
+                    line.clear();
+                } else if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+            plain(
+                &mut rows,
+                &format!("  {}", line.trim()),
+                theme.fg(Role::TextMuted),
+                width,
+            );
+        }
+    }
+    rows.push(blank());
     rows
 }
 
@@ -154,7 +336,10 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
 }
 
 fn is_work(item: &Item) -> bool {
-    matches!(item, Item::Tool(_) | Item::Diff(_) | Item::Plan(_))
+    matches!(
+        item,
+        Item::Tool(_) | Item::Diff(_) | Item::Plan(_) | Item::Subagent(_) | Item::Shell { .. }
+    )
 }
 
 fn work_title(item: &Item) -> String {
@@ -189,6 +374,25 @@ fn work_title(item: &Item) -> String {
                 .filter(|item| item.status == PlanStatus::Completed)
                 .count();
             format!("Plan · {done}/{} complete", items.len())
+        }
+        Item::Subagent(agent) => {
+            let mark = match agent.status {
+                ToolStatus::Pending => "○",
+                ToolStatus::InProgress => "◐",
+                ToolStatus::Completed => "✓",
+                ToolStatus::Failed => "×",
+            };
+            format!("{mark} agent [{}] {}", agent.kind, agent.title)
+        }
+        Item::Shell {
+            command, exit_code, ..
+        } => {
+            let mark = match exit_code {
+                Some(0) => "✓",
+                Some(_) => "×",
+                None => "●",
+            };
+            format!("{mark} ! {command}")
         }
         _ => String::new(),
     }
@@ -239,6 +443,33 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                 };
                 Line::styled(format!("    {mark} {}", item.content), theme.fg(role))
             }));
+        }
+        Item::Subagent(agent) if !agent.summary.is_empty() => {
+            body.push(Line::styled(
+                format!("    {}", agent.summary),
+                theme.fg(Role::Text),
+            ));
+        }
+        Item::Shell {
+            command,
+            output,
+            exit_code,
+        } => {
+            body.push(Line::styled(
+                format!("    $ {command}"),
+                theme.fg(Role::MarkdownCode),
+            ));
+            body.extend(
+                output
+                    .lines()
+                    .map(|line| Line::styled(format!("    {line}"), theme.fg(Role::Text))),
+            );
+            if let Some(code) = exit_code {
+                body.push(Line::styled(
+                    format!("    Exit code {code}"),
+                    theme.fg(Role::TextMuted),
+                ));
+            }
         }
         _ => {}
     }

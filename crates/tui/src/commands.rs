@@ -1,4 +1,7 @@
-use crate::{app, composer, notices, palette, settings, sidebar, terminal, transcript};
+use crate::{
+    app, composer, dialog, help, inspector, notices, palette, review, settings, sidebar, terminal,
+    transcript,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Command {
@@ -30,6 +33,7 @@ impl Command {
 pub struct CommandSpec {
     pub id: String,
     pub title: String,
+    pub(crate) listed: bool,
 }
 
 impl CommandSpec {
@@ -37,7 +41,13 @@ impl CommandSpec {
         Self {
             id: id.into(),
             title: title.into(),
+            listed: true,
         }
+    }
+
+    pub(crate) fn hidden(mut self) -> Self {
+        self.listed = false;
+        self
     }
 }
 
@@ -53,10 +63,14 @@ impl Registry {
             sidebar::commands(),
             transcript::commands(),
             composer::commands(),
+            dialog::commands(),
+            inspector::commands(),
             palette::commands(),
             terminal::commands(),
             settings::commands(),
+            review::commands(),
             notices::commands(),
+            help::commands(),
         ]
         .concat();
         Self { specs }

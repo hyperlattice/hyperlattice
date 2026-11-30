@@ -280,7 +280,7 @@ pub struct WhenContext {
 }
 
 impl WhenContext {
-    pub const KEYS: [&'static str; 8] = [
+    pub const KEYS: [&'static str; 10] = [
         "terminalFocus",
         "terminalOpen",
         "composerFocus",
@@ -289,6 +289,8 @@ impl WhenContext {
         "turnRunning",
         "permissionPending",
         "composerEmpty",
+        "overlayOpen",
+        "vimInsert",
     ];
 
     pub fn set(&mut self, key: &'static str, on: bool) {
@@ -347,6 +349,14 @@ impl FileBinding {
 }
 
 const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+    (
+        "ctrl+d",
+        "app.quit",
+        None,
+        Some(
+            "composerFocus && composerEmpty && !turnRunning && !permissionPending && !overlayOpen",
+        ),
+    ),
     ("ctrl+q", "app.quit", None, None),
     ("ctrl+b", "sidebar.toggle", None, None),
     ("shift+f10", "sidebar.context", None, Some("sidebarFocus")),
@@ -364,9 +374,48 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("alt+7", "session.select", Some("7"), None),
     ("alt+8", "session.select", Some("8"), None),
     ("alt+9", "session.select", Some("9"), None),
-    ("ctrl+k", "palette.open", None, None),
-    ("ctrl+j", "terminal.toggle", None, None),
+    ("ctrl+p", "palette.open", None, Some("!terminalFocus")),
+    (
+        "ctrl+k",
+        "palette.open",
+        None,
+        Some("!composerFocus && !terminalFocus"),
+    ),
+    ("ctrl+t", "terminal.toggle", None, None),
+    ("ctrl+shift+p", "palette.open", None, None),
+    ("alt+g", "review.open", None, Some("!terminalFocus")),
     ("ctrl+d", "terminal.split", None, Some("terminalFocus")),
+    (
+        "ctrl+shift+d",
+        "terminal.splitDown",
+        None,
+        Some("terminalFocus"),
+    ),
+    ("ctrl+shift+z", "terminal.zoom", None, Some("terminalFocus")),
+    (
+        "ctrl+alt+left",
+        "terminal.focusLeft",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "ctrl+alt+right",
+        "terminal.focusRight",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "ctrl+alt+up",
+        "terminal.focusUp",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "ctrl+alt+down",
+        "terminal.focusDown",
+        None,
+        Some("terminalFocus"),
+    ),
     ("ctrl+w", "terminal.close", None, Some("terminalFocus")),
     (
         "ctrl+pagedown",
@@ -382,15 +431,79 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ),
     ("ctrl+f6", "terminal.nextPane", None, Some("terminalFocus")),
     ("ctrl+o", "project.openInEditor", None, None),
-    ("ctrl+u", "usage.open", None, None),
-    ("ctrl+a", "accounts.open", None, None),
+    (
+        "ctrl+u",
+        "usage.open",
+        None,
+        Some("!composerFocus && !terminalFocus"),
+    ),
+    (
+        "ctrl+a",
+        "accounts.open",
+        None,
+        Some("!composerFocus && !terminalFocus"),
+    ),
     ("ctrl+,", "settings.open", None, None),
     ("ctrl+v", "composer.paste", None, Some("composerFocus")),
+    (
+        "ctrl+r",
+        "composer.searchHistory",
+        None,
+        Some("composerFocus"),
+    ),
+    (
+        "ctrl+g",
+        "composer.externalEditor",
+        None,
+        Some("composerFocus"),
+    ),
+    ("ctrl+f", "transcript.search", None, Some("!terminalFocus")),
+    (
+        "alt+o",
+        "transcript.toggleVerbose",
+        None,
+        Some("!terminalFocus"),
+    ),
+    (
+        "alt+t",
+        "transcript.toggleThinking",
+        None,
+        Some("!terminalFocus"),
+    ),
+    ("alt+m", "composer.cycleMode", None, Some("composerFocus")),
+    ("alt+f", "composer.fast", None, Some("composerFocus")),
+    ("alt+b", "git.branch", None, Some("!terminalFocus")),
+    ("alt+i", "inspector.context", None, Some("!terminalFocus")),
+    ("alt+p", "composer.model", None, Some("composerFocus")),
+    (
+        "shift+tab",
+        "composer.permission",
+        None,
+        Some("composerFocus"),
+    ),
+    (
+        "ctrl+c",
+        "composer.clear",
+        None,
+        Some("composerFocus && !turnRunning && !permissionPending"),
+    ),
+    (
+        "ctrl+c",
+        "turn.cancel",
+        None,
+        Some("turnRunning && !terminalFocus"),
+    ),
     (
         "esc",
         "turn.cancel",
         None,
-        Some("turnRunning && !terminalFocus"),
+        Some("turnRunning && !terminalFocus && !vimInsert"),
+    ),
+    (
+        "esc",
+        "permission.reject",
+        None,
+        Some("permissionPending && !terminalFocus"),
     ),
     ("f6", "focus.next", None, None),
     ("shift+f6", "focus.prev", None, None),

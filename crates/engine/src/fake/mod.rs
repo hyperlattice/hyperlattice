@@ -2,13 +2,14 @@ mod fixture;
 mod script;
 
 pub use fixture::{Fixture, default_config, fixture};
-pub use script::{after_permission, turn_events};
+pub use script::{after_permission, after_plan, after_question, review_events, turn_events};
 
 use crate::EngineHandle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
-    AgentEvent, Capabilities, EngineCommand, EngineEvent, Notice, NoticeLevel, Project, ProjectId,
-    SessionConfig, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason, UsageState,
+    AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, McpServerStatus, McpState,
+    Notice, NoticeLevel, PlanDecision, Project, ProjectId, SessionConfig, SessionId, SessionMeta,
+    SessionSetting, SessionStatus, StopReason, SubagentInfo, TokenUsage, ToolStatus, UsageState,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -45,6 +46,9 @@ pub fn spawn(options: FakeOptions) -> EngineHandle {
 enum Control {
     Cancel,
     Permission(bool),
+    Question(Vec<(String, String)>),
+    Plan(PlanDecision),
+    Steer(String),
 }
 
 struct World {
@@ -54,8 +58,11 @@ struct World {
     projects: Vec<Project>,
     sessions: Vec<SessionMeta>,
     configs: HashMap<SessionId, SessionConfig>,
-    capabilities: Vec<(hl_core::AccountId, Capabilities)>,
-    usage: Vec<(hl_core::AccountId, UsageState)>,
+    histories: HashMap<SessionId, Vec<AgentEvent>>,
+    tokens: HashMap<SessionId, TokenUsage>,
+    mcp: HashMap<AccountId, Vec<McpServerStatus>>,
+    capabilities: Vec<(AccountId, Capabilities)>,
+    usage: Vec<(AccountId, UsageState)>,
     turns: HashMap<SessionId, mpsc::UnboundedSender<Control>>,
     counter: u32,
 }
@@ -82,14 +89,29 @@ async fn run(
         projects: fixture.snapshot.projects.clone(),
         sessions: fixture.snapshot.sessions.clone(),
         configs: HashMap::new(),
+        histories: HashMap::new(),
+        tokens: HashMap::new(),
+        mcp: HashMap::new(),
         capabilities: fixture.snapshot.capabilities.clone(),
         usage: fixture.snapshot.usage.clone(),
         turns: HashMap::new(),
         counter: 0,
     };
     for event in fixture.startup_events() {
-        if let EngineEvent::SessionConfig { session, config } = &event {
-            world.configs.insert(*session, config.clone());
+        match &event {
+            EngineEvent::SessionConfig { session, config } => {
+                world.configs.insert(*session, config.clone());
+            }
+            EngineEvent::History { session, events } => {
+                world.histories.insert(*session, events.clone());
+            }
+            EngineEvent::TokenUsage { session, usage } => {
+                world.tokens.insert(*session, usage.clone());
+            }
+            EngineEvent::McpStatus { account, servers } => {
+                world.mcp.insert(*account, servers.clone());
+            }
+            _ => {}
         }
         world.emit(event);
     }
@@ -134,25 +156,59 @@ impl World {
             .is_some_and(|control| !control.is_closed())
     }
 
-    fn start_turn(&mut self, session: SessionId, prompt: Option<&str>) {
+    fn start_events(&mut self, session: SessionId, lead: Vec<AgentEvent>, parked: bool) {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         self.turns.insert(session, control_tx);
-        let (number, lead) = match prompt {
-            Some(prompt) => {
-                self.counter += 1;
-                (self.counter, turn_events(prompt, self.counter))
-            }
-            None => (0, Vec::new()),
-        };
+        self.counter += 1;
+        let number = self.counter;
         tokio::spawn(play_turn(Turn {
             session,
             events: self.events.clone(),
             control: control_rx,
             lead,
-            parked: prompt.is_none(),
+            parked,
             number,
             step_delay: self.step_delay,
         }));
+    }
+
+    fn start_turn(&mut self, session: SessionId, prompt: Option<&str>) {
+        let (lead, parked) = match prompt {
+            Some(prompt) => {
+                self.counter += 1;
+                let events = turn_events(prompt, self.counter);
+                self.histories
+                    .entry(session)
+                    .or_default()
+                    .push(AgentEvent::UserMessage(prompt.to_owned()));
+                (events, false)
+            }
+            None => (Vec::new(), true),
+        };
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        self.turns.insert(session, control_tx);
+        let number = self.counter;
+        tokio::spawn(play_turn(Turn {
+            session,
+            events: self.events.clone(),
+            control: control_rx,
+            lead,
+            parked,
+            number,
+            step_delay: self.step_delay,
+        }));
+    }
+
+    fn bump_tokens(&mut self, session: SessionId, input: u64, output: u64) {
+        let entry = self.tokens.entry(session).or_insert_with(|| TokenUsage {
+            context_window: 200_000,
+            ..TokenUsage::default()
+        });
+        entry.input_tokens = entry.input_tokens.saturating_add(input);
+        entry.output_tokens = entry.output_tokens.saturating_add(output);
+        entry.cost_usd = Some(entry.cost_usd.unwrap_or(0.0) + 0.02);
+        let usage = entry.clone();
+        self.emit(EngineEvent::TokenUsage { session, usage });
     }
 
     fn handle(&mut self, command: EngineCommand) {
@@ -203,10 +259,152 @@ impl World {
                     branch: Some("main".into()),
                     updated_at: self.tick(),
                     archived: false,
+                    worktree: false,
                 };
                 self.sessions.push(session.clone());
                 self.emit(EngineEvent::SessionUpserted(session.clone()));
                 self.emit_default_config(&session);
+            }
+            EngineCommand::CreateWorktreeSession {
+                account,
+                project,
+                branch,
+            } => {
+                let Some(root) = self
+                    .projects
+                    .iter()
+                    .find(|candidate| candidate.id == project)
+                    .map(|project| project.root.clone())
+                else {
+                    return self.warn("The project no longer exists.");
+                };
+                let branch = branch
+                    .filter(|b| !b.trim().is_empty())
+                    .unwrap_or_else(|| format!("wt/{}", self.counter + 1));
+                let session = SessionMeta {
+                    id: SessionId::random(),
+                    account,
+                    project,
+                    title: format!("worktree:{branch}"),
+                    cwd: root.join(".worktrees").join(branch.replace('/', "-")),
+                    branch: Some(branch),
+                    updated_at: self.tick(),
+                    archived: false,
+                    worktree: true,
+                };
+                self.sessions.push(session.clone());
+                self.emit(EngineEvent::SessionUpserted(session.clone()));
+                self.emit_default_config(&session);
+            }
+            EngineCommand::ForkSession { session, at_turn } => {
+                let Some(original) = self
+                    .sessions
+                    .iter()
+                    .find(|meta| meta.id == session)
+                    .cloned()
+                else {
+                    return self.warn("The session no longer exists.");
+                };
+                let forked = SessionMeta {
+                    id: SessionId::random(),
+                    title: format!("{} (fork)", original.title),
+                    updated_at: self.tick(),
+                    ..original
+                };
+                let mut history = self.histories.get(&session).cloned().unwrap_or_default();
+                if let Some(turn) = at_turn {
+                    history = truncate_history(&history, turn);
+                }
+                history.push(AgentEvent::StatusNote(format!(
+                    "Forked from {}",
+                    original.title
+                )));
+                self.sessions.push(forked.clone());
+                self.histories.insert(forked.id, history.clone());
+                let config = self.configs.get(&session).cloned().unwrap_or_else(|| {
+                    self.capabilities
+                        .iter()
+                        .find(|(account, _)| *account == forked.account)
+                        .map(|(_, capabilities)| default_config(capabilities))
+                        .unwrap_or_default()
+                });
+                self.configs.insert(forked.id, config.clone());
+                self.emit(EngineEvent::SessionUpserted(forked.clone()));
+                self.emit(EngineEvent::SessionConfig {
+                    session: forked.id,
+                    config,
+                });
+                self.emit(EngineEvent::History {
+                    session: forked.id,
+                    events: history,
+                });
+                if let Some(usage) = self.tokens.get(&session).cloned() {
+                    self.tokens.insert(forked.id, usage.clone());
+                    self.emit(EngineEvent::TokenUsage {
+                        session: forked.id,
+                        usage,
+                    });
+                }
+            }
+            EngineCommand::RevertSession {
+                session,
+                turn,
+                scope,
+            } => {
+                if let Some(history) = self.histories.get_mut(&session) {
+                    *history = truncate_history(history, turn);
+                }
+                self.emit(EngineEvent::SessionReverted { session, turn });
+                let label = match scope {
+                    hl_core::RevertScope::ConversationAndCode => "conversation and code",
+                    hl_core::RevertScope::ConversationOnly => "conversation",
+                    hl_core::RevertScope::CodeOnly => "code",
+                };
+                self.emit(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("Rewound {label} to checkpoint {turn}."),
+                }));
+            }
+            EngineCommand::ClearSession { session } => {
+                self.histories.insert(session, Vec::new());
+                self.tokens.remove(&session);
+                self.emit(EngineEvent::SessionCleared { session });
+                self.emit(EngineEvent::TokenUsage {
+                    session,
+                    usage: TokenUsage {
+                        context_window: 200_000,
+                        ..TokenUsage::default()
+                    },
+                });
+            }
+            EngineCommand::CompactSession {
+                session,
+                instructions,
+            } => {
+                let before = self.tokens.get(&session).map(TokenUsage::context_used);
+                let after = before.map(|used| (used / 4).max(1_200)).unwrap_or(1_200);
+                let summary = match instructions.filter(|text| !text.trim().is_empty()) {
+                    Some(focus) => format!("Compacted conversation focusing on: {focus}"),
+                    None => "Summarized earlier turns to free context window space.".into(),
+                };
+                self.emit(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::Compacted {
+                        summary,
+                        before_tokens: before,
+                        after_tokens: Some(after),
+                    },
+                });
+                let usage = TokenUsage {
+                    input_tokens: after,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    context_window: 200_000,
+                    cost_usd: self.tokens.get(&session).and_then(|u| u.cost_usd),
+                };
+                self.tokens.insert(session, usage.clone());
+                self.emit(EngineEvent::TokenUsage { session, usage });
             }
             EngineCommand::RenameSession { session, title } => {
                 self.update_session(session, |meta| meta.title = title);
@@ -217,6 +415,8 @@ impl World {
             EngineCommand::DeleteSession { session } => {
                 self.sessions.retain(|meta| meta.id != session);
                 self.turns.remove(&session);
+                self.histories.remove(&session);
+                self.tokens.remove(&session);
                 self.emit(EngineEvent::SessionRemoved(session));
             }
             EngineCommand::Prompt { session, text, .. } => {
@@ -230,7 +430,27 @@ impl World {
                         meta.title = title_from_prompt(&text);
                     }
                 });
+                self.bump_tokens(session, 1_800, 620);
                 self.start_turn(session, Some(&text));
+            }
+            EngineCommand::SteerTurn { session, text, .. } => {
+                if let Some(control) = self.turns.get(&session)
+                    && !control.is_closed()
+                {
+                    let _ = control.send(Control::Steer(text));
+                    return;
+                }
+                self.bump_tokens(session, 1_400, 480);
+                self.start_turn(session, Some(&text));
+            }
+            EngineCommand::StartReview { session, target } => {
+                if self.turn_is_live(session) {
+                    return self
+                        .warn("Wait for the current turn to finish before starting a review.");
+                }
+                let events = review_events(&target);
+                self.bump_tokens(session, 3_200, 850);
+                self.start_events(session, events, false);
             }
             EngineCommand::CancelTurn { session } => {
                 if let Some(control) = self.turns.get(&session) {
@@ -244,6 +464,32 @@ impl World {
                     let _ = control.send(Control::Permission(option.starts_with("allow")));
                 }
             }
+            EngineCommand::RespondQuestion {
+                session, answers, ..
+            } => {
+                if let Some(control) = self.turns.get(&session) {
+                    let _ = control.send(Control::Question(answers));
+                }
+            }
+            EngineCommand::RespondPlan {
+                session, decision, ..
+            } => {
+                if let Some(control) = self.turns.get(&session) {
+                    let _ = control.send(Control::Plan(decision));
+                }
+            }
+            EngineCommand::StopSubagent { session, subagent } => {
+                self.emit(EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::SubagentUpdate(SubagentInfo {
+                        id: subagent,
+                        title: "Subagent".into(),
+                        kind: "task".into(),
+                        status: ToolStatus::Failed,
+                        summary: "Stopped by user".into(),
+                    }),
+                });
+            }
             EngineCommand::SetSessionConfig { session, setting } => {
                 let config = self.configs.entry(session).or_default();
                 match setting {
@@ -251,6 +497,7 @@ impl World {
                     SessionSetting::Effort(value) => config.effort = Some(value),
                     SessionSetting::Mode(value) => config.mode = Some(value),
                     SessionSetting::Permission(value) => config.permission = Some(value),
+                    SessionSetting::Fast(value) => config.fast = value,
                 }
                 let config = config.clone();
                 self.emit(EngineEvent::SessionConfig { session, config });
@@ -269,7 +516,38 @@ impl World {
                     });
                 }
             }
-            EngineCommand::Shutdown => {}
+            EngineCommand::RefreshMcp { account } => {
+                for (&id, servers) in &self.mcp {
+                    if account.is_some_and(|wanted| wanted != id) {
+                        continue;
+                    }
+                    self.emit(EngineEvent::McpStatus {
+                        account: id,
+                        servers: servers.clone(),
+                    });
+                }
+            }
+            EngineCommand::ReconnectMcp { account, server } => {
+                if let Some(servers) = self.mcp.get_mut(&account) {
+                    if let Some(entry) = servers.iter_mut().find(|item| item.name == server) {
+                        entry.state = McpState::Connected;
+                    }
+                    let updated = servers.clone();
+                    self.emit(EngineEvent::McpStatus {
+                        account,
+                        servers: updated,
+                    });
+                    self.emit(EngineEvent::Notice(Notice {
+                        level: NoticeLevel::Success,
+                        text: format!("Reconnected MCP server {server}."),
+                    }));
+                }
+            }
+            EngineCommand::SignIn { .. }
+            | EngineCommand::LoadHistory { .. }
+            | EngineCommand::OpenInCli { .. }
+            | EngineCommand::LaunchEnded { .. }
+            | EngineCommand::Shutdown => {}
         }
     }
 
@@ -287,6 +565,21 @@ impl World {
             text: text.into(),
         }));
     }
+}
+
+fn truncate_history(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
+    let mut seen = 0;
+    let mut end = events.len();
+    for (index, event) in events.iter().enumerate() {
+        if matches!(event, AgentEvent::UserMessage(_)) {
+            if seen == turn {
+                end = index;
+                break;
+            }
+            seen += 1;
+        }
+    }
+    events[..end].to_vec()
 }
 
 const NEW_SESSION_TITLE: &str = "New session";
@@ -331,50 +624,106 @@ impl Turn {
         self.status(SessionStatus::Idle);
     }
 
-    async fn pause(&mut self) -> bool {
+    async fn pause(&mut self) -> Option<String> {
         tokio::select! {
             biased;
-            message = self.control.recv() => matches!(message, Some(Control::Cancel) | None),
-            _ = tokio::time::sleep(self.step_delay) => false,
+            message = self.control.recv() => match message {
+                Some(Control::Steer(text)) => Some(text),
+                Some(Control::Cancel) | None => {
+                    self.cancelled();
+                    None
+                }
+                _ => Some(String::new()),
+            },
+            _ = tokio::time::sleep(self.step_delay) => Some(String::new()),
         }
     }
 
-    async fn permission(&mut self) -> Option<bool> {
+    async fn wait_control(&mut self) -> Option<Control> {
         match self.control.recv().await {
-            Some(Control::Permission(allowed)) => Some(allowed),
             Some(Control::Cancel) | None => None,
+            other => other,
         }
     }
 }
 
+enum WaitKind {
+    None,
+    Permission,
+    Question,
+    Plan,
+}
+
 async fn play_turn(mut turn: Turn) {
-    let mut waiting = turn.parked;
-    if !waiting {
+    let mut wait = if turn.parked {
+        WaitKind::Permission
+    } else {
+        WaitKind::None
+    };
+    if !turn.parked {
         turn.status(SessionStatus::Running);
     }
     for event in std::mem::take(&mut turn.lead) {
-        if turn.pause().await {
-            return turn.cancelled();
+        match turn.pause().await {
+            None => return,
+            Some(steer) if !steer.is_empty() => {
+                turn.agent(AgentEvent::StatusNote(format!("Steered: {steer}")));
+            }
+            Some(_) => {}
         }
         let failed = matches!(event, AgentEvent::Error(_));
-        waiting = matches!(event, AgentEvent::PermissionRequest { .. });
+        wait = match &event {
+            AgentEvent::PermissionRequest { .. } => WaitKind::Permission,
+            AgentEvent::QuestionRequest { .. } => WaitKind::Question,
+            AgentEvent::PlanProposal(_) => WaitKind::Plan,
+            _ => WaitKind::None,
+        };
         turn.agent(event);
         if failed {
             return turn.status(SessionStatus::Failed);
         }
     }
-    if waiting {
-        turn.status(SessionStatus::WaitingPermission);
-        let Some(allowed) = turn.permission().await else {
-            return turn.cancelled();
-        };
-        turn.status(SessionStatus::Running);
-        for event in after_permission(allowed, turn.number) {
-            if turn.pause().await {
+    match wait {
+        WaitKind::Permission => {
+            turn.status(SessionStatus::WaitingPermission);
+            let Some(Control::Permission(allowed)) = turn.wait_control().await else {
                 return turn.cancelled();
+            };
+            turn.status(SessionStatus::Running);
+            for event in after_permission(allowed, turn.number) {
+                if turn.pause().await.is_none() {
+                    return;
+                }
+                turn.agent(event);
             }
-            turn.agent(event);
         }
+        WaitKind::Question => {
+            turn.status(SessionStatus::WaitingPermission);
+            let Some(Control::Question(answers)) = turn.wait_control().await else {
+                return turn.cancelled();
+            };
+            turn.status(SessionStatus::Running);
+            for event in after_question(&answers) {
+                if turn.pause().await.is_none() {
+                    return;
+                }
+                turn.agent(event);
+            }
+        }
+        WaitKind::Plan => {
+            turn.status(SessionStatus::WaitingPermission);
+            let Some(Control::Plan(decision)) = turn.wait_control().await else {
+                return turn.cancelled();
+            };
+            turn.status(SessionStatus::Running);
+            for event in after_plan(&decision) {
+                if turn.pause().await.is_none() {
+                    return;
+                }
+                turn.agent(event);
+            }
+        }
+        WaitKind::None => {}
     }
     turn.status(SessionStatus::Idle);
 }
@@ -516,6 +865,139 @@ mod tests {
             .unwrap();
         next_matching(&mut engine, |event| {
             matches!(event, EngineEvent::SessionStatus { session: id, status: SessionStatus::Failed } if *id == session)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fork_compact_review_question_and_plan_flows_work_in_fake_engine() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let session = snapshot.sessions[1].id;
+
+        engine
+            .commands
+            .send(EngineCommand::ForkSession {
+                session,
+                at_turn: None,
+            })
+            .unwrap();
+        let EngineEvent::SessionUpserted(forked) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::SessionUpserted(meta) if meta.title.ends_with("(fork)"))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_ne!(forked.id, session);
+
+        engine
+            .commands
+            .send(EngineCommand::CompactSession {
+                session: forked.id,
+                instructions: Some("auth".into()),
+            })
+            .unwrap();
+        next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::Agent {
+                    session: id,
+                    event: AgentEvent::Compacted { .. }
+                } if *id == forked.id
+            )
+        })
+        .await;
+
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: forked.id,
+                text: "ask me a question".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let EngineEvent::Agent {
+            event: AgentEvent::QuestionRequest { id, .. },
+            ..
+        } = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::Agent {
+                    session: sid,
+                    event: AgentEvent::QuestionRequest { .. }
+                } if *sid == forked.id
+            )
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        engine
+            .commands
+            .send(EngineCommand::RespondQuestion {
+                session: forked.id,
+                request: id,
+                answers: vec![("Strategy".into(), "Exponential backoff".into())],
+            })
+            .unwrap();
+        next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::SessionStatus {
+                    session: sid,
+                    status: SessionStatus::Idle
+                } if *sid == forked.id
+            )
+        })
+        .await;
+
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: forked.id,
+                text: "propose plan".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let EngineEvent::Agent {
+            event: AgentEvent::PlanProposal(proposal),
+            ..
+        } = next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::Agent {
+                    session: sid,
+                    event: AgentEvent::PlanProposal(_)
+                } if *sid == forked.id
+            )
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        engine
+            .commands
+            .send(EngineCommand::RespondPlan {
+                session: forked.id,
+                request: proposal.id,
+                decision: PlanDecision::Approve,
+            })
+            .unwrap();
+        next_matching(&mut engine, |event| {
+            matches!(
+                event,
+                EngineEvent::SessionStatus {
+                    session: sid,
+                    status: SessionStatus::Idle
+                } if *sid == forked.id
+            )
         })
         .await;
     }

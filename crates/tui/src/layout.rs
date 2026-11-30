@@ -1,4 +1,4 @@
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 
 pub const SIDEBAR_WIDTH: u16 = 32;
 pub const MIN_CHAT_WITH_SIDEBAR: u16 = 46;
@@ -38,18 +38,25 @@ pub struct Layout {
     pub footer_labels: FooterLabels,
 }
 
+pub(crate) fn chat_width(width: u16, sidebar_open: bool) -> u16 {
+    if sidebar_open && width >= SIDEBAR_WIDTH + MIN_CHAT_WITH_SIDEBAR {
+        width - SIDEBAR_WIDTH
+    } else {
+        width
+    }
+}
+
 pub fn compute(input: &LayoutInput) -> Layout {
     let LayoutInput { width, height, .. } = *input;
     let chat_with_sidebar = width.saturating_sub(SIDEBAR_WIDTH);
     let sidebar_can_open = chat_with_sidebar >= MIN_CHAT_WITH_SIDEBAR;
-    let sidebar_shown = sidebar_can_open && input.sidebar_open;
-    let sidebar_width = if sidebar_shown { SIDEBAR_WIDTH } else { 0 };
-    let chat_x = sidebar_width;
-    let chat_width = width - sidebar_width;
+    let chat_width = chat_width(width, input.sidebar_open);
+    let chat_x = width - chat_width;
+    let sidebar_shown = chat_x > 0;
 
     let header_height = 1.min(height);
     let footer_height = 1.min(height - header_height);
-    let composer_height = (input.composer_lines.clamp(1, MAX_COMPOSER_LINES) + 1)
+    let composer_height = (input.composer_lines.clamp(1, MAX_COMPOSER_LINES) + 2)
         .min(height - header_height - footer_height);
     let body = height - header_height - footer_height - composer_height;
     let terminal_height = if input.terminal_open {
@@ -85,21 +92,182 @@ pub fn compute(input: &LayoutInput) -> Layout {
     }
 }
 
-pub(crate) fn terminal_panes(area: Rect, count: usize) -> impl Iterator<Item = Rect> {
-    let count = count.min(usize::from(area.width)) as u16;
-    (0..count).map(move |index| {
-        let divider = |i| ((u32::from(area.width) * u32::from(i)) / u32::from(count)) as u16;
-        let left = divider(index);
-        let right = divider(index + 1);
-        let gap = u16::from(index + 1 < count && right - left > 1);
-        let title = area.height.min(1);
-        Rect::new(
-            area.x + left,
-            area.y + title,
-            right - left - gap,
-            area.height - title,
-        )
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitAxis {
+    Columns,
+    Rows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone)]
+pub(crate) enum Splits<T> {
+    Pane(T),
+    Pair(SplitAxis, Box<Self>, Box<Self>),
+}
+
+impl<T: Copy + Eq> Splits<T> {
+    pub(crate) fn split(&mut self, active: T, new: T, axis: SplitAxis) {
+        match self {
+            Self::Pane(id) if *id == active => {
+                *self = Self::Pair(
+                    axis,
+                    Box::new(Self::Pane(active)),
+                    Box::new(Self::Pane(new)),
+                );
+            }
+            Self::Pair(_, first, second) => {
+                first.split(active, new, axis);
+                second.split(active, new, axis);
+            }
+            Self::Pane(_) => {}
+        }
+    }
+
+    pub(crate) fn without(self, closed: T) -> Option<Self> {
+        match self {
+            Self::Pane(id) => (id != closed).then_some(Self::Pane(id)),
+            Self::Pair(axis, first, second) => {
+                match (first.without(closed), second.without(closed)) {
+                    (Some(first), Some(second)) => {
+                        Some(Self::Pair(axis, Box::new(first), Box::new(second)))
+                    }
+                    (remaining, None) | (None, remaining) => remaining,
+                }
+            }
+        }
+    }
+
+    fn place(&self, area: Rect, regions: &mut TerminalRegions<T>) {
+        match self {
+            Self::Pane(id) => regions.panes.push((*id, area)),
+            Self::Pair(axis, first, second) => {
+                let (first_area, divider, second_area) = split_areas(area, *axis);
+                regions.dividers.push((*axis, divider));
+                first.place(first_area, regions);
+                second.place(second_area, regions);
+            }
+        }
+    }
+}
+
+pub(crate) struct TerminalRegions<T> {
+    pub panes: Vec<(T, Rect)>,
+    pub dividers: Vec<(SplitAxis, Rect)>,
+}
+
+fn split_areas(area: Rect, axis: SplitAxis) -> (Rect, Rect, Rect) {
+    let length = match axis {
+        SplitAxis::Columns => area.width,
+        SplitAxis::Rows => area.height,
+    };
+    let gap = u16::from(length >= 3);
+    let first = (length - gap).div_ceil(2);
+    let second = length - gap - first;
+    let slice = |start, size| match axis {
+        SplitAxis::Columns => Rect::new(area.x + start, area.y, size, area.height),
+        SplitAxis::Rows => Rect::new(area.x, area.y + start, area.width, size),
+    };
+    (
+        slice(0, first),
+        slice(first, gap),
+        slice(first + gap, second),
+    )
+}
+
+pub(crate) fn terminal_regions<T: Copy + Eq>(
+    area: Rect,
+    splits: &Splits<T>,
+    active: T,
+    zoomed: bool,
+) -> TerminalRegions<T> {
+    let title = area.height.min(1);
+    let content = Rect::new(area.x, area.y + title, area.width, area.height - title);
+    let mut regions = TerminalRegions {
+        panes: Vec::new(),
+        dividers: Vec::new(),
+    };
+    if !zoomed {
+        splits.place(content, &mut regions);
+    }
+    if !regions
+        .panes
+        .iter()
+        .any(|(id, rect)| *id == active && !rect.is_empty())
+    {
+        regions.panes = vec![(active, content)];
+        regions.dividers.clear();
+    }
+    regions
+}
+
+pub(crate) fn terminal_neighbor<T: Copy + Eq>(
+    panes: &[(T, Rect)],
+    active: T,
+    direction: Direction,
+) -> Option<T> {
+    let current = panes.iter().find(|(id, _)| *id == active)?.1;
+    let overlaps = |a, b, c, d| a < d && c < b;
+    panes
+        .iter()
+        .filter(|(id, rect)| *id != active && !rect.is_empty())
+        .filter_map(|(id, rect)| {
+            let (gap, aligned, offset) = match direction {
+                Direction::Left => (
+                    current.x.checked_sub(rect.right()),
+                    overlaps(current.y, current.bottom(), rect.y, rect.bottom()),
+                    current.y.abs_diff(rect.y),
+                ),
+                Direction::Right => (
+                    rect.x.checked_sub(current.right()),
+                    overlaps(current.y, current.bottom(), rect.y, rect.bottom()),
+                    current.y.abs_diff(rect.y),
+                ),
+                Direction::Up => (
+                    current.y.checked_sub(rect.bottom()),
+                    overlaps(current.x, current.right(), rect.x, rect.right()),
+                    current.x.abs_diff(rect.x),
+                ),
+                Direction::Down => (
+                    rect.y.checked_sub(current.bottom()),
+                    overlaps(current.x, current.right(), rect.x, rect.right()),
+                    current.x.abs_diff(rect.x),
+                ),
+            };
+            aligned.then_some((gap?, offset, *id))
+        })
+        .min_by_key(|(gap, offset, _)| (*gap, *offset))
+        .map(|(_, _, id)| id)
+}
+
+pub(crate) fn terminal_tabs(
+    area: Rect,
+    count: usize,
+    active: usize,
+) -> impl Iterator<Item = (usize, Rect)> {
+    let shown = count.min(usize::from(area.width.saturating_sub(54) / 5));
+    let shown = if count > 1 { shown } else { 0 };
+    let start = (active + 1).saturating_sub(shown).min(count - shown);
+    let x = area.right() - shown as u16 * 5;
+    (start..start + shown)
+        .enumerate()
+        .map(move |(index, tab)| (tab, Rect::new(x + index as u16 * 5, area.y, 5, 1)))
+}
+
+pub(crate) fn review_body(area: Rect) -> Rect {
+    let inner = area.inner(Margin::new(1, 1));
+    Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(1),
+    )
 }
 
 #[cfg(test)]

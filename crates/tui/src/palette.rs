@@ -46,10 +46,11 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
         .specs()
         .iter()
         .filter(|spec| {
-            !matches!(
-                spec.id.as_str(),
-                "palette.open" | "session.select" | "project.select"
-            )
+            spec.listed
+                && !matches!(
+                    spec.id.as_str(),
+                    "palette.open" | "session.select" | "project.select"
+                )
         })
         .map(|spec| Entry {
             label: spec.title.clone(),
@@ -258,7 +259,7 @@ mod tests {
     #[test]
     fn the_palette_finds_sessions_projects_and_settings() {
         let mut state = booted(100, 30);
-        press(&mut state, "ctrl+k");
+        press(&mut state, "ctrl+p");
         type_text(&mut state, "rfctdb");
         assert!(
             render(&state)
@@ -274,7 +275,7 @@ mod tests {
                 .contains("refactor-db")
         );
 
-        press(&mut state, "ctrl+k");
+        press(&mut state, "ctrl+p");
         type_text(&mut state, "project api");
         press(&mut state, "enter");
         assert!(
@@ -285,7 +286,7 @@ mod tests {
                 .contains("fix-auth-bug")
         );
 
-        press(&mut state, "ctrl+k");
+        press(&mut state, "ctrl+p");
         type_text(&mut state, "settings theme");
         press(&mut state, "enter");
         assert!(render(&state).lines().next().unwrap().contains(" Theme "));

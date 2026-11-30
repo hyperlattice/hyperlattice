@@ -3,10 +3,11 @@ use crate::commands::{Command, CommandSpec};
 use crate::model::{Model, StatusMark};
 use crate::prefs::Prefs;
 use crate::{theme::Role, ui};
-use hl_core::{AccountId, ProjectId, SessionId};
+use hl_core::{AccountId, AccountSlot, ProjectId, SessionId, UsageState};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
+use ratatui::style::Modifier;
 use std::collections::HashSet;
 
 const INITIAL_SESSIONS: usize = 10;
@@ -67,7 +68,7 @@ fn rows(state: &State, model: &Model) -> Vec<Row> {
             .filter(|meta| !meta.archived)
             .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-        for account in &model.accounts {
+        for account in model.session_accounts() {
             rows.push(Row::Account(account.id));
             rows.extend(
                 sessions
@@ -164,15 +165,37 @@ fn first_visible(cursor: usize, height: u16) -> usize {
     (cursor + 1).saturating_sub(usize::from(height))
 }
 
+const NEW_BUTTON: &str = "+ New";
+
+fn content(sidebar: Rect) -> Rect {
+    Rect::new(
+        sidebar.x,
+        sidebar.y,
+        sidebar.width.saturating_sub(1),
+        sidebar.height,
+    )
+}
+
+fn title_row(sidebar: Rect) -> Rect {
+    let area = content(sidebar);
+    Rect::new(area.x, area.y, area.width, area.height.min(1))
+}
+
+fn new_button(sidebar: Rect) -> Rect {
+    let title = title_row(sidebar);
+    let width = (NEW_BUTTON.len() as u16 + 2).min(title.width);
+    Rect::new(title.right() - width, title.y, width, title.height)
+}
+
 fn areas(sidebar: Rect, accounts: usize) -> (Rect, Rect) {
+    let area = content(sidebar);
+    let title = area.height.min(1);
+    let body = area.height - title;
     let usage = u16::try_from(accounts.saturating_add(1))
         .unwrap_or(u16::MAX)
-        .min(sidebar.height / 2);
-    let tree = Rect::new(sidebar.x, sidebar.y, sidebar.width, sidebar.height - usage);
-    (
-        tree,
-        Rect::new(sidebar.x, tree.bottom(), sidebar.width, usage),
-    )
+        .min(body / 2);
+    let tree = Rect::new(area.x, area.y + title, area.width, body - usage);
+    (tree, Rect::new(area.x, tree.bottom(), area.width, usage))
 }
 
 fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
@@ -183,9 +206,12 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Archive", "session.archive"),
             ("Delete", "session.delete"),
             ("Copy path", "session.copyPath"),
+            ("Fork", "session.fork"),
+            ("Open in CLI", "session.openInCli"),
         ],
         Row::Project(_) => &[
             ("New session", "session.new"),
+            ("New worktree", "session.newWorktree"),
             ("Open in editor", "project.openInEditor"),
             ("Remove", "project.remove"),
         ],
@@ -318,6 +344,24 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .copied()
             }
             KeyCode::Up => state.cursor = rows.get(selected.saturating_sub(1)).copied(),
+            KeyCode::Home => state.cursor = rows.first().copied(),
+            KeyCode::End => state.cursor = rows.last().copied(),
+            KeyCode::Esc => return vec![Action::Focus(Focus::Composer)],
+            KeyCode::Char('?') => return vec![Action::Command(Command::new("help.open"))],
+            KeyCode::Left | KeyCode::Right => {
+                let project = match rows.get(selected) {
+                    Some(Row::Project(project) | Row::More(project)) => Some(*project),
+                    Some(Row::Session(session)) => cx.model.session(*session).map(|m| m.project),
+                    _ => None,
+                };
+                if let Some(project) = project {
+                    let collapsed = state.collapsed.contains(&project);
+                    if collapsed == (key.code == KeyCode::Right) {
+                        return vec![cmd("sidebar.expand", project)];
+                    }
+                    state.cursor = Some(Row::Project(project));
+                }
+            }
             KeyCode::Enter => {
                 return rows
                     .get(selected)
@@ -332,7 +376,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             let Some(area) = cx.layout.sidebar else {
                 return Vec::new();
             };
-            let (tree, usage) = areas(area, cx.model.accounts.len());
+            let (tree, usage) = areas(area, cx.model.usage_accounts().count());
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && ui::contains(new_button(area), mouse.column, mouse.row)
+            {
+                return vec![Action::Command(Command::new("session.new"))];
+            }
             if ui::contains(usage, mouse.column, mouse.row) {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
@@ -341,8 +390,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     MouseEventKind::ScrollDown => {
                         let limit = cx
                             .model
-                            .accounts
-                            .len()
+                            .usage_accounts()
+                            .count()
                             .saturating_sub(usize::from(usage.height.saturating_sub(1)));
                         state.usage_offset = (state.usage_offset + 1).min(limit);
                     }
@@ -381,7 +430,42 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let theme = cx.theme;
     buf.set_style(area, theme.pair(Role::Text, Role::SidebarBg));
-    let (tree, usage) = areas(area, cx.model.accounts.len());
+    let focused_pane = cx.focus == Focus::Sidebar;
+    let edge = if focused_pane {
+        theme.fg(Role::BorderFocus)
+    } else {
+        theme.fg(Role::Border)
+    };
+    for y in area.y..area.bottom() {
+        buf.set_stringn(area.right() - 1, y, "│", 1, edge);
+    }
+    let title = title_row(area);
+    if !title.is_empty() {
+        let heading = if focused_pane {
+            theme.fg(Role::Accent).add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(Role::SidebarHeading).add_modifier(Modifier::BOLD)
+        };
+        buf.set_stringn(
+            title.x,
+            title.y,
+            " Chats",
+            usize::from(title.width),
+            heading,
+        );
+        let button = new_button(area);
+        if button.x > title.x + 7 {
+            buf.set_stringn(
+                button.x,
+                button.y,
+                format!(" {NEW_BUTTON} "),
+                usize::from(button.width),
+                theme.fg(Role::Accent),
+            );
+        }
+    }
+    let (tree, usage) = areas(area, cx.model.usage_accounts().count());
+    let area = content(area);
     let rows = rows(state, cx.model);
     let selected = cursor(state, &rows);
     let first = first_visible(selected, tree.height);
@@ -504,18 +588,23 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         width,
         theme.fg(Role::SidebarHeading),
     );
-    let mut accounts: Vec<_> = cx.model.accounts.iter().collect();
+    let mut accounts: Vec<_> = cx.model.usage_accounts().collect();
     let peak = |id| {
         cx.model
             .usage
             .get(&id)
             .and_then(hl_core::UsageState::peak_pct)
     };
-    accounts.sort_by(|left, right| {
-        peak(right.id)
-            .unwrap_or(-1.0)
-            .total_cmp(&peak(left.id).unwrap_or(-1.0))
-    });
+    let live = accounts
+        .iter()
+        .any(|account| AccountSlot::for_id(account.id).is_some());
+    if !live {
+        accounts.sort_by(|left, right| {
+            peak(right.id)
+                .unwrap_or(-1.0)
+                .total_cmp(&peak(left.id).unwrap_or(-1.0))
+        });
+    }
     let offset = state.usage_offset.min(
         accounts
             .len()
@@ -540,10 +629,16 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 Role::UsageLow
             };
             buf.set_stringn(area.x + 17, y, bar, 5, theme.fg(role));
+            let stale = live
+                && matches!(
+                    cx.model.usage.get(&account.id),
+                    Some(UsageState::Stale { .. })
+                );
+            let mark = if stale { "~" } else { "" };
             buf.set_stringn(
                 area.x + 23,
                 y,
-                format!("{pct:.0}%"),
+                format!("{mark}{pct:.0}%"),
                 8,
                 theme.fg(Role::TextMuted),
             );
@@ -592,6 +687,7 @@ mod tests {
     fn the_sidebar_expands_projects_and_dispatches_session_menu_commands() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton};
         let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
         let mouse = |button, row| {
             Action::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(button),
@@ -600,15 +696,22 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             })
         };
+        assert!(render(&state).starts_with(" Chats"));
         assert_eq!(
-            update(&mut state, mouse(MouseButton::Left, 0)),
+            update(&mut state, mouse(MouseButton::Left, 1)),
             vec![Effect::SavePrefs]
         );
-        assert!(render(&state).starts_with(" ▸ api"));
-        assert!(!render(&state).contains("refactor-db"));
+        assert!(
+            render(&state)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .starts_with(" ▸ hyperlattice")
+        );
+        assert!(!render(&state).contains("tui-plan"));
         assert_eq!(state.prefs().collapsed_projects.len(), 1);
-        update(&mut state, mouse(MouseButton::Left, 0));
-        update(&mut state, mouse(MouseButton::Right, 1));
+        update(&mut state, mouse(MouseButton::Left, 1));
+        update(&mut state, mouse(MouseButton::Right, 2));
         assert!(render(&state).contains("Copy path"));
         for _ in 0..3 {
             press(&mut state, "down");
@@ -630,6 +733,6 @@ mod tests {
         assert!(render(&state).contains("redirects"));
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
-        assert!(render(&state).starts_with(" Claude main"));
+        assert!(render(&state).contains(" Claude main"));
     }
 }

@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -12,17 +16,24 @@ pub struct Prefs {
     pub last_session: Option<SessionId>,
     pub theme: Option<String>,
     pub default_account: Option<AccountId>,
+    pub vim_mode: bool,
+    #[serde(default = "default_true")]
+    pub show_thinking: bool,
+    pub verbose_transcript: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            sidebar_open: true,
+            sidebar_open: false,
             collapsed_projects: Vec::new(),
             sidebar_by_account: false,
             last_session: None,
             theme: None,
             default_account: None,
+            vim_mode: false,
+            show_thinking: true,
+            verbose_transcript: false,
         }
     }
 }
@@ -58,6 +69,9 @@ mod tests {
             last_session: Some(SessionId::from_u128(9)),
             theme: Some("light".into()),
             default_account: Some(AccountId::from_u128(3)),
+            vim_mode: true,
+            show_thinking: false,
+            verbose_transcript: true,
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);
