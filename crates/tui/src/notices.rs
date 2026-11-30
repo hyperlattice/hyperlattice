@@ -74,3 +74,26 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{Action, update};
+    use crate::testing::{empty, now, render};
+    use chrono::Duration;
+    use hl_core::{Notice, NoticeLevel};
+
+    #[test]
+    fn a_success_notice_expires() {
+        let mut state = empty(80, 10);
+        update(
+            &mut state,
+            Action::Notify(Notice {
+                level: NoticeLevel::Success,
+                text: "Background turn finished".into(),
+            }),
+        );
+        assert!(render(&state).contains("Background turn finished"));
+        update(&mut state, Action::Tick(now() + Duration::seconds(5)));
+        assert!(!render(&state).contains("Background turn finished"));
+    }
+}

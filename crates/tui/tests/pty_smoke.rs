@@ -1,4 +1,5 @@
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use std::fs;
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -43,7 +44,22 @@ impl Screen {
 
 #[test]
 fn the_binary_shows_the_fake_sessions_takes_keys_and_quits() {
-    let home = std::env::temp_dir().join(format!("hl-pty-smoke-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("hl-pty-smoke-{}", uuid::Uuid::new_v4()));
+    let config = home.join("config");
+    let data = home.join("data");
+    fs::create_dir_all(config.join("themes")).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("prefs.toml"), "theme = \"smoke\"\n").unwrap();
+    fs::write(
+        config.join("themes/smoke.toml"),
+        "\"header.title\" = \"#123abc\"\n",
+    )
+    .unwrap();
+    fs::write(
+        config.join("keybindings.toml"),
+        "[[bind]]\nkey = \"ctrl+l\"\ncommand = \"sidebar.toggle\"\n\n[[bind]]\nkey = \"ctrl+t\"\ncommand = \"terminal.toggle\"\n",
+    )
+    .unwrap();
     let pty = native_pty_system()
         .openpty(PtySize {
             rows: ROWS,
@@ -53,10 +69,16 @@ fn the_binary_shows_the_fake_sessions_takes_keys_and_quits() {
         })
         .expect("a pseudo terminal");
     let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(std::env::current_dir().unwrap());
+    command.env("COLORTERM", "truecolor");
+    command.env("PROMPT", "HL_SHELL$G");
+    command.env("PS1", "HL_SHELL>");
+    #[cfg(not(windows))]
+    command.env("SHELL", "/bin/sh");
     command.arg("--config-dir");
-    command.arg(home.join("config"));
+    command.arg(config);
     command.arg("--data-dir");
-    command.arg(home.join("data"));
+    command.arg(data);
     let mut child = pty.slave.spawn_command(command).expect("the binary starts");
     drop(pty.slave);
 
@@ -77,17 +99,49 @@ fn the_binary_shows_the_fake_sessions_takes_keys_and_quits() {
     };
 
     let checks = (|| {
-        screen.wait_for("fix-auth-bug")?;
+        screen.wait_for("fix-auth-bug · claude/main · main")?;
         screen.wait_for("Run `cargo test`?")?;
+        screen.wait_for("Codex personal")?;
+        #[cfg(not(windows))]
+        if screen.parser.screen().cell(0, 33).unwrap().fgcolor()
+            != vt100::Color::Rgb(0x12, 0x3a, 0xbc)
+        {
+            return Err("the header did not use its custom RGB color".into());
+        }
+        screen.send(&[0x0c]);
+        screen.wait_for("[=] fix-auth-bug")?;
+        screen.send(&[0x0c]);
         screen.wait_for("Codex personal")?;
         screen.send(b"y");
         screen.wait_for("All 12 tests pass.")?;
         screen.send(b"hello from the pty\r");
         screen.wait_for("you  hello from the pty")?;
+        screen.send(&[0x14]);
+        screen.wait_for("Terminal 1/1")?;
+        screen.wait_for("HL_SHELL>")?;
+        #[cfg(windows)]
+        screen.send(b"set /a 137+86\r");
+        #[cfg(not(windows))]
+        screen.send(b"echo $((137+86))\r");
+        screen.wait_for("223")?;
+        screen.send(&[0x04]);
+        screen.wait_for("Shell 2")?;
+        screen.wait_for("2 pane(s)")?;
+        screen.send(&[0x17]);
+        screen.wait_for("1 pane(s)")?;
+        screen.send(&[0x0b]);
+        screen.wait_for("Commands")?;
+        screen.send(b"settings theme\r");
+        screen.wait_for("smoke  ·  Active")?;
+        screen.send(b"\x1b[A\r");
+        screen.wait_for("light  ·  Active")?;
         screen.send(&[0x11]);
         Ok::<(), String>(())
     })();
 
+    if checks.is_err() {
+        let _ = child.kill();
+    }
     let deadline = Instant::now() + PATIENCE;
     let status = loop {
         match child.try_wait().unwrap() {
@@ -99,10 +153,12 @@ fn the_binary_shows_the_fake_sessions_takes_keys_and_quits() {
     if status.is_none() {
         child.kill().unwrap();
     }
-    let _ = std::fs::remove_dir_all(&home);
+    let prefs = fs::read_to_string(home.join("data/prefs.toml"));
+    let _ = fs::remove_dir_all(&home);
     checks.unwrap();
     assert!(
         status.expect("the binary exits after Ctrl+Q").success(),
         "the binary exits with success"
     );
+    assert!(prefs.unwrap().contains("theme = \"light\""));
 }

@@ -1,7 +1,10 @@
-use crate::commands::Command;
+use crate::commands::{Command, Registry};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -12,9 +15,10 @@ pub struct KeyCombo {
 
 impl KeyCombo {
     pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
         let mut modifiers = KeyModifiers::NONE;
         let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
-        if text.trim_end().ends_with("++") {
+        if text == "+" || text.ends_with("++") {
             parts.truncate(parts.len().saturating_sub(2));
             parts.push("+");
         }
@@ -110,7 +114,7 @@ impl fmt::Display for KeyCombo {
         }
         match self.code {
             KeyCode::Char(' ') => write!(f, "Space"),
-            KeyCode::Char(c) => write!(f, "{}", c.to_uppercase()),
+            KeyCode::Char(c) => write!(f, "{}", c.to_ascii_uppercase()),
             KeyCode::F(number) => write!(f, "F{number}"),
             KeyCode::Esc => write!(f, "Esc"),
             other => write!(f, "{other:?}"),
@@ -154,13 +158,19 @@ impl fmt::Display for When {
             When::Not(inner) if matches!(**inner, When::Key(_)) => write!(f, "!{inner}"),
             When::Not(inner) => write!(f, "!({inner})"),
             When::And(left, right) => {
-                let side = |f: &mut fmt::Formatter<'_>, side: &When| match side {
-                    When::Or(..) => write!(f, "({side})"),
-                    _ => write!(f, "{side}"),
-                };
-                side(f, left)?;
+                if matches!(**left, When::Or(..)) {
+                    write!(f, "({left})")?;
+                } else {
+                    write!(f, "{left}")?;
+                }
                 write!(f, " && ")?;
-                side(f, right)
+                match **right {
+                    When::Or(..) | When::And(..) => write!(f, "({right})"),
+                    _ => write!(f, "{right}"),
+                }
+            }
+            When::Or(left, right) if matches!(**right, When::Or(..)) => {
+                write!(f, "{left} || ({right})")
             }
             When::Or(left, right) => write!(f, "{left} || {right}"),
         }
@@ -311,9 +321,35 @@ pub struct Keymap {
     bindings: Vec<Binding>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBinding {
+    key: String,
+    command: String,
+    arg: Option<String>,
+    when: Option<String>,
+}
+
+impl FileBinding {
+    fn parse(self, registry: &Registry) -> Result<Binding, String> {
+        if registry.get(&self.command).is_none() {
+            return Err(format!("Unknown command {:?}", self.command));
+        }
+        Ok(Binding {
+            key: KeyCombo::parse(&self.key)?,
+            command: Command {
+                id: self.command,
+                arg: self.arg,
+            },
+            when: self.when.as_deref().map(When::parse).transpose()?,
+        })
+    }
+}
+
 const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("ctrl+q", "app.quit", None, None),
     ("ctrl+b", "sidebar.toggle", None, None),
+    ("shift+f10", "sidebar.context", None, Some("sidebarFocus")),
     ("ctrl+n", "session.new", None, Some("!terminalFocus")),
     ("ctrl+n", "terminal.new", None, Some("terminalFocus")),
     ("ctrl+shift+n", "project.add", None, None),
@@ -332,10 +368,24 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("ctrl+j", "terminal.toggle", None, None),
     ("ctrl+d", "terminal.split", None, Some("terminalFocus")),
     ("ctrl+w", "terminal.close", None, Some("terminalFocus")),
+    (
+        "ctrl+pagedown",
+        "terminal.nextTab",
+        None,
+        Some("terminalFocus"),
+    ),
+    (
+        "ctrl+pageup",
+        "terminal.prevTab",
+        None,
+        Some("terminalFocus"),
+    ),
+    ("ctrl+f6", "terminal.nextPane", None, Some("terminalFocus")),
     ("ctrl+o", "project.openInEditor", None, None),
     ("ctrl+u", "usage.open", None, None),
     ("ctrl+a", "accounts.open", None, None),
     ("ctrl+,", "settings.open", None, None),
+    ("ctrl+v", "composer.paste", None, Some("composerFocus")),
     (
         "esc",
         "turn.cancel",
@@ -380,8 +430,55 @@ impl Keymap {
         Self { bindings }
     }
 
-    pub fn load(_path: &Path) -> (Self, Vec<String>) {
-        (Self::defaults(), Vec::new())
+    pub fn load(path: &Path) -> (Self, Vec<String>) {
+        let mut keymap = Self::defaults();
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => return (keymap, Vec::new()),
+            Err(err) => {
+                return (
+                    keymap,
+                    vec![format!("Could not read {}: {err}", path.display())],
+                );
+            }
+        };
+        let mut table: toml::Table = match text.parse() {
+            Ok(table) => table,
+            Err(err) => {
+                return (
+                    keymap,
+                    vec![format!("Could not parse {}: {err}", path.display())],
+                );
+            }
+        };
+        let entries = match table.remove("bind") {
+            None => return (keymap, Vec::new()),
+            Some(toml::Value::Array(entries)) => entries,
+            Some(_) => {
+                return (
+                    keymap,
+                    vec![format!(
+                        "{}: bind must be an array of tables",
+                        path.display()
+                    )],
+                );
+            }
+        };
+        let registry = Registry::builtin();
+        let mut warnings = Vec::new();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let binding = entry
+                .try_into::<FileBinding>()
+                .map_err(|err| err.to_string())
+                .and_then(|binding| binding.parse(&registry));
+            match binding {
+                Ok(binding) => keymap.push(binding),
+                Err(err) => {
+                    warnings.push(format!("{}: binding {}: {err}", path.display(), index + 1))
+                }
+            }
+        }
+        (keymap, warnings)
     }
 
     pub fn push(&mut self, binding: Binding) {
@@ -465,6 +562,8 @@ mod tests {
             "!terminalFocus",
             "a && b || c",
             "a && (b || c)",
+            "a && (b && c)",
+            "a || (b || c)",
             "!(a || b) && c",
             "(a || b) && (c || !d)",
         ] {
@@ -510,6 +609,57 @@ mod tests {
         assert_eq!(
             keymap.resolve(&press("ctrl+d"), &WhenContext::default()),
             None
+        );
+    }
+
+    #[test]
+    fn user_bindings_override_defaults_and_skip_invalid_rows() {
+        let path = std::env::temp_dir().join(format!("hl-keys-{}.toml", uuid::Uuid::new_v4()));
+        fs::write(
+            &path,
+            r#"
+[[bind]]
+key = "ctrl+n"
+command = "palette.open"
+
+[[bind]]
+key = 42
+command = "terminal.toggle"
+
+[[bind]]
+key = "ctrl+n"
+command = "project.add"
+when = "!terminalFocus && (composerFocus || sidebarFocus)"
+
+[[bind]]
+key = "ctrl+n"
+command = "unregistered"
+
+[[bind]]
+key = "ctrl+n"
+command = "session.next"
+when = "composerFocus &&"
+"#,
+        )
+        .unwrap();
+        let (keymap, warnings) = Keymap::load(&path);
+        fs::remove_file(path).unwrap();
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings[0].contains("binding 2"));
+        assert!(warnings[1].contains("binding 4"));
+        assert!(warnings[2].contains("binding 5"));
+        let event = press("ctrl+n");
+        assert_eq!(
+            keymap.resolve(&event, &WhenContext::default()),
+            Some(&Command::new("palette.open"))
+        );
+        assert_eq!(
+            keymap.resolve(&event, &WhenContext::default().with("composerFocus")),
+            Some(&Command::new("project.add"))
+        );
+        assert_eq!(
+            keymap.resolve(&press("ctrl+q"), &WhenContext::default()),
+            Some(&Command::new("app.quit"))
         );
     }
 }

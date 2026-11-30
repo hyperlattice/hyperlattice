@@ -11,6 +11,7 @@ use hl_core::{
     SessionConfig, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason, UsageState,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -18,6 +19,7 @@ use tokio::sync::mpsc;
 pub struct FakeOptions {
     pub now: DateTime<Utc>,
     pub step_delay: Duration,
+    pub fixture_root: Option<PathBuf>,
 }
 
 impl Default for FakeOptions {
@@ -25,6 +27,7 @@ impl Default for FakeOptions {
         Self {
             now: Utc::now(),
             step_delay: Duration::from_millis(45),
+            fixture_root: None,
         }
     }
 }
@@ -62,7 +65,15 @@ async fn run(
     mut commands: mpsc::UnboundedReceiver<EngineCommand>,
     events: mpsc::UnboundedSender<EngineEvent>,
 ) {
-    let fixture = fixture(options.now);
+    let mut fixture = fixture(options.now);
+    if let Some(root) = options.fixture_root {
+        for project in &mut fixture.snapshot.projects {
+            project.root = root.clone();
+        }
+        for session in &mut fixture.snapshot.sessions {
+            session.cwd = root.clone();
+        }
+    }
     let (waiting, streaming) = (fixture.waiting, fixture.streaming);
     let mut world = World {
         now: options.now,
@@ -377,6 +388,7 @@ mod tests {
         FakeOptions {
             now: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
             step_delay: Duration::ZERO,
+            fixture_root: None,
         }
     }
 

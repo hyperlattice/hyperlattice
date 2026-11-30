@@ -85,6 +85,23 @@ pub fn compute(input: &LayoutInput) -> Layout {
     }
 }
 
+pub(crate) fn terminal_panes(area: Rect, count: usize) -> impl Iterator<Item = Rect> {
+    let count = count.min(usize::from(area.width)) as u16;
+    (0..count).map(move |index| {
+        let divider = |i| ((u32::from(area.width) * u32::from(i)) / u32::from(count)) as u16;
+        let left = divider(index);
+        let right = divider(index + 1);
+        let gap = u16::from(index + 1 < count && right - left > 1);
+        let title = area.height.min(1);
+        Rect::new(
+            area.x + left,
+            area.y + title,
+            right - left - gap,
+            area.height - title,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

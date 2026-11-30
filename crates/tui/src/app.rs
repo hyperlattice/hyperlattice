@@ -76,6 +76,9 @@ pub enum Effect {
     SavePrefs,
     OpenInEditor(PathBuf),
     LoadTheme(String),
+    ReadProviderVersions,
+    Terminal(terminal::Operation),
+    ListProjectFiles { session: SessionId, cwd: PathBuf },
 }
 
 pub struct UpdateCx<'a> {
@@ -229,7 +232,7 @@ impl AppState {
     fn focus_is_visible(&self, focus: Focus) -> bool {
         match focus {
             Focus::Sidebar => self.layout.sidebar.is_some(),
-            Focus::Terminal => terminal::is_open(&self.terminal),
+            Focus::Terminal => self.layout.terminal.is_some_and(|area| !area.is_empty()),
             Focus::Transcript | Focus::Composer => true,
         }
     }
@@ -263,12 +266,13 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.new", "Session: new session"),
         ("session.next", "Session: next"),
         ("session.prev", "Session: previous"),
-        ("session.select", "Session: switch by position"),
+        ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
         ("session.archive", "Session: archive"),
         ("session.delete", "Session: delete"),
         ("session.copyPath", "Session: copy the working directory"),
         ("project.add", "Project: add a directory"),
+        ("project.select", "Project: switch"),
         ("project.remove", "Project: remove"),
         ("project.openInEditor", "Project: open in your editor"),
         ("turn.cancel", "Turn: cancel"),
@@ -514,6 +518,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             follow_ups.push(Action::SelectSession(meta.id));
         }
         EngineEvent::History { session, .. } => touches_active = active == Some(*session),
+        EngineEvent::SessionRemoved(session) => {
+            follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
+        }
         EngineEvent::Agent { session, event } => {
             touches_active = active == Some(*session);
             match event {
@@ -568,6 +575,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     state.focus_permission_prompt();
     vec![
         Action::Transcript(transcript::Msg::SessionChanged),
+        Action::Composer(composer::Msg::SessionChanged),
         Action::Sidebar(sidebar::Msg::Reveal(session)),
         Action::Effect(Effect::SavePrefs),
     ]
@@ -634,10 +642,11 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let actions: Option<Vec<Action>> = match command.id.as_str() {
         "app.quit" => Some(vec![Action::Effect(Effect::Quit)]),
         "session.new" => target_project(state, &command).map(|project| {
-            let items = state
-                .model
-                .accounts
-                .iter()
+            let preferred = settings::default_account(&state.settings);
+            let mut accounts: Vec<_> = state.model.accounts.iter().collect();
+            accounts.sort_by_key(|account| Some(account.id) != preferred);
+            let items = accounts
+                .into_iter()
                 .map(|account| {
                     picker::Item::new(account.id.to_string(), account.display_name())
                         .detail(state.model.usage_summary(account.id))
@@ -654,9 +663,22 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "session.select" => command
             .arg
             .as_deref()
-            .and_then(|arg| arg.parse::<usize>().ok())
-            .and_then(|position| sessions().get(position.checked_sub(1)?).copied())
+            .and_then(|arg| {
+                arg.parse::<SessionId>().ok().or_else(|| {
+                    let position = arg.parse::<usize>().ok()?.checked_sub(1)?;
+                    sessions().get(position).copied()
+                })
+            })
             .map(|session| vec![Action::SelectSession(session)]),
+        "project.select" => target_project(state, &command)
+            .filter(|&id| state.model.project(id).is_some())
+            .map(|project| match state.model.sessions_of(project).first() {
+                Some(session) => vec![Action::SelectSession(session.id)],
+                None => vec![Action::Command(Command::with_arg(
+                    "session.new",
+                    project.to_string(),
+                ))],
+            }),
         "session.rename" => target_session(state, &command).map(|session| {
             vec![Action::OpenPicker(picker::Spec {
                 title: "Rename session".into(),
@@ -992,6 +1014,13 @@ mod tests {
     }
 
     #[test]
+    fn layout_snapshots() {
+        insta::assert_snapshot!("layout_60", render(&booted(60, 30)));
+        insta::assert_snapshot!("layout_100", render(&booted(100, 30)));
+        insta::assert_snapshot!("layout_160", render(&booted(160, 30)));
+    }
+
+    #[test]
     fn quit_works_while_an_overlay_is_open() {
         let mut state = booted(100, 30);
         press(&mut state, "ctrl+k");
@@ -1029,13 +1058,15 @@ mod tests {
 
     #[test]
     fn no_terminal_size_panics_with_any_overlay_open() {
-        let overlays: [&[&str]; 6] = [
+        let overlays: [&[&str]; 8] = [
             &[],
             &["ctrl+k"],
             &["ctrl+n"],
             &["ctrl+j"],
             &["ctrl+u"],
             &["ctrl+b", "ctrl+shift+n"],
+            &["alt+2", "/"],
+            &["alt+2", "f6", "shift+f10"],
         ];
         for keys in overlays {
             for width in (0..=170).step_by(5) {

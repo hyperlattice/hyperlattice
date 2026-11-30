@@ -25,6 +25,7 @@ color-eyre = "0.6"
 crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "7"
 futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
 insta = "1.49"
 nucleo-matcher = "0.3"
 portable-pty = "0.9"

@@ -1,0 +1,34 @@
+---
+source: crates/tui/src/app.rs
+expression: "render(&booted(60, 30))"
+---
+ fix-auth-bug · claude/main · main
+you  add retry to the token refresh
+
+thinking  The token refresh has no retry. I should read src/
+auth.rs before I change it.
+
+I'll start by reading src/auth.rs to see how the token refre
+sh works.
+
+  ▸ 5 work rows · Plan · 2/3 complete
+
+The refresh now retries up to three times. Next I'll run the
+ tests.
+
+  ▸ ○ $ cargo test
+
+  ? Run `cargo test`?  [y] once [a] always [n] reject
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────
+> Send a message
+A claude/main M claude-large R I build P ask

@@ -3,8 +3,10 @@ use crate::theme::Role;
 use crate::ui;
 use hl_core::{ProjectId, SessionId};
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
-use ratatui::layout::Rect;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Margin, Rect};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -16,6 +18,7 @@ pub struct Spec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     List(Vec<Item>),
+    Search { items: Vec<Item>, initial: String },
     Input { initial: String },
 }
 
@@ -80,6 +83,31 @@ struct Open {
     input: String,
 }
 
+impl Open {
+    fn items(&self) -> Vec<&Item> {
+        match &self.spec.kind {
+            Kind::List(items) => items.iter().collect(),
+            Kind::Search { items, .. } => {
+                let query = self.input.to_lowercase();
+                items
+                    .iter()
+                    .filter(|item| item.label.to_lowercase().contains(&query))
+                    .collect()
+            }
+            Kind::Input { .. } => Vec::new(),
+        }
+    }
+
+    fn input_row(&self) -> bool {
+        matches!(self.spec.kind, Kind::Input { .. } | Kind::Search { .. })
+    }
+
+    fn list_area(&self, inner: Rect) -> Rect {
+        let top = u16::from(self.input_row()).min(inner.height);
+        Rect::new(inner.x, inner.y + top, inner.width, inner.height - top)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Msg {
     Open(Spec),
@@ -93,11 +121,43 @@ pub fn captures_input(state: &State) -> bool {
     state.open.is_some()
 }
 
-pub fn update(state: &mut State, msg: Msg, _cx: &UpdateCx) -> Vec<Action> {
+fn bounds(open: &Open, area: Rect) -> Rect {
+    let rows = match &open.spec.kind {
+        Kind::List(items) => items.len().max(1),
+        Kind::Search { items, .. } => items.len().max(1).saturating_add(1),
+        Kind::Input { .. } => 1,
+    };
+    ui::centered(area, 64, rows.min(16) as u16 + 2)
+}
+
+fn first_visible(selected: usize, inner: Rect) -> usize {
+    (selected + 1).saturating_sub(usize::from(inner.height))
+}
+
+fn pick(state: &mut State) -> Vec<Action> {
+    let Some(open) = state.open.as_ref() else {
+        return Vec::new();
+    };
+    let value = match &open.spec.kind {
+        Kind::List(_) | Kind::Search { .. } => open
+            .items()
+            .get(open.selected)
+            .map(|item| item.value.clone()),
+        Kind::Input { .. } => Some(open.input.trim().to_owned()),
+    };
+    let purpose = open.spec.purpose.clone();
+    if let Some(value) = value {
+        state.open = None;
+        return vec![Action::Picked { purpose, value }];
+    }
+    Vec::new()
+}
+
+pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Open(spec) => {
             let input = match &spec.kind {
-                Kind::Input { initial } => initial.clone(),
+                Kind::Input { initial } | Kind::Search { initial, .. } => initial.clone(),
                 Kind::List(_) => String::new(),
             };
             state.open = Some(Open {
@@ -109,48 +169,65 @@ pub fn update(state: &mut State, msg: Msg, _cx: &UpdateCx) -> Vec<Action> {
         Msg::Close => state.open = None,
         Msg::Paste(text) => {
             if let Some(open) = &mut state.open
-                && matches!(open.spec.kind, Kind::Input { .. })
+                && open.input_row()
             {
                 open.input.extend(text.chars().filter(|c| !c.is_control()));
+                open.selected = 0;
             }
         }
-        Msg::Mouse(_) => {}
+        Msg::Mouse(mouse) => {
+            let Some(open) = &mut state.open else {
+                return Vec::new();
+            };
+            let panel = bounds(open, cx.layout.area);
+            let list = open.list_area(panel.inner(Margin::new(1, 1)));
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && !ui::contains(panel, mouse.column, mouse.row)
+            {
+                state.open = None;
+            } else if ui::contains(list, mouse.column, mouse.row) {
+                let count = open.items().len();
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let index =
+                            first_visible(open.selected, list) + usize::from(mouse.row - list.y);
+                        if index < count {
+                            open.selected = index;
+                            return pick(state);
+                        }
+                    }
+                    MouseEventKind::ScrollUp => open.selected = open.selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        open.selected = (open.selected + 1).min(count.saturating_sub(1));
+                    }
+                    _ => {}
+                }
+            }
+        }
         Msg::Key(key) => {
             let Some(open) = &mut state.open else {
                 return Vec::new();
             };
             match (&open.spec.kind, key.code) {
                 (_, KeyCode::Esc) => state.open = None,
-                (Kind::List(items), KeyCode::Down) => {
-                    open.selected = (open.selected + 1).min(items.len().saturating_sub(1));
+                (Kind::List(_) | Kind::Search { .. }, KeyCode::Down) => {
+                    open.selected = (open.selected + 1).min(open.items().len().saturating_sub(1));
                 }
-                (Kind::List(_), KeyCode::Up) => open.selected = open.selected.saturating_sub(1),
-                (Kind::List(items), KeyCode::Enter) => {
-                    let value = items.get(open.selected).map(|item| item.value.clone());
-                    let purpose = open.spec.purpose.clone();
-                    state.open = None;
-                    return value
-                        .map(|value| Action::Picked { purpose, value })
-                        .into_iter()
-                        .collect();
+                (Kind::List(_) | Kind::Search { .. }, KeyCode::Up) => {
+                    open.selected = open.selected.saturating_sub(1)
                 }
-                (Kind::Input { .. }, KeyCode::Enter) => {
-                    let picked = Action::Picked {
-                        purpose: open.spec.purpose.clone(),
-                        value: open.input.trim().to_owned(),
-                    };
-                    state.open = None;
-                    return vec![picked];
-                }
-                (Kind::Input { .. }, KeyCode::Backspace) => {
+                (_, KeyCode::Enter) => return pick(state),
+                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Backspace) => {
                     open.input.pop();
+                    open.selected = 0;
                 }
-                (Kind::Input { .. }, KeyCode::Char(c))
+                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char(c))
                     if !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     open.input.push(c);
+                    open.selected = 0;
                 }
                 _ => {}
             }
@@ -163,54 +240,101 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let Some(open) = &state.open else {
         return;
     };
-    let rows = match &open.spec.kind {
-        Kind::List(items) => items.len(),
-        Kind::Input { .. } => 1,
-    };
-    let height = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2);
-    let Some(inner) = ui::panel(
-        ui::centered(area, 64, height),
-        buf,
-        &open.spec.title,
-        cx.theme,
-    ) else {
+    let Some(inner) = ui::panel(bounds(open, area), buf, &open.spec.title, cx.theme) else {
         return;
     };
-    match &open.spec.kind {
-        Kind::Input { .. } => {
-            buf.set_stringn(
-                inner.x,
-                inner.y,
-                format!("{}_", open.input),
-                inner.width as usize,
-                cx.theme.fg(Role::Text),
-            );
+    if open.input_row() {
+        buf.set_stringn(
+            inner.x,
+            inner.y,
+            format!("{}_", open.input),
+            inner.width as usize,
+            cx.theme.fg(Role::Text),
+        );
+    }
+    let list = open.list_area(inner);
+    if list.is_empty() {
+        return;
+    }
+    let items = open.items();
+    if items.is_empty() {
+        buf.set_stringn(
+            list.x,
+            list.y,
+            "No options",
+            list.width as usize,
+            cx.theme.fg(Role::TextMuted),
+        );
+    }
+    let first = first_visible(open.selected, list);
+    for (row, item) in (list.y..list.bottom()).zip(items.into_iter().skip(first)) {
+        let selected = first + usize::from(row - list.y) == open.selected;
+        let style = if selected {
+            cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+        } else {
+            cx.theme.fg(Role::Text)
+        };
+        buf.set_style(Rect::new(inner.x, row, inner.width, 1), style);
+        let (x, _) = buf.set_stringn(
+            inner.x,
+            row,
+            format!(" {}", item.label),
+            inner.width as usize,
+            style,
+        );
+        let left = inner.right().saturating_sub(x) as usize;
+        buf.set_stringn(
+            x,
+            row,
+            format!("  {}", item.detail),
+            left,
+            style.fg(cx.theme.color(Role::TextMuted)),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, Kind, Purpose, Spec};
+    use crate::app::{Action, Effect, update};
+    use crate::testing::{empty, press, render};
+    use hl_core::EngineCommand;
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    #[test]
+    fn a_small_list_keeps_the_chosen_item_visible_and_clickable() {
+        let mut state = empty(80, 6);
+        let items = (0..20)
+            .map(|index| {
+                let path = format!("path-{index}");
+                Item::new(&path, &path)
+            })
+            .collect();
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose a path".into(),
+                kind: Kind::List(items),
+                purpose: Purpose::AddProject,
+            }),
+        );
+        for _ in 0..19 {
+            press(&mut state, "down");
         }
-        Kind::List(items) => {
-            for (row, item) in (inner.y..inner.bottom()).zip(items) {
-                let selected = usize::from(row - inner.y) == open.selected;
-                let style = if selected {
-                    cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
-                } else {
-                    cx.theme.fg(Role::Text)
-                };
-                buf.set_style(Rect::new(inner.x, row, inner.width, 1), style);
-                let (x, _) = buf.set_stringn(
-                    inner.x,
-                    row,
-                    format!(" {}", item.label),
-                    inner.width as usize,
-                    style,
-                );
-                let left = inner.right().saturating_sub(x) as usize;
-                buf.set_stringn(
-                    x,
-                    row,
-                    format!("  {}", item.detail),
-                    left,
-                    style.fg(cx.theme.color(Role::TextMuted)),
-                );
-            }
-        }
+        assert!(render(&state).contains("path-19"));
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 40,
+                    row: 4,
+                    modifiers: KeyModifiers::NONE,
+                })
+            ),
+            vec![Effect::Engine(EngineCommand::AddProject {
+                root: "path-19".into()
+            })]
+        );
     }
 }

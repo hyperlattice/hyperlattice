@@ -8,6 +8,7 @@ use std::path::Path;
 pub struct Prefs {
     pub sidebar_open: bool,
     pub collapsed_projects: Vec<ProjectId>,
+    pub sidebar_by_account: bool,
     pub last_session: Option<SessionId>,
     pub theme: Option<String>,
     pub default_account: Option<AccountId>,
@@ -18,6 +19,7 @@ impl Default for Prefs {
         Self {
             sidebar_open: true,
             collapsed_projects: Vec::new(),
+            sidebar_by_account: false,
             last_session: None,
             theme: None,
             default_account: None,
@@ -52,6 +54,7 @@ mod tests {
         let prefs = Prefs {
             sidebar_open: false,
             collapsed_projects: vec![ProjectId::from_u128(7)],
+            sidebar_by_account: true,
             last_session: Some(SessionId::from_u128(9)),
             theme: Some("light".into()),
             default_account: Some(AccountId::from_u128(3)),

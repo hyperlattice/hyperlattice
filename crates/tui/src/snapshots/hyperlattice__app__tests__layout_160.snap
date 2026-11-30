@@ -1,0 +1,34 @@
+---
+source: crates/tui/src/app.rs
+expression: "render(&booted(160, 30))"
+---
+ ▾ api                           fix-auth-bug · api · claude/main · main
+  ? fix-auth-bug       Cm 2m    you  add retry to the token refresh
+    refactor-db        Xw 1h
+    perf-pass          Xp 3h    thinking  The token refresh has no retry. I should read src/auth.rs before I change it.
+ ▾ hyperlattice
+    tui-plan           Dt 1d    I'll start by reading src/auth.rs to see how the token refresh works.
+ ▾ website
+  ! deploy-preview     Cm 2d      ▸ 5 work rows · Plan · 2/3 complete
+    landing-copy       Xw 3d
+    pricing-table      Cm 4d    The refresh now retries up to three times. Next I'll run the tests.
+    dark-mode          Dt 5d
+    image-pipeline     Xp 6d      ▸ ○ $ cargo test
+    rss-feed           Xw 7d
+    a11y-audit         Cm 8d      ? Run `cargo test`?  [y] once [a] always [n] reject
+    search-index       Dt 9d
+    footer-links       Xp 10d
+    og-images          Xw 11d
+    Show more
+
+
+
+
+
+
+
+ Usage
+ Claude main     ███░░ 62%
+ Codex work      ███░░ 55%      ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Devin team-a    ██░░░ 35%      > Send a message
+ Codex personal  █░░░░ 12%      A claude/main M claude-large R medium I build P ask

@@ -1,4 +1,6 @@
-use crate::app::{Action, UpdateCx, ViewCx};
+mod render;
+
+use crate::app::{Action, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::theme::Role;
 use hl_core::{
@@ -6,10 +8,10 @@ use hl_core::{
     ToolCall, ToolCallId,
 };
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyEvent, MouseEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
@@ -134,9 +136,36 @@ impl Transcript {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Fold {
+    Group(usize),
+    Item(usize),
+}
+
+impl Fold {
+    fn encode(self) -> String {
+        match self {
+            Self::Group(index) => format!("group:{index}"),
+            Self::Item(index) => format!("item:{index}"),
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (kind, index) = text.split_once(':')?;
+        let index = index.parse().ok()?;
+        match kind {
+            "group" => Some(Self::Group(index)),
+            "item" => Some(Self::Item(index)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
-    scroll_up: u16,
+    top: Option<usize>,
+    expanded: HashSet<Fold>,
+    selected: Option<Fold>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,26 +178,176 @@ pub enum Msg {
 }
 
 pub fn commands() -> Vec<CommandSpec> {
-    vec![
-        CommandSpec::new("transcript.scrollUp", "Transcript: scroll up"),
-        CommandSpec::new("transcript.scrollDown", "Transcript: scroll down"),
-        CommandSpec::new(
+    [
+        ("transcript.scrollUp", "Transcript: scroll up"),
+        ("transcript.scrollDown", "Transcript: scroll down"),
+        ("transcript.scrollToTop", "Transcript: scroll to the top"),
+        (
             "transcript.scrollToBottom",
             "Transcript: scroll to the bottom",
         ),
+        (
+            "transcript.toggle",
+            "Transcript: expand or collapse a work row",
+        ),
+        ("transcript.nextRow", "Transcript: select the next work row"),
+        (
+            "transcript.prevRow",
+            "Transcript: select the previous work row",
+        ),
     ]
+    .into_iter()
+    .map(|(id, title)| CommandSpec::new(id, title))
+    .collect()
 }
 
-pub fn update(state: &mut State, msg: Msg, _cx: &UpdateCx) -> Vec<Action> {
+fn command(id: &str) -> Vec<Action> {
+    vec![Action::Command(Command::new(id))]
+}
+
+fn top(state: &State, rows: usize, height: u16) -> usize {
+    let max = rows.saturating_sub(usize::from(height));
+    state.top.unwrap_or(max).min(max)
+}
+
+fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
+    let limit = rows.saturating_sub(usize::from(area.height));
+    let first = top(state, rows, area.height)
+        .saturating_add_signed(delta)
+        .min(limit);
+    state.top = (first < limit).then_some(first);
+}
+
+fn work_rows(rows: &[render::Row]) -> Vec<(usize, Fold)> {
+    let mut targets = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(fold) = row.fold
+            && targets.last().is_none_or(|&(_, last)| last != fold)
+        {
+            targets.push((index, fold));
+        }
+    }
+    targets
+}
+
+pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
-        Msg::Command(command) => match command.id.as_str() {
-            "transcript.scrollUp" => state.scroll_up = state.scroll_up.saturating_add(5),
-            "transcript.scrollDown" => state.scroll_up = state.scroll_up.saturating_sub(5),
-            "transcript.scrollToBottom" => state.scroll_up = 0,
+        Msg::SessionChanged => *state = State::default(),
+        Msg::Follow => {
+            state.top = None;
+            state.selected = None;
+        }
+        Msg::Key(key) => {
+            return match key.code {
+                KeyCode::Up | KeyCode::PageUp => command("transcript.scrollUp"),
+                KeyCode::Down | KeyCode::PageDown => command("transcript.scrollDown"),
+                KeyCode::Home => command("transcript.scrollToTop"),
+                KeyCode::End => command("transcript.scrollToBottom"),
+                KeyCode::Tab => command("transcript.nextRow"),
+                KeyCode::BackTab => command("transcript.prevRow"),
+                KeyCode::Enter | KeyCode::Char(' ') => command("transcript.toggle"),
+                _ => Vec::new(),
+            };
+        }
+        Msg::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => return command("transcript.scrollUp"),
+            MouseEventKind::ScrollDown => return command("transcript.scrollDown"),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let area = cx.layout.transcript;
+                if let Some(transcript) = cx.model.active_transcript()
+                    && crate::ui::contains(area, mouse.column, mouse.row)
+                {
+                    let rows = render::rows(state, transcript, cx.theme, area.width);
+                    let first = top(state, rows.len(), area.height);
+                    let index = first + usize::from(mouse.row - area.y);
+                    if let Some(fold) = rows.get(index).and_then(|row| row.fold) {
+                        return vec![Action::Command(Command::with_arg(
+                            "transcript.toggle",
+                            fold.encode(),
+                        ))];
+                    }
+                }
+            }
             _ => {}
         },
-        Msg::SessionChanged | Msg::Follow => state.scroll_up = 0,
-        Msg::Key(_) | Msg::Mouse(_) => {}
+        Msg::Command(command) => {
+            if command.id == "transcript.scrollToBottom" {
+                state.top = None;
+                state.selected = None;
+                return Vec::new();
+            }
+            let Some(transcript) = cx.model.active_transcript() else {
+                return Vec::new();
+            };
+            let area = cx.layout.transcript;
+            let rows = render::rows(state, transcript, cx.theme, area.width);
+            let first = top(state, rows.len(), area.height);
+            match command.id.as_str() {
+                "transcript.scrollUp" | "transcript.scrollDown" => {
+                    let delta = if command.id == "transcript.scrollUp" {
+                        -5
+                    } else {
+                        5
+                    };
+                    scroll(state, rows.len(), area, delta);
+                    state.selected = None;
+                }
+                "transcript.scrollToTop" => {
+                    state.top = Some(0);
+                    state.selected = None;
+                }
+                "transcript.toggle" => {
+                    let target = command
+                        .arg
+                        .as_deref()
+                        .and_then(Fold::parse)
+                        .or(state.selected)
+                        .or_else(|| {
+                            rows.iter()
+                                .skip(first)
+                                .take(usize::from(area.height))
+                                .find_map(|row| row.fold)
+                        });
+                    if let Some(fold) = target
+                        && rows.iter().any(|row| row.fold == Some(fold))
+                    {
+                        if !state.expanded.remove(&fold) {
+                            state.expanded.insert(fold);
+                        }
+                        state.top = Some(first);
+                        state.selected = Some(fold);
+                    }
+                }
+                "transcript.nextRow" | "transcript.prevRow" => {
+                    let targets = work_rows(&rows);
+                    if targets.is_empty() {
+                        return Vec::new();
+                    }
+                    let next = command.id == "transcript.nextRow";
+                    let current = targets
+                        .iter()
+                        .position(|&(_, fold)| Some(fold) == state.selected);
+                    let index = match current {
+                        Some(i) if next => (i + 1) % targets.len(),
+                        Some(i) => (i + targets.len() - 1) % targets.len(),
+                        None if next => targets.iter().position(|&(i, _)| i >= first).unwrap_or(0),
+                        None => targets
+                            .iter()
+                            .rposition(|&(i, _)| i < first + usize::from(area.height))
+                            .unwrap_or(targets.len() - 1),
+                    };
+                    let (row, fold) = targets[index];
+                    let height = usize::from(area.height);
+                    if row < first {
+                        state.top = Some(row);
+                    } else if row >= first + height {
+                        state.top = Some(row.saturating_add(1).saturating_sub(height));
+                    }
+                    state.selected = Some(fold);
+                }
+                _ => {}
+            }
+        }
     }
     Vec::new()
 }
@@ -180,58 +359,26 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             .render(area, buf);
         return;
     };
-    let mut lines: Vec<Line> = Vec::new();
-    for item in &transcript.items {
-        let (role, text) = match item {
-            Item::User(text) => (Role::MessageUser, format!("you  {text}")),
-            Item::Assistant(text) => (Role::MessageAssistant, text.clone()),
-            Item::Thought(text) => (Role::MessageThought, format!("thinking  {text}")),
-            Item::Tool(call) => (
-                Role::WorkSummary,
-                format!("  > {} [{:?}]", call.title, call.status),
-            ),
-            Item::Diff(diff) => (
-                Role::WorkSummary,
-                format!("  > diff {}", diff.path.display()),
-            ),
-            Item::Plan(plan) => (
-                Role::WorkSummary,
-                format!("  > plan with {} steps", plan.len()),
-            ),
-            Item::Permission(prompt) => (
-                Role::StatusWaiting,
-                match &prompt.answer {
-                    Some(answer) => format!("  ? {}  {answer}", prompt.title),
-                    None => format!("  ? {}  [y] once [a] always [n] reject", prompt.title),
-                },
-            ),
-            Item::Error(error) => (Role::Error, format!("error  {}", error.message)),
-            Item::TurnEnd(_) => continue,
-        };
-        let style = cx.theme.fg(role);
-        for line in text.lines() {
-            let chars: Vec<char> = line.chars().collect();
-            if chars.is_empty() {
-                lines.push(Line::default());
-            }
-            for chunk in chars.chunks(usize::from(area.width.max(1))) {
-                lines.push(Line::styled(chunk.iter().collect::<String>(), style));
-            }
+    let rows = render::rows(state, transcript, cx.theme, area.width);
+    let first = top(state, rows.len(), area.height);
+    for (y, row) in (area.y..area.bottom()).zip(rows.into_iter().skip(first)) {
+        if cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected {
+            buf.set_style(
+                Rect::new(area.x, y, area.width, 1),
+                cx.theme.bg(Role::SelectionBg),
+            );
         }
-        lines.push(Line::default());
+        buf.set_line(area.x, y, &row.line, area.width);
     }
-    let end = lines
-        .len()
-        .saturating_sub(usize::from(state.scroll_up))
-        .max(usize::from(area.height).min(lines.len()));
-    let start = end.saturating_sub(usize::from(area.height));
-    Paragraph::new(lines[start..end].to_vec()).render(area, buf);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::update as dispatch;
+    use crate::testing::{booted, press, render};
+    use hl_core::EngineEvent;
     use hl_engine::fake::{after_permission, turn_events};
+    use std::path::PathBuf;
 
     fn replay(events: &[AgentEvent]) -> Transcript {
         let mut transcript = Transcript::default();
@@ -293,5 +440,69 @@ mod tests {
             .filter(|item| matches!(item, Item::Plan(_)))
             .count();
         assert_eq!(plans, 1);
+    }
+
+    #[test]
+    fn the_transcript_expands_work_and_renders_markdown() {
+        let mut state = booted(160, 30);
+        press(&mut state, "alt+6");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        dispatch(
+            &mut state,
+            agent(AgentEvent::TextDelta(
+                "# A heading\n\nUse **bold**, and `inline`.\n\n```rust\nfn work() {}\n```".into(),
+            )),
+        );
+        for i in 0..2 {
+            dispatch(
+                &mut state,
+                agent(AgentEvent::Diff(hl_core::FileDiff {
+                    path: PathBuf::from(format!("file{i}.rs")),
+                    old_text: Some("old line\n".into()),
+                    new_text: "new line\n".into(),
+                })),
+            );
+        }
+        let screen = render(&state);
+        assert!(screen.contains("A heading") && screen.contains("Use bold, and inline."));
+        assert!(screen.contains("fn work() {}") && !screen.contains("```"));
+        assert!(screen.contains("2 work rows") && !screen.contains("new line"));
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("focus.transcript")),
+        );
+        press(&mut state, "tab");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("file1.rs"));
+        press(&mut state, "tab");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("+new line"));
+    }
+
+    #[test]
+    fn scrolling_the_transcript_holds_the_view_until_end() {
+        let mut state = booted(60, 10);
+        press(&mut state, "alt+6");
+        dispatch(
+            &mut state,
+            Action::Command(Command::new("focus.transcript")),
+        );
+        let session = state.model.active.unwrap();
+        let append = |text| {
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta(text),
+            })
+        };
+        let paragraphs: String = (0..20).map(|n| format!("Line {n:02}\n\n")).collect();
+        dispatch(&mut state, append(paragraphs));
+        press(&mut state, "home");
+        assert!(render(&state).contains("Line 00"));
+        dispatch(&mut state, append("Latest streamed line".into()));
+        assert!(render(&state).contains("Line 00"));
+        assert!(!render(&state).contains("Latest streamed line"));
+        press(&mut state, "end");
+        assert!(render(&state).contains("Latest streamed line"));
     }
 }

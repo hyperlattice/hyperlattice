@@ -18,6 +18,7 @@ dirs.workspace = true
 futures.workspace = true
 hl-core.workspace = true
 hl-engine.workspace = true
+image.workspace = true
 nucleo-matcher.workspace = true
 portable-pty.workspace = true
 pulldown-cmark.workspace = true

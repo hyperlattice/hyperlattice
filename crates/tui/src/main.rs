@@ -40,7 +40,10 @@ async fn main() -> Result<()> {
     runtime::install_panic_hook();
 
     let engine = match args.engine {
-        EngineKind::Fake => fake::spawn(FakeOptions::default()),
+        EngineKind::Fake => fake::spawn(FakeOptions {
+            fixture_root: Some(std::env::current_dir()?),
+            ..FakeOptions::default()
+        }),
     };
     runtime::run(engine, paths).await
 }

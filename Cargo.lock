@@ -1012,6 +1012,7 @@ dependencies = [
  "futures",
  "hl-core",
  "hl-engine",
+ "image",
  "insta",
  "nucleo-matcher",
  "portable-pty",

@@ -23,6 +23,7 @@ pub struct Model {
     pub status: HashMap<SessionId, SessionStatus>,
     pub unread: HashSet<SessionId>,
     pub usage: HashMap<AccountId, UsageState>,
+    pub usage_read_at: HashMap<AccountId, DateTime<Utc>>,
     pub capabilities: HashMap<AccountId, Capabilities>,
     pub configs: HashMap<SessionId, SessionConfig>,
     pub transcripts: HashMap<SessionId, Transcript>,
@@ -39,6 +40,7 @@ impl Model {
             status: HashMap::new(),
             unread: HashSet::new(),
             usage: HashMap::new(),
+            usage_read_at: HashMap::new(),
             capabilities: HashMap::new(),
             configs: HashMap::new(),
             transcripts: HashMap::new(),
@@ -54,6 +56,13 @@ impl Model {
                 self.projects = snapshot.projects;
                 self.sessions = snapshot.sessions;
                 self.usage = snapshot.usage.into_iter().collect();
+                self.usage_read_at = self
+                    .usage
+                    .iter()
+                    .filter_map(|(&account, state)| {
+                        matches!(state, UsageState::Fresh(_)).then_some((account, self.now))
+                    })
+                    .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
                 self.forget_missing_sessions();
             }
@@ -61,6 +70,7 @@ impl Model {
             EngineEvent::AccountRemoved(account) => {
                 self.accounts.retain(|known| known.id != account);
                 self.usage.remove(&account);
+                self.usage_read_at.remove(&account);
                 self.capabilities.remove(&account);
             }
             EngineEvent::ProjectUpserted(project) => upsert(&mut self.projects, project, |p| p.id),
@@ -97,6 +107,11 @@ impl Model {
                 }
             }
             EngineEvent::Usage { account, state } => {
+                if matches!(state, UsageState::Fresh(_)) {
+                    self.usage_read_at.insert(account, self.now);
+                } else {
+                    self.usage_read_at.remove(&account);
+                }
                 self.usage.insert(account, state);
             }
             EngineEvent::Notice(_) => {}
