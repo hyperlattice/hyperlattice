@@ -1,0 +1,34 @@
+---
+source: crates/tui/src/app.rs
+expression: render(&expanded)
+---
+ Chats                   + New │ fix-auth-bug · Claude main · /home/dev/code/api · main                            + New Ctrl+N   Search Ctrl+P   Accounts   ?
+ ▾ hyperlattice                │▎
+    Workspace         Xw 0m    │▎╭──────────────────────────────────────────────────────────────────────────╮
+    tui-plan          Dt 1d    │▎│ ◆ Hyperlattice  v0.1.0                                                   │
+ ▾ api                         │▎│                                                                          │
+  ? fix-auth-bug      Cm 2m    │▎│ account    Claude main  ·  main@example.com  ·  Max                      │
+    refactor-db       Xw 1h    │▎│ directory  /home/dev/code/api                                            │
+    perf-pass         Xp 3h    │▎╰──────────────────────────────────────────────────────────────────────────╯
+ ▾ website                     │▎
+  ! deploy-preview    Cm 2d    │▎› add retry to the token refresh
+    landing-copy      Xw 3d    │▎
+    pricing-table     Cm 4d    │▎thinking  The token refresh has no retry. I should read src/auth.rs before I change it.
+    dark-mode         Dt 5d    │▎
+    image-pipeline    Xp 6d    │▎I'll start by reading src/auth.rs to see how the token refresh works.
+    rss-feed          Xw 7d    │▎
+    a11y-audit        Cm 8d    │▎  ▸ 5 work rows · Plan · 2/3 complete
+    search-index      Dt 9d    │▎
+    footer-links      Xp 10d   │▎The refresh now retries up to three times. Next I'll run the tests.
+    og-images         Xw 11d   │▎
+    Show more                  │▎  ▸ ○ $ cargo test
+                               │▎
+                               │▎  ? Run `cargo test`?  [y] once [a] always [n] reject
+                               │▎
+                               │▎
+                               │▎
+ Usage                         │▎
+ Claude main     ███░░ 62%     │╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ Codex work      ███░░ 55%     ││›  Ask Claude main anything                                                                                                   │
+ Devin team-a    ██░░░ 35%     │╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Codex personal  █░░░░ 12%     │ HISTORY  Permission needed                                              ctx 33%  Claude main  claude-large  medium  build  ask

@@ -1,0 +1,320 @@
+use ratatui::style::{Color, Style};
+use std::fs;
+use std::path::Path;
+
+const DARK: &str = include_str!("../themes/dark.toml");
+const LIGHT: &str = include_str!("../themes/light.toml");
+
+macro_rules! roles {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Role {
+            $($variant),+
+        }
+
+        impl Role {
+            pub const ALL: &'static [Role] = &[$(Role::$variant),+];
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Role::$variant => $name),+
+                }
+            }
+
+            pub fn from_name(name: &str) -> Option<Role> {
+                match name {
+                    $($name => Some(Role::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+roles! {
+    Bg => "bg",
+    Text => "text",
+    TextMuted => "text.muted",
+    TextFaint => "text.faint",
+    TextInverse => "text.inverse",
+    Accent => "accent",
+    Border => "border",
+    BorderFocus => "border.focus",
+    SelectionBg => "selection.bg",
+    SelectionFg => "selection.fg",
+    SidebarBg => "sidebar.bg",
+    SidebarHeading => "sidebar.heading",
+    HeaderBg => "header.bg",
+    HeaderTitle => "header.title",
+    ComposerBg => "composer.bg",
+    ComposerPlaceholder => "composer.placeholder",
+    FooterText => "footer.text",
+    OverlayBg => "overlay.bg",
+    OverlayBorder => "overlay.border",
+    StatusIdle => "status.idle",
+    StatusRunning => "status.running",
+    StatusWaiting => "status.waiting",
+    StatusFailed => "status.failed",
+    StatusUnread => "status.unread",
+    Success => "success",
+    Warning => "warning",
+    Error => "error",
+    Info => "info",
+    BadgeCodex => "badge.codex",
+    BadgeClaude => "badge.claude",
+    BadgeDevin => "badge.devin",
+    MessageUser => "message.user",
+    MessageAssistant => "message.assistant",
+    MessageThought => "message.thought",
+    WorkIcon => "work.icon",
+    WorkSummary => "work.summary",
+    DiffAdd => "diff.add",
+    DiffAddBg => "diff.add.bg",
+    DiffRemove => "diff.remove",
+    DiffRemoveBg => "diff.remove.bg",
+    DiffHunk => "diff.hunk",
+    MarkdownHeading => "markdown.heading",
+    MarkdownCode => "markdown.code",
+    MarkdownCodeBg => "markdown.code.bg",
+    MarkdownLink => "markdown.link",
+    MarkdownQuote => "markdown.quote",
+    UsageLow => "usage.low",
+    UsageMid => "usage.mid",
+    UsageHigh => "usage.high",
+    UsageTrack => "usage.track",
+    TerminalBg => "terminal.bg",
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Theme {
+    pub name: String,
+    colors: Vec<Color>,
+}
+
+impl Theme {
+    pub fn dark() -> Self {
+        Self::builtin("dark", DARK)
+    }
+
+    fn builtin(name: &str, text: &str) -> Self {
+        let roles: toml::Table = text.parse().expect("built-in theme is valid TOML");
+        let colors = Role::ALL
+            .iter()
+            .map(|role| {
+                roles
+                    .get(role.name())
+                    .and_then(parse_color)
+                    .expect("built-in theme has a color for every role")
+            })
+            .collect();
+        Self {
+            name: name.into(),
+            colors,
+        }
+    }
+
+    pub fn load(config_dir: &Path, name: Option<&str>) -> (Self, Vec<String>) {
+        let mut theme = Self::dark();
+        let name = match name {
+            None | Some("dark") => return (theme, Vec::new()),
+            Some("light") => return (Self::builtin("light", LIGHT), Vec::new()),
+            Some(name) => name,
+        };
+        if !valid_name(name) {
+            return (theme, vec![format!("Invalid theme name: {name:?}")]);
+        }
+        let path = config_dir.join("themes").join(format!("{name}.toml"));
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                return (
+                    theme,
+                    vec![format!("Could not read {}: {err}", path.display())],
+                );
+            }
+        };
+        let roles: toml::Table = match text.parse() {
+            Ok(roles) => roles,
+            Err(err) => {
+                return (
+                    theme,
+                    vec![format!("Could not parse {}: {err}", path.display())],
+                );
+            }
+        };
+        let mut warnings = Vec::new();
+        theme.name = name.into();
+        for (key, value) in roles {
+            match (Role::from_name(&key), parse_color(&value)) {
+                (Some(role), Some(color)) => theme.colors[role as usize] = color,
+                (Some(_), None) => {
+                    warnings.push(format!("Theme {name}: {key} needs a #RRGGBB color."))
+                }
+                (None, _) => warnings.push(format!("Theme {name}: unknown color role {key:?}.")),
+            }
+        }
+        (theme, warnings)
+    }
+
+    pub fn available(config_dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(config_dir.join("themes"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = path.file_stem()?.to_str()?;
+                (path.extension()?.to_str()? == "toml"
+                    && valid_name(name)
+                    && !matches!(name, "dark" | "light"))
+                .then(|| name.to_owned())
+            })
+            .collect();
+        names.sort();
+        names.splice(0..0, ["dark".into(), "light".into()]);
+        names
+    }
+
+    pub(crate) fn for_terminal(mut self, true_color: bool) -> Self {
+        if !true_color {
+            for color in &mut self.colors {
+                if let Color::Rgb(red, green, blue) = *color {
+                    *color = closest_ansi(red, green, blue);
+                }
+            }
+        }
+        self
+    }
+
+    pub fn color(&self, role: Role) -> Color {
+        self.colors[role as usize]
+    }
+
+    pub fn fg(&self, role: Role) -> Style {
+        Style::new().fg(self.color(role))
+    }
+
+    pub fn bg(&self, role: Role) -> Style {
+        Style::new().bg(self.color(role))
+    }
+
+    pub fn pair(&self, fg: Role, bg: Role) -> Style {
+        Style::new().fg(self.color(fg)).bg(self.color(bg))
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn parse_color(value: &toml::Value) -> Option<Color> {
+    let text = value.as_str()?.strip_prefix('#')?;
+    if text.len() != 6 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = u32::from_str_radix(text, 16).ok()?;
+    Some(Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8))
+}
+
+fn closest_ansi(red: u8, green: u8, blue: u8) -> Color {
+    const PALETTE: [(Color, [u8; 3]); 16] = [
+        (Color::Black, [0, 0, 0]),
+        (Color::Red, [128, 0, 0]),
+        (Color::Green, [0, 128, 0]),
+        (Color::Yellow, [128, 128, 0]),
+        (Color::Blue, [0, 0, 128]),
+        (Color::Magenta, [128, 0, 128]),
+        (Color::Cyan, [0, 128, 128]),
+        (Color::Gray, [192, 192, 192]),
+        (Color::DarkGray, [128, 128, 128]),
+        (Color::LightRed, [255, 0, 0]),
+        (Color::LightGreen, [0, 255, 0]),
+        (Color::LightYellow, [255, 255, 0]),
+        (Color::LightBlue, [0, 0, 255]),
+        (Color::LightMagenta, [255, 0, 255]),
+        (Color::LightCyan, [0, 255, 255]),
+        (Color::White, [255, 255, 255]),
+    ];
+    PALETTE
+        .iter()
+        .min_by_key(|(_, channels)| {
+            [red, green, blue]
+                .into_iter()
+                .zip(channels)
+                .map(|(actual, target)| (i32::from(actual) - i32::from(*target)).pow(2))
+                .sum::<i32>()
+        })
+        .map_or(Color::Black, |(color, _)| *color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_names_round_trip() {
+        for role in Role::ALL {
+            assert_eq!(Role::from_name(role.name()), Some(*role));
+        }
+    }
+
+    #[test]
+    fn bundled_themes_have_colors_for_every_role_and_support_ansi() {
+        let path = Path::new("");
+        for name in ["light", "dark"] {
+            let (theme, warnings) = Theme::load(path, Some(name));
+            assert!(warnings.is_empty());
+            assert_eq!(theme.name, name);
+            let fallback = theme.clone().for_terminal(false);
+            for &role in Role::ALL {
+                assert!(matches!(theme.color(role), Color::Rgb(..)));
+                assert!(!matches!(
+                    fallback.color(role),
+                    Color::Rgb(..) | Color::Indexed(_)
+                ));
+            }
+        }
+        assert_ne!(
+            Theme::dark().color(Role::Bg),
+            Theme::load(path, Some("light")).0.color(Role::Bg)
+        );
+    }
+
+    #[test]
+    fn a_custom_theme_overrides_valid_roles_and_reports_invalid_ones() {
+        let root = std::env::temp_dir().join(format!("hl-themes-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("themes");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("custom.toml");
+        fs::write(
+            &path,
+            "\"header.title\" = \"#123aBc\"\n\"text.muted\" = 42\nother = \"#ff0000\"",
+        )
+        .unwrap();
+
+        assert_eq!(Theme::available(&root), ["dark", "light", "custom"]);
+        let (theme, warnings) = Theme::load(&root, Some("custom"));
+        assert_eq!(theme.color(Role::HeaderTitle), Color::Rgb(0x12, 0x3a, 0xbc));
+        assert_eq!(
+            theme.color(Role::TextMuted),
+            Theme::dark().color(Role::TextMuted)
+        );
+        assert_eq!(warnings.len(), 2);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("text.muted"))
+        );
+        assert!(warnings.iter().any(|warning| warning.contains("other")));
+        let (theme, warnings) = Theme::load(&root, Some("../custom"));
+        assert_eq!(theme, Theme::dark());
+        assert_eq!(warnings.len(), 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}

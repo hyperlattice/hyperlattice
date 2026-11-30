@@ -1,0 +1,175 @@
+use super::{Builder, Found, Source, header_lines, lines, modified, text_of, title_from};
+use hl_core::AccountSlot;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+pub(super) fn scan(home: &Path, limit: usize) -> Vec<Found> {
+    let mut files: Vec<(chrono::DateTime<chrono::Utc>, PathBuf)> =
+        std::fs::read_dir(home.join("projects"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|project| {
+                std::fs::read_dir(project.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "jsonl")
+                    && !path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("agent-"))
+            })
+            .filter_map(|path| Some((modified(&path)?, path)))
+            .collect();
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
+    files.truncate(limit);
+    files
+        .into_iter()
+        .filter_map(|(updated_at, path)| {
+            let (cwd, title) = header(&path)?;
+            Some(Found {
+                slot: AccountSlot::ClaudeMain,
+                native_id: path.file_stem()?.to_string_lossy().into_owned(),
+                title: title?,
+                cwd,
+                updated_at,
+                source: Source::Claude(path),
+            })
+        })
+        .collect()
+}
+
+fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
+    let mut cwd = None;
+    let mut custom = None;
+    let mut generated = None;
+    let mut first = None;
+    for line in header_lines(path) {
+        let wanted = cwd.is_none()
+            || line.contains("\"custom-title\"")
+            || line.contains("\"ai-title\"")
+            || (first.is_none() && line.contains("\"user\""));
+        if !wanted {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if cwd.is_none() {
+            cwd = entry["cwd"].as_str().map(PathBuf::from);
+        }
+        match entry["type"].as_str() {
+            Some("custom-title") => custom = entry["customTitle"].as_str().map(str::to_owned),
+            Some("ai-title") => generated = entry["aiTitle"].as_str().map(str::to_owned),
+            Some("user")
+                if first.is_none() && entry["isSidechain"] != true && entry["isMeta"] != true =>
+            {
+                first = title_from(&user_blocks(&entry["message"]["content"]));
+            }
+            _ => {}
+        }
+    }
+    Some((cwd?, custom.or(generated).or(first)))
+}
+
+fn user_blocks(content: &Value) -> String {
+    match content {
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => text_of(other),
+    }
+}
+
+pub(super) fn load(path: &Path) -> Result<Builder, String> {
+    let mut builder = Builder::default();
+    for entry in lines(path)? {
+        if entry["isSidechain"] == true || entry["isMeta"] == true {
+            continue;
+        }
+        let content = &entry["message"]["content"];
+        match entry["type"].as_str() {
+            Some("user") => {
+                for block in content.as_array().into_iter().flatten() {
+                    if block["type"] == "tool_result" {
+                        builder.output(
+                            block["tool_use_id"].as_str().unwrap_or_default(),
+                            &text_of(&block["content"]),
+                        );
+                    }
+                }
+                builder.user(&user_blocks(content));
+            }
+            Some("assistant") => {
+                for block in content.as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("text") => {
+                            builder.assistant(block["text"].as_str().unwrap_or_default())
+                        }
+                        Some("thinking") => {
+                            builder.thought(block["thinking"].as_str().unwrap_or_default())
+                        }
+                        Some("tool_use") => builder.tool(
+                            block["id"].as_str().unwrap_or_default(),
+                            block["name"].as_str().unwrap_or("tool"),
+                            &block["input"],
+                        ),
+                        _ => {}
+                    }
+                }
+                if let Value::String(text) = content {
+                    builder.assistant(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(builder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_core::AgentEvent;
+
+    #[test]
+    fn reads_a_claude_project_session() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("projects").join("C--code-api");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join("5f0c.jsonl");
+        std::fs::write(
+            &path,
+            [
+                r#"{"type":"user","cwd":"C:\\code\\api","message":{"role":"user","content":"why is the build red"}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Checking."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo build"}}]}}"#,
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"error[E0308]"}]}}"#,
+                r#"{"type":"ai-title","aiTitle":"Fix the red build"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let found = scan(home.path(), 10);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Fix the red build");
+        assert_eq!(found[0].native_id, "5f0c");
+        let events = load(&path).unwrap().finish();
+        assert_eq!(
+            events[0],
+            AgentEvent::UserMessage("why is the build red".into())
+        );
+        assert_eq!(events[1], AgentEvent::TextDelta("Checking.".into()));
+        assert!(
+            matches!(&events[2], AgentEvent::ToolCall(call) if call.title == "Bash  cargo build")
+        );
+        assert!(matches!(events[3], AgentEvent::ToolUpdate(_)));
+        assert_eq!(events.len(), 5);
+    }
+}

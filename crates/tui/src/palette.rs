@@ -1,0 +1,294 @@
+use crate::app::{Action, UpdateCx, ViewCx};
+use crate::commands::{Command, CommandSpec, Registry};
+use crate::model::Model;
+use crate::settings::Page;
+use crate::theme::Role;
+use crate::ui;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Matcher, Utf32Str};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Margin, Rect};
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    open: bool,
+    query: String,
+    selected: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Command(Command),
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Paste(String),
+}
+
+pub fn commands() -> Vec<CommandSpec> {
+    vec![CommandSpec::new("palette.open", "Command palette")]
+}
+
+pub fn captures_input(state: &State) -> bool {
+    state.open
+}
+
+struct Entry {
+    label: String,
+    detail: String,
+    command: Command,
+}
+
+fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
+    let commands = registry
+        .specs()
+        .iter()
+        .filter(|spec| {
+            spec.listed
+                && !matches!(
+                    spec.id.as_str(),
+                    "palette.open" | "session.select" | "project.select"
+                )
+        })
+        .map(|spec| Entry {
+            label: spec.title.clone(),
+            detail: String::new(),
+            command: Command::new(&spec.id),
+        });
+    let projects = model
+        .projects_newest_first()
+        .into_iter()
+        .map(|project| Entry {
+            label: project.name.clone(),
+            detail: "Project".into(),
+            command: Command::with_arg("project.select", project.id.to_string()),
+        });
+    let sessions = model
+        .sessions_in_sidebar_order()
+        .into_iter()
+        .filter_map(|id| model.session(id))
+        .map(|session| Entry {
+            label: session.title.clone(),
+            detail: model.project(session.project).map_or_else(
+                || "Session".into(),
+                |project| format!("Session / {}", project.name),
+            ),
+            command: Command::with_arg("session.select", session.id.to_string()),
+        });
+    let settings = Page::ALL.into_iter().map(|page| Entry {
+        label: page.title().into(),
+        detail: "Settings".into(),
+        command: Command::with_arg("settings.open", page.id()),
+    });
+    let entries = commands.chain(projects).chain(sessions).chain(settings);
+    if state.query.trim().is_empty() {
+        return entries.collect();
+    }
+    let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
+    let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+    let mut chars = Vec::new();
+    let mut matches: Vec<_> = entries
+        .filter_map(|entry| {
+            let mut score =
+                |text: &str| pattern.score(Utf32Str::new(text, &mut chars), &mut matcher);
+            let rank = score(&entry.label)
+                .or_else(|| score(&entry.command.id))
+                .or_else(|| score(&format!("{} {}", entry.detail, entry.label)))?;
+            Some((rank, entry))
+        })
+        .collect();
+    matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    matches.into_iter().map(|(_, entry)| entry).collect()
+}
+
+fn bounds(area: Rect, count: usize) -> Rect {
+    ui::centered(area, 70, count.clamp(1, 12) as u16 + 3)
+}
+
+fn first_visible(selected: usize, count: usize, inner: Rect) -> usize {
+    selected
+        .min(count.saturating_sub(1))
+        .saturating_add(1)
+        .saturating_sub(usize::from(inner.height.saturating_sub(1)))
+}
+
+fn choose(state: &mut State, entries: Vec<Entry>, index: usize) -> Vec<Action> {
+    let Some(entry) = entries.into_iter().nth(index) else {
+        return Vec::new();
+    };
+    state.open = false;
+    vec![Action::Command(entry.command)]
+}
+
+pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+    match msg {
+        Msg::Command(command) if command.id == "palette.open" => {
+            *state = State {
+                open: true,
+                ..State::default()
+            };
+        }
+        Msg::Command(_) => {}
+        Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+            let entries = matches(state, cx.commands, cx.model);
+            let panel = bounds(cx.layout.area, entries.len());
+            if !ui::contains(panel, mouse.column, mouse.row) {
+                state.open = false;
+            } else {
+                let inner = panel.inner(Margin::new(1, 1));
+                if ui::contains(inner, mouse.column, mouse.row) && mouse.row > inner.y {
+                    let first = first_visible(state.selected, entries.len(), inner);
+                    return choose(state, entries, first + usize::from(mouse.row - inner.y - 1));
+                }
+            }
+        }
+        Msg::Mouse(_) => {}
+        Msg::Paste(text) => {
+            state.query.extend(text.chars().filter(|c| !c.is_control()));
+            state.selected = 0;
+        }
+        Msg::Key(key) => match key.code {
+            KeyCode::Esc => state.open = false,
+            KeyCode::Down => {
+                let last = matches(state, cx.commands, cx.model)
+                    .len()
+                    .saturating_sub(1);
+                state.selected = (state.selected + 1).min(last);
+            }
+            KeyCode::Up => state.selected = state.selected.saturating_sub(1),
+            KeyCode::Enter => {
+                let entries = matches(state, cx.commands, cx.model);
+                let index = state.selected.min(entries.len().saturating_sub(1));
+                return choose(state, entries, index);
+            }
+            KeyCode::Backspace => {
+                state.query.pop();
+                state.selected = 0;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                state.query.push(c);
+                state.selected = 0;
+            }
+            _ => {}
+        },
+    }
+    Vec::new()
+}
+
+pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    if !state.open {
+        return;
+    }
+    let found = matches(state, cx.commands, cx.model);
+    let Some(inner) = ui::panel(bounds(area, found.len()), buf, "Commands", cx.theme) else {
+        return;
+    };
+    buf.set_stringn(
+        inner.x,
+        inner.y,
+        format!("> {}_", state.query),
+        inner.width as usize,
+        cx.theme.fg(Role::Text),
+    );
+    if found.is_empty() && inner.height > 1 {
+        buf.set_stringn(
+            inner.x,
+            inner.y + 1,
+            " No results",
+            inner.width as usize,
+            cx.theme.fg(Role::TextMuted),
+        );
+    }
+    let first = first_visible(state.selected, found.len(), inner);
+    let selected = state.selected.min(found.len().saturating_sub(1));
+    for (index, (row, entry)) in (inner.y + 1..inner.bottom())
+        .zip(found.into_iter().skip(first))
+        .enumerate()
+    {
+        let style = if first + index == selected {
+            cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+        } else {
+            cx.theme.fg(Role::Text)
+        };
+        buf.set_style(Rect::new(inner.x, row, inner.width, 1), style);
+        let hint = if !entry.detail.is_empty() {
+            entry.detail
+        } else {
+            cx.keymap
+                .key_for(&entry.command.id)
+                .map_or_else(String::new, |key| key.to_string())
+        };
+        let hint_width = unicode_width::UnicodeWidthStr::width(hint.as_str());
+        let width = usize::from(inner.width);
+        let show_hint = hint_width > 0 && hint_width + 4 < width;
+        let label_width = if show_hint {
+            width - hint_width - 2
+        } else {
+            width
+        };
+        buf.set_stringn(
+            inner.x,
+            row,
+            format!(" {}", entry.label),
+            label_width,
+            style,
+        );
+        if show_hint {
+            let x = inner.right() - hint_width as u16 - 1;
+            buf.set_stringn(
+                x,
+                row,
+                hint,
+                hint_width,
+                style.fg(cx.theme.color(Role::TextMuted)),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::{booted, press, render, type_text};
+
+    #[test]
+    fn the_palette_finds_sessions_projects_and_settings() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "rfctdb");
+        assert!(
+            render(&state)
+                .lines()
+                .any(|line| line.contains("refactor-db") && line.contains("Session / api"))
+        );
+        press(&mut state, "enter");
+        assert!(
+            render(&state)
+                .lines()
+                .next()
+                .unwrap()
+                .contains("refactor-db")
+        );
+
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "project api");
+        press(&mut state, "enter");
+        assert!(
+            render(&state)
+                .lines()
+                .next()
+                .unwrap()
+                .contains("fix-auth-bug")
+        );
+
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "settings theme");
+        press(&mut state, "enter");
+        assert!(render(&state).lines().next().unwrap().contains(" Theme "));
+    }
+}

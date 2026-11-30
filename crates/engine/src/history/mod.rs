@@ -1,0 +1,395 @@
+mod claude;
+mod codex;
+mod devin;
+
+use chrono::{DateTime, Utc};
+use hl_core::{
+    AccountSlot, AgentEvent, ProjectId, SessionId, StopReason, ToolCall, ToolCallId, ToolContent,
+    ToolKind, ToolStatus, ToolUpdate,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+
+const PER_STORE: usize = 200;
+const MAX_EVENTS: usize = 1200;
+const MAX_OUTPUT: usize = 4000;
+const HEADER_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub slot: AccountSlot,
+    pub native_id: String,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub updated_at: DateTime<Utc>,
+    pub source: Source,
+}
+
+impl Found {
+    pub fn session_id(&self) -> SessionId {
+        session_id(self.slot, &self.native_id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Codex(PathBuf),
+    Claude(PathBuf),
+    Devin { db: PathBuf, id: String },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stores {
+    pub codex: Vec<(AccountSlot, PathBuf)>,
+    pub claude: Option<PathBuf>,
+    pub devin: Option<PathBuf>,
+}
+
+impl Stores {
+    pub fn detect(codex: Vec<(AccountSlot, PathBuf)>) -> Self {
+        Self {
+            codex,
+            claude: dirs::home_dir()
+                .map(|home| home.join(".claude"))
+                .filter(|path| path.join("projects").is_dir()),
+            devin: dirs::data_dir()
+                .map(|data| data.join("devin").join("cli").join("sessions.db"))
+                .filter(|path| path.is_file()),
+        }
+    }
+}
+
+pub fn session_id(slot: AccountSlot, native: &str) -> SessionId {
+    SessionId::from_u128(hash(&format!("session:{}:{native}", slot.slug())))
+}
+
+pub fn project_id(cwd: &Path) -> ProjectId {
+    ProjectId::from_u128(hash(&format!("project:{}", normalize(cwd))))
+}
+
+fn normalize(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = text.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        text.replace('/', "\\").to_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn hash(text: &str) -> u128 {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    u128::from_be_bytes(bytes)
+}
+
+pub fn scan(stores: &Stores) -> Vec<Found> {
+    let mut found = Vec::new();
+    for (slot, home) in &stores.codex {
+        found.extend(codex::scan(*slot, home, PER_STORE));
+    }
+    if let Some(home) = &stores.claude {
+        found.extend(claude::scan(home, PER_STORE));
+    }
+    if let Some(db) = &stores.devin {
+        found.extend(devin::scan(db, PER_STORE));
+    }
+    found
+}
+
+pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
+    let builder = match source {
+        Source::Codex(path) => codex::load(path)?,
+        Source::Claude(path) => claude::load(path)?,
+        Source::Devin { db, id } => devin::load(db, id)?,
+    };
+    Ok(builder.finish())
+}
+
+fn modified(path: &Path) -> Option<DateTime<Utc>> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .map(DateTime::<Utc>::from)
+}
+
+fn lines(path: &Path) -> Result<impl Iterator<Item = Value>, String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok()))
+}
+
+fn header_lines(path: &Path) -> impl Iterator<Item = String> {
+    std::fs::File::open(path).ok().into_iter().flat_map(|file| {
+        BufReader::new(file.take(HEADER_BYTES))
+            .lines()
+            .map_while(Result::ok)
+    })
+}
+
+fn title_from(text: &str) -> Option<String> {
+    let text = user_text(text)?;
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(clip(line, 80))
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+pub(crate) fn user_text(text: &str) -> Option<String> {
+    if let Some(start) = text.find("<user_request>") {
+        let inner = &text[start + "<user_request>".len()..];
+        let inner = inner
+            .split("</user_request>")
+            .next()
+            .unwrap_or(inner)
+            .trim();
+        return (!inner.is_empty()).then(|| inner.to_owned());
+    }
+    let mut rest = text.trim();
+    while let Some(tag) = rest
+        .strip_prefix('<')
+        .and_then(|tail| tail.split(['>', ' ', '\n']).next())
+        .filter(|tag| {
+            !tag.is_empty()
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+    {
+        let close = format!("</{tag}>");
+        match rest.find(&close) {
+            Some(end) => rest = rest[end + close.len()..].trim_start(),
+            None => return None,
+        }
+    }
+    let rest = rest.trim();
+    if rest.is_empty() || rest.starts_with("# AGENTS.md instructions") {
+        return None;
+    }
+    Some(rest.to_owned())
+}
+
+fn text_of(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                Value::String(text) => Some(text.as_str()),
+                _ => part["text"].as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn tool_kind(name: &str) -> ToolKind {
+    let name = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if has(&["edit", "write", "patch", "replace", "create"]) {
+        ToolKind::Edit
+    } else if has(&["read", "view", "open"]) {
+        ToolKind::Read
+    } else if has(&["grep", "search", "glob", "find", "list"]) {
+        ToolKind::Search
+    } else if has(&["exec", "shell", "bash", "command", "run", "terminal"]) {
+        ToolKind::Execute
+    } else if has(&["fetch", "web", "http"]) {
+        ToolKind::Fetch
+    } else {
+        ToolKind::Other
+    }
+}
+
+fn tool_title(name: &str, input: &Value) -> String {
+    let input = match input {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| input.clone()),
+        other => other.clone(),
+    };
+    let detail = [
+        "command",
+        "cmd",
+        "file_path",
+        "path",
+        "pattern",
+        "query",
+        "url",
+        "skill",
+    ]
+    .iter()
+    .find_map(|key| match &input[*key] {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    })
+    .or_else(|| input.as_str().map(str::to_owned));
+    let line = detail.as_deref().and_then(|detail| {
+        detail
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with('#'))
+    });
+    let title = match line {
+        Some(line) => format!("{name}  {line}"),
+        None => name.to_owned(),
+    };
+    clip(&title, 140)
+}
+
+#[derive(Default)]
+struct Builder {
+    events: Vec<AgentEvent>,
+    open_turn: bool,
+}
+
+impl Builder {
+    fn user(&mut self, text: &str) {
+        let Some(text) = user_text(text) else {
+            return;
+        };
+        if self.open_turn {
+            self.events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+        }
+        self.events.push(AgentEvent::UserMessage(text));
+        self.open_turn = true;
+    }
+
+    fn assistant(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let text = if matches!(self.events.last(), Some(AgentEvent::TextDelta(_))) {
+            format!("\n\n{text}")
+        } else {
+            text.to_owned()
+        };
+        self.events.push(AgentEvent::TextDelta(text));
+    }
+
+    fn thought(&mut self, text: &str) {
+        let text = text.replace("**", "");
+        let text = text.trim();
+        if !text.is_empty() {
+            self.events
+                .push(AgentEvent::ThoughtDelta(clip(text, MAX_OUTPUT)));
+        }
+    }
+
+    fn tool(&mut self, id: &str, name: &str, input: &Value) {
+        self.events.push(AgentEvent::ToolCall(ToolCall {
+            id: ToolCallId::new(id),
+            kind: tool_kind(name),
+            title: tool_title(name, input),
+            status: ToolStatus::Completed,
+            content: Vec::new(),
+        }));
+    }
+
+    fn output(&mut self, id: &str, output: &str) {
+        let output = output.trim();
+        if output.is_empty() {
+            return;
+        }
+        self.events.push(AgentEvent::ToolUpdate(ToolUpdate {
+            id: ToolCallId::new(id),
+            status: None,
+            title: None,
+            content: Some(vec![ToolContent::Text(clip(output, MAX_OUTPUT))]),
+        }));
+    }
+
+    fn finish(mut self) -> Vec<AgentEvent> {
+        if self.open_turn {
+            self.events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+        }
+        if self.events.len() > MAX_EVENTS {
+            let from = self.events.len() - MAX_EVENTS;
+            let start = self.events[from..]
+                .iter()
+                .position(|event| matches!(event, AgentEvent::UserMessage(_)))
+                .map_or(from, |offset| from + offset);
+            self.events.drain(..start);
+        }
+        self.events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injected_context_is_not_a_user_message() {
+        assert_eq!(
+            user_text("<environment_context>\n  <cwd>x</cwd>\n</environment_context>"),
+            None
+        );
+        assert_eq!(
+            user_text("# AGENTS.md instructions for C:\\code\n\n<INSTRUCTIONS>"),
+            None
+        );
+        assert_eq!(
+            user_text(
+                "<t3_code_instructions>mode</t3_code_instructions>\n<user_request>\nfix the bug\n</user_request>"
+            ),
+            Some("fix the bug".into())
+        );
+        assert_eq!(
+            user_text("<command-name>/clear</command-name>\n  add retry"),
+            Some("add retry".into())
+        );
+        assert_eq!(
+            user_text("plain <b>question</b>"),
+            Some("plain <b>question</b>".into())
+        );
+    }
+
+    #[test]
+    fn ids_are_stable_and_scoped_to_the_account() {
+        assert_eq!(
+            session_id(AccountSlot::CodexMain, "abc"),
+            session_id(AccountSlot::CodexMain, "abc")
+        );
+        assert_ne!(
+            session_id(AccountSlot::CodexMain, "abc"),
+            session_id(AccountSlot::CodexAlt, "abc")
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                project_id(Path::new("C:\\Code\\Api\\")),
+                project_id(Path::new("c:/code/api"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_history_keeps_the_latest_turns_from_a_user_message() {
+        let mut builder = Builder::default();
+        for turn in 0..1000 {
+            builder.user(&format!("question {turn}"));
+            builder.assistant("answer");
+        }
+        let events = builder.finish();
+        assert!(events.len() <= MAX_EVENTS);
+        assert!(matches!(&events[0], AgentEvent::UserMessage(text) if text == "question 600"));
+        assert!(matches!(events.last(), Some(AgentEvent::TurnEnded(_))));
+    }
+}

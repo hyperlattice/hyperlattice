@@ -1,0 +1,415 @@
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use std::fs;
+use std::io::{Read, Write};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+const ROWS: u16 = 30;
+const COLS: u16 = 120;
+const PATIENCE: Duration = Duration::from_secs(30);
+
+struct Screen {
+    output: Receiver<Vec<u8>>,
+    input: Box<dyn Write + Send>,
+    parser: vt100::Parser,
+}
+
+impl Screen {
+    fn wait_for(&mut self, needle: &str) -> Result<(), String> {
+        self.wait_until(needle, |text| text.contains(needle))
+    }
+
+    fn wait_for_prompt(&mut self, draft: &str) -> Result<(), String> {
+        let prompt = format!("› {draft}");
+        let indented = format!("›  {draft}");
+        self.wait_until(&prompt, |text| {
+            text.contains(&prompt) || text.contains(&indented)
+        })
+    }
+
+    fn wait_until(&mut self, expected: &str, matches: impl Fn(&str) -> bool) -> Result<(), String> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let text = self.parser.screen().contents();
+            if matches(&text) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "\"{expected}\" never appeared. The screen shows:\n{text}"
+                ));
+            }
+            if let Ok(bytes) = self.output.recv_timeout(Duration::from_millis(50)) {
+                if bytes.windows(4).any(|window| window == b"\x1b[6n") {
+                    self.input.write_all(b"\x1b[1;1R").unwrap();
+                }
+                self.parser.process(&bytes);
+            }
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.input.write_all(bytes).unwrap();
+        self.input.flush().unwrap();
+    }
+
+    fn escape(&mut self) {
+        #[cfg(windows)]
+        self.send(b"\x1b[27;1;27;1;0;1_");
+        #[cfg(not(windows))]
+        self.send(b"\x1b");
+    }
+}
+
+#[test]
+fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
+    let home = std::env::temp_dir().join(format!("hl-pty-smoke-{}", uuid::Uuid::new_v4()));
+    let config = home.join("config");
+    let data = home.join("data");
+    let workspace = home.join("workspace");
+    fs::create_dir_all(config.join("themes")).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(&workspace)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(workspace.join("draft.txt"), "index version\n").unwrap();
+    git(&["add", "--", "draft.txt"]);
+    fs::write(workspace.join("draft.txt"), "working copy version\n").unwrap();
+    fs::write(workspace.join("notes [1].txt"), "untracked contents\n").unwrap();
+    fs::write(data.join("prefs.toml"), "theme = \"smoke\"\n").unwrap();
+    fs::write(
+        config.join("themes/smoke.toml"),
+        "\"header.title\" = \"#123abc\"\n",
+    )
+    .unwrap();
+    fs::write(
+        config.join("keybindings.toml"),
+        "[[bind]]\nkey = \"ctrl+l\"\ncommand = \"sidebar.toggle\"\n",
+    )
+    .unwrap();
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(workspace);
+    command.env("COLORTERM", "truecolor");
+    command.env("PROMPT", "HL_SHELL$G");
+    command.env("PS1", "HL_SHELL>");
+    #[cfg(not(windows))]
+    command.env("SHELL", "/bin/sh");
+    command.arg("--config-dir");
+    command.arg(config);
+    command.arg("--data-dir");
+    command.arg(data);
+    command.args(["--engine", "fake"]);
+    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = Screen {
+        output,
+        input: pty.master.take_writer().unwrap(),
+        parser: vt100::Parser::new(ROWS, COLS, 0),
+    };
+
+    let checks = (|| {
+        screen.wait_for("[=] Workspace · Codex work")?;
+        screen.wait_for("Ask Codex work anything")?;
+        #[cfg(not(windows))]
+        if screen.parser.screen().cell(0, 5).unwrap().fgcolor()
+            != vt100::Color::Rgb(0x12, 0x3a, 0xbc)
+        {
+            return Err("the header did not use its custom RGB color".into());
+        }
+        screen.send(b"/diff\r");
+        screen.wait_for("AM  draft.txt")?;
+        screen.wait_for("??  notes [1].txt")?;
+        screen.send(b"\r");
+        screen.wait_for("+index version")?;
+        screen.wait_for("+working copy version")?;
+        screen.escape();
+        screen.wait_for("??  notes [1].txt")?;
+        screen.send(b"\x1b[B\r");
+        screen.wait_for("+untracked contents")?;
+        screen.escape();
+        screen.wait_for("??  notes [1].txt")?;
+        screen.escape();
+        screen.wait_for_prompt("Ask Codex work")?;
+        screen.send(&[0x0c]);
+        screen.wait_for("Codex personal")?;
+        screen.send(&[0x0c]);
+        screen.wait_for("[=] Workspace")?;
+        screen.send(b"from the pty\x01hello \x05");
+        #[cfg(windows)]
+        screen.send(b"\x1b[13;28;13;1;16;1_");
+        #[cfg(not(windows))]
+        screen.send(b"\x0a");
+        screen.send(b"second line");
+        screen.wait_for_prompt("hello from the pty")?;
+        screen.send(b"\r");
+        screen.wait_for("› hello from the pty")?;
+        screen.wait_for("second line")?;
+        screen.wait_for("Run `cargo test`?")?;
+        screen.send(b"y");
+        screen.wait_until("the demo turn finishes", |text| {
+            text.contains("All 12 tests pass.") && !text.contains("Running")
+        })?;
+        screen.send(b"\x1b[A");
+        screen.wait_for_prompt("hello from the pty")?;
+        #[cfg(windows)]
+        screen.send(b"\x1b[67;46;3;1;8;1_");
+        #[cfg(not(windows))]
+        screen.send(&[0x03]);
+        screen.wait_for_prompt("Ask Codex work")?;
+        screen.send(b"/resume\r");
+        screen.wait_for("Resume a session")?;
+        screen.send(b"fix-auth\r");
+        screen.wait_for("fix-auth-bug · Claude main")?;
+        screen.wait_for("Run `cargo test`?")?;
+        screen.escape();
+        screen.wait_for("I did not run the tests.")?;
+        screen.send(&[0x14]);
+        screen.wait_for("Terminal 1/1")?;
+        screen.wait_for("HL_SHELL>")?;
+        #[cfg(windows)]
+        screen.send(b"set /a 137+86\r");
+        #[cfg(not(windows))]
+        screen.send(b"echo $((137+86))\r");
+        screen.wait_for("223")?;
+        screen.send(&[0x04]);
+        screen.wait_for("Shell 2")?;
+        screen.wait_for("2 pane(s)")?;
+        screen.send(&[0x17]);
+        screen.wait_for("1 pane(s)")?;
+        #[cfg(windows)]
+        screen.send(b"\x1b[68;32;4;1;24;1_");
+        #[cfg(not(windows))]
+        screen.send(b"\x1b[100;6u");
+        screen.wait_for("Shell 3")?;
+        screen.wait_for("2 pane(s)")?;
+        #[cfg(windows)]
+        screen.send(b"\x1b[90;44;26;1;24;1_");
+        #[cfg(not(windows))]
+        screen.send(b"\x1b[122;6u");
+        screen.wait_for("Zoomed")?;
+        screen.send(&[0x0e]);
+        screen.wait_for("Terminal 2/2")?;
+        screen.send(&[0x17]);
+        screen.wait_for("Terminal 1/1")?;
+        screen.wait_for("Zoomed")?;
+        screen.send(&[0x14]);
+        screen.wait_for_prompt("Ask Claude main")?;
+        screen.send(&[0x10]);
+        screen.wait_for("Commands")?;
+        screen.send(b"settings theme\r");
+        screen.wait_for("smoke  ·  Active")?;
+        screen.send(b"\x1b[A\r");
+        screen.wait_for("light  ·  Active")?;
+        screen.escape();
+        screen.wait_for_prompt("Ask Claude main")?;
+        screen.send(b"?");
+        screen.wait_for("Keyboard shortcuts")?;
+        screen.wait_for("New chat in this folder")?;
+        screen.escape();
+        screen.wait_for_prompt("Ask Claude main")?;
+        screen.send(b"/quit\r");
+        Ok::<(), String>(())
+    })();
+
+    if checks.is_err() {
+        let _ = child.kill();
+    }
+    let deadline = Instant::now() + PATIENCE;
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break Some(status),
+            None if Instant::now() > deadline => break None,
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    if status.is_none() {
+        child.kill().unwrap();
+    }
+    let prefs = fs::read_to_string(home.join("data/prefs.toml"));
+    let _ = fs::remove_dir_all(&home);
+    checks.unwrap();
+    assert!(
+        status.expect("the binary exits after /quit").success(),
+        "the binary exits with success"
+    );
+    assert!(prefs.unwrap().contains("theme = \"light\""));
+}
+
+#[test]
+fn starting_in_a_system_folder_opens_the_home_folder_instead() {
+    let home = std::env::temp_dir().join(format!("hl-pty-system-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(home.join("config")).unwrap();
+    fs::create_dir_all(home.join("data")).unwrap();
+    let system = if cfg!(windows) {
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
+    } else {
+        std::path::PathBuf::from("/usr")
+    };
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(&system);
+    command.arg("--config-dir");
+    command.arg(home.join("config"));
+    command.arg("--data-dir");
+    command.arg(home.join("data"));
+    command.args(["--engine", "fake"]);
+    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
+    drop(pty.slave);
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = Screen {
+        output,
+        input: pty.master.take_writer().unwrap(),
+        parser: vt100::Parser::new(ROWS, COLS, 0),
+    };
+    let checks = (|| {
+        screen.wait_for("a system folder")?;
+        screen.wait_for("directory  ~")?;
+        screen.send(&[0x11]);
+        Ok::<(), String>(())
+    })();
+    if checks.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&home);
+    checks.unwrap();
+}
+
+#[test]
+fn sending_a_prompt_hands_the_terminal_to_the_cli_and_comes_back() {
+    let home = std::env::temp_dir().join(format!("hl-pty-handoff-{}", uuid::Uuid::new_v4()));
+    let bin = home.join("bin");
+    let workspace = home.join("workspace");
+    for dir in [&bin, &workspace, &home.join("config"), &home.join("data")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let answer = home.join("answer.txt");
+    #[cfg(windows)]
+    fs::write(
+        bin.join("codex.cmd"),
+        format!(
+            "@echo off\r\necho FAKE CODEX %*\r\nset /p reply=Reply: \r\necho %reply%> \"{}\"\r\n",
+            answer.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = bin.join("codex");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho FAKE CODEX \"$@\"\nprintf 'Reply: '\nread reply\necho \"$reply\" > '{}'\n",
+                answer.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.cwd(&workspace);
+    command.env("PATH", path);
+    command.arg("--config-dir");
+    command.arg(home.join("config"));
+    command.arg("--data-dir");
+    command.arg(home.join("data"));
+    let mut child = pty.slave.spawn_command(command).expect("the binary starts");
+    drop(pty.slave);
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = Screen {
+        output,
+        input: pty.master.take_writer().unwrap(),
+        parser: vt100::Parser::new(ROWS, COLS, 0),
+    };
+    let checks = (|| {
+        screen.wait_for("Ask Codex Main anything")?;
+        screen.send(b"fix the build\r");
+        screen.wait_for("FAKE CODEX")?;
+        screen.wait_for("fix the build")?;
+        screen.wait_for("Reply:")?;
+        screen.send(b"typed in the cli\r");
+        screen.wait_for("Ask Codex Main anything")?;
+        let reply = fs::read_to_string(&answer).map_err(|error| error.to_string())?;
+        if !reply.contains("typed in the cli") {
+            return Err(format!("the CLI did not get the keystrokes: {reply:?}"));
+        }
+        screen.send(&[0x11]);
+        Ok::<(), String>(())
+    })();
+    if checks.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&home);
+    checks.unwrap();
+}

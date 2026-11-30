@@ -1,0 +1,34 @@
+---
+source: crates/tui/src/app.rs
+expression: "render(&booted(60, 30))"
+---
+ Workspace · Codex work · main
+
+╭──────────────────────────────────────────────────────────╮
+│ ◆ Hyperlattice  v0.1.0                                   │
+│                                                          │
+│ account    Codex work  ·  work@example.com  ·  Pro       │
+│ directory  /home/dev/code/hyperlattice                   │
+╰──────────────────────────────────────────────────────────╯
+
+  Type a message and press Enter to send it
+  / commands  ·  @ mention a file  ·  ? shortcuts
+  Ctrl+N new chat  ·  Ctrl+P search everything  ·  Ctrl+B
+  show or hide chats
+
+
+
+
+
+
+
+
+
+
+
+
+
+╭──────────────────────────────────────────────────────────╮
+│›  Ask Codex work anything                                │
+╰──────────────────────────────────────────────────────────╯
+ PROMPT  Enter send            Codex work  build  read-only
