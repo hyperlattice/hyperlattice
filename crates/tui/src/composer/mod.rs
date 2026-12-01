@@ -898,42 +898,25 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 state.slash = None;
             }
-            let controls = cx.layout.controls;
-            if ui::contains(controls, mouse.column, mouse.row) {
-                if send_button(controls)
-                    .is_some_and(|button| ui::contains(button, mouse.column, mouse.row))
-                {
-                    return submit_current_input(state, cx);
-                }
-                return framed_chips(
-                    state,
-                    cx.model,
-                    cx.active,
-                    cx.layout.footer_labels,
-                    controls,
-                )
+            let Some(area) = [cx.layout.controls, cx.layout.footer]
                 .into_iter()
-                .find(|chip| (chip.x..chip.x + chip.width).contains(&mouse.column))
-                .map(|chip| Action::Command(Command::new(chip.command)))
-                .into_iter()
-                .collect();
-            }
-            let footer = cx.layout.footer;
-            if ui::contains(footer, mouse.column, mouse.row) {
-                let pill = u16::try_from(pane_name(cx.focus).len() + 2).unwrap_or(u16::MAX);
-                if mouse.column < footer.x.saturating_add(pill) {
-                    return vec![Action::Command(Command::new("help.open"))];
-                }
-                if cx.layout.composer_framed {
-                    return Vec::new();
-                }
-                return chips(state, cx.model, cx.active, cx.layout.footer_labels, footer)
-                    .into_iter()
-                    .find(|chip| (chip.x..chip.x + chip.width).contains(&mouse.column))
-                    .map(|chip| Action::Command(Command::new(chip.command)))
-                    .into_iter()
-                    .collect();
-            }
+                .find(|area| ui::contains(*area, mouse.column, mouse.row))
+            else {
+                return Vec::new();
+            };
+            return bar(
+                state,
+                cx.model,
+                cx.active,
+                cx.layout.footer_labels,
+                cx.focus,
+                area,
+            )
+            .into_iter()
+            .find(|chip| chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column))
+            .map(|chip| Action::Command(Command::new(chip.command)))
+            .into_iter()
+            .collect();
         }
         Msg::Picked { tag, value }
             if tag == "mention"
@@ -1142,12 +1125,6 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return Vec::new();
                 }
                 KeyCode::Tab if key.modifiers.is_empty() && running && !is_empty(state) => {
-                    let text = state.input.lines().join("\n").trim().to_owned();
-                    return enqueue(state, cx, text);
-                }
-                KeyCode::Enter
-                    if key.modifiers == KeyModifiers::ALT && running && !is_empty(state) =>
-                {
                     let text = state.input.lines().join("\n").trim().to_owned();
                     return enqueue(state, cx, text);
                 }
@@ -1569,6 +1546,7 @@ const STATUSLINE_ITEMS: &[(&str, &str)] = &[
         "Model name with its reasoning level",
     ),
     ("effort", "Reasoning effort (intelligence)"),
+    ("speed", "Speed: standard or fast"),
     ("fast", "Fast mode badge"),
     ("mode", "Interaction mode (build/plan)"),
     ("permission", "Approvals: ask, auto, full access or bypass"),
@@ -1581,15 +1559,7 @@ const STATUSLINE_ITEMS: &[(&str, &str)] = &[
     ("goal", "Active task goal"),
 ];
 
-const DEFAULT_STATUSLINE: &[&str] = &[
-    "account",
-    "model",
-    "effort",
-    "fast",
-    "mode",
-    "permission",
-    "context",
-];
+const DEFAULT_STATUSLINE: &[&str] = &["model", "effort", "speed"];
 
 fn current_statusline(state: &State) -> Vec<String> {
     state
@@ -2020,7 +1990,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             );
         }
         render_input(state, cx, editor, buf);
-        view_controls(state, cx, cx.layout.controls.intersection(inner), buf);
+        view_bar(state, cx, cx.layout.controls.intersection(inner), buf);
         return;
     }
     buf.set_stringn(
@@ -2076,22 +2046,40 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     (&input).render(editor, buf);
 }
 
-const SEND_BUTTON: &str = " ↑ ";
+const NEWLINE_HINT: &str = "Alt+Enter new line";
+const HINT: &str = "hint";
+const STATUS: &str = "status";
+const SEPARATOR: &str = " · ";
 
-fn send_button(controls: Rect) -> Option<Rect> {
-    let width = SEND_BUTTON.width() as u16;
-    (controls.width >= 30).then(|| Rect::new(controls.right() - width, controls.y, width, 1))
-}
-
-fn view_controls(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     if area.is_empty() {
         return;
     }
     let theme = cx.theme;
-    for chip in framed_chips(state, cx.model, cx.active, cx.layout.footer_labels, area) {
+    let chips = bar(
+        state,
+        cx.model,
+        cx.active,
+        cx.layout.footer_labels,
+        cx.focus,
+        area,
+    );
+    for pair in chips.windows(2) {
+        if pair[0].left && pair[1].left {
+            buf.set_stringn(
+                pair[0].x + pair[0].width,
+                area.y,
+                SEPARATOR,
+                SEPARATOR.width(),
+                theme.fg(Role::TextFaint),
+            );
+        }
+    }
+    for chip in chips {
         let role = match chip.command {
             "composer.account" | "composer.model" => Role::FooterText,
-            "composer.effort" | "inspector.context" => Role::TextFaint,
+            STATUS => Role::Accent,
+            HINT | "inspector.context" => Role::TextFaint,
             _ => Role::TextMuted,
         };
         buf.set_stringn(
@@ -2102,123 +2090,34 @@ fn view_controls(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             theme.fg(role),
         );
     }
-    if let Some(button) = send_button(area) {
-        let style = if is_empty(state) {
-            theme.pair(Role::TextMuted, Role::SelectionBg)
-        } else {
-            theme.pair(Role::TextInverse, Role::Text)
-        };
-        buf.set_stringn(button.x, button.y, SEND_BUTTON, 3, style);
-    }
 }
 
 pub fn view_footer(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
-    let theme = cx.theme;
-    buf.set_style(area, theme.pair(Role::FooterText, Role::Bg));
-    let chips = if cx.layout.composer_framed {
-        Vec::new()
-    } else {
-        chips(state, cx.model, cx.active, cx.layout.footer_labels, area)
-    };
-    let left_end = chips
-        .first()
-        .map_or(area.right(), |chip| chip.x)
-        .saturating_sub(1);
-    let pill = if cx.focus == Focus::Composer && state.vim_enabled {
+    buf.set_style(area, cx.theme.pair(Role::FooterText, Role::Bg));
+    view_bar(state, cx, area, buf);
+}
+
+fn bar_status(state: &State, model: &Model, active: Option<SessionId>, focus: Focus) -> String {
+    let mode = if focus != Focus::Composer {
+        ""
+    } else if state.vim_enabled {
         match state.vim_mode {
-            VimMode::Normal => " NORMAL ".to_owned(),
-            VimMode::Insert => " INSERT ".to_owned(),
+            VimMode::Normal => "NORMAL",
+            VimMode::Insert => "INSERT",
         }
-    } else if cx.focus == Focus::Composer && is_local_shell_input(state) {
-        " LOCAL! ".to_owned()
-    } else if cx.focus == Focus::Composer && is_shell_input(state) {
-        " SHELL! ".to_owned()
+    } else if is_local_shell_input(state) {
+        "LOCAL!"
+    } else if is_shell_input(state) {
+        "SHELL!"
     } else {
-        format!(" {} ", pane_name(cx.focus))
+        ""
     };
-    let (pill_end, _) = buf.set_stringn(
-        area.x,
-        area.y,
-        &pill,
-        usize::from(left_end.saturating_sub(area.x)),
-        theme.fg(Role::Accent),
-    );
-    let status = footer_status(state, cx.model, cx.active);
-    let mut x = pill_end + 1;
-    if !status.is_empty() {
-        buf.set_stringn(
-            x,
-            area.y,
-            &status,
-            usize::from(left_end.saturating_sub(x)),
-            theme.fg(Role::Accent),
-        );
-    } else {
-        for (index, hint) in hints(cx.focus).iter().enumerate() {
-            let text = if index == 0 {
-                (*hint).to_owned()
-            } else {
-                format!("  ·  {hint}")
-            };
-            let width = u16::try_from(text.width()).unwrap_or(u16::MAX);
-            if x.saturating_add(width) > left_end {
-                break;
-            }
-            buf.set_stringn(
-                x,
-                area.y,
-                &text,
-                usize::from(width),
-                theme.fg(Role::TextFaint),
-            );
-            x += width;
-        }
-    }
-    for chip in chips {
-        buf.set_stringn(
-            chip.x,
-            area.y,
-            &chip.label,
-            usize::from(chip.width),
-            theme.fg(Role::FooterText),
-        );
-    }
-}
-
-fn pane_name(focus: Focus) -> &'static str {
-    match focus {
-        Focus::Composer => "Prompt",
-        Focus::Sidebar => "Chats",
-        Focus::Transcript => "History",
-        Focus::Terminal => "Shell",
-    }
-}
-
-fn hints(focus: Focus) -> &'static [&'static str] {
-    match focus {
-        Focus::Composer => &[
-            "Enter send",
-            "/ commands",
-            "? shortcuts",
-            "F6 next pane",
-            "Shift+Enter line break",
-        ],
-        Focus::Sidebar => &[
-            "Up/Down move",
-            "Enter open",
-            "Left/Right fold",
-            "Esc back to prompt",
-            "? shortcuts",
-        ],
-        Focus::Transcript => &[
-            "Up/Down scroll",
-            "Tab next step",
-            "Enter expand",
-            "Esc back to prompt",
-            "? shortcuts",
-        ],
-        Focus::Terminal => &["F6 leave the shell", "Ctrl+T hide the shell"],
-    }
+    let status = footer_status(state, model, active);
+    [mode, status.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn footer_status(state: &State, model: &Model, active: Option<SessionId>) -> String {
@@ -2240,112 +2139,98 @@ fn footer_status(state: &State, model: &Model, active: Option<SessionId>) -> Str
 struct Chip {
     command: &'static str,
     label: String,
+    left: bool,
     x: u16,
     width: u16,
 }
 
-const CHIP_DROP_ORDER: [&str; 11] = [
+impl Chip {
+    fn clickable(&self) -> bool {
+        self.command != HINT && self.command != STATUS
+    }
+}
+
+const CHIP_DROP_ORDER: [&str; 13] = [
     "usage.open",
     "session.goal",
     "session.pwd",
     "git.branch",
     "inspector.context",
-    "composer.fast",
-    "composer.effort",
-    "composer.model",
     "composer.mode",
     "composer.permission",
     "composer.account",
+    HINT,
+    "composer.fast",
+    "composer.effort",
+    STATUS,
+    "composer.model",
 ];
 
-fn drop_to_fit(present: &mut Vec<(String, &'static str, u16)>, room: u16) {
+fn bar(
+    state: &State,
+    model: &Model,
+    active: Option<SessionId>,
+    labels: FooterLabels,
+    focus: Focus,
+    area: Rect,
+) -> Vec<Chip> {
+    let entry = |label: String, command: &'static str, left: bool| {
+        let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
+        Chip {
+            command,
+            label,
+            left,
+            x: 0,
+            width,
+        }
+    };
+    let mut present: Vec<Chip> = chip_entries(state, model, active, labels)
+        .into_iter()
+        .map(|(label, command)| entry(label, command, true))
+        .collect();
+    let status = bar_status(state, model, active, focus);
+    if !status.is_empty() {
+        present.push(entry(status, STATUS, false));
+    }
+    present.push(entry(NEWLINE_HINT.to_owned(), HINT, false));
+    let gap = |chip: &Chip| {
+        if chip.left {
+            SEPARATOR.width() as u16
+        } else {
+            2
+        }
+    };
+    let used = |present: &[Chip]| {
+        present
+            .iter()
+            .map(|chip| chip.width.saturating_add(gap(chip)))
+            .sum::<u16>()
+    };
     for dropped in CHIP_DROP_ORDER {
-        if present.iter().map(|(_, _, width)| *width).sum::<u16>() <= room {
+        if used(&present) <= area.width {
             break;
         }
-        present.retain(|(_, command, _)| *command != dropped);
+        present.retain(|chip| chip.command != dropped);
     }
-}
-
-fn framed_chips(
-    state: &State,
-    model: &Model,
-    active: Option<SessionId>,
-    labels: FooterLabels,
-    area: Rect,
-) -> Vec<Chip> {
-    let reserved = send_button(area).map_or(0, |button| button.width + 1);
-    let mut present: Vec<(String, &'static str, u16)> =
-        chip_entries(state, model, active, labels, false)
-            .into_iter()
-            .map(|(label, command)| {
-                let width = u16::try_from(label.width() + 2).unwrap_or(u16::MAX);
-                (label, command, width)
-            })
-            .collect();
-    drop_to_fit(&mut present, area.width.saturating_sub(reserved));
-    let mut chips: Vec<Chip> = Vec::new();
-    if let Some(index) = present
+    if used(&present) > area.width {
+        return Vec::new();
+    }
+    let mut x = area.x;
+    for chip in present.iter_mut().filter(|chip| chip.left) {
+        chip.x = x;
+        x += chip.width + gap(chip);
+    }
+    let right: u16 = present
         .iter()
-        .position(|(_, command, _)| *command == "composer.account")
-    {
-        let (label, command, width) = present.remove(index);
-        chips.push(Chip {
-            command,
-            label,
-            x: area.x,
-            width: width - 2,
-        });
+        .filter(|chip| !chip.left)
+        .map(|chip| chip.width + 2)
+        .sum();
+    let mut x = (area.right() + 2).saturating_sub(right);
+    for chip in present.iter_mut().filter(|chip| !chip.left) {
+        chip.x = x;
+        x += chip.width + 2;
     }
-    for index in 1..present.len() {
-        if present[index].1 == "composer.effort" && present[index - 1].1 == "composer.model" {
-            present[index - 1].2 -= 1;
-        }
-    }
-    let total: u16 = present.iter().map(|(_, _, width)| *width).sum();
-    let mut x = (area.right() - reserved.min(area.width)).saturating_sub(total.saturating_sub(2));
-    for (label, command, width) in present {
-        chips.push(Chip {
-            command,
-            x,
-            width: u16::try_from(label.width()).unwrap_or(u16::MAX),
-            label,
-        });
-        x += width;
-    }
-    chips
-}
-
-fn chips(
-    state: &State,
-    model: &Model,
-    active: Option<SessionId>,
-    labels: FooterLabels,
-    area: Rect,
-) -> Vec<Chip> {
-    let mut present: Vec<(String, &'static str, u16)> =
-        chip_entries(state, model, active, labels, true)
-            .into_iter()
-            .map(|(label, command)| {
-                let width = u16::try_from(label.width() + 2).unwrap_or(u16::MAX);
-                (label, command, width)
-            })
-            .collect();
-    drop_to_fit(&mut present, area.width - area.width / 3);
-    let mut x = area.right() - present.iter().map(|(_, _, width)| *width).sum::<u16>();
     present
-        .into_iter()
-        .map(|(label, command, width)| {
-            let chip = Chip {
-                command,
-                label: format!(" {label} "),
-                x,
-                width,
-            };
-            x += width;
-            chip
-        })
-        .collect()
 }
 
 fn chip_entries(
@@ -2353,7 +2238,6 @@ fn chip_entries(
     model: &Model,
     active: Option<SessionId>,
     labels: FooterLabels,
-    placeholders: bool,
 ) -> Vec<(String, &'static str)> {
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return Vec::new();
@@ -2361,12 +2245,8 @@ fn chip_entries(
     let caps = model.capabilities.get(&session.account);
     let has = |pick: fn(&hl_core::Capabilities) -> bool| caps.is_some_and(pick);
     let config = model.configs.get(&session.id);
-    let value = |pick: fn(&hl_core::SessionConfig) -> Option<&String>, fallback: &str| {
-        config
-            .and_then(pick)
-            .cloned()
-            .or_else(|| placeholders.then(|| fallback.to_owned()))
-    };
+    let value =
+        |pick: fn(&hl_core::SessionConfig) -> Option<&String>| config.and_then(pick).cloned();
     let ctx_label = model
         .token_usage
         .get(&session.id)
@@ -2383,18 +2263,13 @@ fn chip_entries(
             "account" => model
                 .account(session.account)
                 .map(|account| (account.display_name(), "composer.account")),
-            "model" => ((custom || labels.model) && has(|caps| !caps.models.is_empty()))
-                .then(|| value(|cfg| cfg.model.as_ref(), "Model"))
-                .flatten()
-                .or_else(|| {
-                    (labels.model && has(|caps| !caps.models.is_empty()))
-                        .then(|| "Model".to_owned())
-                })
+            "model" => has(|caps| !caps.models.is_empty())
+                .then(|| value(|cfg| cfg.model.as_ref()).unwrap_or_else(|| "default model".into()))
                 .map(|label| (label, "composer.model")),
             "model-with-reasoning" => has(|caps| !caps.models.is_empty())
-                .then(|| value(|cfg| cfg.model.as_ref(), "Model"))
+                .then(|| value(|cfg| cfg.model.as_ref()))
                 .flatten()
-                .map(|model| match value(|cfg| cfg.effort.as_ref(), "") {
+                .map(|model| match value(|cfg| cfg.effort.as_ref()) {
                     Some(effort) if !effort.is_empty() => format!("{model} {effort}"),
                     _ => model,
                 })
@@ -2424,17 +2299,25 @@ fn chip_entries(
                     .find(|window| ui::window_name(&window.label) == name)
                     .map(|window| (format!("{name} {:.0}%", window.used_pct), "usage.open"))
             }
-            "effort" => ((custom || labels.reasoning) && has(|caps| !caps.efforts.is_empty()))
-                .then(|| value(|cfg| cfg.effort.as_ref(), "Reasoning"))
-                .flatten()
-                .map(|label| (label, "composer.effort")),
+            "effort" => has(|caps| !caps.efforts.is_empty())
+                .then(|| value(|cfg| cfg.effort.as_ref()).unwrap_or_else(|| "default".into()))
+                .map(|effort| (format!("{effort} effort"), "composer.effort")),
+            "speed" => Some((
+                if config.is_some_and(|cfg| cfg.fast) {
+                    "fast speed"
+                } else {
+                    "standard speed"
+                }
+                .to_owned(),
+                "composer.fast",
+            )),
             "fast" => fast_label.clone().map(|label| (label, "composer.fast")),
             "mode" => ((custom || labels.mode) && has(|caps| !caps.modes.is_empty()))
-                .then(|| value(|cfg| cfg.mode.as_ref(), "Mode"))
+                .then(|| value(|cfg| cfg.mode.as_ref()))
                 .flatten()
                 .map(|label| (label, "composer.mode")),
             "permission" => has(|caps| !caps.permission_modes.is_empty())
-                .then(|| value(|cfg| cfg.permission.as_ref(), "Permission"))
+                .then(|| value(|cfg| cfg.permission.as_ref()))
                 .flatten()
                 .map(|label| (label, "composer.permission")),
             "context" => ctx_label.clone().map(|label| (label, "inspector.context")),
@@ -2454,11 +2337,8 @@ fn chip_entries(
             out.push(entry);
         }
     }
-    out.push((EDIT_BAR.to_owned(), "composer.statusline"));
     out
 }
-
-const EDIT_BAR: &str = "⋯";
 
 struct SlashEntry {
     name: String,
@@ -2555,6 +2435,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("reload", "app.reload"),
     ("warnings", "notices.warnings"),
     ("changelog", "app.changelog"),
+    ("split", "terminal.toggle"),
     ("terminal", "terminal.toggle"),
     ("chat", "chat.toggle"),
     ("grid", "terminal.grid"),
@@ -2721,10 +2602,9 @@ fn view_modal(state: &State, modal: Modal, cx: &ViewCx, area: Rect, buf: &mut Bu
             model: true,
             mode: true,
         };
-        let chips: Vec<String> = chip_entries(state, cx.model, cx.active, labels, true)
+        let chips: Vec<String> = chip_entries(state, cx.model, cx.active, labels)
             .into_iter()
             .map(|(label, _)| label)
-            .filter(|label| label != EDIT_BAR)
             .collect();
         if chips.is_empty() {
             "Preview: (empty)".to_owned()
@@ -2878,7 +2758,10 @@ mod tests {
             .enumerate()
             .find(|(_, line)| line.contains("codex-large"))
             .unwrap();
-        assert!(row < 28, "the controls sit inside the composer frame");
+        assert!(
+            controls.contains('│'),
+            "the controls sit inside the composer frame"
+        );
         let model = controls[..controls.find("codex-large").unwrap()]
             .chars()
             .count();
@@ -2903,31 +2786,45 @@ mod tests {
     }
 
     #[test]
-    fn the_send_button_inside_the_composer_sends_the_prompt() {
-        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+    fn the_prompt_bar_shows_model_effort_speed_and_the_line_break_key() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
-        type_text(&mut state, "ship it");
         let screen = render(&state);
-        let (row, line) = screen
+        let bar = screen
             .lines()
-            .enumerate()
-            .find(|(_, line)| line.contains(" ↑ "))
+            .find(|line| line.contains("codex-large"))
             .unwrap();
-        let column = line[..line.find('↑').unwrap()].chars().count();
+        assert!(
+            bar.contains("codex-large · high effort · standard speed"),
+            "{bar}"
+        );
+        assert!(bar.trim_end().ends_with("Alt+Enter new line │"), "{bar}");
+        for gone in ["Codex work", "build", "read-only", "⋯", "↑"] {
+            assert!(!bar.contains(gone), "{bar}");
+        }
+        assert!(
+            screen.lines().last().unwrap().trim_start().starts_with('╰'),
+            "nothing is drawn under the prompt box:\n{screen}"
+        );
+        let session = state.model.active.unwrap();
+        let mut config = state.model.configs[&session].clone();
+        config.fast = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionConfig { session, config }),
+        );
+        assert!(render(&state).contains("high effort · fast speed"));
+
+        type_text(&mut state, "first");
+        assert!(press(&mut state, "alt+enter").is_empty());
+        type_text(&mut state, "second");
+        let screen = render(&state);
+        assert!(screen.contains("first") && screen.contains("second"));
         assert_eq!(
-            update(
-                &mut state,
-                Action::Mouse(MouseEvent {
-                    kind: MouseEventKind::Down(MouseButton::Left),
-                    column: column as u16,
-                    row: row as u16,
-                    modifiers: KeyModifiers::NONE,
-                }),
-            ),
+            press(&mut state, "enter"),
             vec![Effect::Engine(EngineCommand::Prompt {
                 session: state.model.active.unwrap(),
-                text: "ship it".into(),
+                text: "first\nsecond".into(),
                 attachments: Vec::new(),
             })]
         );
@@ -3107,12 +3004,16 @@ mod tests {
             })]
         );
 
-        type_text(&mut state, "queued item");
+        type_text(&mut state, "queued");
         assert!(press(&mut state, "alt+enter").is_empty());
+        type_text(&mut state, "item");
+        assert_eq!(super::queued(&state.composer, session.id), 0);
+        assert!(press(&mut state, "tab").is_empty());
         assert_eq!(super::queued(&state.composer, session.id), 1);
         press(&mut state, "alt+up");
         assert_eq!(super::queued(&state.composer, session.id), 0);
-        assert!(render(&state).contains("queued item"));
+        let screen = render(&state);
+        assert!(screen.contains("queued") && screen.contains("item"));
     }
 
     #[test]
@@ -3252,55 +3153,34 @@ mod tests {
     }
 
     #[test]
-    fn the_command_bar_button_opens_an_editor_that_adds_moves_and_saves_items() {
-        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+    fn the_command_bar_editor_adds_moves_and_saves_items() {
         let mut state = booted(120, 30);
+        type_text(&mut state, "/statusline");
+        press(&mut state, "enter");
         let screen = render(&state);
-        let (row, line) = screen
-            .lines()
-            .enumerate()
-            .find(|(_, line)| line.contains('⋯'))
-            .unwrap();
-        let column = line.chars().position(|c| c == '⋯').unwrap() as u16;
-        update(
-            &mut state,
-            Action::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column,
-                row: row as u16,
-                modifiers: KeyModifiers::NONE,
-            }),
-        );
-        let screen = render(&state);
-        assert!(screen.contains("Command bar") && screen.contains("Preview: Codex work"));
-        for _ in 0..10 {
+        assert!(screen.contains("Command bar"));
+        assert!(screen.contains("Preview: codex-large  high effort  standard speed"));
+        for _ in 0..11 {
             press(&mut state, "down");
         }
         press(&mut state, "space");
         assert!(
-            render(&state)
-                .contains("Preview: Codex work  codex-large  high  build  read-only  Week 55%")
+            render(&state).contains("Preview: codex-large  high effort  standard speed  Week 55%")
         );
         press(&mut state, "left");
-        press(&mut state, "left");
         assert!(
-            render(&state)
-                .contains("Preview: Codex work  codex-large  high  build  Week 55%  read-only")
+            render(&state).contains("Preview: codex-large  high effort  Week 55%  standard speed")
         );
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
         let screen = render(&state);
         assert!(!screen.contains("Command bar"));
         assert!(
-            screen.contains("build  Week 55%  read-only  ⋯  ↑"),
+            screen.contains("codex-large · high effort · Week 55% · standard speed"),
             "{screen}"
         );
         assert_eq!(
-            state.prefs().status_line.unwrap()[4..7],
-            [
-                "mode".to_owned(),
-                "weekly-limit".into(),
-                "permission".into()
-            ]
+            state.prefs().status_line.unwrap(),
+            ["model", "effort", "weekly-limit", "speed"]
         );
     }
 

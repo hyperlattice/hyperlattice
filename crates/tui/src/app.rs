@@ -1504,7 +1504,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "app.changelog" => Some(vec![notice(
             NoticeLevel::Info,
             format!(
-                "Hyperlattice v{} · Enter steers, Tab or Alt+Enter queues, plus /tree, /goal, /presets, /statusline, /raw and /scoped-models",
+                "Hyperlattice v{} · Enter steers, Tab queues, Alt+Enter adds a line, plus /tree, /goal, /presets, /statusline, /raw and /scoped-models",
                 env!("CARGO_PKG_VERSION")
             ),
         )]),

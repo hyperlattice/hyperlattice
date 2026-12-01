@@ -2,7 +2,7 @@
 source: crates/tui/src/app.rs
 expression: render(&expanded)
 ---
- Chats                    +  «   fix-auth-bug  /home/dev/code/api  main                                                                       5h 62%  Week 21%
+ Chats                    +  «   fix-auth-bug  /home/dev/code/api  main                                                      5h 62%  Week 21%  Ctrl+T to split
 
  ▾ hyperlattice              +   ▎
     Workspace         Xw    0m   ▎   ◆ Hyperlattice
@@ -26,9 +26,9 @@ expression: render(&expanded)
                                  ▎
  ─────────────────────────────   ▎
  Usage            63M this week  ▎
- Claude main     ━━━──  62%  2h  ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- Codex work      ━━━──  55%  2d  │  Ask Claude main anything                                                                                                  │
- Devin team-a    ━━───  35%  3d  │                                                                                                                            │
- Codex personal  ━────  12%  6d  │ Claude main                                                                claude-large medium  build  ask  ctx 33%  ⋯  ↑  │
- ─────────────────────────────   ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- ≡ Settings                       History  Permission needed
+ Claude main     ━━━──  62%  2h  ▎
+ Codex work      ━━━──  55%  2d  ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ Devin team-a    ━━───  35%  3d  │  Ask Claude main anything                                                                                                  │
+ Codex personal  ━────  12%  6d  │                                                                                                                            │
+ ─────────────────────────────   │ claude-large · medium effort · standard speed                                        Permission needed  Alt+Enter new line │
+ ≡ Settings                      ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

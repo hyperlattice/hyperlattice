@@ -42,8 +42,9 @@ Hyperlattice imports the 200 most recent chats from each store:
 
 | Input | Action |
 | --- | --- |
-| `Enter` | Send the prompt or queue it during a turn |
-| `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` | Insert a line break |
+| `Enter` | Send the prompt, or steer the running turn |
+| `Tab` | Queue the prompt during a turn |
+| `Alt+Enter`, `Shift+Enter`, or `Ctrl+J` | Insert a line break |
 | `Up` and `Down` | Move between lines or recall prompts at the ends of the draft |
 | `Ctrl+A` and `Ctrl+E` | Move to the start or end of the current line |
 | `Ctrl+K`, `Ctrl+U`, and `Ctrl+W` | Delete to the end of the line, start of the line, or previous word |
@@ -90,11 +91,11 @@ Codex usage needs the Codex CLI. Devin usage needs the Devin CLI and `curl`. It 
 
 ## Command bar
 
-The row under the prompt shows the account, model, reasoning effort, mode and approvals. Click an item to change it. Click `⋯` or type `/statusline` to choose which items appear and in what order. You can add the model with its reasoning level, tokens used, context used, the 5-hour and weekly limits, the Git branch, the working folder and the goal. `Space` shows or hides an item, `Left` and `Right` move it, and `Enter` saves.
+The bottom row inside the prompt box shows the model, reasoning effort and speed, and reminds you that `Alt+Enter` adds a line. Nothing is drawn under the prompt box. Click an item to change it. Type `/statusline` to choose which items appear and in what order. You can add the account, mode, approvals, the model with its reasoning level, tokens used, context used, the 5-hour and weekly limits, the Git branch, the working folder and the goal. `Space` shows or hides an item, `Left` and `Right` move it, and `Enter` saves.
 
 ## Split screen
 
-`Ctrl+T` opens a split on the right half of the window. Each new pane is a Hyperlattice chat with only its conversation and prompt. Type in an empty pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
+`Ctrl+T` opens a split on the right half of the window. The top right corner of the header says so, and clicking that hint does the same. Each new pane is a Hyperlattice chat with only its conversation and prompt. Type in an empty pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
 
 Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `Ctrl+Alt+D`, the **+ Shell** button or `/shell` opens a shell instead. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
 

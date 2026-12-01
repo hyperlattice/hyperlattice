@@ -195,11 +195,11 @@ pub fn commands() -> Vec<CommandSpec> {
     [
         (
             "terminal.toggle",
-            "Terminal: open or close the split screen",
+            "Split screen: open or close a chat on the right",
         ),
         (
             "terminal.grid",
-            "Terminal: split the right side into a grid of chats",
+            "Split screen: show a grid of chats on the right",
         ),
         (
             "terminal.broadcast",

@@ -1,5 +1,6 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::commands::Command;
+use crate::keymap::Keymap;
 use crate::layout::Layout;
 use crate::model::Model;
 use crate::theme::Theme;
@@ -19,6 +20,7 @@ pub enum Msg {
 const SIDEBAR_TOGGLE: &str = "≡";
 const CHAT_TOGGLE: &str = "+ Chat";
 const GAP: u16 = 2;
+const SPLIT_TOGGLE: &str = "terminal.toggle";
 
 struct Item {
     rect: Rect,
@@ -46,10 +48,30 @@ fn usage_meter(model: &Model, theme: &Theme) -> Option<Line<'static>> {
     (!spans.is_empty()).then(|| Line::from(spans))
 }
 
-fn right_items(model: &Model, theme: &Theme, area: Rect) -> Vec<Item> {
-    let lines: Vec<(Line<'static>, &'static str)> = usage_meter(model, theme)
+fn split_hint(layout: &Layout, keymap: &Keymap, theme: &Theme) -> Option<Line<'static>> {
+    let key = ui::key_label(keymap, SPLIT_TOGGLE)?;
+    let what = if layout.terminal.is_some() {
+        " to close split"
+    } else {
+        " to split"
+    };
+    Some(Line::from(vec![
+        Span::styled(key, theme.fg(Role::Accent)),
+        Span::styled(what, theme.fg(Role::TextFaint)),
+    ]))
+}
+
+fn right_items(
+    model: &Model,
+    layout: &Layout,
+    keymap: &Keymap,
+    theme: &Theme,
+    area: Rect,
+) -> Vec<Item> {
+    let mut lines: Vec<(Line<'static>, &'static str)> = usage_meter(model, theme)
         .map(|line| (line, "usage.open"))
         .into_iter()
+        .chain(split_hint(layout, keymap, theme).map(|line| (line, SPLIT_TOGGLE)))
         .collect();
     let total = |lines: &[(Line<'static>, &'static str)]| {
         lines
@@ -57,8 +79,8 @@ fn right_items(model: &Model, theme: &Theme, area: Rect) -> Vec<Item> {
             .map(|(line, _)| line.width() as u16 + GAP)
             .sum::<u16>()
     };
-    if total(&lines) > area.width / 2 {
-        return Vec::new();
+    while total(&lines) > area.width / 2 {
+        lines.remove(0);
     }
     let mut x = area.right() - total(&lines);
     lines
@@ -139,9 +161,9 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
     items
 }
 
-fn items(model: &Model, layout: &Layout, theme: &Theme) -> Vec<Item> {
+fn items(model: &Model, layout: &Layout, keymap: &Keymap, theme: &Theme) -> Vec<Item> {
     let area = Rect::new(layout.header.x, layout.header.y, layout.header.width, 1);
-    let right = right_items(model, theme, area);
+    let right = right_items(model, layout, keymap, theme, area);
     let limit = right
         .first()
         .map_or(area.right(), |item| item.rect.x.saturating_sub(GAP));
@@ -154,7 +176,7 @@ pub fn update(Msg::Mouse(mouse): Msg, cx: &UpdateCx) -> Vec<Action> {
     if mouse.kind != MouseEventKind::Down(MouseButton::Left) || cx.layout.header.is_empty() {
         return Vec::new();
     }
-    items(cx.model, cx.layout, cx.theme)
+    items(cx.model, cx.layout, cx.keymap, cx.theme)
         .into_iter()
         .find(|item| ui::contains(item.rect, mouse.column, mouse.row))
         .and_then(|item| item.command)
@@ -165,7 +187,7 @@ pub fn update(Msg::Mouse(mouse): Msg, cx: &UpdateCx) -> Vec<Action> {
 
 pub fn view(cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     buf.set_style(area, cx.theme.pair(Role::TextMuted, Role::HeaderBg));
-    for item in items(cx.model, cx.layout, cx.theme) {
+    for item in items(cx.model, cx.layout, cx.keymap, cx.theme) {
         buf.set_line(item.rect.x, item.rect.y, &item.line, item.rect.width);
     }
 }
@@ -216,9 +238,28 @@ mod tests {
         let state = booted(160, 30);
         let screen = render(&state);
         let header = screen.lines().next().unwrap();
-        assert!(header.trim_end().ends_with("Week 55%"), "{header}");
+        assert!(header.contains("Week 55%"), "{header}");
         for button in ["+ New", "Search", "?"] {
             assert!(!header.contains(button), "{header}");
         }
+    }
+
+    #[test]
+    fn the_top_right_tells_how_to_split_and_clicking_it_splits() {
+        let mut state = booted(160, 30);
+        let screen = render(&state);
+        let header = screen.lines().next().unwrap();
+        assert!(header.trim_end().ends_with("Ctrl+T to split"), "{header}");
+        let hint = header.find("Ctrl+T").unwrap() as u16;
+        update(&mut state, click(hint, 0));
+        let screen = render(&state);
+        assert!(screen.contains("[1] New chat"), "{screen}");
+        let header = screen.lines().next().unwrap();
+        assert!(
+            header.trim_end().ends_with("Ctrl+T to close split"),
+            "{header}"
+        );
+        press(&mut state, "ctrl+t");
+        assert!(!render(&state).contains("[1] New chat"));
     }
 }

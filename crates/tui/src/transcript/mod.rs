@@ -1558,7 +1558,7 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("A heading") && screen.contains("Use bold, and inline."));
         assert!(screen.contains("fn work() {}") && !screen.contains("```"));
-        assert!(screen.contains("2 work rows") && !screen.contains("new line"));
+        assert!(screen.contains("2 work rows") && !screen.contains("old line"));
         dispatch(
             &mut state,
             Action::Command(Command::new("focus.transcript")),

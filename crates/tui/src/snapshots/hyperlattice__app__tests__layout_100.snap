@@ -2,7 +2,7 @@
 source: crates/tui/src/app.rs
 expression: render(&compact)
 ---
- ≡  fix-auth-bug  main                                                            5h 62%  Week 21%
+ ≡  fix-auth-bug  main                                           5h 62%  Week 21%  Ctrl+T to split
 
  ▎
  ▎   ◆ Hyperlattice
@@ -26,9 +26,9 @@ expression: render(&compact)
  ▎
  ▎
  ▎
+ ▎
  ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
  │  Ask Claude main anything                                                                      │
  │                                                                                                │
- │ Claude main                                    claude-large medium  build  ask  ctx 33%  ⋯  ↑  │
+ │ claude-large · medium effort · standard speed            Permission needed  Alt+Enter new line │
  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
-  History  Permission needed

@@ -158,8 +158,12 @@ pub fn compute(input: &LayoutInput) -> Layout {
         let (offset, width) = main_column(workspace_w, sidebar_shown);
         (workspace_x + offset, width)
     };
-    let footer_height = 1.min(body_h);
     let lines = input.composer_lines.clamp(1, MAX_COMPOSER_LINES);
+    let footer_height = if composer_size(chat_w, body_h, lines).0 {
+        0
+    } else {
+        1.min(body_h)
+    };
     let rest = body_h - footer_height;
     let (composer_framed, composer_height) = composer_size(chat_w, rest, lines);
     let body = rest - composer_height;

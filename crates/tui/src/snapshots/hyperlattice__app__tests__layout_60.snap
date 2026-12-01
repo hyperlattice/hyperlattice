@@ -2,7 +2,7 @@
 source: crates/tui/src/app.rs
 expression: "render(&booted(60, 30))"
 ---
- Workspace  main                          5h 40%  Week 55%
+ Workspace  main                           Ctrl+T to split
 
 
      ◆ Hyperlattice
@@ -26,9 +26,9 @@ expression: "render(&booted(60, 30))"
 
 
 
+
  ╭────────────────────────────────────────────────────────╮
  │  Ask Codex work anything                               │
  │                                                        │
- │ Codex work                     build  read-only  ⋯  ↑  │
+ │ codex-large · high effort · standard speed             │
  ╰────────────────────────────────────────────────────────╯
-  Prompt  Enter send  ·  / commands  ·  ? shortcuts

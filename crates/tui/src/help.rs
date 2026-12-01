@@ -48,17 +48,14 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         Line::Section("Chat & Steering"),
         literal("Enter", "Send / steer while running · !cmd · !!cmd local"),
         literal(
-            "Tab / Alt+Enter",
-            "Queue follow-up while running (Tab completes /)",
+            "Tab",
+            "Queue follow-up while running (completes / commands)",
         ),
         literal(
             "Alt+Up / Shift+←",
             "Pop queued prompt (Esc restores on cancel)",
         ),
-        literal(
-            "Shift+Enter",
-            "Line break (also Ctrl+J; Alt+Enter when idle)",
-        ),
+        literal("Alt+Enter", "New line (also Shift+Enter or Ctrl+J)"),
         literal("/", "/tree /fork /clone /side /rewind /goal /cd /raw"),
         bound(
             "composer.searchHistory",
@@ -144,7 +141,7 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         bound(
             "terminal.toggle",
             "Ctrl+T",
-            "Split screen (Ctrl+Shift+G grid · Ctrl+Alt+D shell · drag the divider)",
+            "Split screen: open or close (Ctrl+Shift+G grid · Ctrl+Alt+D shell)",
         ),
         bound(
             "chat.toggle",
