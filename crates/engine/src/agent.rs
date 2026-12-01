@@ -1,0 +1,246 @@
+use hl_core::{
+    AccountId, AgentEvent, Attachment, EngineEvent, ModeInfo, ModelInfo, ProviderError, RequestId,
+    ReviewTarget, SessionConfig, SessionId, SessionSetting, SessionStatus, SlashCommand,
+};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+
+const STDERR_LINES: usize = 20;
+
+pub(crate) type BoxedReader = Pin<Box<dyn AsyncRead + Send>>;
+pub(crate) type BoxedWriter = Pin<Box<dyn AsyncWrite + Send>>;
+
+pub(crate) struct Transport {
+    pub reader: BoxedReader,
+    pub writer: BoxedWriter,
+    pub stderr: Arc<Mutex<VecDeque<String>>>,
+    pub _child: Option<Child>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AgentCommand {
+    pub programs: Vec<(String, Vec<String>)>,
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+}
+
+pub(crate) struct LaunchSpec {
+    pub session: SessionId,
+    pub account: AccountId,
+    pub label: &'static str,
+    pub handshake: Duration,
+    pub cwd: PathBuf,
+    pub native_id: Option<String>,
+    pub config: SessionConfig,
+    pub command: Result<AgentCommand, String>,
+}
+
+pub(crate) enum SessionControl {
+    Prompt {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    Steer {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    Compact {
+        instructions: Option<String>,
+    },
+    Review(ReviewTarget),
+    Cancel,
+    RespondPermission {
+        request: RequestId,
+        option: String,
+    },
+    RespondQuestion {
+        request: RequestId,
+        answers: Vec<(String, String)>,
+    },
+    SetSetting(SessionSetting),
+    Close,
+}
+
+pub(crate) enum SessionNotice {
+    Bound {
+        session: SessionId,
+        native_id: String,
+    },
+    Title {
+        session: SessionId,
+        title: String,
+    },
+    Capabilities {
+        account: AccountId,
+        models: Option<Vec<ModelInfo>>,
+        modes: Option<Vec<ModeInfo>>,
+        slash_commands: Option<Vec<SlashCommand>>,
+    },
+    ModeChanged {
+        session: SessionId,
+        mode: String,
+    },
+    ModelChanged {
+        session: SessionId,
+        model: String,
+    },
+    TurnFinished {
+        session: SessionId,
+        account: AccountId,
+    },
+    Disconnected {
+        session: SessionId,
+    },
+}
+
+pub(crate) type ConnectFuture = Pin<Box<dyn Future<Output = Result<Transport, String>> + Send>>;
+pub(crate) type Connector = Arc<dyn Fn(&LaunchSpec) -> ConnectFuture + Send + Sync>;
+
+pub(crate) struct AgentHandle {
+    pub control: mpsc::UnboundedSender<SessionControl>,
+}
+
+pub(crate) fn process_connector() -> Connector {
+    Arc::new(|spec| {
+        let command = spec.command.clone();
+        let cwd = spec.cwd.clone();
+        let label = spec.label;
+        Box::pin(async move { spawn_process(&command?, &cwd, label) })
+    })
+}
+
+fn spawn_process(command: &AgentCommand, cwd: &Path, label: &str) -> Result<Transport, String> {
+    let spawn = |program: &str, args: &[String]| {
+        let mut process = Command::new(program);
+        process
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if cwd.is_dir() {
+            process.current_dir(cwd);
+        }
+        for key in &command.env_remove {
+            process.env_remove(key);
+        }
+        process.envs(command.env.iter().map(|(key, value)| (key, value)));
+        process.spawn()
+    };
+    let mut tried = Vec::new();
+    let mut child = None;
+    'programs: for (program, args) in &command.programs {
+        let mut names = vec![program.clone()];
+        if cfg!(windows) {
+            names.extend([format!("{program}.exe"), format!("{program}.cmd")]);
+        }
+        for name in names {
+            match spawn(&name, args) {
+                Ok(spawned) => {
+                    child = Some(spawned);
+                    break 'programs;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("Could not start {label}: {error}")),
+            }
+        }
+        tried.push(format!("`{program}`"));
+    }
+    let mut child =
+        child.ok_or_else(|| format!("{label} needs {} on PATH.", tried.join(" or ")))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("Could not open {label} stdin."))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("Could not open {label} stdout."))?;
+    let stderr_buf = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_LINES)));
+    if let Some(stderr) = child.stderr.take() {
+        let capture = Arc::clone(&stderr_buf);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(mut guard) = capture.lock() {
+                    if guard.len() >= STDERR_LINES {
+                        guard.pop_front();
+                    }
+                    guard.push_back(trimmed.to_owned());
+                }
+            }
+        });
+    }
+    Ok(Transport {
+        reader: Box::pin(stdout),
+        writer: Box::pin(stdin),
+        stderr: stderr_buf,
+        _child: Some(child),
+    })
+}
+
+pub(crate) fn last_stderr(stderr: &Mutex<VecDeque<String>>, fallback: &str) -> String {
+    match stderr.lock().ok().and_then(|guard| guard.back().cloned()) {
+        Some(line) => format!("{fallback}: {line}"),
+        None => fallback.to_owned(),
+    }
+}
+
+pub(crate) fn fail_session(
+    events: &mpsc::UnboundedSender<EngineEvent>,
+    notices: &mpsc::UnboundedSender<SessionNotice>,
+    session: SessionId,
+    message: String,
+) {
+    let _ = events.send(EngineEvent::Agent {
+        session,
+        event: AgentEvent::Error(ProviderError {
+            message,
+            retryable: true,
+        }),
+    });
+    let _ = events.send(EngineEvent::SessionStatus {
+        session,
+        status: SessionStatus::Failed,
+    });
+    let _ = notices.send(SessionNotice::Disconnected { session });
+}
+
+pub(crate) fn review_prompt(target: &ReviewTarget) -> String {
+    match target {
+        ReviewTarget::Uncommitted => "/review".into(),
+        ReviewTarget::BaseBranch(branch) => format!("/review {branch}"),
+        ReviewTarget::Commit(commit) => format!("/review {commit}"),
+        ReviewTarget::Custom(note) => format!("/review {note}"),
+    }
+}
+
+pub(crate) fn compact_prompt(instructions: Option<&str>) -> String {
+    match instructions.filter(|text| !text.trim().is_empty()) {
+        Some(text) => format!("/compact {text}"),
+        None => "/compact".into(),
+    }
+}
+
+pub(crate) fn clip_tail(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut start = text.len() - limit;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &text[start..])
+}

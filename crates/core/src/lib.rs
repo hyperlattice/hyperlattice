@@ -10,8 +10,8 @@ pub use account::{Account, AccountSlot, Identity, LoginMethod, Profile, Provider
 pub use agent::{
     AgentEvent, AgentQuestion, FileDiff, McpServerStatus, McpState, PermissionKind,
     PermissionOption, PlanDecision, PlanItem, PlanProposal, PlanStatus, ProviderError,
-    QuestionOption, RevertScope, ReviewTarget, StopReason, SubagentInfo, TokenUsage, ToolCall,
-    ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    QuestionOption, RevertScope, ReviewTarget, SessionGoal, StopReason, SubagentInfo, TokenUsage,
+    ToolCall, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use ids::{AccountId, ProjectId, RequestId, SessionId, ToolCallId};
@@ -20,4 +20,4 @@ pub use protocol::{
     Snapshot,
 };
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
-pub use usage::{UsageState, UsageWindow};
+pub use usage::{TokenSpend, UsageState, UsageWindow};

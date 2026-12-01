@@ -1,20 +1,21 @@
 use crate::clipboard::Clip;
 use crate::commands::{Command, CommandSpec, Registry};
-use crate::keymap::{Keymap, WhenContext};
+use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
 use crate::model::Model;
 use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
 use crate::prefs::Prefs;
 use crate::theme::{Role, Theme};
 use crate::{
-    composer, dialog, header, help, inspector, notices, palette, review, settings, sidebar,
-    terminal, transcript, ui,
+    composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
+    terminal, transcript, tree, ui,
 };
 use chrono::{DateTime, Utc};
 use hl_core::{
-    AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, LoginMethod, NativeLaunch,
-    Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId, RequestId, RevertScope,
-    ReviewTarget, SessionId, SessionSetting, SessionStatus, StopReason,
+    Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, LoginMethod,
+    NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId, ProviderId,
+    RequestId, RevertScope, ReviewTarget, SessionGoal, SessionId, SessionSetting, SessionStatus,
+    StopReason,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -54,7 +55,9 @@ pub enum Action {
     Review(review::Msg),
     Notices(notices::Msg),
     Help(help::Msg),
+    Tree(tree::Msg),
     Focus(Focus),
+    Retarget(Option<terminal::PaneId>),
     SelectSession(SessionId),
     SubmitPrompt {
         session: SessionId,
@@ -82,6 +85,7 @@ pub enum Action {
         command: String,
         output: String,
         exit_code: Option<i32>,
+        local_only: bool,
     },
     GitBranches {
         session: SessionId,
@@ -103,6 +107,17 @@ pub enum Action {
     ThemeLoaded {
         name: String,
         theme: Theme,
+    },
+    ConfigReloaded {
+        keymap: Keymap,
+        theme: Theme,
+        themes: Vec<String>,
+        prefs: Prefs,
+    },
+    SessionImported {
+        title: String,
+        cwd: PathBuf,
+        events: Vec<AgentEvent>,
     },
     Effect(Effect),
 }
@@ -153,6 +168,7 @@ pub enum Effect {
         session: SessionId,
         cwd: PathBuf,
         command: String,
+        local_only: bool,
     },
     EditInExternalEditor {
         initial: String,
@@ -160,6 +176,14 @@ pub enum Effect {
     ExportTranscript {
         path: PathBuf,
         content: String,
+    },
+    ImportSessionFile(PathBuf),
+    ReloadConfig,
+    SaveKeybinding {
+        key: String,
+        command: String,
+        arg: Option<String>,
+        when: Option<String>,
     },
     Git(GitAction),
     ListProjectFiles {
@@ -177,6 +201,7 @@ pub struct UpdateCx<'a> {
     pub theme: &'a Theme,
     pub themes: &'a [String],
     pub focus: Focus,
+    pub active: Option<SessionId>,
 }
 
 pub struct ViewCx<'a> {
@@ -187,7 +212,24 @@ pub struct ViewCx<'a> {
     pub commands: &'a Registry,
     pub keymap: &'a Keymap,
     pub focus: Focus,
+    pub active: Option<SessionId>,
 }
+
+macro_rules! active_lookups {
+    ($($cx:ident),+) => {
+        $(impl<'a> $cx<'a> {
+            pub fn active_session(&self) -> Option<&'a hl_core::SessionMeta> {
+                self.active.and_then(|id| self.model.session(id))
+            }
+
+            pub fn active_transcript(&self) -> Option<&'a transcript::Transcript> {
+                self.active.and_then(|id| self.model.transcripts.get(&id))
+            }
+        })+
+    };
+}
+
+active_lookups!(UpdateCx, ViewCx);
 
 pub struct AppOptions {
     pub theme: Theme,
@@ -220,22 +262,35 @@ pub struct AppState {
     pub review: review::State,
     pub notices: notices::State,
     pub help: help::State,
+    pub tree: tree::State,
+    target: Option<terminal::PaneId>,
+    main_session: Option<SessionId>,
+    idle_transcript: transcript::State,
+    idle_composer: composer::State,
+    chat_open: bool,
     theme_pref: Option<String>,
     restore_session: Option<SessionId>,
     select_created_session: bool,
+    pending_new_title: Option<String>,
+    pending_side_prompt: Option<String>,
+    pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
 }
 
 macro_rules! cx {
     ($state:expr) => {
+        cx!($state, $state.layout)
+    };
+    ($state:expr, $layout:expr) => {
         UpdateCx {
             model: &$state.model,
-            layout: &$state.layout,
+            layout: &$layout,
             commands: &$state.commands,
             keymap: &$state.keymap,
             theme: &$state.theme,
             themes: &$state.themes,
             focus: $state.focus,
+            active: $state.model.active,
         }
     };
 }
@@ -250,6 +305,11 @@ impl AppState {
         composer::apply_prefs(&mut composer, &options.prefs);
         let mut transcript = transcript::State::default();
         transcript::apply_prefs(&mut transcript, &options.prefs);
+        let mut idle_transcript = transcript::State::default();
+        transcript::apply_prefs(&mut idle_transcript, &options.prefs);
+        let mut terminal = terminal::State::new(options.actions);
+        terminal::apply_prefs(&mut terminal, &options.prefs);
+        let chat_open = options.prefs.chat_open;
         let mut state = Self {
             model: Model::new(options.now),
             theme: options.theme,
@@ -266,14 +326,23 @@ impl AppState {
             inspector: inspector::State::default(),
             palette: palette::State::default(),
             picker: picker::State::default(),
-            terminal: terminal::State::new(options.actions),
+            terminal,
             settings,
             review: review::State::default(),
             notices: notices::State::default(),
             help: help::State::default(),
+            tree: tree::State::default(),
+            target: None,
+            main_session: None,
+            idle_transcript,
+            idle_composer: composer::State::default(),
+            chat_open,
             theme_pref: options.prefs.theme,
             restore_session: options.prefs.last_session,
             select_created_session: false,
+            pending_new_title: None,
+            pending_side_prompt: None,
+            pending_carry_draft: None,
             focus_after_permission: None,
         };
         state.relayout();
@@ -282,14 +351,20 @@ impl AppState {
 
     pub fn prefs(&self) -> Prefs {
         let mut prefs = Prefs {
-            last_session: self.model.active,
+            last_session: if self.target.is_some() {
+                self.main_session
+            } else {
+                self.model.active
+            },
             theme: self.theme_pref.clone(),
+            chat_open: self.chat_open,
             ..Prefs::default()
         };
         sidebar::write_prefs(&self.sidebar, &mut prefs);
         settings::write_prefs(&self.settings, &mut prefs);
         composer::write_prefs(&self.composer, &mut prefs);
         transcript::write_prefs(&self.transcript, &mut prefs);
+        terminal::write_prefs(&self.terminal, &mut prefs);
         prefs
     }
 
@@ -300,6 +375,10 @@ impl AppState {
         context.set("composerFocus", self.focus == Focus::Composer);
         context.set("sidebarFocus", self.focus == Focus::Sidebar);
         context.set("transcriptFocus", self.focus == Focus::Transcript);
+        context.set(
+            "paneFocus",
+            self.target.is_some() && matches!(self.focus, Focus::Composer | Focus::Transcript),
+        );
         context.set("composerEmpty", composer::is_empty(&self.composer));
         context.set("overlayOpen", self.captures_input());
         context.set(
@@ -323,6 +402,7 @@ impl AppState {
             || inspector::captures_input(&self.inspector)
             || palette::captures_input(&self.palette)
             || picker::captures_input(&self.picker)
+            || tree::captures_input(&self.tree)
             || sidebar::captures_input(&self.sidebar)
             || composer::captures_input(&self.composer)
             || review::captures_input(&self.review)
@@ -336,19 +416,45 @@ impl AppState {
     }
 
     fn relayout(&mut self) {
+        if !terminal::is_open(&self.terminal) && !self.chat_open {
+            self.chat_open = true;
+        }
+        let terminal_open = terminal::is_open(&self.terminal);
+        let side_chat_width = terminal::side_chat_width(&self.terminal);
+        let chat_w = layout::chat_width(
+            self.size.0,
+            sidebar::is_open(&self.sidebar),
+            self.chat_open,
+            terminal_open,
+            side_chat_width,
+        );
         self.layout = layout::compute(&LayoutInput {
             width: self.size.0,
             height: self.size.1,
             sidebar_open: sidebar::is_open(&self.sidebar),
-            terminal_open: terminal::is_open(&self.terminal),
+            chat_open: self.chat_open,
+            terminal_open,
+            side_chat_width,
             terminal_height: terminal::preferred_height(&self.terminal),
-            composer_lines: composer::wrapped_height(
-                &self.composer,
-                layout::chat_width(self.size.0, sidebar::is_open(&self.sidebar)),
-            ),
+            composer_lines: if chat_w > 0 {
+                let composer = if self.target.is_some() {
+                    &self.idle_composer
+                } else {
+                    &self.composer
+                };
+                composer::wrapped_height(composer, chat_w)
+            } else {
+                1
+            },
         });
         if !self.focus_is_visible(self.focus) {
-            self.focus = Focus::Composer;
+            self.focus = if self.layout.chat_shown {
+                Focus::Composer
+            } else if self.layout.terminal.is_some() {
+                Focus::Terminal
+            } else {
+                Focus::Sidebar
+            };
         }
     }
 
@@ -356,20 +462,52 @@ impl AppState {
         match focus {
             Focus::Sidebar => self.layout.sidebar.is_some(),
             Focus::Terminal => self.layout.terminal.is_some_and(|area| !area.is_empty()),
-            Focus::Transcript | Focus::Composer => true,
+            Focus::Transcript | Focus::Composer => {
+                self.layout.chat_shown || self.target_pane().is_some()
+            }
         }
     }
 
-    fn focus_ring(&self) -> Vec<Focus> {
-        [
-            Focus::Sidebar,
-            Focus::Transcript,
-            Focus::Composer,
-            Focus::Terminal,
-        ]
-        .into_iter()
-        .filter(|focus| self.focus_is_visible(*focus))
-        .collect()
+    fn target_pane(&self) -> Option<terminal::PaneView> {
+        let target = self.target?;
+        terminal::panes(&self.terminal, &self.layout)
+            .into_iter()
+            .find(|pane| pane.id == target)
+    }
+
+    fn surface_layout(&self) -> Layout {
+        self.target_pane().map_or(self.layout, |pane| {
+            layout::surface(
+                &self.layout,
+                pane.area,
+                composer::wrapped_height(&self.composer, pane.area.width),
+            )
+        })
+    }
+
+    fn stops(&self) -> Vec<Stop> {
+        let mut stops = Vec::new();
+        if self.layout.sidebar.is_some() {
+            stops.push(Stop::Sidebar);
+        }
+        if self.layout.chat_shown {
+            stops.extend([Stop::Main(Focus::Transcript), Stop::Main(Focus::Composer)]);
+        }
+        stops.extend(
+            terminal::panes(&self.terminal, &self.layout)
+                .into_iter()
+                .map(|pane| Stop::Pane(pane.id)),
+        );
+        stops
+    }
+
+    fn stop(&self) -> Option<Stop> {
+        Some(match (self.focus, self.target) {
+            (Focus::Sidebar, _) => Stop::Sidebar,
+            (Focus::Terminal, _) => Stop::Pane(terminal::active_pane(&self.terminal)?.0),
+            (focus, None) => Stop::Main(focus),
+            (_, Some(pane)) => Stop::Pane(pane),
+        })
     }
 
     fn focus_permission_prompt(&mut self) {
@@ -383,9 +521,22 @@ impl AppState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Sidebar,
+    Main(Focus),
+    Pane(terminal::PaneId),
+}
+
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("app.quit", "Quit Hyperlattice"),
+        ("app.reload", "Reload keybindings, theme, and preferences"),
+        (
+            "app.changelog",
+            "Show Hyperlattice version and feature summary",
+        ),
+        ("chat.toggle", "Chat: collapse or expand the side chat pane"),
         ("session.new", "Session: new session"),
         (
             "session.newWorktree",
@@ -393,22 +544,43 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.clear", "Session: clear conversation history"),
         ("session.fork", "Session: fork into a new branch session"),
+        ("session.clone", "Session: clone active session"),
+        ("session.side", "Session: open a side chat"),
         (
             "session.rewind",
             "Session: rewind conversation/code to a checkpoint",
         ),
         ("session.compact", "Session: compact conversation context"),
+        (
+            "session.recap",
+            "Session: summarize the conversation so far",
+        ),
         ("session.review", "Session: run AI code review"),
+        (
+            "session.goal",
+            "Session: set, view, pause, or clear a task goal",
+        ),
+        ("session.pwd", "Session: show working directory"),
+        ("session.cd", "Session: change working directory"),
         (
             "session.init",
             "Session: initialize AGENTS.md / CLAUDE.md for this repo",
         ),
-        ("session.export", "Session: export transcript to Markdown"),
+        (
+            "session.export",
+            "Session: export transcript (md / html / jsonl)",
+        ),
+        ("session.import", "Session: import a JSONL session"),
+        (
+            "session.info",
+            "Session: show session information and statistics",
+        ),
         ("session.next", "Session: next"),
         ("session.resume", "Session: resume"),
         ("session.prev", "Session: previous"),
         ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
+        ("session.name", "Session: view or set session display name"),
         ("session.archive", "Session: archive"),
         ("session.delete", "Session: delete"),
         ("session.copyPath", "Session: copy the working directory"),
@@ -434,10 +606,19 @@ pub fn commands() -> Vec<CommandSpec> {
         ("focus.transcript", "Focus: transcript"),
         ("focus.composer", "Focus: composer"),
         ("focus.terminal", "Focus: terminal"),
-        ("usage.open", "Usage: open the full screen"),
+        ("usage.open", "Usage: open accounts and usage"),
         ("usage.refresh", "Usage: refresh every account"),
         ("accounts.open", "Accounts: open the account manager"),
+        ("accounts.add", "Accounts: add a new account"),
+        ("accounts.remove", "Accounts: remove a custom account"),
+        ("accounts.switch", "Accounts: switch active account"),
+        ("accounts.next", "Accounts: cycle to next account"),
+        ("accounts.prev", "Accounts: cycle to previous account"),
         ("accounts.signIn", "Accounts: connect the selected account"),
+        (
+            "accounts.logout",
+            "Accounts: sign out of the active account",
+        ),
     ]
     .into_iter()
     .map(|(id, title)| CommandSpec::new(id, title))
@@ -447,14 +628,108 @@ pub fn commands() -> Vec<CommandSpec> {
 pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
     let mut effects = Vec::new();
     run(state, action, &mut effects);
-    let terminal_before = state.layout.terminal;
-    state.relayout();
-    if state.layout.terminal != terminal_before {
-        let resized = Action::Terminal(terminal::Msg::Layout(state.layout.terminal));
-        run(state, resized, &mut effects);
-        state.relayout();
+    settle(state, &mut effects);
+    for _ in 0..4 {
+        let follow_ups = reconcile(state);
+        if follow_ups.is_empty() {
+            break;
+        }
+        for follow_up in follow_ups {
+            run(state, follow_up, &mut effects);
+        }
+        settle(state, &mut effects);
     }
     effects
+}
+
+fn settle(state: &mut AppState, effects: &mut Vec<Effect>) {
+    let terminal_before = (
+        state.layout.terminal,
+        state.layout.terminal_dock,
+        state.layout.chat_shown,
+    );
+    state.relayout();
+    let terminal_after = (
+        state.layout.terminal,
+        state.layout.terminal_dock,
+        state.layout.chat_shown,
+    );
+    if terminal_after != terminal_before {
+        let resized = Action::Terminal(terminal::Msg::Layout(state.layout.terminal));
+        run(state, resized, effects);
+        state.relayout();
+    }
+}
+
+fn reconcile(state: &mut AppState) -> Vec<Action> {
+    let panes = terminal::panes(&state.terminal, &state.layout);
+    if state.focus == Focus::Terminal
+        && let Some((id, terminal::PaneKind::Chat)) = terminal::active_pane(&state.terminal)
+        && panes.iter().any(|pane| pane.id == id)
+    {
+        state.focus = Focus::Composer;
+        return retarget(state, Some(id));
+    }
+    if let Some(target) = state.target {
+        match panes.iter().find(|pane| pane.id == target) {
+            None => return retarget(state, None),
+            Some(pane) if pane.session != state.model.active => {
+                return vec![Action::Terminal(terminal::Msg::Bind {
+                    pane: target,
+                    session: state.model.active,
+                })];
+            }
+            Some(_) => {}
+        }
+    }
+    let main = state
+        .target
+        .and(state.main_session)
+        .filter(|_| state.layout.chat_shown);
+    for session in panes.iter().filter_map(|pane| pane.session).chain(main) {
+        state.model.unread.remove(&session);
+    }
+    Vec::new()
+}
+
+fn retarget(state: &mut AppState, target: Option<terminal::PaneId>) -> Vec<Action> {
+    if state.target == target {
+        return Vec::new();
+    }
+    let mut actions = Vec::new();
+    match state.target {
+        None => state.main_session = state.model.active,
+        Some(pane) => actions.push(Action::Terminal(terminal::Msg::Bind {
+            pane,
+            session: state.model.active,
+        })),
+    }
+    state.target = target;
+    let session = match target {
+        None => state.main_session.take(),
+        Some(pane) => {
+            actions.push(Action::Terminal(terminal::Msg::Activate(pane)));
+            state.target_pane().and_then(|view| view.session)
+        }
+    };
+    state.model.active = session.filter(|id| state.model.session(*id).is_some());
+    state.focus_after_permission = None;
+    actions.extend([
+        Action::Transcript(transcript::Msg::SessionChanged),
+        Action::Composer(composer::Msg::SessionChanged),
+        Action::Dialog(dialog::Msg::SessionChanged),
+        Action::Tree(tree::Msg::SessionChanged),
+    ]);
+    if let Some(session) = state.model.active {
+        state.model.unread.remove(&session);
+        actions.push(Action::Sidebar(sidebar::Msg::Reveal(session)));
+        if !state.model.transcripts.contains_key(&session) {
+            actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
+                session,
+            })));
+        }
+    }
+    actions
 }
 
 fn run(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) {
@@ -483,8 +758,14 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Command(command) => on_command(state, command),
         Action::Sidebar(msg) => sidebar::update(&mut state.sidebar, msg, &cx!(state)),
         Action::Header(msg) => header::update(msg, &cx!(state)),
-        Action::Transcript(msg) => transcript::update(&mut state.transcript, msg, &cx!(state)),
-        Action::Composer(msg) => composer::update(&mut state.composer, msg, &cx!(state)),
+        Action::Transcript(msg) => {
+            let layout = state.surface_layout();
+            transcript::update(&mut state.transcript, msg, &cx!(state, layout))
+        }
+        Action::Composer(msg) => {
+            let layout = state.surface_layout();
+            composer::update(&mut state.composer, msg, &cx!(state, layout))
+        }
         Action::Dialog(msg) => dialog::update(&mut state.dialog, msg, &cx!(state)),
         Action::Inspector(msg) => inspector::update(&mut state.inspector, msg, &cx!(state)),
         Action::Palette(msg) => palette::update(&mut state.palette, msg, &cx!(state)),
@@ -494,12 +775,14 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Review(msg) => review::update(&mut state.review, msg, &cx!(state)),
         Action::Notices(msg) => notices::update(&mut state.notices, msg, &cx!(state)),
         Action::Help(msg) => help::update(&mut state.help, msg, &cx!(state)),
+        Action::Tree(msg) => tree::update(&mut state.tree, msg, &cx!(state)),
         Action::Focus(focus) => {
             if state.focus_is_visible(focus) || focus == Focus::Terminal {
                 state.focus = focus;
             }
             Vec::new()
         }
+        Action::Retarget(target) => retarget(state, target),
         Action::SelectSession(session) => select_session(state, session),
         Action::SubmitPrompt {
             session,
@@ -590,6 +873,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             command,
             output,
             exit_code,
+            local_only,
         } => {
             state
                 .model
@@ -600,6 +884,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                     command,
                     output,
                     exit_code,
+                    local_only,
                 });
             if state.model.active == Some(session) {
                 vec![Action::Transcript(transcript::Msg::Follow)]
@@ -660,6 +945,60 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             effects.push(Effect::SavePrefs);
             Vec::new()
         }
+        Action::ConfigReloaded {
+            keymap,
+            theme,
+            themes,
+            prefs,
+        } => {
+            state.keymap = keymap;
+            state.theme = theme;
+            state.themes = themes;
+            state.theme_pref = prefs.theme.clone();
+            sidebar::apply_prefs(&mut state.sidebar, &prefs);
+            settings::apply_prefs(&mut state.settings, &prefs);
+            composer::apply_prefs(&mut state.composer, &prefs);
+            transcript::apply_prefs(&mut state.transcript, &prefs);
+            terminal::apply_prefs(&mut state.terminal, &prefs);
+            state.chat_open = prefs.chat_open;
+            vec![notice(
+                NoticeLevel::Success,
+                "Reloaded keybindings, theme, and preferences.",
+            )]
+        }
+        Action::SessionImported { title, cwd, events } => {
+            let Some(account) = state
+                .model
+                .active_session()
+                .map(|s| s.account)
+                .or_else(|| state.model.session_accounts().next().map(|a| a.id))
+            else {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "No account available to import session into.",
+                )];
+            };
+            let Some(project) = state
+                .model
+                .active_session()
+                .map(|s| s.project)
+                .or_else(|| state.model.projects_newest_first().first().map(|p| p.id))
+            else {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "No project available to import session into.",
+                )];
+            };
+            state.select_created_session = true;
+            effects.push(Effect::Engine(EngineCommand::ImportSession {
+                account,
+                project,
+                title,
+                cwd,
+                events,
+            }));
+            Vec::new()
+        }
         Action::Effect(Effect::RunInTerminal { cwd, command }) => {
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
         }
@@ -688,6 +1027,9 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if help::captures_input(&state.help) {
         return vec![Action::Help(help::Msg::Key(key))];
     }
+    if picker::captures_input(&state.picker) {
+        return vec![Action::Picker(picker::Msg::Key(key))];
+    }
     if settings::captures_input(&state.settings) {
         return vec![Action::Settings(settings::Msg::Key(key))];
     }
@@ -700,8 +1042,8 @@ fn on_key(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     if palette::captures_input(&state.palette) {
         return vec![Action::Palette(palette::Msg::Key(key))];
     }
-    if picker::captures_input(&state.picker) {
-        return vec![Action::Picker(picker::Msg::Key(key))];
+    if tree::captures_input(&state.tree) {
+        return vec![Action::Tree(tree::Msg::Key(key))];
     }
     if sidebar::captures_input(&state.sidebar) {
         return vec![Action::Sidebar(sidebar::Msg::Key(key))];
@@ -730,6 +1072,9 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
     if help::captures_input(&state.help) {
         return vec![Action::Help(help::Msg::Mouse(mouse))];
     }
+    if picker::captures_input(&state.picker) {
+        return vec![Action::Picker(picker::Msg::Mouse(mouse))];
+    }
     if settings::captures_input(&state.settings) {
         return vec![Action::Settings(settings::Msg::Mouse(mouse))];
     }
@@ -742,8 +1087,8 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
     if palette::captures_input(&state.palette) {
         return vec![Action::Palette(palette::Msg::Mouse(mouse))];
     }
-    if picker::captures_input(&state.picker) {
-        return vec![Action::Picker(picker::Msg::Mouse(mouse))];
+    if tree::captures_input(&state.tree) {
+        return vec![Action::Tree(tree::Msg::Mouse(mouse))];
     }
     if sidebar::captures_input(&state.sidebar) {
         return vec![Action::Sidebar(sidebar::Msg::Mouse(mouse))];
@@ -754,8 +1099,36 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
     if review::captures_input(&state.review) {
         return vec![Action::Review(review::Msg::Mouse(mouse))];
     }
+    if terminal::is_dragging(&state.terminal) {
+        return vec![Action::Terminal(terminal::Msg::Mouse(mouse))];
+    }
     let layout = state.layout;
     let at = |area: Rect| ui::contains(area, mouse.column, mouse.row);
+    let down = matches!(mouse.kind, MouseEventKind::Down(_));
+    let chat_pane = terminal::panes(&state.terminal, &layout)
+        .into_iter()
+        .find(|pane| pane.kind == terminal::PaneKind::Chat && at(pane.area));
+    let surface = match chat_pane {
+        Some(pane) => Some(Some(pane.id)),
+        None if at(layout.transcript) || at(layout.composer) || at(layout.footer) => Some(None),
+        None => None,
+    };
+    let mut actions = Vec::new();
+    if let Some(surface) = surface
+        && surface != state.target
+    {
+        if !down {
+            return actions;
+        }
+        actions.push(Action::Retarget(surface));
+    }
+    let chat = chat_pane.map_or(layout, |pane| {
+        layout::surface(
+            &layout,
+            pane.area,
+            composer::wrapped_height(&state.composer, pane.area.width),
+        )
+    });
     let (focus, action) = if layout.sidebar.is_some_and(at) {
         (
             Some(Focus::Sidebar),
@@ -763,12 +1136,12 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
         )
     } else if at(layout.header) {
         (None, Action::Header(header::Msg::Mouse(mouse)))
-    } else if at(layout.transcript) {
+    } else if at(chat.transcript) {
         (
             Some(Focus::Transcript),
             Action::Transcript(transcript::Msg::Mouse(mouse)),
         )
-    } else if at(layout.composer) || at(layout.footer) {
+    } else if at(chat.composer) || at(chat.footer) {
         (
             Some(Focus::Composer),
             Action::Composer(composer::Msg::Mouse(mouse)),
@@ -779,10 +1152,9 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
             Action::Terminal(terminal::Msg::Mouse(mouse)),
         )
     } else {
-        return Vec::new();
+        return actions;
     };
-    let mut actions = Vec::new();
-    if matches!(mouse.kind, MouseEventKind::Down(_)) {
+    if down {
         actions.extend(focus.map(Action::Focus));
     }
     actions.push(action);
@@ -790,15 +1162,18 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
 }
 
 fn on_paste(state: &mut AppState, text: String) -> Vec<Action> {
-    vec![if settings::captures_input(&state.settings) {
+    vec![if picker::captures_input(&state.picker) {
+        Action::Picker(picker::Msg::Paste(text))
+    } else if settings::captures_input(&state.settings) {
         Action::Settings(settings::Msg::Paste(text))
     } else if dialog::captures_input(&state.dialog) {
         Action::Dialog(dialog::Msg::Paste(text))
     } else if palette::captures_input(&state.palette) {
         Action::Palette(palette::Msg::Paste(text))
-    } else if picker::captures_input(&state.picker) {
-        Action::Picker(picker::Msg::Paste(text))
-    } else if review::captures_input(&state.review) || inspector::captures_input(&state.inspector) {
+    } else if review::captures_input(&state.review)
+        || inspector::captures_input(&state.inspector)
+        || tree::captures_input(&state.tree)
+    {
         return Vec::new();
     } else if state.focus == Focus::Terminal {
         Action::Terminal(terminal::Msg::Paste(text))
@@ -847,6 +1222,30 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         {
             state.select_created_session = false;
             follow_ups.push(Action::SelectSession(meta.id));
+            if let Some(title) = state.pending_new_title.take() {
+                follow_ups.push(Action::Effect(Effect::Engine(
+                    EngineCommand::RenameSession {
+                        session: meta.id,
+                        title,
+                    },
+                )));
+            }
+            if let Some(text) = state.pending_side_prompt.take() {
+                follow_ups.push(Action::SubmitPrompt {
+                    session: meta.id,
+                    text,
+                    attachments: Vec::new(),
+                });
+            }
+            if let Some(draft) = state.pending_carry_draft.take() {
+                follow_ups.push(Action::Composer(composer::Msg::SetText(draft)));
+            }
+        }
+        EngineEvent::SessionUpserted(meta)
+            if state.select_created_session && state.model.active == Some(meta.id) =>
+        {
+            state.select_created_session = false;
+            state.pending_carry_draft = None;
         }
         EngineEvent::History { session, .. } => touches_active = active == Some(*session),
         EngineEvent::SessionRemoved(session) => {
@@ -856,7 +1255,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             touches_active = active == Some(*session);
             match event {
                 AgentEvent::TurnEnded(reason) => {
-                    follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
+                    if *reason == StopReason::Cancelled {
+                        follow_ups.push(Action::Composer(composer::Msg::TurnCancelled(*session)));
+                    } else {
+                        follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
+                    }
                     if !touches_active && *reason == StopReason::EndTurn {
                         follow_ups.push(notice(
                             NoticeLevel::Success,
@@ -954,6 +1357,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
         Action::Transcript(transcript::Msg::SessionChanged),
         Action::Composer(composer::Msg::SessionChanged),
         Action::Dialog(dialog::Msg::SessionChanged),
+        Action::Tree(tree::Msg::SessionChanged),
         Action::Sidebar(sidebar::Msg::Reveal(session)),
         Action::Effect(Effect::SavePrefs),
     ];
@@ -967,27 +1371,59 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
 
 fn login_item(method: LoginMethod) -> picker::Item {
     let (label, detail) = match method {
+        LoginMethod::Browser => ("Sign in with browser", "OAuth in browser & copies link"),
+        LoginMethod::Acp => ("Sign in with ACP", "Native ACP authentication"),
+        LoginMethod::Token => ("Enter API key or token", "Masked, saved in this profile"),
         LoginMethod::Terminal => (
             "Sign in with the official CLI",
-            "Runs the provider's own login here. Supports device codes",
+            "Device code, console, or SSO",
         ),
-        LoginMethod::Browser => (
-            "Sign in with the browser",
-            "Also copies the link for another browser profile",
-        ),
-        LoginMethod::Token => (
-            "Paste an API key or token",
-            "Saved only in this account's profile",
-        ),
-        LoginMethod::Folder => (
-            "Use an existing profile folder",
-            "A folder that already holds a login",
-        ),
+        LoginMethod::Folder => ("Use an existing folder", "Link an existing profile dir"),
     };
     picker::Item::new(method.id(), label).detail(detail)
 }
 
+fn provider_item(provider: ProviderId) -> picker::Item {
+    let methods = provider
+        .login_methods()
+        .iter()
+        .map(|method| method.short_label())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    picker::Item::new(provider.slug(), provider.name()).detail(methods)
+}
+
+fn suggest_account_label(state: &AppState, provider: ProviderId) -> String {
+    let taken = |candidate: &str| {
+        state.model.accounts.iter().any(|account| {
+            account.provider == provider && account.label.eq_ignore_ascii_case(candidate)
+        })
+    };
+    if !taken("Alt") {
+        return "Alt".into();
+    }
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("Account {index}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn login_input_title(method: LoginMethod) -> String {
+    if method.is_secret() {
+        "Paste the API key or token, then press Enter".into()
+    } else {
+        "Type the profile folder path, then press Enter".into()
+    }
+}
+
 fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
+    if command.id == "session.tree" {
+        return vec![Action::Tree(tree::Msg::Command(command))];
+    }
     match command.namespace() {
         "sidebar" => vec![Action::Sidebar(sidebar::Msg::Command(command))],
         "transcript" => vec![Action::Transcript(transcript::Msg::Command(command))],
@@ -1051,23 +1487,88 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     };
     let actions: Option<Vec<Action>> = match command.id.as_str() {
         "app.quit" => Some(vec![Action::Effect(Effect::Quit)]),
-        "session.new" => target_project(state, &command).map(|project| {
-            let preferred = settings::default_account(&state.settings);
-            let mut accounts: Vec<_> = state.model.session_accounts().collect();
-            accounts.sort_by_key(|account| Some(account.id) != preferred);
-            let items = accounts
-                .into_iter()
-                .map(|account| {
-                    picker::Item::new(account.id.to_string(), account.display_name())
-                        .detail(state.model.usage_summary(account.id))
-                })
-                .collect();
-            vec![Action::OpenPicker(picker::Spec {
-                title: "New session: choose an account".into(),
-                kind: picker::Kind::List(items),
-                purpose: Purpose::NewSession { project },
-            })]
-        }),
+        "app.reload" => Some(vec![Action::Effect(Effect::ReloadConfig)]),
+        "chat.toggle" => {
+            state.chat_open = !state.chat_open;
+            let mut out = vec![Action::Effect(Effect::SavePrefs)];
+            if !state.chat_open {
+                if !terminal::is_open(&state.terminal) {
+                    out.push(Action::Command(Command::new("terminal.toggle")));
+                }
+                out.push(Action::Focus(Focus::Terminal));
+            } else {
+                out.push(Action::Focus(Focus::Composer));
+            }
+            Some(out)
+        }
+        "app.changelog" => Some(vec![notice(
+            NoticeLevel::Info,
+            format!(
+                "Hyperlattice v{} · Enter steers, Tab or Alt+Enter queues, plus /tree, /goal, /presets, /statusline, /raw and /scoped-models",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )]),
+        "session.new" => {
+            let explicit_project = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.parse::<ProjectId>().ok());
+            if explicit_project.is_none()
+                && let Some(title) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                state.pending_new_title = Some(title.to_owned());
+            }
+            let project = explicit_project.or_else(|| {
+                state
+                    .model
+                    .active_session()
+                    .map(|session| session.project)
+                    .or_else(|| state.model.projects_newest_first().first().map(|p| p.id))
+            });
+            project.map(|project| {
+                let preferred = settings::default_account(&state.settings);
+                let mut accounts: Vec<_> = state.model.session_accounts().collect();
+                accounts.sort_by_key(|account| Some(account.id) != preferred);
+                let items = accounts
+                    .into_iter()
+                    .map(|account| {
+                        picker::Item::new(account.id.to_string(), account.display_name())
+                            .detail(state.model.usage_summary(account.id))
+                    })
+                    .collect();
+                vec![Action::OpenPicker(picker::Spec {
+                    title: "New session: choose an account".into(),
+                    kind: picker::Kind::List(items),
+                    purpose: Purpose::NewSession { project },
+                })]
+            })
+        }
+        "session.start" => {
+            let anchor = state
+                .main_session
+                .or(state.model.active)
+                .and_then(|id| state.model.session(id));
+            let project = anchor
+                .map(|session| session.project)
+                .or(state.model.workspace)
+                .or_else(|| state.model.projects_newest_first().first().map(|p| p.id));
+            let account = settings::default_account(&state.settings)
+                .or(anchor.map(|session| session.account))
+                .or_else(|| state.model.session_accounts().next().map(|a| a.id));
+            Some(match (project, account) {
+                (Some(project), Some(account)) => {
+                    state.select_created_session = true;
+                    state.pending_side_prompt = command
+                        .arg
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned);
+                    vec![engine(EngineCommand::CreateSession { account, project })]
+                }
+                _ => vec![Action::Command(Command::new("session.new"))],
+            })
+        }
         "session.newWorktree" => target_project(state, &command).map(|project| {
             let preferred = settings::default_account(&state.settings);
             let mut accounts: Vec<_> = state.model.session_accounts().collect();
@@ -1085,12 +1586,32 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::NewWorktreeAccount { project },
             })]
         }),
-        "session.clear" => target_session(state, &command).map(|session| {
-            vec![
-                engine(EngineCommand::ClearSession { session }),
-                notice(NoticeLevel::Info, "Cleared conversation history."),
-            ]
-        }),
+        "session.clear" => {
+            let explicit_session = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.parse::<SessionId>().ok());
+            let new_title = if explicit_session.is_none() {
+                command
+                    .arg
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            explicit_session.or(state.model.active).map(|session| {
+                let mut out = vec![
+                    engine(EngineCommand::ClearSession { session }),
+                    notice(NoticeLevel::Info, "Cleared conversation history."),
+                ];
+                if let Some(title) = new_title {
+                    out.push(engine(EngineCommand::RenameSession { session, title }));
+                }
+                out
+            })
+        }
         "session.fork" => target_session(state, &command).map(|session| {
             state.select_created_session = true;
             vec![engine(EngineCommand::ForkSession {
@@ -1098,6 +1619,176 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 at_turn: None,
             })]
         }),
+        "session.clone" => target_session(state, &command).map(|session| {
+            state.select_created_session = true;
+            vec![engine(EngineCommand::CloneSession { session })]
+        }),
+        "session.side" => state.model.active.map(|parent| {
+            state.select_created_session = true;
+            state.pending_side_prompt = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            vec![engine(EngineCommand::CreateSideSession { parent })]
+        }),
+        "session.name" => state.model.active_session().map(|meta| {
+            if let Some(title) = command.arg.filter(|arg| !arg.trim().is_empty()) {
+                vec![engine(EngineCommand::RenameSession {
+                    session: meta.id,
+                    title: title.trim().to_owned(),
+                })]
+            } else {
+                vec![notice(
+                    NoticeLevel::Info,
+                    format!("Session name: {}", meta.title),
+                )]
+            }
+        }),
+        "session.info" => Some(vec![Action::Inspector(inspector::Msg::Open(
+            inspector::Tab::Context,
+        ))]),
+        "session.recap" => state.model.active.map(|session| {
+            vec![Action::SubmitPrompt {
+                session,
+                text: "Provide a concise recap of our conversation so far: decisions made, files changed, and next steps.".into(),
+                attachments: Vec::new(),
+            }]
+        }),
+        "session.goal" => state.model.active.map(|session| {
+            let arg = command.arg.as_deref().map(str::trim).unwrap_or("");
+            match arg {
+                "" => {
+                    if let Some(goal) = state.model.goals.get(&session) {
+                        let status = if goal.paused { "paused" } else { "active" };
+                        vec![notice(
+                            NoticeLevel::Info,
+                            format!("Goal ({status}): {}", goal.objective),
+                        )]
+                    } else {
+                        vec![Action::OpenPicker(picker::Spec {
+                            title: "Set task goal for this session".into(),
+                            kind: picker::Kind::Input {
+                                initial: String::new(),
+                            },
+                            purpose: Purpose::SetGoal { session },
+                        })]
+                    }
+                }
+                "edit" => {
+                    let initial = state
+                        .model
+                        .goals
+                        .get(&session)
+                        .map(|g| g.objective.clone())
+                        .unwrap_or_default();
+                    vec![Action::OpenPicker(picker::Spec {
+                        title: "Edit task goal".into(),
+                        kind: picker::Kind::Input { initial },
+                        purpose: Purpose::SetGoal { session },
+                    })]
+                }
+                "clear" => vec![
+                    engine(EngineCommand::SetGoal {
+                        session,
+                        goal: None,
+                    }),
+                    notice(NoticeLevel::Info, "Cleared session goal."),
+                ],
+                "pause" => {
+                    if let Some(existing) = state.model.goals.get(&session) {
+                        vec![
+                            engine(EngineCommand::SetGoal {
+                                session,
+                                goal: Some(SessionGoal {
+                                    objective: existing.objective.clone(),
+                                    paused: true,
+                                }),
+                            }),
+                            notice(NoticeLevel::Info, "Paused session goal."),
+                        ]
+                    } else {
+                        vec![notice(NoticeLevel::Info, "No active goal to pause.")]
+                    }
+                }
+                "resume" => {
+                    if let Some(existing) = state.model.goals.get(&session) {
+                        vec![
+                            engine(EngineCommand::SetGoal {
+                                session,
+                                goal: Some(SessionGoal {
+                                    objective: existing.objective.clone(),
+                                    paused: false,
+                                }),
+                            }),
+                            notice(NoticeLevel::Info, "Resumed session goal."),
+                        ]
+                    } else {
+                        vec![notice(NoticeLevel::Info, "No goal to resume.")]
+                    }
+                }
+                objective => vec![
+                    engine(EngineCommand::SetGoal {
+                        session,
+                        goal: Some(SessionGoal {
+                            objective: objective.to_owned(),
+                            paused: false,
+                        }),
+                    }),
+                    notice(NoticeLevel::Success, format!("Goal set: {objective}")),
+                ],
+            }
+        }),
+        "session.pwd" => state.model.active_session().map(|meta| {
+            let shown = paths::display(&meta.cwd);
+            vec![
+                Action::Effect(Effect::CopyText(meta.cwd.to_string_lossy().into_owned())),
+                notice(NoticeLevel::Info, format!("Working directory: {shown} (copied)")),
+            ]
+        }),
+        "session.cd" => state.model.active_session().map(|meta| {
+            let session = meta.id;
+            if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0 {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "Wait until the session is idle with no queued prompts before changing directory.",
+                )];
+            }
+            if let Some(arg) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let target = resolve_dir(&meta.cwd, arg);
+                return vec![engine(EngineCommand::ChangeDirectory {
+                    session,
+                    cwd: target,
+                })];
+            }
+            vec![Action::OpenPicker(picker::Spec {
+                title: "Change working directory".into(),
+                kind: picker::Kind::Input {
+                    initial: meta.cwd.to_string_lossy().into_owned(),
+                },
+                purpose: Purpose::ChangeDir { session },
+            })]
+        }),
+        "session.import" => {
+            if let Some(arg) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let base = state
+                    .model
+                    .active_session()
+                    .map(|s| s.cwd.clone())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let path = resolve_dir(&base, arg);
+                Some(vec![Action::Effect(Effect::ImportSessionFile(path))])
+            } else {
+                Some(vec![Action::OpenPicker(picker::Spec {
+                    title: "Import JSONL session file path".into(),
+                    kind: picker::Kind::Input {
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::ImportPath,
+                })])
+            }
+        }
         "session.rewind" => target_session(state, &command).map(|session| {
             let checkpoints: Vec<picker::Item> = state
                 .model
@@ -1166,17 +1857,8 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "session.export" => state.model.active_session().map(|meta| {
             let session = meta.id;
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
-                let path = if PathBuf::from(&arg).is_absolute() {
-                    PathBuf::from(arg)
-                } else {
-                    meta.cwd.join(arg)
-                };
-                let content = state
-                    .model
-                    .transcripts
-                    .get(&session)
-                    .map(|t| t.to_markdown(&meta.title))
-                    .unwrap_or_default();
+                let path = resolve_dir(&meta.cwd, arg.trim());
+                let content = export_content(state, session, &meta.title, &path);
                 return vec![Action::Effect(Effect::ExportTranscript { path, content })];
             }
             let slug: String = meta
@@ -1190,7 +1872,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .to_string_lossy()
                 .into_owned();
             vec![Action::OpenPicker(picker::Spec {
-                title: "Export transcript to Markdown file".into(),
+                title: "Export transcript (.md, .html, or .jsonl)".into(),
                 kind: picker::Kind::Input { initial },
                 purpose: Purpose::ExportPath { session },
             })]
@@ -1364,29 +2046,140 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             &[PermissionKind::RejectOnce, PermissionKind::RejectAlways],
         )),
         "focus.next" | "focus.prev" => {
-            let ring = state.focus_ring();
-            let at = ring
-                .iter()
-                .position(|focus| *focus == state.focus)
+            let stops = state.stops();
+            let at = state
+                .stop()
+                .and_then(|stop| stops.iter().position(|s| *s == stop))
                 .unwrap_or(0);
             let offset = if command.id == "focus.next" {
                 1
             } else {
-                ring.len() - 1
+                stops.len().saturating_sub(1)
             };
-            Some(vec![Action::Focus(ring[(at + offset) % ring.len()])])
+            stops
+                .get((at + offset) % stops.len().max(1))
+                .map(|stop| match *stop {
+                    Stop::Sidebar => vec![Action::Focus(Focus::Sidebar)],
+                    Stop::Main(focus) => vec![Action::Retarget(None), Action::Focus(focus)],
+                    Stop::Pane(pane) => vec![
+                        Action::Terminal(terminal::Msg::Activate(pane)),
+                        Action::Focus(Focus::Terminal),
+                    ],
+                })
         }
         "focus.sidebar" => Some(vec![Action::Focus(Focus::Sidebar)]),
         "focus.transcript" => Some(vec![Action::Focus(Focus::Transcript)]),
         "focus.composer" => Some(vec![Action::Focus(Focus::Composer)]),
         "focus.terminal" => Some(vec![Action::Focus(Focus::Terminal)]),
         "usage.open" => Some(vec![Action::Settings(settings::Msg::Open(
-            settings::Page::Usage,
+            settings::Page::Accounts,
         ))]),
         "usage.refresh" => Some(vec![engine(EngineCommand::RefreshUsage { account: None })]),
         "accounts.open" => Some(vec![Action::Settings(settings::Msg::Open(
             settings::Page::Accounts,
         ))]),
+        "accounts.add" => {
+            if let Some(provider) = command.arg.as_deref().and_then(ProviderId::parse) {
+                let initial = suggest_account_label(state, provider);
+                Some(vec![Action::OpenPicker(picker::Spec {
+                    title: format!("Account name for {} (Enter to accept)", provider.name()),
+                    kind: picker::Kind::Input { initial },
+                    purpose: Purpose::AddAccountLabel { provider },
+                })])
+            } else {
+                let signed_out = state
+                    .model
+                    .signed_out_accounts()
+                    .filter(|account| !account.login.is_empty())
+                    .map(|account| {
+                        picker::Item::new(
+                            format!("signin:{}", account.id),
+                            format!("Sign in to {}", account.display_name()),
+                        )
+                        .detail("signed out")
+                    });
+                Some(vec![Action::OpenPicker(picker::Spec {
+                    title: "Add account: choose a provider".into(),
+                    kind: picker::Kind::List(
+                        signed_out
+                            .chain(ProviderId::ALL.into_iter().map(provider_item))
+                            .collect(),
+                    ),
+                    purpose: Purpose::AddAccountProvider,
+                })])
+            }
+        }
+        "accounts.remove" => {
+            if let Some(id) = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.parse::<AccountId>().ok())
+                && let Some(account) = state.model.account(id)
+            {
+                if !account.removable {
+                    return vec![notice(
+                        NoticeLevel::Info,
+                        format!(
+                            "{} is a built-in account. Sign out instead.",
+                            account.display_name()
+                        ),
+                    )];
+                }
+                return vec![confirm(
+                    format!("Remove {} from Hyperlattice?", account.display_name()),
+                    "remove",
+                    "Remove account (keeps local files)",
+                    Purpose::RemoveAccount(account.id),
+                )];
+            }
+            let items: Vec<picker::Item> = state
+                .model
+                .accounts
+                .iter()
+                .filter(|account| account.removable)
+                .map(|account| {
+                    picker::Item::new(account.id.to_string(), account.display_name()).detail(
+                        account
+                            .identity
+                            .as_ref()
+                            .map_or_else(String::new, |id| id.email.clone()),
+                    )
+                })
+                .collect();
+            if items.is_empty() {
+                Some(vec![notice(
+                    NoticeLevel::Info,
+                    "No custom accounts to remove. Add one with /add-account.",
+                )])
+            } else {
+                Some(vec![Action::OpenPicker(picker::Spec {
+                    title: "Remove which account?".into(),
+                    kind: picker::Kind::List(items),
+                    purpose: Purpose::Module {
+                        owner: "app",
+                        tag: "remove-account".into(),
+                    },
+                })])
+            }
+        }
+        "accounts.switch" => Some(handle_switch_account(state, command.arg.as_deref())),
+        "accounts.next" | "accounts.prev" => {
+            let accounts = ordered_accounts(state);
+            if accounts.is_empty() {
+                return vec![notice(NoticeLevel::Info, "No accounts available.")];
+            }
+            let current = state
+                .model
+                .active_session()
+                .and_then(|s| accounts.iter().position(|a| a.id == s.account));
+            let len = accounts.len();
+            let next = match current {
+                Some(i) if command.id == "accounts.next" => (i + 1) % len,
+                Some(i) => (i + len - 1) % len,
+                None => 0,
+            };
+            Some(switch_to_account(state, accounts[next].id))
+        }
         "accounts.signIn" if command.arg.is_none() => {
             Some(vec![Action::Command(Command::new("accounts.open"))])
         }
@@ -1410,6 +2203,11 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     purpose: Purpose::SignIn(account.id),
                 })]
             }),
+        "accounts.logout" => state.model.active_session().map(|meta| {
+            vec![engine(EngineCommand::SignOut {
+                account: meta.account,
+            })]
+        }),
         "session.openInCli" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::OpenInCli { session })]),
         _ => Some(vec![notice(
@@ -1463,6 +2261,16 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             }
             Err(_) => Vec::new(),
         },
+        Purpose::SwitchAccount => {
+            if value == "__add__" {
+                vec![Action::Command(Command::new("accounts.add"))]
+            } else {
+                match value.parse() {
+                    Ok(account) => switch_to_account(state, account),
+                    Err(_) => Vec::new(),
+                }
+            }
+        }
         Purpose::NewWorktreeAccount { project } => match value.parse() {
             Ok(account) => vec![Action::OpenPicker(picker::Spec {
                 title: "New worktree branch name (leave blank to auto-name)".into(),
@@ -1483,10 +2291,12 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         }
         Purpose::RewindTurn { session } => match value.parse::<usize>() {
             Ok(turn) => vec![Action::OpenPicker(picker::Spec {
-                title: format!("Rewind to turn {}: choose scope", turn + 1),
+                title: format!("Rewind to turn {}: choose action", turn + 1),
                 kind: picker::Kind::List(vec![
                     picker::Item::new("both", "Restore conversation and code")
                         .detail("Rewind messages and file changes to this checkpoint"),
+                    picker::Item::new("edit-fork", "Edit message & fork chat from here")
+                        .detail("Load this prompt into the composer and branch from here"),
                     picker::Item::new("conversation", "Restore conversation only")
                         .detail("Keep current files, rewind messages"),
                     picker::Item::new("code", "Restore code only")
@@ -1497,6 +2307,23 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             Err(_) => Vec::new(),
         },
         Purpose::RewindScope { session, turn } => {
+            if value == "edit-fork" {
+                let prompt = state
+                    .model
+                    .transcripts
+                    .get(&session)
+                    .and_then(|t| t.checkpoints().into_iter().nth(turn))
+                    .map(|(_, text)| text.to_owned())
+                    .unwrap_or_default();
+                state.select_created_session = true;
+                return vec![
+                    Action::Effect(Effect::Engine(EngineCommand::ForkSession {
+                        session,
+                        at_turn: Some(turn),
+                    })),
+                    Action::Composer(composer::Msg::SetText(prompt)),
+                ];
+            }
             let scope = match value.as_str() {
                 "conversation" => RevertScope::ConversationOnly,
                 "code" => RevertScope::CodeOnly,
@@ -1558,16 +2385,84 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 .model
                 .session(session)
                 .map_or_else(|| "Transcript".to_owned(), |meta| meta.title.clone());
-            let content = state
+            let path = PathBuf::from(value);
+            let content = export_content(state, session, &title, &path);
+            vec![Action::Effect(Effect::ExportTranscript { path, content })]
+        }
+        Purpose::ImportPath if !value.is_empty() => {
+            let base = state
                 .model
-                .transcripts
-                .get(&session)
-                .map(|t| t.to_markdown(&title))
+                .active_session()
+                .map(|s| s.cwd.clone())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let path = resolve_dir(&base, value.trim());
+            vec![Action::Effect(Effect::ImportSessionFile(path))]
+        }
+        Purpose::ChangeDir { session } if !value.is_empty() => {
+            let base = state
+                .model
+                .session(session)
+                .map(|s| s.cwd.clone())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let cwd = resolve_dir(&base, value.trim());
+            engine(EngineCommand::ChangeDirectory { session, cwd })
+        }
+        Purpose::SetGoal { session } => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                vec![
+                    Action::Effect(Effect::Engine(EngineCommand::SetGoal {
+                        session,
+                        goal: None,
+                    })),
+                    notice(NoticeLevel::Info, "Cleared session goal."),
+                ]
+            } else {
+                vec![
+                    Action::Effect(Effect::Engine(EngineCommand::SetGoal {
+                        session,
+                        goal: Some(SessionGoal {
+                            objective: trimmed.to_owned(),
+                            paused: false,
+                        }),
+                    })),
+                    notice(NoticeLevel::Success, format!("Goal set: {trimmed}")),
+                ]
+            }
+        }
+        Purpose::CopyChoice => vec![
+            Action::Effect(Effect::CopyText(value)),
+            notice(NoticeLevel::Success, "Copied to clipboard."),
+        ],
+        Purpose::RebindKey { command, arg, when } if !value.is_empty() => {
+            let combo = match KeyCombo::parse(&value) {
+                Ok(combo) => combo,
+                Err(err) => {
+                    return vec![notice(NoticeLevel::Warning, format!("Invalid key: {err}"))];
+                }
+            };
+            let parsed_when: Option<When> = when
+                .as_deref()
+                .map(When::parse)
+                .transpose()
                 .unwrap_or_default();
-            vec![Action::Effect(Effect::ExportTranscript {
-                path: PathBuf::from(value),
-                content,
-            })]
+            state.keymap.push(Binding {
+                key: combo,
+                command: Command {
+                    id: command.clone(),
+                    arg: arg.clone(),
+                },
+                when: parsed_when,
+            });
+            vec![
+                Action::Effect(Effect::SaveKeybinding {
+                    key: value.trim().to_owned(),
+                    command: command.clone(),
+                    arg,
+                    when,
+                }),
+                notice(NoticeLevel::Success, format!("Bound {combo} to {command}.")),
+            ]
         }
         Purpose::GitBranch { session, cwd } => {
             if value == "__new__" {
@@ -1635,24 +2530,23 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             },
         }),
         Purpose::Module { owner, tag } => match owner {
+            "app" if tag == "remove-account" => {
+                vec![Action::Command(Command::with_arg("accounts.remove", value))]
+            }
             "composer" => vec![Action::Composer(composer::Msg::Picked { tag, value })],
             "settings" => vec![Action::Settings(settings::Msg::Picked { tag, value })],
+            "tree" => vec![Action::Tree(tree::Msg::Picked { tag, value })],
+            "terminal" => vec![Action::Terminal(terminal::Msg::Picked { tag, value })],
             _ => Vec::new(),
         },
         Purpose::SignIn(account) => match LoginMethod::parse(&value) {
-            Some(method @ (LoginMethod::Token | LoginMethod::Folder)) => {
-                vec![Action::OpenPicker(picker::Spec {
-                    title: if method == LoginMethod::Token {
-                        "Paste the API key or token, then press Enter".into()
-                    } else {
-                        "Type the profile folder path, then press Enter".into()
-                    },
-                    kind: picker::Kind::Input {
-                        initial: String::new(),
-                    },
-                    purpose: Purpose::SignInValue { account, method },
-                })]
-            }
+            Some(method) if method.needs_input() => vec![Action::OpenPicker(picker::Spec {
+                title: login_input_title(method),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::SignInValue { account, method },
+            })],
             Some(method) => engine(EngineCommand::SignIn {
                 account,
                 method,
@@ -1667,16 +2561,282 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 value: Some(value),
             })
         }
+        Purpose::AddAccountProvider if value.starts_with("signin:") => {
+            vec![Action::Command(Command::with_arg(
+                "accounts.signIn",
+                value.trim_start_matches("signin:"),
+            ))]
+        }
+        Purpose::AddAccountProvider => match ProviderId::parse(&value) {
+            Some(provider) => {
+                let initial = suggest_account_label(state, provider);
+                vec![Action::OpenPicker(picker::Spec {
+                    title: format!("Account name for {} (Enter to accept)", provider.name()),
+                    kind: picker::Kind::Input { initial },
+                    purpose: Purpose::AddAccountLabel { provider },
+                })]
+            }
+            None => Vec::new(),
+        },
+        Purpose::AddAccountLabel { provider } => {
+            let label = if value.trim().is_empty() {
+                suggest_account_label(state, provider)
+            } else {
+                value.trim().to_owned()
+            };
+            vec![Action::OpenPicker(picker::Spec {
+                title: format!("Sign in to {} {label}", provider.name()),
+                kind: picker::Kind::List(
+                    provider
+                        .login_methods()
+                        .iter()
+                        .copied()
+                        .map(login_item)
+                        .collect(),
+                ),
+                purpose: Purpose::AddAccountMethod { provider, label },
+            })]
+        }
+        Purpose::AddAccountMethod { provider, label } => match LoginMethod::parse(&value) {
+            Some(method) if method.needs_input() => vec![Action::OpenPicker(picker::Spec {
+                title: login_input_title(method),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddAccountValue {
+                    provider,
+                    label,
+                    method,
+                },
+            })],
+            Some(method) => engine(EngineCommand::AddAccount {
+                provider,
+                label,
+                method,
+                value: None,
+            }),
+            None => Vec::new(),
+        },
+        Purpose::AddAccountValue {
+            provider,
+            label,
+            method,
+        } if !value.is_empty() => engine(EngineCommand::AddAccount {
+            provider,
+            label,
+            method,
+            value: Some(value),
+        }),
+        Purpose::RemoveAccount(account) if value == "remove" => {
+            engine(EngineCommand::RemoveAccount { account })
+        }
         Purpose::RenameSession(_)
         | Purpose::DeleteSession(_)
         | Purpose::AddProject
         | Purpose::RemoveProject(_)
         | Purpose::ReviewInput { .. }
         | Purpose::ExportPath { .. }
+        | Purpose::ImportPath
+        | Purpose::ChangeDir { .. }
+        | Purpose::RebindKey { .. }
         | Purpose::GitNewBranch { .. }
         | Purpose::GitCommit { .. }
         | Purpose::GitPrTitle { .. }
-        | Purpose::SignInValue { .. } => Vec::new(),
+        | Purpose::SignInValue { .. }
+        | Purpose::AddAccountValue { .. }
+        | Purpose::RemoveAccount(_) => Vec::new(),
+    }
+}
+
+fn ordered_accounts(state: &AppState) -> Vec<Account> {
+    let preferred = settings::default_account(&state.settings);
+    let mut accounts: Vec<Account> = state.model.session_accounts().cloned().collect();
+    accounts.sort_by_key(|account| Some(account.id) != preferred);
+    accounts
+}
+
+fn account_picker_items(state: &AppState) -> Vec<picker::Item> {
+    let active_account = state.model.active_session().map(|s| s.account);
+    let mut items: Vec<picker::Item> = ordered_accounts(state)
+        .into_iter()
+        .map(|account| {
+            let active = active_account == Some(account.id);
+            let label = if active {
+                format!("● {} (active)", account.display_name())
+            } else {
+                format!("  {}", account.display_name())
+            };
+            let usage = state.model.usage_summary(account.id);
+            let detail = match &account.identity {
+                Some(identity) => match &identity.plan {
+                    Some(plan) => format!("{usage}  ·  {plan}"),
+                    None => format!("{usage}  ·  {}", identity.email),
+                },
+                None => usage,
+            };
+            picker::Item::new(account.id.to_string(), label).detail(detail)
+        })
+        .collect();
+    items.push(picker::Item::new("__add__", "+ Add account…").detail("Claude, Codex, or Devin"));
+    items
+}
+
+fn open_account_picker(state: &AppState, initial: String) -> Action {
+    Action::OpenPicker(picker::Spec {
+        title: "Switch account (type to filter)".into(),
+        kind: picker::Kind::Search {
+            items: account_picker_items(state),
+            initial,
+        },
+        purpose: Purpose::SwitchAccount,
+    })
+}
+
+fn match_account_query(accounts: &[Account], query: &str) -> Vec<AccountId> {
+    let trimmed = query.trim();
+    if let Ok(id) = trimmed.parse::<AccountId>()
+        && accounts.iter().any(|a| a.id == id)
+    {
+        return vec![id];
+    }
+    if let Ok(pos) = trimmed.parse::<usize>()
+        && pos >= 1
+        && let Some(account) = accounts.get(pos - 1)
+    {
+        return vec![account.id];
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let exact: Vec<AccountId> = accounts
+        .iter()
+        .filter(|account| {
+            let slug = account.slug();
+            account.display_name().eq_ignore_ascii_case(&needle)
+                || account.label.eq_ignore_ascii_case(&needle)
+                || account.provider.name().eq_ignore_ascii_case(&needle)
+                || slug.eq_ignore_ascii_case(&needle)
+        })
+        .map(|a| a.id)
+        .collect();
+    if exact.len() == 1 {
+        return exact;
+    }
+    let words: Vec<&str> = needle.split_whitespace().collect();
+    accounts
+        .iter()
+        .filter(|account| {
+            let slug = account.slug();
+            let email = account
+                .identity
+                .as_ref()
+                .map(|id| id.email.as_str())
+                .unwrap_or("");
+            let haystack = format!(
+                "{} {} {slug} {email}",
+                account.display_name(),
+                account.label
+            )
+            .to_ascii_lowercase();
+            words.iter().all(|word| haystack.contains(word))
+        })
+        .map(|a| a.id)
+        .collect()
+}
+
+fn handle_switch_account(state: &mut AppState, arg: Option<&str>) -> Vec<Action> {
+    if let Some(query) = arg.map(str::trim)
+        && (query.eq_ignore_ascii_case("add") || query.eq_ignore_ascii_case("new"))
+    {
+        return vec![Action::Command(Command::new("accounts.add"))];
+    }
+    let accounts = ordered_accounts(state);
+    if accounts.is_empty() {
+        return vec![notice(
+            NoticeLevel::Info,
+            "No accounts available. Open /accounts to sign in.",
+        )];
+    }
+    let Some(query) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return vec![open_account_picker(state, String::new())];
+    };
+    let matches = match_account_query(&accounts, query);
+    match matches.as_slice() {
+        [only] => switch_to_account(state, *only),
+        [] => vec![
+            notice(
+                NoticeLevel::Warning,
+                format!("No account matched \"{query}\"."),
+            ),
+            open_account_picker(state, String::new()),
+        ],
+        _ => vec![open_account_picker(state, query.to_owned())],
+    }
+}
+
+fn switch_to_account(state: &mut AppState, account: AccountId) -> Vec<Action> {
+    state.pending_carry_draft = composer::draft_text(&state.composer);
+    state.select_created_session = true;
+    if let Some(session) = state.model.active {
+        vec![Action::Effect(Effect::Engine(
+            EngineCommand::SwitchAccount { session, account },
+        ))]
+    } else if let Some(project) = state
+        .model
+        .workspace
+        .or_else(|| state.model.projects_newest_first().first().map(|p| p.id))
+    {
+        vec![Action::Effect(Effect::Engine(
+            EngineCommand::CreateSession { account, project },
+        ))]
+    } else {
+        state.select_created_session = false;
+        state.pending_carry_draft = None;
+        vec![notice(
+            NoticeLevel::Info,
+            "Add or open a project before switching accounts.",
+        )]
+    }
+}
+
+fn resolve_dir(base: &std::path::Path, input: &str) -> PathBuf {
+    let trimmed = input.trim();
+    if trimmed == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
+fn export_content(
+    state: &AppState,
+    session: SessionId,
+    title: &str,
+    path: &std::path::Path,
+) -> String {
+    let Some(transcript) = state.model.transcripts.get(&session) else {
+        return String::new();
+    };
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => transcript.to_html(title),
+        Some("jsonl" | "ndjson") => transcript.to_jsonl(title),
+        _ => transcript.to_markdown(title),
     }
 }
 
@@ -1693,6 +2853,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
         commands: &state.commands,
         keymap: &state.keymap,
         focus: state.focus,
+        active: state.model.active,
     };
     let buf = frame.buffer_mut();
     buf.set_style(layout.area, state.theme.pair(Role::Text, Role::Bg));
@@ -1703,29 +2864,95 @@ pub fn view(state: &AppState, frame: &mut Frame) {
     if shown(&layout.header) {
         header::view(&cx, layout.header, buf);
     }
+    let (main_transcript, main_composer, main) = if state.target.is_some() {
+        let main = ViewCx {
+            active: state.main_session,
+            focus: Focus::Sidebar,
+            ..cx
+        };
+        (&state.idle_transcript, &state.idle_composer, main)
+    } else {
+        (&state.transcript, &state.composer, ViewCx { ..cx })
+    };
     if shown(&layout.transcript) {
-        transcript::view(&state.transcript, &cx, layout.transcript, buf);
+        transcript::view(main_transcript, &main, layout.transcript, buf);
     }
     if shown(&layout.composer) {
-        composer::view(&state.composer, &cx, layout.composer, buf);
+        composer::view(main_composer, &main, layout.composer, buf);
     }
     if shown(&layout.footer) {
         composer::view_footer(&state.composer, &cx, layout.footer, buf);
     }
+    let in_pane =
+        state.target.is_some() && matches!(state.focus, Focus::Composer | Focus::Transcript);
     if let Some(area) = layout.terminal.filter(shown) {
-        terminal::view(&state.terminal, &cx, area, buf);
+        let focus = if in_pane {
+            Focus::Terminal
+        } else {
+            state.focus
+        };
+        terminal::view(&state.terminal, &ViewCx { focus, ..cx }, area, buf);
+    }
+    for pane in terminal::panes(&state.terminal, layout) {
+        if pane.kind != terminal::PaneKind::Chat {
+            continue;
+        }
+        let (transcript_state, composer_state, active, focus) = if state.target == Some(pane.id) {
+            (
+                &state.transcript,
+                &state.composer,
+                state.model.active,
+                state.focus,
+            )
+        } else {
+            let active = pane.session.filter(|id| state.model.session(*id).is_some());
+            (
+                &state.idle_transcript,
+                &state.idle_composer,
+                active,
+                Focus::Sidebar,
+            )
+        };
+        let surface = layout::surface(
+            layout,
+            pane.area,
+            composer::wrapped_height(composer_state, pane.area.width),
+        );
+        let pane_cx = ViewCx {
+            layout: &surface,
+            active,
+            focus,
+            ..cx
+        };
+        buf.set_style(pane.area, state.theme.pair(Role::Text, Role::Bg));
+        if shown(&surface.transcript) {
+            transcript::view(transcript_state, &pane_cx, surface.transcript, buf);
+        }
+        if shown(&surface.composer) {
+            composer::view(composer_state, &pane_cx, surface.composer, buf);
+        }
     }
     if !shown(&layout.area) {
         return;
     }
+    let live = state.surface_layout();
     review::view_overlay(&state.review, &cx, layout.area, buf);
-    composer::view_overlay(&state.composer, &cx, layout.area, buf);
+    composer::view_overlay(
+        &state.composer,
+        &ViewCx {
+            layout: &live,
+            ..cx
+        },
+        layout.area,
+        buf,
+    );
     sidebar::view_overlay(&state.sidebar, &cx, layout.area, buf);
-    picker::view_overlay(&state.picker, &cx, layout.area, buf);
+    tree::view_overlay(&state.tree, &cx, layout.area, buf);
     palette::view_overlay(&state.palette, &cx, layout.area, buf);
     inspector::view_overlay(&state.inspector, &cx, layout.area, buf);
     dialog::view_overlay(&state.dialog, &cx, layout.area, buf);
     settings::view_overlay(&state.settings, &cx, layout.area, buf);
+    picker::view_overlay(&state.picker, &cx, layout.area, buf);
     help::view_overlay(&state.help, &cx, layout.area, buf);
     notices::view_overlay(&state.notices, &cx, layout.area, buf);
 }
@@ -1764,7 +2991,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_sends_the_message_and_a_second_message_waits_in_the_queue() {
+    fn enter_steers_running_turn_and_tab_or_alt_enter_queues_follow_up() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
         let session = state.model.active.unwrap();
@@ -1779,8 +3006,17 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+        type_text(&mut state, "steer now");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "steer now".into(),
+                attachments: Vec::new(),
+            })]
+        );
         type_text(&mut state, "second");
-        assert_eq!(press(&mut state, "enter"), Vec::new());
+        assert_eq!(press(&mut state, "tab"), Vec::new());
         assert_eq!(composer::queued(&state.composer, session), 1);
 
         let effects = update(
@@ -1823,6 +3059,7 @@ mod tests {
             updated_at: state.model.now,
             archived: false,
             worktree: false,
+            parent: None,
         };
         update(
             &mut state,
@@ -1890,7 +3127,7 @@ mod tests {
             press(&mut state, "ctrl+c"),
             vec![Effect::Engine(EngineCommand::CancelTurn { session })],
         );
-        assert!(render(&state).contains("› follow-up draft"));
+        assert!(render(&state).contains("│ follow-up draft"));
     }
 
     #[test]
@@ -1923,11 +3160,15 @@ mod tests {
 
     #[test]
     fn no_terminal_size_panics_with_any_overlay_open() {
-        let overlays: [&[&str]; 14] = [
+        let overlays: [&[&str]; 23] = [
             &[],
+            &["ctrl+t", "ctrl+d", "/"],
             &["ctrl+p"],
             &["ctrl+n"],
             &["ctrl+t"],
+            &["ctrl+shift+g"],
+            &["ctrl+shift+g", "enter"],
+            &["ctrl+shift+g", "enter", "ctrl+shift+b"],
             &["alt+3", "ctrl+u"],
             &["ctrl+b", "ctrl+shift+n"],
             &["/"],
@@ -1938,6 +3179,11 @@ mod tests {
             &["text:?"],
             &["f6", "text:?"],
             &["text:/mcp", "enter"],
+            &["text:/tree", "enter"],
+            &["text:/scoped-models", "enter"],
+            &["text:/statusline", "enter"],
+            &["text:/presets", "enter"],
+            &["text:/account", "enter"],
         ];
         for keys in overlays {
             for width in (0..=170).step_by(5) {
@@ -2019,5 +3265,296 @@ mod tests {
                 cwd: session.cwd.clone(),
             })]
         );
+    }
+
+    #[test]
+    fn codex_and_pi_session_commands_and_keymap_rebind_work() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+
+        type_text(&mut state, "/goal Finish migration");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SetGoal {
+                session: session.id,
+                goal: Some(SessionGoal {
+                    objective: "Finish migration".into(),
+                    paused: false,
+                }),
+            })]
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionGoal {
+                session: session.id,
+                goal: Some(SessionGoal {
+                    objective: "Finish migration".into(),
+                    paused: false,
+                }),
+            }),
+        );
+        type_text(&mut state, "/goal pause");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SetGoal {
+                session: session.id,
+                goal: Some(SessionGoal {
+                    objective: "Finish migration".into(),
+                    paused: true,
+                }),
+            })]
+        );
+
+        type_text(&mut state, "/clone");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::CloneSession {
+                session: session.id,
+            })]
+        );
+
+        type_text(&mut state, "/side check risks");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::CreateSideSession {
+                parent: session.id,
+            })]
+        );
+
+        type_text(&mut state, "/name New Title");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::RenameSession {
+                session: session.id,
+                title: "New Title".into(),
+            })]
+        );
+
+        type_text(&mut state, "/pwd");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|e| matches!(e, Effect::CopyText(_))));
+
+        type_text(&mut state, "/cd /tmp");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::ChangeDirectory {
+                session: session.id,
+                cwd: PathBuf::from("/tmp"),
+            })]
+        );
+
+        type_text(&mut state, "/reload");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::ReloadConfig]);
+
+        type_text(&mut state, "/export out.jsonl");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::ExportTranscript { path, content }
+                if path.ends_with("out.jsonl") && content.contains("\"type\":\"session\"")
+        )));
+
+        type_text(&mut state, "/keymap");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Keybindings"));
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Rebind"));
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "f9");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::SaveKeybinding { key, .. } if key == "f9"
+        )));
+    }
+
+    #[test]
+    fn the_account_switcher_opens_from_the_slash_menu_a_key_and_an_inline_query() {
+        let mut state = booted(120, 30);
+        let workspace_session = state.model.active.unwrap();
+        let claude = state
+            .model
+            .accounts
+            .iter()
+            .find(|a| a.display_name() == "Claude main")
+            .unwrap()
+            .id;
+        let codex_personal = state
+            .model
+            .accounts
+            .iter()
+            .find(|a| a.display_name() == "Codex personal")
+            .unwrap()
+            .id;
+
+        type_text(&mut state, "/account claude");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SwitchAccount {
+                session: workspace_session,
+                account: claude,
+            })]
+        );
+
+        type_text(&mut state, "/account codex");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Switch account"));
+        assert!(render(&state).contains("Codex personal"));
+        assert!(!render(&state).contains("Claude main"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SwitchAccount {
+                session: workspace_session,
+                account: codex_personal,
+            })]
+        );
+
+        type_text(&mut state, "unsent prompt");
+        press(&mut state, "alt+s");
+        assert!(render(&state).contains("Switch account"));
+        type_text(&mut state, "claude");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SwitchAccount {
+                session: workspace_session,
+                account: claude,
+            })]
+        );
+        let new_session = hl_core::SessionMeta {
+            id: SessionId::from_u128(0xABCD),
+            account: claude,
+            project: state.model.active_session().unwrap().project,
+            title: "New session".into(),
+            cwd: state.model.active_session().unwrap().cwd.clone(),
+            branch: Some("main".into()),
+            updated_at: state.model.now,
+            archived: false,
+            worktree: false,
+            parent: Some(workspace_session),
+        };
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(new_session)),
+        );
+        assert_eq!(state.model.active, Some(SessionId::from_u128(0xABCD)));
+        assert!(render(&state).contains("unsent prompt"));
+    }
+
+    fn click(column: u16, row: u16) -> Action {
+        Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn the_split_screen_opens_hyperlattice_and_the_sidebar_feeds_the_focused_pane() {
+        let mut state = booted(150, 32);
+        press(&mut state, "ctrl+b");
+        let workspace = state.model.active.unwrap();
+        let effects = press(&mut state, "ctrl+t");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Terminal(_))));
+        let screen = render(&state);
+        assert!(screen.contains("[1] New chat"), "{screen}");
+        assert!(screen.contains("Type to start a new chat"));
+        assert!(state.when_context().get("paneFocus"));
+        assert_eq!(state.prefs().last_session, Some(workspace));
+
+        press(&mut state, "f6");
+        assert_eq!(state.focus, Focus::Sidebar);
+        for _ in 0..3 {
+            press(&mut state, "down");
+        }
+        press(&mut state, "enter");
+        assert_eq!(state.model.active_session().unwrap().title, "fix-auth-bug");
+        assert!(render(&state).contains("[1] fix-auth-bug · Claude main"));
+        assert_eq!(state.prefs().last_session, Some(workspace));
+
+        let composer = state.layout.composer;
+        update(&mut state, click(composer.x + 3, composer.y + 1));
+        assert_eq!(state.model.active, Some(workspace));
+        assert_eq!(state.focus, Focus::Composer);
+        assert!(!state.when_context().get("paneFocus"));
+        assert!(render(&state).contains("[1] fix-auth-bug · Claude main"));
+    }
+
+    #[test]
+    fn dragging_the_divider_resizes_the_split_and_saves_it() {
+        let mut state = booted(150, 32);
+        press(&mut state, "ctrl+t");
+        let terminal = state.layout.terminal.unwrap();
+        assert_eq!(state.layout.transcript.width, 75);
+        let mouse = |kind, column| {
+            Action::Mouse(MouseEvent {
+                kind,
+                column,
+                row: terminal.y + 5,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let left = ratatui::crossterm::event::MouseButton::Left;
+        update(&mut state, mouse(MouseEventKind::Down(left), terminal.x));
+        update(&mut state, mouse(MouseEventKind::Drag(left), 50));
+        assert_eq!(state.layout.transcript.width, 50);
+        assert_eq!(state.layout.terminal.unwrap().x, 50);
+        update(&mut state, mouse(MouseEventKind::Drag(left), 90));
+        let effects = update(&mut state, mouse(MouseEventKind::Up(left), 90));
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(state.layout.transcript.width, 90);
+        assert_eq!(state.prefs().side_chat_width, Some(90));
+        update(&mut state, mouse(MouseEventKind::Drag(left), 20));
+        assert_eq!(state.layout.transcript.width, 90);
+    }
+
+    #[test]
+    fn typing_in_an_empty_pane_starts_a_chat_there_and_a_shell_is_one_key_away() {
+        let mut state = booted(150, 32);
+        let workspace = state.model.active.unwrap();
+        press(&mut state, "ctrl+t");
+        type_text(&mut state, "hello");
+        let effects = press(&mut state, "enter");
+        let [Effect::Engine(EngineCommand::CreateSession { account, project })] = effects[..]
+        else {
+            panic!("expected one CreateSession, got {effects:?}");
+        };
+        let id = SessionId::from_u128(0xF01);
+        let created = hl_core::SessionMeta {
+            id,
+            account,
+            project,
+            title: "Pane chat".into(),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: state.model.now,
+            archived: false,
+            worktree: false,
+            parent: None,
+        };
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(created)),
+        );
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session: id,
+            text: "hello".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(render(&state).contains("[1] Pane chat"));
+        assert_eq!(state.prefs().last_session, Some(workspace));
+
+        let effects = press(&mut state, "ctrl+alt+d");
+        assert!(
+            matches!(
+                effects[..],
+                [Effect::Terminal(terminal::Operation::Spawn { .. })]
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(state.focus, Focus::Terminal);
+        assert!(render(&state).contains("[2] Shell"));
     }
 }

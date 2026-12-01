@@ -10,7 +10,7 @@ Status: plan only. No code exists yet. Items marked "unverified" must be settled
 - Hold any number of accounts per provider, for example three Codex accounts and three Devin accounts, each with its own login, sessions and usage.
 - Show usage for every account at once, with the same limit windows each CLI shows in its own usage screen.
 - Keep several sessions running at the same time, across providers and accounts.
-- Run on Windows Terminal, Ghostty, WezTerm and other modern terminals.
+- Run in any modern terminal on Windows, macOS and Linux.
 - Start from a complete base skeleton, described below, so every later phase adds behavior to a UI that already has its final shape.
 
 ## Non-goals

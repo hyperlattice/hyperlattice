@@ -1,6 +1,5 @@
-use super::{Builder, Found, Source, title_from};
+use super::{AccountRef, Builder, Found, Source, title_from};
 use chrono::DateTime;
-use hl_core::AccountSlot;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -16,7 +15,7 @@ fn open(db: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-pub(super) fn scan(db: &Path, limit: usize) -> Vec<Found> {
+pub(super) fn scan(account: &AccountRef, db: &Path, limit: usize) -> Vec<Found> {
     let read = || -> rusqlite::Result<Vec<Found>> {
         let connection = open(db)?;
         let mut statement = connection.prepare(
@@ -35,7 +34,7 @@ pub(super) fn scan(db: &Path, limit: usize) -> Vec<Found> {
             .flatten()
             .filter_map(|(id, cwd, title, updated)| {
                 Some(Found {
-                    slot: AccountSlot::DevinMain,
+                    account: account.clone(),
                     title: title
                         .as_deref()
                         .and_then(title_from)
@@ -136,7 +135,11 @@ mod tests {
             )
             .unwrap();
         drop(connection);
-        let found = scan(&db, 10);
+        let found = scan(
+            &AccountRef::from_slot(hl_core::AccountSlot::DevinMain),
+            &db,
+            10,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Plan the UI");
         let events = load(&db, "quiet-fox").unwrap().finish();

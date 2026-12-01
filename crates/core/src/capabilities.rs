@@ -19,8 +19,6 @@ pub struct Capabilities {
     pub mcp_status: bool,
     pub in_app_login: bool,
     pub session_list: bool,
-    #[serde(default)]
-    pub native_handoff: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

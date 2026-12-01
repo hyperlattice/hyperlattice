@@ -1,9 +1,13 @@
 use crate::app::{Action, ActionSender, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::layout::{
-    Direction, SplitAxis, Splits, terminal_neighbor, terminal_regions, terminal_tabs,
+    Direction, Layout, SplitAxis, Splits, TerminalDock, terminal_neighbor, terminal_regions,
+    terminal_tabs,
 };
+use crate::picker::{Item, Kind, Purpose, Spec};
+use crate::prefs::Prefs;
 use crate::{theme::Role, ui};
+use hl_core::{Notice, NoticeLevel, SessionId};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -12,12 +16,27 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Block, Borders, Widget};
 use std::path::PathBuf;
 use tui_term::widget::{Cursor, PseudoTerminal};
+use unicode_width::UnicodeWidthStr;
 
-const MAX_SPLITS: usize = 6;
+const MAX_SPLITS: usize = 9;
 const SCROLLBACK: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PaneId(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneKind {
+    Shell,
+    Chat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneView {
+    pub id: PaneId,
+    pub kind: PaneKind,
+    pub session: Option<SessionId>,
+    pub area: Rect,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
@@ -41,6 +60,9 @@ pub enum Operation {
 
 pub struct State {
     open: bool,
+    side_chat_width: Option<u16>,
+    dragging: bool,
+    broadcast: bool,
     tabs: Vec<Tab>,
     tab: usize,
     next_id: u64,
@@ -55,6 +77,9 @@ struct Tab {
 
 struct Pane {
     id: PaneId,
+    kind: PaneKind,
+    session: Option<SessionId>,
+    label: Option<String>,
     cwd: Option<PathBuf>,
     parser: Option<vt100::Parser<Replies>>,
     ended: bool,
@@ -91,17 +116,23 @@ impl State {
     pub fn new(_actions: ActionSender) -> Self {
         Self {
             open: false,
+            side_chat_width: None,
+            dragging: false,
+            broadcast: false,
             tabs: Vec::new(),
             tab: 0,
             next_id: 1,
         }
     }
 
-    fn pane(&mut self, cx: &UpdateCx) -> Pane {
+    fn pane(&mut self, cx: &UpdateCx, kind: PaneKind) -> Pane {
         let id = PaneId(self.next_id);
         self.next_id += 1;
         Pane {
             id,
+            kind,
+            session: None,
+            label: None,
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             parser: None,
             ended: false,
@@ -109,8 +140,8 @@ impl State {
         }
     }
 
-    fn add_tab(&mut self, cx: &UpdateCx) {
-        let pane = self.pane(cx);
+    fn add_tab(&mut self, cx: &UpdateCx, kind: PaneKind) {
+        let pane = self.pane(cx, kind);
         self.tab = self.tabs.len();
         self.tabs.push(Tab {
             splits: Splits::Pane(pane.id),
@@ -149,13 +180,41 @@ pub enum Msg {
         bytes: Vec<u8>,
     },
     Exited(PaneId),
+    Bind {
+        pane: PaneId,
+        session: Option<SessionId>,
+    },
+    Activate(PaneId),
+    Picked {
+        tag: String,
+        value: String,
+    },
 }
 
 pub fn commands() -> Vec<CommandSpec> {
     [
-        ("terminal.toggle", "Terminal: open or close the drawer"),
+        (
+            "terminal.toggle",
+            "Terminal: open or close the split screen",
+        ),
+        (
+            "terminal.grid",
+            "Terminal: split the right side into a grid of chats",
+        ),
+        (
+            "terminal.broadcast",
+            "Terminal: broadcast command or toggle sync input to all panes",
+        ),
+        (
+            "terminal.spawn",
+            "Terminal: spawn a new pane running a CLI or command",
+        ),
+        ("terminal.focusPane", "Terminal: focus pane by number (1-9)"),
+        ("terminal.renamePane", "Terminal: label the active pane"),
         ("terminal.new", "Terminal: new terminal tab"),
+        ("terminal.newShell", "Terminal: new shell tab"),
         ("terminal.split", "Terminal: split the selected tab"),
+        ("terminal.splitShell", "Terminal: split with a shell"),
         ("terminal.splitDown", "Terminal: split below"),
         ("terminal.zoom", "Terminal: toggle split zoom"),
         (
@@ -171,6 +230,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectTab", "Terminal: select a tab by number"),
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
+        (
+            "terminal.stopAll",
+            "Terminal: stop all background terminals",
+        ),
         ("terminal.nextTab", "Terminal: next terminal tab"),
         ("terminal.prevTab", "Terminal: previous terminal tab"),
         ("terminal.nextPane", "Terminal: focus the next split"),
@@ -191,6 +254,58 @@ pub fn is_open(state: &State) -> bool {
     state.open
 }
 
+pub fn side_chat_width(state: &State) -> Option<u16> {
+    state.side_chat_width
+}
+
+pub fn is_dragging(state: &State) -> bool {
+    state.dragging
+}
+
+pub fn active_pane(state: &State) -> Option<(PaneId, PaneKind)> {
+    let tab = state.tabs.get(state.tab).filter(|_| state.open)?;
+    let pane = tab.panes.get(tab.active)?;
+    Some((pane.id, pane.kind))
+}
+
+pub fn panes(state: &State, layout: &Layout) -> Vec<PaneView> {
+    let (Some(tab), Some(area)) = (state.tabs.get(state.tab), layout.terminal) else {
+        return Vec::new();
+    };
+    if !state.open || area.is_empty() {
+        return Vec::new();
+    }
+    let count = tab.panes.len();
+    terminal_regions(
+        area,
+        &tab.splits,
+        tab.panes[tab.active].id,
+        tab.zoomed,
+        has_left_border(layout.terminal_dock, layout.chat_shown),
+    )
+    .panes
+    .into_iter()
+    .filter_map(|(id, rect)| {
+        let pane = tab.panes.iter().find(|pane| pane.id == id)?;
+        Some(PaneView {
+            id,
+            kind: pane.kind,
+            session: pane.session,
+            area: pane_content(pane.kind, count, tab.zoomed, rect),
+        })
+    })
+    .filter(|view| !view.area.is_empty())
+    .collect()
+}
+
+pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
+    state.side_chat_width = prefs.side_chat_width;
+}
+
+pub fn write_prefs(state: &State, prefs: &mut Prefs) {
+    prefs.side_chat_width = state.side_chat_width;
+}
+
 pub fn preferred_height(_state: &State) -> u16 {
     12
 }
@@ -199,20 +314,50 @@ fn effect(op: Operation) -> Action {
     Action::Effect(Effect::Terminal(op))
 }
 
-fn sync_layout(state: &mut State, area: Option<Rect>) -> Vec<Action> {
+fn pane_has_header(kind: PaneKind, pane_count: usize, zoomed: bool, rect: Rect) -> bool {
+    rect.height >= 3 && (kind == PaneKind::Chat || (pane_count > 1 && !zoomed))
+}
+
+fn pane_content(kind: PaneKind, pane_count: usize, zoomed: bool, rect: Rect) -> Rect {
+    if pane_has_header(kind, pane_count, zoomed, rect) {
+        Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1)
+    } else {
+        rect
+    }
+}
+
+fn has_left_border(dock: TerminalDock, chat_shown: bool) -> bool {
+    dock == TerminalDock::Right && chat_shown
+}
+
+fn sync_layout(
+    state: &mut State,
+    area: Option<Rect>,
+    dock: TerminalDock,
+    chat_shown: bool,
+) -> Vec<Action> {
     let (Some(tab), Some(area)) = (state.tabs.get_mut(state.tab), area) else {
         return Vec::new();
     };
-    let regions = terminal_regions(area, &tab.splits, tab.panes[tab.active].id, tab.zoomed);
+    let pane_count = tab.panes.len();
+    let zoomed = tab.zoomed;
+    let regions = terminal_regions(
+        area,
+        &tab.splits,
+        tab.panes[tab.active].id,
+        zoomed,
+        has_left_border(dock, chat_shown),
+    );
     let mut actions = Vec::new();
     for (id, place) in regions.panes {
         let Some(pane) = tab.panes.iter_mut().find(|pane| pane.id == id) else {
             continue;
         };
-        if place.is_empty() || pane.ended {
+        let content = pane_content(pane.kind, pane_count, zoomed, place);
+        if content.is_empty() || pane.ended || pane.kind == PaneKind::Chat {
             continue;
         }
-        let (rows, cols) = (place.height, place.width);
+        let (rows, cols) = (content.height, content.width);
         if let Some(parser) = &mut pane.parser {
             if parser.screen().size() != (rows, cols) {
                 parser.screen_mut().set_size(rows, cols);
@@ -246,40 +391,318 @@ fn sync_layout(state: &mut State, area: Option<Rect>) -> Vec<Action> {
     actions
 }
 
+fn arrange_grid(state: &mut State, count: usize, cx: &UpdateCx) {
+    let target = count.clamp(1, MAX_SPLITS);
+    state.open = true;
+    if state.tabs.is_empty() {
+        state.add_tab(cx, PaneKind::Chat);
+    }
+    while state.tabs[state.tab].panes.len() < target {
+        let pane = state.pane(cx, PaneKind::Chat);
+        state.tabs[state.tab].panes.push(pane);
+    }
+    let tab = &mut state.tabs[state.tab];
+    while tab.panes.len() > target
+        && let Some(index) = tab
+            .panes
+            .iter()
+            .rposition(|pane| pane.kind == PaneKind::Chat && pane.session.is_none())
+    {
+        tab.panes.remove(index);
+    }
+    tab.active = tab.active.min(tab.panes.len() - 1);
+    let ids: Vec<PaneId> = tab.panes.iter().map(|pane| pane.id).collect();
+    if let Some(splits) = Splits::grid(&ids) {
+        tab.splits = splits;
+    }
+    tab.zoomed = false;
+}
+
+fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'static str)> {
+    if area.height == 0 {
+        return Vec::new();
+    }
+    let items: [(&'static str, &'static str); 3] = [
+        (" Grid ", "terminal.grid"),
+        (" + Shell ", "terminal.splitShell"),
+        (
+            if chat_shown {
+                " Hide chat "
+            } else {
+                " Show chat "
+            },
+            "chat.toggle",
+        ),
+    ];
+    let total: u16 = items
+        .iter()
+        .map(|(label, _)| label.width() as u16 + 1)
+        .sum();
+    if total + 12 > area.width {
+        return Vec::new();
+    }
+    let mut x = area.right() - total;
+    items
+        .into_iter()
+        .map(|(label, command)| {
+            let width = label.width() as u16;
+            let rect = Rect::new(x, area.y, width, 1);
+            x += width + 1;
+            (rect, label, command)
+        })
+        .collect()
+}
+
 fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
     let mut actions = Vec::new();
     match command.id.as_str() {
         "terminal.toggle" => {
             state.open = !state.open;
             if state.open && state.tabs.is_empty() {
-                state.add_tab(cx);
+                state.add_tab(cx, PaneKind::Chat);
             }
         }
-        "terminal.new" => {
-            state.open = true;
-            state.add_tab(cx);
-        }
-        "terminal.split" | "terminal.splitDown" => {
-            let axis = if command.id == "terminal.split" {
-                SplitAxis::Columns
-            } else {
-                SplitAxis::Rows
-            };
-            if let Some(tab) = state.tabs.get(state.tab)
-                && tab.panes.len() < MAX_SPLITS
-                && let Some(area) = cx.layout.terminal
-                && let Some((_, pane_area)) =
-                    terminal_regions(area, &tab.splits, tab.panes[tab.active].id, false)
-                        .panes
+        "terminal.grid" => {
+            let Some(count) = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.trim().parse::<usize>().ok())
+            else {
+                return vec![Action::OpenPicker(Spec {
+                    title: "Split the right side into how many chats?".into(),
+                    kind: Kind::List(
+                        [
+                            ("4", "4 chats · 2 by 2"),
+                            ("2", "2 chats · side by side"),
+                            ("3", "3 chats · one tall, two stacked"),
+                            ("6", "6 chats · 3 by 2"),
+                            ("9", "9 chats · 3 by 3"),
+                        ]
                         .into_iter()
-                        .find(|(id, _)| *id == tab.panes[tab.active].id)
-                && match axis {
+                        .map(|(count, label)| Item::new(count, label))
+                        .collect(),
+                    ),
+                    purpose: Purpose::Module {
+                        owner: "terminal",
+                        tag: "grid".into(),
+                    },
+                })];
+            };
+            arrange_grid(state, count, cx);
+            actions.push(Action::Effect(Effect::SavePrefs));
+            let panes = state.tabs[state.tab].panes.len();
+            actions.push(Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: format!("{panes} chats on the right. Ctrl+Shift+B hides the main chat."),
+            }));
+        }
+        "terminal.broadcast" => {
+            if let Some(cmd) = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if cmd.eq_ignore_ascii_case("off") {
+                    state.broadcast = false;
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Sync input off.".into(),
+                    })];
+                }
+                if cmd.eq_ignore_ascii_case("on") {
+                    state.broadcast = true;
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Sync input on. Typing goes to every shell.".into(),
+                    })];
+                }
+                let mut sent = 0usize;
+                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                    for pane in &mut tab.panes {
+                        if pane.ended || pane.kind == PaneKind::Chat {
+                            continue;
+                        }
+                        if pane.parser.is_some() {
+                            actions.push(effect(Operation::Write {
+                                pane: pane.id,
+                                bytes: format!("{cmd}\r").into_bytes(),
+                            }));
+                        } else {
+                            pane.pending_input = Some(cmd.to_owned());
+                        }
+                        sent += 1;
+                    }
+                }
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: if sent == 0 {
+                        "Open terminals first (e.g. /grid 4) before broadcasting.".into()
+                    } else {
+                        format!("Broadcasted `{cmd}` to {sent} pane(s).")
+                    },
+                }));
+                return actions;
+            }
+            state.broadcast = !state.broadcast;
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: if state.broadcast {
+                    "Sync input on. Typing goes to every shell.".into()
+                } else {
+                    "Sync input off.".into()
+                },
+            })];
+        }
+        "terminal.spawn" => {
+            let cmd = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let label = cmd
+                .as_deref()
+                .and_then(|c| c.split_whitespace().next())
+                .map(str::to_owned);
+            state.open = true;
+            if state.tabs.is_empty() {
+                let mut pane = state.pane(cx, PaneKind::Shell);
+                pane.label = label;
+                pane.pending_input = cmd;
+                state.tab = 0;
+                state.tabs.push(Tab {
+                    splits: Splits::Pane(pane.id),
+                    panes: vec![pane],
+                    active: 0,
+                    zoomed: false,
+                });
+            } else if state.tabs[state.tab].panes.len() < MAX_SPLITS {
+                let mut pane = state.pane(cx, PaneKind::Shell);
+                pane.label = label;
+                pane.pending_input = cmd;
+                let tab = &mut state.tabs[state.tab];
+                tab.panes.push(pane);
+                tab.active = tab.panes.len() - 1;
+                let ids: Vec<PaneId> = tab.panes.iter().map(|p| p.id).collect();
+                if let Some(splits) = Splits::grid(&ids) {
+                    tab.splits = splits;
+                }
+                tab.zoomed = false;
+            } else {
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!("Maximum of {MAX_SPLITS} panes reached in this tab."),
+                }));
+            }
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
+        "terminal.focusPane" => {
+            if let Some(index) = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.trim().parse::<usize>().ok())
+                .and_then(|index| index.checked_sub(1))
+                && let Some(tab) = state.tabs.get_mut(state.tab)
+                && index < tab.panes.len()
+            {
+                tab.active = index;
+                state.open = true;
+            }
+        }
+        "terminal.renamePane" => {
+            if let Some(name) = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(pane) = state.active() {
+                    pane.label = Some(name.to_owned());
+                }
+                return Vec::new();
+            }
+            let initial = state
+                .active()
+                .and_then(|pane| pane.label.clone())
+                .unwrap_or_default();
+            return vec![Action::OpenPicker(Spec {
+                title: "Rename active terminal pane".into(),
+                kind: Kind::Input { initial },
+                purpose: Purpose::Module {
+                    owner: "terminal",
+                    tag: "rename".into(),
+                },
+            })];
+        }
+        "terminal.new" | "terminal.newShell" => {
+            let kind = if command.id == "terminal.newShell" {
+                PaneKind::Shell
+            } else {
+                PaneKind::Chat
+            };
+            state.open = true;
+            state.add_tab(cx, kind);
+        }
+        "terminal.stopAll" => {
+            let mut stopped = 0usize;
+            for tab in state.tabs.drain(..) {
+                for pane in tab.panes {
+                    actions.push(effect(Operation::Close(pane.id)));
+                    stopped += 1;
+                }
+            }
+            state.tab = 0;
+            state.open = false;
+            actions.push(Action::Focus(Focus::Composer));
+            actions.push(Action::Notify(hl_core::Notice {
+                level: hl_core::NoticeLevel::Info,
+                text: if stopped == 0 {
+                    "No background terminals running.".into()
+                } else {
+                    format!("Stopped {stopped} background terminal(s).")
+                },
+            }));
+        }
+        "terminal.split" | "terminal.splitDown" | "terminal.splitShell" => {
+            let axis = if command.id == "terminal.splitDown" {
+                SplitAxis::Rows
+            } else {
+                SplitAxis::Columns
+            };
+            let kind = if command.id == "terminal.splitShell" {
+                PaneKind::Shell
+            } else {
+                PaneKind::Chat
+            };
+            let fits = |tab: &Tab| {
+                let Some(area) = cx.layout.terminal.filter(|_| state.open) else {
+                    return !state.open;
+                };
+                let active = tab.panes[tab.active].id;
+                terminal_regions(
+                    area,
+                    &tab.splits,
+                    active,
+                    false,
+                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
+                )
+                .panes
+                .into_iter()
+                .find(|(id, _)| *id == active)
+                .is_some_and(|(_, pane_area)| match axis {
                     SplitAxis::Columns => pane_area.width >= 17,
                     SplitAxis::Rows => pane_area.height >= 5,
-                }
+                })
+            };
+            if state.tabs.is_empty() {
+                state.add_tab(cx, kind);
+            } else if let Some(tab) = state.tabs.get(state.tab)
+                && tab.panes.len() < MAX_SPLITS
+                && fits(tab)
             {
                 let cwd = tab.panes[tab.active].cwd.clone();
-                let mut pane = state.pane(cx);
+                let mut pane = state.pane(cx, kind);
                 pane.cwd = cwd;
                 let tab = &mut state.tabs[state.tab];
                 tab.splits.split(tab.panes[tab.active].id, pane.id, axis);
@@ -287,6 +710,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 tab.panes.insert(tab.active, pane);
                 tab.zoomed = false;
             }
+            state.open = true;
         }
         "terminal.zoom" => {
             if let Some(tab) = state.tabs.get_mut(state.tab)
@@ -309,7 +733,13 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 && let Some(area) = cx.layout.terminal
             {
                 let active = tab.panes[tab.active].id;
-                let regions = terminal_regions(area, &tab.splits, active, false);
+                let regions = terminal_regions(
+                    area,
+                    &tab.splits,
+                    active,
+                    false,
+                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
+                );
                 if let Some(id) = terminal_neighbor(&regions.panes, active, direction)
                     && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
                 {
@@ -380,7 +810,12 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
         Focus::Composer
     }));
     if state.open {
-        actions.extend(sync_layout(state, cx.layout.terminal));
+        actions.extend(sync_layout(
+            state,
+            cx.layout.terminal,
+            cx.layout.terminal_dock,
+            cx.layout.chat_shown,
+        ));
     }
     actions
 }
@@ -388,13 +823,26 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(cmd) => return command(state, &cmd, cx),
-        Msg::Layout(area) => return sync_layout(state, area),
+        Msg::Layout(area) => {
+            return sync_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
+        }
+        Msg::Picked { tag, value } if tag == "rename" => {
+            if let Some(pane) = state.active() {
+                let trimmed = value.trim();
+                pane.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+        }
+        Msg::Picked { tag, value } if tag == "grid" => {
+            return command(state, &Command::with_arg("terminal.grid", value), cx);
+        }
+        Msg::Picked { .. } => {}
         Msg::Run { cwd, command } => {
             state.open = true;
-            let mut pane = state.pane(cx);
+            let mut pane = state.pane(cx, PaneKind::Shell);
             if let Some(dir) = cwd {
                 pane.cwd = Some(dir);
             }
+            pane.label = command.split_whitespace().next().map(str::to_owned);
             pane.pending_input = Some(command);
             state.tab = state.tabs.len();
             state.tabs.push(Tab {
@@ -403,7 +851,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 active: 0,
                 zoomed: false,
             });
-            let mut actions = sync_layout(state, cx.layout.terminal);
+            let mut actions = sync_layout(
+                state,
+                cx.layout.terminal,
+                cx.layout.terminal_dock,
+                cx.layout.chat_shown,
+            );
             actions.push(Action::Focus(Focus::Terminal));
             return actions;
         }
@@ -421,7 +874,43 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 pane.ended = true;
             }
         }
+        Msg::Bind { pane, session } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.session = session;
+            }
+        }
+        Msg::Activate(id) => {
+            if let Some((index, tab)) = state
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .find(|(_, tab)| tab.panes.iter().any(|pane| pane.id == id))
+                && let Some(active) = tab.panes.iter().position(|pane| pane.id == id)
+            {
+                tab.active = active;
+                state.tab = index;
+            }
+        }
         Msg::Key(key) => {
+            if state.broadcast {
+                let mut actions = Vec::new();
+                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                    for pane in &mut tab.panes {
+                        if !pane.ended
+                            && let Some(parser) = &mut pane.parser
+                            && let Some(bytes) =
+                                key_bytes(key, parser.screen().application_cursor())
+                        {
+                            parser.screen_mut().set_scrollback(0);
+                            actions.push(effect(Operation::Write {
+                                pane: pane.id,
+                                bytes,
+                            }));
+                        }
+                    }
+                }
+                return actions;
+            }
             if let Some(pane) = state.active()
                 && !pane.ended
                 && let Some(parser) = &mut pane.parser
@@ -435,6 +924,28 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Paste(text) => {
+            if state.broadcast {
+                let mut actions = Vec::new();
+                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                    for pane in &mut tab.panes {
+                        if !pane.ended
+                            && let Some(parser) = &mut pane.parser
+                        {
+                            let bytes = if parser.screen().bracketed_paste() {
+                                format!("\x1b[200~{text}\x1b[201~").into_bytes()
+                            } else {
+                                text.as_bytes().to_vec()
+                            };
+                            parser.screen_mut().set_scrollback(0);
+                            actions.push(effect(Operation::Write {
+                                pane: pane.id,
+                                bytes,
+                            }));
+                        }
+                    }
+                }
+                return actions;
+            }
             if let Some(pane) = state.active()
                 && !pane.ended
                 && let Some(parser) = &mut pane.parser
@@ -452,23 +963,60 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Mouse(mouse) => {
+            if state.dragging {
+                match mouse.kind {
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        state.side_chat_width =
+                            Some(mouse.column.saturating_sub(cx.layout.header.x));
+                    }
+                    MouseEventKind::Up(_) | MouseEventKind::Down(_) => {
+                        state.dragging = false;
+                        return vec![Action::Effect(Effect::SavePrefs)];
+                    }
+                    _ => {}
+                }
+                return Vec::new();
+            }
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown)
+                && cx
+                    .layout
+                    .terminal
+                    .is_some_and(|area| mouse.column == area.x)
+            {
+                state.dragging = true;
+                return Vec::new();
+            }
             if let Some(area) = cx.layout.terminal
                 && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && let Some((index, _)) = terminal_tabs(area, state.tabs.len(), state.tab)
-                    .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
             {
-                return vec![Action::Command(Command::with_arg(
-                    "terminal.selectTab",
-                    (index + 1).to_string(),
-                ))];
+                if let Some((_, _, cmd)) = header_buttons(area, cx.layout.chat_shown)
+                    .into_iter()
+                    .find(|(rect, _, _)| ui::contains(*rect, mouse.column, mouse.row))
+                {
+                    return vec![Action::Command(Command::new(cmd))];
+                }
+                if let Some((index, _)) = terminal_tabs(area, state.tabs.len(), state.tab)
+                    .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
+                {
+                    return vec![Action::Command(Command::with_arg(
+                        "terminal.selectTab",
+                        (index + 1).to_string(),
+                    ))];
+                }
             }
             if let Some(area) = cx.layout.terminal
                 && let Some(tab) = state.tabs.get_mut(state.tab)
-                && let Some((id, _)) =
-                    terminal_regions(area, &tab.splits, tab.panes[tab.active].id, tab.zoomed)
-                        .panes
-                        .into_iter()
-                        .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
+                && let Some((id, _)) = terminal_regions(
+                    area,
+                    &tab.splits,
+                    tab.panes[tab.active].id,
+                    tab.zoomed,
+                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
+                )
+                .panes
+                .into_iter()
+                .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
                 && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
             {
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -535,6 +1083,23 @@ fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
+    match pane.kind {
+        PaneKind::Shell => pane
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("Shell {}", pane.id.0)),
+        PaneKind::Chat => {
+            let session = pane.session.and_then(|id| cx.model.session(id));
+            let title = session.map_or_else(|| "New chat".to_owned(), |s| s.title.clone());
+            match session.and_then(|s| cx.model.account(s.account)) {
+                Some(account) => format!("{title} · {}", account.display_name()),
+                None => title,
+            }
+        }
+    }
+}
+
 pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let focused = cx.focus == Focus::Terminal;
     let Some(tab) = state.tabs.get(state.tab) else {
@@ -545,24 +1110,41 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let shell = &tab.panes[tab.active];
     let status = if shell.ended { " · Exited" } else { "" };
     let zoom = if tab.zoomed { " · Zoomed" } else { "" };
+    let sync = if state.broadcast { " · SYNC" } else { "" };
+    let active_label = pane_name(shell, cx);
     let title = format!(
-        " Terminal {}/{} · Shell {} · {} pane(s){status}{zoom} ",
+        " Terminal {}/{}{zoom}{sync}{status} · {active_label} · {} pane(s) ",
         state.tab + 1,
         state.tabs.len(),
-        shell.id.0,
         tab.panes.len()
     );
+    let buttons = header_buttons(area, cx.layout.chat_shown);
+    let tabs_right = buttons.first().map_or(area.right(), |(rect, _, _)| rect.x);
+    let room = usize::from(tabs_right.saturating_sub(area.x + 2));
+    let title: String = title.chars().take(room).collect();
+    let left_border = has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown);
+    let borders = if left_border {
+        Borders::TOP | Borders::LEFT
+    } else {
+        Borders::TOP
+    };
     Block::new()
-        .borders(Borders::TOP)
+        .borders(borders)
         .title(title)
-        .border_style(theme.fg(if focused {
+        .border_style(theme.fg(if focused || state.dragging {
             Role::BorderFocus
         } else {
             Role::Border
         }))
         .style(style)
         .render(area, buf);
-    for (index, rect) in terminal_tabs(area, state.tabs.len(), state.tab) {
+    let tabs_area = Rect::new(
+        area.x,
+        area.y,
+        tabs_right.saturating_sub(area.x),
+        area.height.min(1),
+    );
+    for (index, rect) in terminal_tabs(tabs_area, state.tabs.len(), state.tab) {
         let style = if index == state.tab {
             theme.pair(Role::SelectionFg, Role::SelectionBg)
         } else {
@@ -577,7 +1159,17 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             style,
         );
     }
-    let regions = terminal_regions(area, &tab.splits, shell.id, tab.zoomed);
+    for (rect, label, _) in buttons {
+        buf.set_stringn(
+            rect.x,
+            rect.y,
+            label,
+            usize::from(rect.width),
+            theme.pair(Role::TextMuted, Role::HeaderBg),
+        );
+    }
+    let pane_count = tab.panes.len();
+    let regions = terminal_regions(area, &tab.splits, shell.id, tab.zoomed, left_border);
     for (axis, divider) in regions.dividers {
         let symbol = match axis {
             SplitAxis::Columns => "│",
@@ -593,17 +1185,56 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         if rect.is_empty() {
             continue;
         }
-        if let Some(pane) = tab.panes.iter().find(|pane| pane.id == id)
-            && let Some(parser) = &pane.parser
-        {
+        let Some((pane_index, pane)) = tab.panes.iter().enumerate().find(|(_, pane)| pane.id == id)
+        else {
+            continue;
+        };
+        let is_active = id == shell.id;
+        if pane_has_header(pane.kind, pane_count, tab.zoomed, rect) {
+            let mark = if pane.ended {
+                "×"
+            } else if is_active && focused {
+                "●"
+            } else {
+                "○"
+            };
+            let name = pane_name(pane, cx);
+            let ended_note = if pane.ended { " · exited" } else { "" };
+            let sync_note = if state.broadcast && !pane.ended {
+                " · sync"
+            } else {
+                ""
+            };
+            let bar_style = if is_active && focused {
+                theme.pair(Role::SelectionFg, Role::SelectionBg)
+            } else if pane.ended {
+                theme.pair(Role::Error, Role::HeaderBg)
+            } else {
+                theme.pair(Role::TextMuted, Role::HeaderBg)
+            };
+            let bar = Rect::new(rect.x, rect.y, rect.width, 1);
+            buf.set_style(bar, bar_style);
+            buf.set_stringn(
+                rect.x,
+                rect.y,
+                format!(" {mark} [{}] {name}{ended_note}{sync_note}", pane_index + 1),
+                usize::from(rect.width),
+                bar_style,
+            );
+        }
+        let content = pane_content(pane.kind, pane_count, tab.zoomed, rect);
+        if content.is_empty() {
+            continue;
+        }
+        if let Some(parser) = &pane.parser {
             let mut cursor = Cursor::default();
-            if !focused || id != shell.id || pane.ended || parser.screen().scrollback() > 0 {
+            if !focused || !is_active || pane.ended || parser.screen().scrollback() > 0 {
                 cursor.hide();
             }
             PseudoTerminal::new(parser.screen())
                 .style(style)
                 .cursor(cursor)
-                .render(rect, buf);
+                .render(content, buf);
         }
     }
 }
@@ -617,9 +1248,9 @@ mod tests {
     #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
         let mut state = booted(100, 30);
-        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+t")[..]
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
         else {
-            panic!("opening the drawer did not spawn a shell");
+            panic!("splitting with a shell did not spawn one");
         };
         assert!(render(&state).contains("Terminal 1/1"));
         let output = |bytes: &[u8]| {
@@ -646,35 +1277,32 @@ mod tests {
 
     #[test]
     fn nested_splits_focus_and_zoom_the_shell_that_receives_input() {
-        let mut state = booted(100, 30);
+        let mut state = booted(120, 30);
         let [Effect::Terminal(Operation::Spawn { pane: left, .. })] =
-            press(&mut state, "ctrl+t")[..]
+            press(&mut state, "ctrl+alt+d")[..]
         else {
             panic!("expected the first shell");
         };
-        let side_by_side = press(&mut state, "ctrl+d");
-        let Some(Effect::Terminal(Operation::Spawn {
-            pane: right,
-            rows,
-            cols,
-            ..
+        let side_by_side = press(&mut state, "ctrl+alt+d");
+        let Some(&Effect::Terminal(Operation::Spawn {
+            pane: right, rows, ..
         })) = side_by_side.last()
         else {
             panic!("expected the right shell");
         };
         let stacked = press(&mut state, "ctrl+shift+d");
-        let Some(Effect::Terminal(Operation::Spawn {
-            pane: bottom,
-            rows: bottom_rows,
-            cols: bottom_cols,
-            ..
-        })) = stacked.last()
-        else {
-            panic!("expected the bottom shell");
-        };
-        assert_ne!(right, bottom);
-        assert_eq!(cols, bottom_cols);
-        assert!(bottom_rows < rows);
+        assert!(
+            !stacked
+                .iter()
+                .any(|e| matches!(e, Effect::Terminal(Operation::Spawn { .. })))
+        );
+        assert!(stacked.iter().any(|e| matches!(
+            e,
+            Effect::Terminal(Operation::Resize { pane, rows: shorter, .. })
+                if *pane == right && *shorter < rows
+        )));
+        assert!(state.when_context().get("paneFocus"));
+        assert!(render(&state).contains("New chat"));
         press(&mut state, "ctrl+alt+left");
         assert_eq!(
             press(&mut state, "x"),
@@ -683,17 +1311,76 @@ mod tests {
                 bytes: b"x".to_vec()
             })]
         );
-        assert!(
-            matches!(press(&mut state, "ctrl+shift+z")[..], [Effect::Terminal(Operation::Resize { pane, cols: 100, .. })] if pane == left)
-        );
+        assert!(press(&mut state, "ctrl+shift+z").iter().any(
+            |e| matches!(e, Effect::Terminal(Operation::Resize { pane, .. }) if *pane == left)
+        ));
         assert!(render(&state).contains("Zoomed"));
         press(&mut state, "ctrl+alt+right");
         assert_eq!(
             press(&mut state, "x"),
             vec![Effect::Terminal(Operation::Write {
-                pane: *right,
+                pane: right,
                 bytes: b"x".to_vec()
             })]
         );
+    }
+
+    #[test]
+    fn the_grid_opens_hyperlattice_panes_and_sync_input_reaches_only_shells() {
+        let mut state = booted(160, 34);
+        press(&mut state, "ctrl+shift+g");
+        assert!(render(&state).contains("4 chats · 2 by 2"));
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Terminal(Operation::Spawn { .. })))
+        );
+        assert!(state.layout.chat_shown);
+        assert_eq!(
+            state.layout.terminal_dock,
+            crate::layout::TerminalDock::Right
+        );
+        let screen = render(&state);
+        for pane in 1..=4 {
+            assert!(screen.contains(&format!("[{pane}] New chat")), "{screen}");
+        }
+        assert!(!screen.contains("Shell 1"));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg("terminal.grid", "2")),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("[2] New chat") && !screen.contains("[3]"));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg("terminal.grid", "4")),
+        );
+
+        press(&mut state, "ctrl+shift+b");
+        assert!(!state.layout.chat_shown);
+        assert!(render(&state).contains("+ Chat"));
+        assert!(state.when_context().get("paneFocus"));
+
+        let spawned = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let [Effect::Terminal(Operation::Spawn { pane: shell, .. })] = spawned[..] else {
+            panic!("splitting with a shell did not spawn one: {spawned:?}");
+        };
+        press(&mut state, "ctrl+alt+s");
+        assert!(render(&state).contains("SYNC"));
+        assert_eq!(
+            press(&mut state, "z"),
+            vec![Effect::Terminal(Operation::Write {
+                pane: shell,
+                bytes: b"z".to_vec()
+            })]
+        );
+
+        press(&mut state, "ctrl+shift+b");
+        assert!(state.layout.chat_shown);
+        assert!(render(&state).contains("Ask Codex work anything"));
     }
 }

@@ -4,6 +4,7 @@ use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::keymap::Keymap;
 use crate::model::Model;
+use crate::picker::{self, Purpose};
 use crate::prefs::Prefs;
 use crate::theme::{Role, Theme};
 use crate::{paths, ui};
@@ -45,6 +46,7 @@ pub enum Item {
         command: String,
         output: String,
         exit_code: Option<i32>,
+        local_only: bool,
     },
     StatusNote(String),
     Error(ProviderError),
@@ -163,10 +165,12 @@ impl Transcript {
                 command,
                 output,
                 exit_code,
+                local_only,
             } => self.items.push(Item::Shell {
                 command: command.clone(),
                 output: output.clone(),
                 exit_code: *exit_code,
+                local_only: *local_only,
             }),
             AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
             AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
@@ -216,6 +220,227 @@ impl Transcript {
             Item::Assistant(text) if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         })
+    }
+
+    pub fn last_code_blocks(&self) -> Vec<(String, String)> {
+        let Some(text) = self.last_assistant_message() else {
+            return Vec::new();
+        };
+        let mut blocks = Vec::new();
+        let mut inside = false;
+        let mut lang = String::new();
+        let mut body = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("```") {
+                if inside {
+                    blocks.push((std::mem::take(&mut lang), std::mem::take(&mut body)));
+                    inside = false;
+                } else {
+                    lang = rest.trim().to_owned();
+                    body.clear();
+                    inside = true;
+                }
+            } else if inside {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(line);
+            }
+        }
+        blocks
+    }
+
+    pub fn to_html(&self, title: &str) -> String {
+        let escape = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let mut out = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title>\
+<style>body{{font-family:ui-sans-serif,system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}} \
+pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
+.user{{background:#1c2430;padding:0.8rem 1rem;border-radius:8px;margin:1rem 0}} \
+.thought{{color:#9aa;font-style:italic}} .tool{{color:#aab;font-size:0.9rem}}</style></head><body><h1>{}</h1>\n",
+            escape(title),
+            escape(title),
+        );
+        for item in &self.items {
+            match item {
+                Item::User(text) => {
+                    out.push_str(&format!(
+                        "<div class=\"user\"><strong>User</strong><pre>{}</pre></div>\n",
+                        escape(text)
+                    ));
+                }
+                Item::Assistant(text) => {
+                    out.push_str(&format!(
+                        "<div class=\"assistant\"><pre>{}</pre></div>\n",
+                        escape(text)
+                    ));
+                }
+                Item::Thought(text) => {
+                    out.push_str(&format!(
+                        "<p class=\"thought\">Thinking: {}</p>\n",
+                        escape(text)
+                    ));
+                }
+                Item::Tool(call) => {
+                    out.push_str(&format!(
+                        "<p class=\"tool\">Tool: {} ({:?})</p>\n",
+                        escape(&call.title),
+                        call.status
+                    ));
+                }
+                Item::Shell {
+                    command,
+                    output,
+                    exit_code,
+                    local_only,
+                } => {
+                    let prefix = if *local_only { "!!" } else { "!" };
+                    out.push_str(&format!(
+                        "<pre>{prefix} {}\n{}\n[exit {:?}]</pre>\n",
+                        escape(command),
+                        escape(output),
+                        exit_code
+                    ));
+                }
+                Item::Compacted { summary, .. } => {
+                    out.push_str(&format!(
+                        "<hr><p><em>Compacted: {}</em></p><hr>\n",
+                        escape(summary)
+                    ));
+                }
+                Item::Error(err) => {
+                    out.push_str(&format!(
+                        "<p><strong>Error:</strong> {}</p>\n",
+                        escape(&err.message)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        out.push_str("</body></html>\n");
+        out
+    }
+
+    pub fn to_jsonl(&self, title: &str) -> String {
+        let mut lines = Vec::new();
+        lines.push(
+            serde_json::json!({
+                "type": "session",
+                "title": title,
+            })
+            .to_string(),
+        );
+        for item in &self.items {
+            let value = match item {
+                Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
+                Item::Assistant(text) => serde_json::json!({ "role": "assistant", "text": text }),
+                Item::Thought(text) => serde_json::json!({ "role": "thought", "text": text }),
+                Item::Shell {
+                    command,
+                    output,
+                    exit_code,
+                    local_only,
+                } => serde_json::json!({
+                    "role": "shell",
+                    "command": command,
+                    "output": output,
+                    "exit_code": exit_code,
+                    "local_only": local_only,
+                }),
+                Item::Compacted {
+                    summary,
+                    before_tokens,
+                    after_tokens,
+                } => serde_json::json!({
+                    "role": "compacted",
+                    "summary": summary,
+                    "before_tokens": before_tokens,
+                    "after_tokens": after_tokens,
+                }),
+                Item::StatusNote(note) => serde_json::json!({ "role": "note", "text": note }),
+                _ => continue,
+            };
+            lines.push(value.to_string());
+        }
+        lines.join("\n") + "\n"
+    }
+
+    pub fn from_jsonl(content: &str) -> (Option<String>, Vec<AgentEvent>) {
+        let mut title = None;
+        let mut events = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if value.get("type").and_then(|v| v.as_str()) == Some("session") {
+                if let Some(t) = value.get("title").and_then(|v| v.as_str()) {
+                    title = Some(t.to_owned());
+                }
+                continue;
+            }
+            let role = value.get("role").and_then(|v| v.as_str()).or_else(|| {
+                value
+                    .get("message")
+                    .and_then(|m| m.get("role"))
+                    .and_then(|v| v.as_str())
+            });
+            let text = value
+                .get("text")
+                .and_then(|v| v.as_str())
+                .or_else(|| value.get("content").and_then(|v| v.as_str()))
+                .or_else(|| {
+                    value
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|v| v.as_str())
+                });
+            match (role, text) {
+                (Some("user"), Some(t)) => events.push(AgentEvent::UserMessage(t.to_owned())),
+                (Some("assistant"), Some(t)) => events.push(AgentEvent::TextDelta(t.to_owned())),
+                (Some("thought"), Some(t)) => events.push(AgentEvent::ThoughtDelta(t.to_owned())),
+                (Some("note"), Some(t)) => events.push(AgentEvent::StatusNote(t.to_owned())),
+                (Some("shell"), _) => {
+                    if let Some(cmd) = value.get("command").and_then(|v| v.as_str()) {
+                        events.push(AgentEvent::ShellOutput {
+                            command: cmd.to_owned(),
+                            output: value
+                                .get("output")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                            exit_code: value
+                                .get("exit_code")
+                                .and_then(|v| v.as_i64())
+                                .map(|n| n as i32),
+                            local_only: value
+                                .get("local_only")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        });
+                    }
+                }
+                (Some("compacted"), _) => {
+                    if let Some(summary) = value.get("summary").and_then(|v| v.as_str()) {
+                        events.push(AgentEvent::Compacted {
+                            summary: summary.to_owned(),
+                            before_tokens: value.get("before_tokens").and_then(|v| v.as_u64()),
+                            after_tokens: value.get("after_tokens").and_then(|v| v.as_u64()),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        (title, events)
     }
 
     pub fn diffs(&self) -> Vec<&FileDiff> {
@@ -275,6 +500,7 @@ impl Transcript {
                     command,
                     output,
                     exit_code,
+                    ..
                 } => {
                     out.push_str(&format!(
                         "```sh\n$ {command}\n{output}\n```\nExit: {:?}\n\n",
@@ -421,6 +647,8 @@ pub struct State {
     selected: Option<Fold>,
     verbose: bool,
     show_thinking: bool,
+    raw_output: bool,
+    cleared_from: usize,
     search: Option<SearchState>,
 }
 
@@ -432,6 +660,8 @@ impl Default for State {
             selected: None,
             verbose: false,
             show_thinking: true,
+            raw_output: false,
+            cleared_from: 0,
             search: None,
         }
     }
@@ -440,11 +670,13 @@ impl Default for State {
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.verbose = prefs.verbose_transcript;
     state.show_thinking = prefs.show_thinking;
+    state.raw_output = prefs.raw_output;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.verbose_transcript = state.verbose;
     prefs.show_thinking = state.show_thinking;
+    prefs.raw_output = state.raw_output;
 }
 
 pub fn captures_input(state: &State) -> bool {
@@ -457,6 +689,10 @@ pub fn is_verbose(state: &State) -> bool {
 
 pub fn shows_thinking(state: &State) -> bool {
     state.show_thinking
+}
+
+pub fn is_raw(state: &State) -> bool {
+    state.raw_output
 }
 
 #[derive(Clone, Debug)]
@@ -472,10 +708,35 @@ pub fn commands() -> Vec<CommandSpec> {
     [
         ("transcript.scrollUp", "Transcript: scroll up"),
         ("transcript.scrollDown", "Transcript: scroll down"),
+        ("transcript.pageUp", "Transcript: scroll up one page"),
+        ("transcript.pageDown", "Transcript: scroll down one page"),
+        ("transcript.halfPageUp", "Transcript: scroll up half a page"),
+        (
+            "transcript.halfPageDown",
+            "Transcript: scroll down half a page",
+        ),
+        ("transcript.lineUp", "Transcript: scroll up one line"),
+        ("transcript.lineDown", "Transcript: scroll down one line"),
+        (
+            "transcript.prevPrompt",
+            "Transcript: jump to previous user prompt",
+        ),
+        (
+            "transcript.nextPrompt",
+            "Transcript: jump to next user prompt",
+        ),
         ("transcript.scrollToTop", "Transcript: scroll to the top"),
         (
             "transcript.scrollToBottom",
             "Transcript: scroll to the bottom",
+        ),
+        (
+            "transcript.clearView",
+            "Transcript: clear terminal view (keep chat history)",
+        ),
+        (
+            "transcript.toggleRaw",
+            "Transcript: toggle raw plain-text scrollback mode",
         ),
         (
             "transcript.toggle",
@@ -490,6 +751,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "Transcript: show or hide thinking blocks",
         ),
         ("transcript.search", "Transcript: search messages"),
+        (
+            "transcript.copy",
+            "Transcript: copy response, code block, or transcript",
+        ),
         (
             "transcript.copyLast",
             "Transcript: copy the last assistant response",
@@ -509,11 +774,11 @@ fn command(id: &str) -> Vec<Action> {
     vec![Action::Command(Command::new(id))]
 }
 
-fn banner(model: &Model, keymap: &Keymap) -> render::Banner {
+fn banner(model: &Model, active: Option<hl_core::SessionId>, keymap: &Keymap) -> render::Banner {
     let key =
         |id: &str, fallback: &str| ui::key_label(keymap, id).unwrap_or_else(|| fallback.into());
-    let session = model.active_session();
-    let transcript = model.active_transcript();
+    let session = active.and_then(|id| model.session(id));
+    let transcript = active.and_then(|id| model.transcripts.get(&id));
     let empty = transcript.is_none_or(|transcript| transcript.items.is_empty());
     let mut facts = Vec::new();
     let mut tips = Vec::new();
@@ -528,24 +793,19 @@ fn banner(model: &Model, keymap: &Keymap) -> render::Banner {
                     None => format!("  ·  {}", identity.email),
                 })
                 .unwrap_or_default();
-            facts.push(("account", format!("{name}{identity}")));
-            facts.push(("directory", paths::display(&session.cwd)));
-            let hands_off = model.hands_off(session.id);
-            if hands_off {
-                facts.push((
-                    "continue",
-                    "Enter opens this chat in the account's own CLI".into(),
-                ));
+            facts.push(("", format!("{name}{identity}")));
+            facts.push(("", paths::display(&session.cwd)));
+            if let Some(goal) = model.goals.get(&session.id) {
+                let text = if goal.paused {
+                    format!("(paused) {}", goal.objective)
+                } else {
+                    goal.objective.clone()
+                };
+                facts.push(("goal", text));
             }
             if empty {
-                tips.push(if hands_off {
-                    format!("Type a message and press Enter. {name} runs full screen, then you come back here")
-                } else {
-                    "Type a message and press Enter to send it".into()
-                });
-                tips.push("/ commands  ·  @ mention a file  ·  ? shortcuts".into());
                 tips.push(format!(
-                    "{} new chat  ·  {} search everything  ·  {} show or hide chats",
+                    "{} new chat  ·  {} search  ·  {} chats  ·  @ mention a file",
                     key("session.new", "Ctrl+N"),
                     key("palette.open", "Ctrl+P"),
                     key("sidebar.toggle", "Ctrl+B"),
@@ -554,10 +814,10 @@ fn banner(model: &Model, keymap: &Keymap) -> render::Banner {
         }
         None => {
             if let Some(project) = model.workspace.and_then(|id| model.project(id)) {
-                facts.push(("directory", paths::display(&project.root)));
+                facts.push(("", paths::display(&project.root)));
             }
             tips.push(format!(
-                "Pick a chat on the left, or press {} to start one",
+                "Type below to start a new chat, pick one on the left, or press {} to choose an account",
                 key("session.new", "Ctrl+N")
             ));
             tips.push("? shows every shortcut".into());
@@ -569,12 +829,17 @@ fn banner(model: &Model, keymap: &Keymap) -> render::Banner {
 fn all_rows(
     state: &State,
     model: &Model,
+    active: Option<hl_core::SessionId>,
     keymap: &Keymap,
     theme: &Theme,
     width: u16,
 ) -> Vec<render::Row> {
-    let mut rows = render::banner(&banner(model, keymap), theme, width);
-    if let Some(transcript) = model.active_transcript() {
+    let mut rows = if state.cleared_from > 0 {
+        Vec::new()
+    } else {
+        render::banner(&banner(model, active, keymap), theme, width)
+    };
+    if let Some(transcript) = active.and_then(|id| model.transcripts.get(&id)) {
         rows.extend(render::rows(state, transcript, theme, width));
     }
     rows
@@ -639,6 +904,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.top = None;
             state.expanded.clear();
             state.selected = None;
+            state.cleared_from = 0;
             state.search = None;
         }
         Msg::Follow => {
@@ -649,48 +915,22 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(search) = &mut state.search
                 && search.editing
             {
-                let area = body(cx.layout.transcript, cx.focus);
+                let area = body(cx.layout.transcript, cx.focus, state.raw_output);
                 match key.code {
                     KeyCode::Esc => {
                         state.search = None;
                     }
-                    KeyCode::Enter => {
-                        search.editing = false;
-                        let rows = all_rows(state, cx.model, cx.keymap, cx.theme, area.width);
+                    KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
+                        search.current = search.current.saturating_add(1);
+                        let rows =
+                            all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
                         jump_to_match(state, &rows, area.height);
                     }
-                    KeyCode::Backspace => {
-                        search.query.pop();
-                        search.current = 0;
-                        let rows = all_rows(state, cx.model, cx.keymap, cx.theme, area.width);
-                        jump_to_match(state, &rows, area.height);
-                    }
-                    KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    KeyCode::Char('g')
+                        if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
                     {
-                        search.query.push(c);
-                        search.current = 0;
-                        let rows = all_rows(state, cx.model, cx.keymap, cx.theme, area.width);
-                        jump_to_match(state, &rows, area.height);
-                    }
-                    _ => {}
-                }
-                return Vec::new();
-            }
-            if state.search.is_some() {
-                let area = body(cx.layout.transcript, cx.focus);
-                let rows = all_rows(state, cx.model, cx.keymap, cx.theme, area.width);
-                match key.code {
-                    KeyCode::Char('n') => {
-                        if let Some(search) = &mut state.search {
-                            search.current = search.current.saturating_add(1);
-                        }
-                        jump_to_match(state, &rows, area.height);
-                        return Vec::new();
-                    }
-                    KeyCode::Char('N') => {
+                        let rows =
+                            all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
                         let count = state
                             .search
                             .as_ref()
@@ -701,18 +941,88 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             search.current = (search.current + count - 1) % count;
                         }
                         jump_to_match(state, &rows, area.height);
-                        return Vec::new();
                     }
-                    KeyCode::Esc => {
-                        state.search = None;
-                        return Vec::new();
+                    KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
+                        let rows =
+                            all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                        let count = state
+                            .search
+                            .as_ref()
+                            .map_or(0, |s| search_matches(&rows, &s.query).len());
+                        if count > 0
+                            && let Some(search) = &mut state.search
+                        {
+                            search.current = (search.current + count - 1) % count;
+                        }
+                        jump_to_match(state, &rows, area.height);
+                    }
+                    KeyCode::Enter => {
+                        search.editing = false;
+                        let rows =
+                            all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                        jump_to_match(state, &rows, area.height);
+                    }
+                    KeyCode::Backspace => {
+                        search.query.pop();
+                        search.current = 0;
+                        let rows =
+                            all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                        jump_to_match(state, &rows, area.height);
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        search.query.push(c);
+                        search.current = 0;
+                        let rows =
+                            all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                        jump_to_match(state, &rows, area.height);
                     }
                     _ => {}
                 }
+                return Vec::new();
+            }
+            if state.search.is_some() {
+                let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+                let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                let is_next = matches!(key.code, KeyCode::Char('n') | KeyCode::Enter if key.modifiers.is_empty())
+                    || (key.code == KeyCode::Char('g') && key.modifiers == KeyModifiers::CONTROL);
+                let is_prev = key.code == KeyCode::Char('N')
+                    || (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT)
+                    || (key.code == KeyCode::Char('g')
+                        && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+                if is_next {
+                    if let Some(search) = &mut state.search {
+                        search.current = search.current.saturating_add(1);
+                    }
+                    jump_to_match(state, &rows, area.height);
+                    return Vec::new();
+                }
+                if is_prev {
+                    let count = state
+                        .search
+                        .as_ref()
+                        .map_or(0, |s| search_matches(&rows, &s.query).len());
+                    if count > 0
+                        && let Some(search) = &mut state.search
+                    {
+                        search.current = (search.current + count - 1) % count;
+                    }
+                    jump_to_match(state, &rows, area.height);
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Esc {
+                    state.search = None;
+                    return Vec::new();
+                }
             }
             return match key.code {
-                KeyCode::Up | KeyCode::PageUp => command("transcript.scrollUp"),
-                KeyCode::Down | KeyCode::PageDown => command("transcript.scrollDown"),
+                KeyCode::Up => command("transcript.scrollUp"),
+                KeyCode::Down => command("transcript.scrollDown"),
+                KeyCode::PageUp => command("transcript.pageUp"),
+                KeyCode::PageDown => command("transcript.pageDown"),
                 KeyCode::Home => command("transcript.scrollToTop"),
                 KeyCode::End => command("transcript.scrollToBottom"),
                 KeyCode::Tab => command("transcript.nextRow"),
@@ -728,9 +1038,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             MouseEventKind::ScrollUp => return command("transcript.scrollUp"),
             MouseEventKind::ScrollDown => return command("transcript.scrollDown"),
             MouseEventKind::Down(MouseButton::Left) => {
-                let area = body(cx.layout.transcript, cx.focus);
+                let area = body(cx.layout.transcript, cx.focus, state.raw_output);
                 if crate::ui::contains(area, mouse.column, mouse.row) {
-                    let rows = all_rows(state, cx.model, cx.keymap, cx.theme, area.width);
+                    let rows =
+                        all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
                     let first = top(state, rows.len(), area.height);
                     let index = first + usize::from(mouse.row - area.y);
                     if let Some(fold) = rows.get(index).and_then(|row| row.fold) {
@@ -748,6 +1059,44 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.top = None;
                 state.selected = None;
                 return Vec::new();
+            }
+            if command.id == "transcript.clearView" {
+                if let Some(transcript) = cx.active_transcript() {
+                    if state.cleared_from == transcript.items.len() && state.cleared_from > 0 {
+                        state.cleared_from = 0;
+                        state.top = None;
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "Restored full transcript view.".into(),
+                        })];
+                    }
+                    state.cleared_from = transcript.items.len();
+                    state.top = None;
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Cleared terminal view (chat history kept; Ctrl+L restores).".into(),
+                    })];
+                }
+                return Vec::new();
+            }
+            if command.id == "transcript.toggleRaw" {
+                let next = match command.arg.as_deref().map(str::trim) {
+                    Some("on" | "true" | "1") => true,
+                    Some("off" | "false" | "0") => false,
+                    _ => !state.raw_output,
+                };
+                state.raw_output = next;
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: if state.raw_output {
+                            "Raw plain-text output mode on (easy terminal selection).".into()
+                        } else {
+                            "Raw output mode off.".into()
+                        },
+                    }),
+                ];
             }
             if command.id == "transcript.toggleVerbose" {
                 state.verbose = !state.verbose;
@@ -785,9 +1134,68 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 });
                 return vec![Action::Focus(Focus::Transcript)];
             }
+            if command.id == "transcript.copy" {
+                let Some(transcript) = cx.active_transcript() else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No active transcript to copy from.".into(),
+                    })];
+                };
+                let blocks = transcript.last_code_blocks();
+                let force_pick = command.arg.as_deref() == Some("pick");
+                let force_last = command.arg.as_deref() == Some("last");
+                if !force_last && (force_pick || !blocks.is_empty()) {
+                    let mut items = Vec::new();
+                    if let Some(last) = transcript.last_assistant_message() {
+                        let preview: String = last
+                            .lines()
+                            .next()
+                            .unwrap_or(last)
+                            .chars()
+                            .take(48)
+                            .collect();
+                        items.push(
+                            picker::Item::new(last.to_owned(), "Last assistant response")
+                                .detail(preview),
+                        );
+                    }
+                    for (index, (lang, code)) in blocks.into_iter().enumerate() {
+                        let label = if lang.is_empty() {
+                            format!("Code block {}", index + 1)
+                        } else {
+                            format!("Code block {} ({lang})", index + 1)
+                        };
+                        let preview: String = code
+                            .lines()
+                            .next()
+                            .unwrap_or(&code)
+                            .chars()
+                            .take(48)
+                            .collect();
+                        items.push(picker::Item::new(code, label).detail(preview));
+                    }
+                    let title = cx
+                        .active_session()
+                        .map_or("Transcript", |meta| meta.title.as_str());
+                    items.push(
+                        picker::Item::new(
+                            transcript.to_markdown(title),
+                            "Full transcript (Markdown)",
+                        )
+                        .detail(format!("{} items", transcript.items.len())),
+                    );
+                    if !items.is_empty() {
+                        return vec![Action::OpenPicker(picker::Spec {
+                            title: "Copy from transcript".into(),
+                            kind: picker::Kind::List(items),
+                            purpose: Purpose::CopyChoice,
+                        })];
+                    }
+                }
+                return vec![Action::Command(Command::new("transcript.copyLast"))];
+            }
             if command.id == "transcript.copyLast" {
                 let Some(text) = cx
-                    .model
                     .active_transcript()
                     .and_then(Transcript::last_assistant_message)
                 else {
@@ -804,9 +1212,10 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }),
                 ];
             }
-            let area = body(cx.layout.transcript, cx.focus);
-            let rows = all_rows(state, cx.model, cx.keymap, cx.theme, area.width);
+            let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+            let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
             let first = top(state, rows.len(), area.height);
+            let page = area.height.saturating_sub(2).max(1) as isize;
             match command.id.as_str() {
                 "transcript.scrollUp" | "transcript.scrollDown" => {
                     let delta = if command.id == "transcript.scrollUp" {
@@ -817,7 +1226,64 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     scroll(state, rows.len(), area, delta);
                     state.selected = None;
                 }
+                "transcript.pageUp" => {
+                    scroll(state, rows.len(), area, -page);
+                    state.selected = None;
+                }
+                "transcript.pageDown" => {
+                    scroll(state, rows.len(), area, page);
+                    state.selected = None;
+                }
+                "transcript.halfPageUp" => {
+                    scroll(state, rows.len(), area, -(page / 2).max(1));
+                    state.selected = None;
+                }
+                "transcript.halfPageDown" => {
+                    scroll(state, rows.len(), area, (page / 2).max(1));
+                    state.selected = None;
+                }
+                "transcript.lineUp" => {
+                    scroll(state, rows.len(), area, -1);
+                    state.selected = None;
+                }
+                "transcript.lineDown" => {
+                    scroll(state, rows.len(), area, 1);
+                    state.selected = None;
+                }
+                "transcript.prevPrompt" => {
+                    let prompts: Vec<usize> = rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| row.user_marker)
+                        .map(|(index, _)| index)
+                        .collect();
+                    if let Some(&target) = prompts.iter().rev().find(|&&idx| idx < first) {
+                        state.top = Some(target);
+                        state.selected = None;
+                    } else if let Some(&target) = prompts.first() {
+                        state.top = Some(target);
+                        state.selected = None;
+                    }
+                }
+                "transcript.nextPrompt" => {
+                    let prompts: Vec<usize> = rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| row.user_marker)
+                        .map(|(index, _)| index)
+                        .collect();
+                    if let Some(&target) = prompts.iter().find(|&&idx| idx > first) {
+                        let limit = rows.len().saturating_sub(usize::from(area.height));
+                        let next = target.min(limit);
+                        state.top = (next < limit).then_some(next);
+                        state.selected = None;
+                    } else {
+                        state.top = None;
+                        state.selected = None;
+                    }
+                }
                 "transcript.scrollToTop" => {
+                    state.cleared_from = 0;
                     state.top = Some(0);
                     state.selected = None;
                 }
@@ -877,23 +1343,48 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     Vec::new()
 }
 
-fn body(area: Rect, focus: Focus) -> Rect {
-    if focus == Focus::Transcript && area.width > 2 {
+const PADDED_MIN_WIDTH: u16 = 40;
+
+fn body(area: Rect, focus: Focus, raw: bool) -> Rect {
+    if raw {
+        area
+    } else if area.width >= PADDED_MIN_WIDTH {
+        Rect::new(area.x + 2, area.y, area.width - 5, area.height)
+    } else if focus == Focus::Transcript && area.width > 2 {
         Rect::new(area.x + 1, area.y, area.width - 1, area.height)
     } else {
         area
     }
 }
 
+fn scrollbar(area: Rect, rows: usize, first: usize, buf: &mut Buffer, theme: &Theme) {
+    let height = usize::from(area.height);
+    if area.width < PADDED_MIN_WIDTH || rows <= height || height == 0 {
+        return;
+    }
+    let x = area.right() - 2;
+    let thumb = (height * height / rows).max(1);
+    let offset = (height - thumb) * first.min(rows - height) / (rows - height);
+    for (index, y) in (area.y..area.bottom()).enumerate() {
+        let (symbol, role) = if (offset..offset + thumb).contains(&index) {
+            ("┃", Role::ScrollbarThumb)
+        } else {
+            ("│", Role::Border)
+        };
+        buf.set_stringn(x, y, symbol, 1, theme.fg(role));
+    }
+}
+
 pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
-    let inner = body(area, cx.focus);
-    if inner != area {
+    let outer = area;
+    let inner = body(area, cx.focus, state.raw_output);
+    if !state.raw_output && cx.focus == Focus::Transcript && inner != area {
         for y in area.y..area.bottom() {
             buf.set_stringn(area.x, y, "▎", 1, cx.theme.fg(Role::BorderFocus));
         }
     }
     let mut area = inner;
-    let rows = all_rows(state, cx.model, cx.keymap, cx.theme, area.width);
+    let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
     let matches = state
         .search
         .as_ref()
@@ -913,12 +1404,12 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         };
         let bar = if search.editing {
             format!(
-                " Find: {}_   ({count})   Enter confirm · Esc close",
+                " Find: {}_   ({count})   Enter confirm · Ctrl+G next · Esc close",
                 search.query
             )
         } else {
             format!(
-                " Find: {}   ({count})   n/N next/prev · Esc close",
+                " Find: {}   ({count})   n/Enter next · N/Shift+Enter prev · Esc close",
                 search.query
             )
         };
@@ -937,6 +1428,19 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         area.height -= 1;
     }
     let first = top(state, rows.len(), area.height);
+    if !state.raw_output {
+        scrollbar(
+            Rect {
+                y: area.y,
+                height: area.height,
+                ..outer
+            },
+            rows.len(),
+            first,
+            buf,
+            cx.theme,
+        );
+    }
     let active_match = state
         .search
         .as_ref()
@@ -948,13 +1452,14 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let row_index = first + offset;
         let highlighted = active_match == Some(row_index)
             || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected);
+        let mut line = row.line;
         if highlighted {
-            buf.set_style(
-                Rect::new(area.x, y, area.width, 1),
-                cx.theme.bg(Role::SelectionBg),
-            );
+            line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
         }
-        buf.set_line(area.x, y, &row.line, area.width);
+        if line.style.bg.is_some() {
+            buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
+        }
+        buf.set_line(area.x, y, &line, area.width);
     }
 }
 #[cfg(test)]
@@ -1109,12 +1614,50 @@ mod tests {
         press(&mut state, "esc");
         press(&mut state, "esc");
 
+        let effects = press(&mut state, "ctrl+x");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CopyText(t) if t.contains("retries with backoff")))
+        );
+
         crate::testing::type_text(&mut state, "/copy");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Copy from transcript"));
+        assert!(render(&state).contains("Code block 1 (rust)"));
         let effects = press(&mut state, "enter");
         assert!(
             effects
                 .iter()
                 .any(|e| matches!(e, Effect::CopyText(t) if t.contains("retries with backoff")))
         );
+    }
+
+    #[test]
+    fn raw_mode_clear_view_prompt_jumps_and_jsonl_html_export_work() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        press(&mut state, "ctrl+home");
+        assert!(render(&state).contains("◆ Hyperlattice"));
+        assert_eq!(press(&mut state, "alt+r"), vec![Effect::SavePrefs]);
+        assert!(render(&state).contains("◆ Hyperlattice"));
+        assert_eq!(press(&mut state, "alt+r"), vec![Effect::SavePrefs]);
+
+        press(&mut state, "ctrl+down");
+        assert!(render(&state).contains("split the db module"));
+        press(&mut state, "ctrl+end");
+
+        press(&mut state, "ctrl+l");
+        assert!(!render(&state).contains("split the db module"));
+        press(&mut state, "ctrl+l");
+        assert!(render(&state).contains("split the db module"));
+
+        let transcript = state.model.active_transcript().unwrap();
+        let html = transcript.to_html("Demo");
+        assert!(html.contains("<!doctype html>") && html.contains("Demo"));
+        let jsonl = transcript.to_jsonl("Demo");
+        let (title, events) = Transcript::from_jsonl(&jsonl);
+        assert_eq!(title.as_deref(), Some("Demo"));
+        assert!(!events.is_empty());
     }
 }

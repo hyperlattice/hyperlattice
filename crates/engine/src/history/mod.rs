@@ -4,8 +4,8 @@ mod devin;
 
 use chrono::{DateTime, Utc};
 use hl_core::{
-    AccountSlot, AgentEvent, ProjectId, SessionId, StopReason, ToolCall, ToolCallId, ToolContent,
-    ToolKind, ToolStatus, ToolUpdate,
+    AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
+    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -17,9 +17,26 @@ const MAX_EVENTS: usize = 1200;
 const MAX_OUTPUT: usize = 4000;
 const HEADER_BYTES: u64 = 2 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountRef {
+    pub id: AccountId,
+    pub provider: ProviderId,
+    pub slug: String,
+}
+
+impl AccountRef {
+    pub fn from_slot(slot: AccountSlot) -> Self {
+        Self {
+            id: slot.id(),
+            provider: slot.provider(),
+            slug: slot.slug().to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
-    pub slot: AccountSlot,
+    pub account: AccountRef,
     pub native_id: String,
     pub title: String,
     pub cwd: PathBuf,
@@ -29,7 +46,7 @@ pub struct Found {
 
 impl Found {
     pub fn session_id(&self) -> SessionId {
-        session_id(self.slot, &self.native_id)
+        session_id(&self.account.slug, &self.native_id)
     }
 }
 
@@ -42,27 +59,21 @@ pub enum Source {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stores {
-    pub codex: Vec<(AccountSlot, PathBuf)>,
-    pub claude: Option<PathBuf>,
-    pub devin: Option<PathBuf>,
+    pub codex: Vec<(AccountRef, PathBuf)>,
+    pub claude: Vec<(AccountRef, PathBuf)>,
+    pub devin: Option<(AccountRef, PathBuf)>,
 }
 
 impl Stores {
-    pub fn detect(codex: Vec<(AccountSlot, PathBuf)>) -> Self {
-        Self {
-            codex,
-            claude: dirs::home_dir()
-                .map(|home| home.join(".claude"))
-                .filter(|path| path.join("projects").is_dir()),
-            devin: dirs::data_dir()
-                .map(|data| data.join("devin").join("cli").join("sessions.db"))
-                .filter(|path| path.is_file()),
-        }
+    pub fn default_devin_db() -> Option<PathBuf> {
+        dirs::data_dir()
+            .map(|data| data.join("devin").join("cli").join("sessions.db"))
+            .filter(|path| path.is_file())
     }
 }
 
-pub fn session_id(slot: AccountSlot, native: &str) -> SessionId {
-    SessionId::from_u128(hash(&format!("session:{}:{native}", slot.slug())))
+pub fn session_id(slug: &str, native: &str) -> SessionId {
+    SessionId::from_u128(hash(&format!("session:{slug}:{native}")))
 }
 
 pub fn project_id(cwd: &Path) -> ProjectId {
@@ -88,14 +99,14 @@ fn hash(text: &str) -> u128 {
 
 pub fn scan(stores: &Stores) -> Vec<Found> {
     let mut found = Vec::new();
-    for (slot, home) in &stores.codex {
-        found.extend(codex::scan(*slot, home, PER_STORE));
+    for (account, home) in &stores.codex {
+        found.extend(codex::scan(account, home, PER_STORE));
     }
-    if let Some(home) = &stores.claude {
-        found.extend(claude::scan(home, PER_STORE));
+    for (account, home) in &stores.claude {
+        found.extend(claude::scan(account, home, PER_STORE));
     }
-    if let Some(db) = &stores.devin {
-        found.extend(devin::scan(db, PER_STORE));
+    if let Some((account, db)) = &stores.devin {
+        found.extend(devin::scan(account, db, PER_STORE));
     }
     found
 }
@@ -365,12 +376,12 @@ mod tests {
     #[test]
     fn ids_are_stable_and_scoped_to_the_account() {
         assert_eq!(
-            session_id(AccountSlot::CodexMain, "abc"),
-            session_id(AccountSlot::CodexMain, "abc")
+            session_id(AccountSlot::CodexMain.slug(), "abc"),
+            session_id(AccountSlot::CodexMain.slug(), "abc")
         );
         assert_ne!(
-            session_id(AccountSlot::CodexMain, "abc"),
-            session_id(AccountSlot::CodexAlt, "abc")
+            session_id(AccountSlot::CodexMain.slug(), "abc"),
+            session_id(AccountSlot::CodexAlt.slug(), "abc")
         );
         if cfg!(windows) {
             assert_eq!(

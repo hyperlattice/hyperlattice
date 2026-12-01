@@ -64,10 +64,12 @@ roles! {
     BadgeClaude => "badge.claude",
     BadgeDevin => "badge.devin",
     MessageUser => "message.user",
+    MessageUserBg => "message.user.bg",
     MessageAssistant => "message.assistant",
     MessageThought => "message.thought",
     WorkIcon => "work.icon",
     WorkSummary => "work.summary",
+    WorkBg => "work.bg",
     DiffAdd => "diff.add",
     DiffAddBg => "diff.add.bg",
     DiffRemove => "diff.remove",
@@ -83,6 +85,38 @@ roles! {
     UsageHigh => "usage.high",
     UsageTrack => "usage.track",
     TerminalBg => "terminal.bg",
+    ScrollbarThumb => "scrollbar.thumb",
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorDepth {
+    TrueColor,
+    Indexed,
+    Basic,
+}
+
+impl ColorDepth {
+    pub fn detect(
+        colorterm: Option<&str>,
+        term: Option<&str>,
+        windows_terminal: bool,
+        windows: bool,
+    ) -> Self {
+        let colorterm = colorterm.unwrap_or_default();
+        let term = term.unwrap_or_default();
+        if colorterm.eq_ignore_ascii_case("truecolor")
+            || colorterm.eq_ignore_ascii_case("24bit")
+            || term.ends_with("-direct")
+            || windows_terminal
+            || windows
+        {
+            Self::TrueColor
+        } else if term.contains("256color") {
+            Self::Indexed
+        } else {
+            Self::Basic
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,12 +210,14 @@ impl Theme {
         names
     }
 
-    pub(crate) fn for_terminal(mut self, true_color: bool) -> Self {
-        if !true_color {
-            for color in &mut self.colors {
-                if let Color::Rgb(red, green, blue) = *color {
-                    *color = closest_ansi(red, green, blue);
-                }
+    pub(crate) fn for_terminal(mut self, depth: ColorDepth) -> Self {
+        for color in &mut self.colors {
+            if let Color::Rgb(red, green, blue) = *color {
+                *color = match depth {
+                    ColorDepth::TrueColor => continue,
+                    ColorDepth::Indexed => closest_indexed(red, green, blue),
+                    ColorDepth::Basic => closest_ansi(red, green, blue),
+                };
             }
         }
         self
@@ -218,6 +254,32 @@ fn parse_color(value: &toml::Value) -> Option<Color> {
     }
     let hex = u32::from_str_radix(text, 16).ok()?;
     Some(Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8))
+}
+
+fn closest_indexed(red: u8, green: u8, blue: u8) -> Color {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let distance = |[r, g, b]: [u8; 3]| {
+        [red, green, blue]
+            .into_iter()
+            .zip([r, g, b])
+            .map(|(actual, target)| (i32::from(actual) - i32::from(target)).pow(2))
+            .sum::<i32>()
+    };
+    let level = |channel: u8| {
+        (0..LEVELS.len())
+            .min_by_key(|&index| (i32::from(channel) - i32::from(LEVELS[index])).abs())
+            .unwrap_or(0)
+    };
+    let (r, g, b) = (level(red), level(green), level(blue));
+    let cube = [LEVELS[r], LEVELS[g], LEVELS[b]];
+    let average = (u16::from(red) + u16::from(green) + u16::from(blue)) / 3;
+    let step = (average.saturating_sub(3) / 10).min(23) as u8;
+    let gray = 8 + 10 * step;
+    if distance([gray; 3]) < distance(cube) {
+        Color::Indexed(232 + step)
+    } else {
+        Color::Indexed(16 + 36 * r as u8 + 6 * g as u8 + b as u8)
+    }
 }
 
 fn closest_ansi(red: u8, green: u8, blue: u8) -> Color {
@@ -269,19 +331,52 @@ mod tests {
             let (theme, warnings) = Theme::load(path, Some(name));
             assert!(warnings.is_empty());
             assert_eq!(theme.name, name);
-            let fallback = theme.clone().for_terminal(false);
+            let fallback = theme.clone().for_terminal(ColorDepth::Basic);
+            let indexed = theme.clone().for_terminal(ColorDepth::Indexed);
+            assert_eq!(theme.clone().for_terminal(ColorDepth::TrueColor), theme);
             for &role in Role::ALL {
                 assert!(matches!(theme.color(role), Color::Rgb(..)));
                 assert!(!matches!(
                     fallback.color(role),
                     Color::Rgb(..) | Color::Indexed(_)
                 ));
+                assert!(matches!(indexed.color(role), Color::Indexed(_)));
             }
         }
         assert_ne!(
             Theme::dark().color(Role::Bg),
             Theme::load(path, Some("light")).0.color(Role::Bg)
         );
+    }
+
+    #[test]
+    fn color_depth_comes_from_the_terminal_environment() {
+        let detect = ColorDepth::detect;
+        assert_eq!(
+            detect(Some("truecolor"), None, false, false),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            detect(None, Some("xterm-256color"), false, true),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            detect(None, Some("xterm-256color"), true, false),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            detect(None, Some("xterm-256color"), false, false),
+            ColorDepth::Indexed
+        );
+        assert_eq!(detect(None, Some("xterm"), false, false), ColorDepth::Basic);
+    }
+
+    #[test]
+    fn the_256_color_fallback_keeps_dark_grays_apart_from_black() {
+        assert_eq!(closest_indexed(0x12, 0x12, 0x12), Color::Indexed(233));
+        assert_eq!(closest_indexed(0x2e, 0x2e, 0x2e), Color::Indexed(236));
+        assert_eq!(closest_indexed(0xff, 0x00, 0x00), Color::Indexed(196));
+        assert_eq!(closest_indexed(0, 0, 0), Color::Indexed(16));
     }
 
     #[test]

@@ -1,0 +1,1636 @@
+use crate::agent::{
+    AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, SessionControl, SessionNotice,
+    clip_tail, fail_session, last_stderr,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hl_core::{
+    AccountId, AgentEvent, AgentQuestion, Attachment, EngineEvent, FileDiff, ModelInfo,
+    PermissionKind, PermissionOption, PlanItem, PlanStatus, ProviderError, QuestionOption,
+    RequestId, ReviewTarget, SessionConfig, SessionId, SessionSetting, SessionStatus, StopReason,
+    TokenUsage, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::Child;
+use tokio::sync::mpsc;
+use tokio::time::{Sleep, sleep, timeout};
+
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+const MAX_TOOL_OUTPUT: usize = 4000;
+
+pub(crate) fn spawn_session(
+    spec: LaunchSpec,
+    connector: Connector,
+    events: mpsc::UnboundedSender<EngineEvent>,
+    notices: mpsc::UnboundedSender<SessionNotice>,
+) -> AgentHandle {
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    tokio::spawn(run_session(spec, connector, control_rx, events, notices));
+    AgentHandle {
+        control: control_tx,
+    }
+}
+
+enum Work {
+    Prompt(String, Vec<Attachment>),
+    Compact,
+    Review(ReviewTarget),
+}
+
+enum Call {
+    Turn,
+    Steer(String, Vec<Attachment>),
+    Ignore,
+}
+
+enum Ask {
+    Approval(Value),
+    Question {
+        rpc: Value,
+        ids: Vec<(String, String)>,
+    },
+}
+
+struct Client {
+    session: SessionId,
+    account: AccountId,
+    label: &'static str,
+    lines: Lines<BufReader<BoxedReader>>,
+    writer: BoxedWriter,
+    stderr: Arc<Mutex<VecDeque<String>>>,
+    _child: Option<Child>,
+    events: mpsc::UnboundedSender<EngineEvent>,
+    notices: mpsc::UnboundedSender<SessionNotice>,
+    cwd: PathBuf,
+    config: SessionConfig,
+    thread: String,
+    next_rpc: u64,
+    next_ask: u64,
+    calls: HashMap<u64, Call>,
+    queue: VecDeque<Work>,
+    busy: bool,
+    turn: Option<String>,
+    cancelling: bool,
+    cancel_deadline: Option<Pin<Box<Sleep>>>,
+    asks: HashMap<RequestId, Ask>,
+    tools: HashMap<String, (String, String)>,
+    seen_tools: HashSet<String>,
+    streamed: HashSet<String>,
+    last_text: Option<String>,
+}
+
+async fn run_session(
+    spec: LaunchSpec,
+    connector: Connector,
+    mut control_rx: mpsc::UnboundedReceiver<SessionControl>,
+    events: mpsc::UnboundedSender<EngineEvent>,
+    notices: mpsc::UnboundedSender<SessionNotice>,
+) {
+    let session = spec.session;
+    let mut queue = VecDeque::new();
+    let mut settings = Vec::new();
+    let mut client = {
+        let mut init = std::pin::pin!(timeout(
+            spec.handshake,
+            connect(&spec, &connector, events.clone(), notices.clone()),
+        ));
+        loop {
+            tokio::select! {
+                result = &mut init => match result {
+                    Ok(Ok(client)) => break client,
+                    Ok(Err(message)) => return fail_session(&events, &notices, session, message),
+                    Err(_) => {
+                        let message = format!("Timed out starting {}.", spec.label);
+                        return fail_session(&events, &notices, session, message);
+                    }
+                },
+                control = control_rx.recv() => match control {
+                    Some(
+                        SessionControl::Prompt { text, attachments }
+                        | SessionControl::Steer { text, attachments },
+                    ) => queue.push_back(Work::Prompt(text, attachments)),
+                    Some(SessionControl::Compact { .. }) => queue.push_back(Work::Compact),
+                    Some(SessionControl::Review(target)) => queue.push_back(Work::Review(target)),
+                    Some(SessionControl::SetSetting(setting)) => settings.push(setting),
+                    Some(SessionControl::Cancel) => {
+                        let _ = events.send(EngineEvent::Agent {
+                            session,
+                            event: AgentEvent::TurnEnded(StopReason::Cancelled),
+                        });
+                        let _ = events.send(EngineEvent::SessionStatus {
+                            session,
+                            status: SessionStatus::Idle,
+                        });
+                        let _ = notices.send(SessionNotice::Disconnected { session });
+                        return;
+                    }
+                    Some(SessionControl::Close) | None => {
+                        let _ = notices.send(SessionNotice::Disconnected { session });
+                        return;
+                    }
+                    Some(
+                        SessionControl::RespondPermission { .. }
+                        | SessionControl::RespondQuestion { .. },
+                    ) => {}
+                }
+            }
+        }
+    };
+    for setting in settings {
+        client.apply(setting);
+    }
+    client.queue = queue;
+    match client.run(&mut control_rx).await {
+        Ok(()) => {
+            let _ = notices.send(SessionNotice::Disconnected { session });
+        }
+        Err(message) => fail_session(&events, &notices, session, message),
+    }
+}
+
+async fn connect(
+    spec: &LaunchSpec,
+    connector: &Connector,
+    events: mpsc::UnboundedSender<EngineEvent>,
+    notices: mpsc::UnboundedSender<SessionNotice>,
+) -> Result<Client, String> {
+    let transport = connector(spec).await?;
+    let cwd = if spec.cwd.is_dir() {
+        spec.cwd.clone()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| spec.cwd.clone())
+    };
+    let mut client = Client {
+        session: spec.session,
+        account: spec.account,
+        label: spec.label,
+        lines: BufReader::new(transport.reader).lines(),
+        writer: transport.writer,
+        stderr: transport.stderr,
+        _child: transport._child,
+        events,
+        notices,
+        cwd,
+        config: spec.config.clone(),
+        thread: String::new(),
+        next_rpc: 0,
+        next_ask: 0,
+        calls: HashMap::new(),
+        queue: VecDeque::new(),
+        busy: false,
+        turn: None,
+        cancelling: false,
+        cancel_deadline: None,
+        asks: HashMap::new(),
+        tools: HashMap::new(),
+        seen_tools: HashSet::new(),
+        streamed: HashSet::new(),
+        last_text: None,
+    };
+    let label = client.label;
+    client
+        .request(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "hyperlattice",
+                    "title": "Hyperlattice",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "experimentalApi": true,
+                    "requestAttestation": false
+                }
+            }),
+        )
+        .await?
+        .map_err(|error| rpc_error(&format!("{label} initialize failed"), &error))?;
+    client.send(&json!({ "method": "initialized" })).await?;
+
+    let mut params = client.thread_params();
+    let mut resumed = None;
+    if let Some(native) = spec.native_id.as_deref() {
+        params["threadId"] = json!(native);
+        params["excludeTurns"] = json!(true);
+        resumed = client.request("thread/resume", params.clone()).await?.ok();
+    }
+    let result = match resumed {
+        Some(result) => result,
+        None => {
+            let params = client.thread_params();
+            client
+                .request("thread/start", params)
+                .await?
+                .map_err(|error| rpc_error(&format!("{label} could not start a chat"), &error))?
+        }
+    };
+    let thread = result
+        .pointer("/thread/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| format!("{label} did not return a chat id."))?
+        .to_owned();
+    client.thread = thread.clone();
+    if spec.native_id.as_deref() != Some(thread.as_str()) {
+        let _ = client.notices.send(SessionNotice::Bound {
+            session: client.session,
+            native_id: thread,
+        });
+    }
+    if let Some(model) = result.get("model").and_then(Value::as_str)
+        && client.config.model.is_none()
+    {
+        let _ = client.notices.send(SessionNotice::ModelChanged {
+            session: client.session,
+            model: model.to_owned(),
+        });
+    }
+    if let Ok(list) = client.request("model/list", json!({})).await? {
+        let models: Vec<ModelInfo> = list
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|model| !model["hidden"].as_bool().unwrap_or(false))
+            .filter_map(|model| {
+                let id = model["model"].as_str().or_else(|| model["id"].as_str())?;
+                let label = model["displayName"].as_str().unwrap_or(id);
+                Some(ModelInfo {
+                    id: id.to_owned(),
+                    label: label.to_owned(),
+                })
+            })
+            .collect();
+        if !models.is_empty() {
+            let _ = client.notices.send(SessionNotice::Capabilities {
+                account: client.account,
+                models: Some(models),
+                modes: None,
+                slash_commands: None,
+            });
+        }
+    }
+    Ok(client)
+}
+
+impl Client {
+    fn emit(&self, event: AgentEvent) {
+        let _ = self.events.send(EngineEvent::Agent {
+            session: self.session,
+            event,
+        });
+    }
+
+    fn status(&self, status: SessionStatus) {
+        let _ = self.events.send(EngineEvent::SessionStatus {
+            session: self.session,
+            status,
+        });
+    }
+
+    fn disconnect(&self, fallback: &str) -> String {
+        last_stderr(&self.stderr, fallback)
+    }
+
+    async fn send(&mut self, value: &Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(value)
+            .map_err(|error| format!("Could not encode a {} message: {error}", self.label))?;
+        bytes.push(b'\n');
+        let label = self.label;
+        self.writer
+            .write_all(&bytes)
+            .await
+            .map_err(|error| self.disconnect(&format!("{label} write failed: {error}")))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|error| self.disconnect(&format!("{label} write failed: {error}")))
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<u64, String> {
+        self.next_rpc += 1;
+        let id = self.next_rpc;
+        self.send(&json!({ "id": id, "method": method, "params": params }))
+            .await?;
+        Ok(id)
+    }
+
+    async fn respond(&mut self, id: Value, result: Value) -> Result<(), String> {
+        self.send(&json!({ "id": id, "result": result })).await
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, Value>, String> {
+        let id = self.call(method, params).await?;
+        let label = self.label;
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .map_err(|error| self.disconnect(&format!("{label} read failed: {error}")))?
+                .ok_or_else(|| self.disconnect(&format!("{label} closed the connection")))?;
+            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            match (message.get("method"), message.get("id")) {
+                (None, Some(reply)) if reply.as_u64() == Some(id) => {
+                    return Ok(match message.get("error") {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                    });
+                }
+                (Some(method), Some(rpc)) => {
+                    let (method, rpc) =
+                        (method.as_str().unwrap_or_default().to_owned(), rpc.clone());
+                    self.unsupported(rpc, &method).await?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn unsupported(&mut self, id: Value, method: &str) -> Result<(), String> {
+        self.send(&json!({
+            "id": id,
+            "error": { "code": -32601, "message": format!("Hyperlattice does not support {method}") }
+        }))
+        .await
+    }
+
+    fn thread_params(&self) -> Value {
+        let mut params = json!({ "cwd": self.cwd.to_string_lossy() });
+        if let Some((approval, sandbox, _)) = permission(self.config.permission.as_deref()) {
+            params["approvalPolicy"] = json!(approval);
+            params["sandbox"] = json!(sandbox);
+        }
+        if let Some(model) = &self.config.model {
+            params["model"] = json!(model);
+        }
+        params
+    }
+
+    fn apply(&mut self, setting: SessionSetting) {
+        match setting {
+            SessionSetting::Model(value) => self.config.model = Some(value),
+            SessionSetting::Effort(value) => self.config.effort = Some(value),
+            SessionSetting::Mode(value) => self.config.mode = Some(value),
+            SessionSetting::Permission(value) => self.config.permission = Some(value),
+            SessionSetting::Fast(value) => self.config.fast = value,
+        }
+    }
+
+    async fn run(
+        &mut self,
+        control_rx: &mut mpsc::UnboundedReceiver<SessionControl>,
+    ) -> Result<(), String> {
+        self.start_next().await?;
+        loop {
+            tokio::select! {
+                line = self.lines.next_line() => match line {
+                    Ok(Some(raw)) => {
+                        if let Ok(message) = serde_json::from_str::<Value>(raw.trim()) {
+                            self.handle(message).await?;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        if self.busy {
+                            return Err(self.disconnect(&format!("{} exited unexpectedly", self.label)));
+                        }
+                        return Ok(());
+                    }
+                },
+                control = control_rx.recv() => match control {
+                    Some(SessionControl::Prompt { text, attachments }) => {
+                        self.queue.push_back(Work::Prompt(text, attachments));
+                        self.start_next().await?;
+                    }
+                    Some(SessionControl::Steer { text, attachments }) => match self.turn.clone() {
+                        Some(turn) if self.busy && !self.cancelling => {
+                            let input = self.input(&text, &attachments);
+                            let params = json!({
+                                "threadId": self.thread,
+                                "input": input,
+                                "expectedTurnId": turn
+                            });
+                            let id = self.call("turn/steer", params).await?;
+                            self.calls.insert(id, Call::Steer(text, attachments));
+                        }
+                        _ => {
+                            self.queue.push_back(Work::Prompt(text, attachments));
+                            self.start_next().await?;
+                        }
+                    },
+                    Some(SessionControl::Compact { .. }) => {
+                        self.queue.push_back(Work::Compact);
+                        self.start_next().await?;
+                    }
+                    Some(SessionControl::Review(target)) => {
+                        self.queue.push_back(Work::Review(target));
+                        self.start_next().await?;
+                    }
+                    Some(SessionControl::Cancel) => self.cancel().await?,
+                    Some(SessionControl::RespondPermission { request, option }) => {
+                        if let Some(Ask::Approval(rpc)) = self.asks.remove(&request) {
+                            self.respond(rpc, json!({ "decision": option })).await?;
+                            self.resume_running();
+                        }
+                    }
+                    Some(SessionControl::RespondQuestion { request, answers }) => {
+                        if let Some(Ask::Question { rpc, ids }) = self.asks.remove(&request) {
+                            let mut map = Map::new();
+                            for (header, answer) in answers {
+                                if let Some((_, id)) = ids.iter().find(|(name, _)| *name == header) {
+                                    map.insert(id.clone(), json!({ "answers": [answer] }));
+                                }
+                            }
+                            self.respond(rpc, json!({ "answers": map })).await?;
+                            self.resume_running();
+                        }
+                    }
+                    Some(SessionControl::SetSetting(setting)) => self.apply(setting),
+                    Some(SessionControl::Close) | None => {
+                        if self.busy {
+                            let _ = self.interrupt().await;
+                        }
+                        return Ok(());
+                    }
+                },
+                _ = async {
+                    if let Some(deadline) = self.cancel_deadline.as_mut() {
+                        deadline.await;
+                    }
+                }, if self.cancel_deadline.is_some() => {
+                    self.emit(AgentEvent::TurnEnded(StopReason::Cancelled));
+                    self.finish_turn();
+                    self.status(SessionStatus::Idle);
+                }
+            }
+        }
+    }
+
+    fn resume_running(&self) {
+        if self.asks.is_empty() && self.busy {
+            self.status(SessionStatus::Running);
+        }
+    }
+
+    async fn start_next(&mut self) -> Result<(), String> {
+        if self.busy {
+            return Ok(());
+        }
+        let Some(work) = self.queue.pop_front() else {
+            return Ok(());
+        };
+        self.busy = true;
+        self.turn = None;
+        self.cancelling = false;
+        self.last_text = None;
+        self.status(SessionStatus::Running);
+        let (method, params) = match work {
+            Work::Prompt(text, attachments) => {
+                ("turn/start", self.turn_params(&text, &attachments))
+            }
+            Work::Compact => ("thread/compact/start", json!({ "threadId": self.thread })),
+            Work::Review(target) => (
+                "review/start",
+                json!({
+                    "threadId": self.thread,
+                    "target": review_target(&target),
+                    "delivery": "inline"
+                }),
+            ),
+        };
+        let id = self.call(method, params).await?;
+        self.calls.insert(id, Call::Turn);
+        Ok(())
+    }
+
+    fn input(&self, text: &str, attachments: &[Attachment]) -> Vec<Value> {
+        let mut input = Vec::new();
+        if !text.is_empty() || attachments.is_empty() {
+            input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
+        }
+        for attachment in attachments {
+            input.push(match attachment {
+                Attachment::Image { mime, data } => json!({
+                    "type": "image",
+                    "url": format!("data:{mime};base64,{}", STANDARD.encode(data))
+                }),
+                Attachment::File(path) => json!({
+                    "type": "mention",
+                    "name": path.file_name().map_or_else(
+                        || path.to_string_lossy().into_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    ),
+                    "path": path.to_string_lossy()
+                }),
+            });
+        }
+        input
+    }
+
+    fn turn_params(&self, text: &str, attachments: &[Attachment]) -> Value {
+        let mut params = json!({
+            "threadId": self.thread,
+            "input": self.input(text, attachments),
+        });
+        if let Some(model) = &self.config.model {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &self.config.effort {
+            params["effort"] = json!(effort);
+        }
+        if let Some((approval, _, sandbox)) = permission(self.config.permission.as_deref()) {
+            params["approvalPolicy"] = json!(approval);
+            params["sandboxPolicy"] = sandbox;
+        }
+        params
+    }
+
+    async fn interrupt(&mut self) -> Result<(), String> {
+        let Some(turn) = self.turn.clone() else {
+            return Ok(());
+        };
+        let params = json!({ "threadId": self.thread, "turnId": turn });
+        let id = self.call("turn/interrupt", params).await?;
+        self.calls.insert(id, Call::Ignore);
+        Ok(())
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        self.queue.clear();
+        if !self.busy || self.cancelling {
+            return Ok(());
+        }
+        self.cancelling = true;
+        for (_, ask) in std::mem::take(&mut self.asks) {
+            match ask {
+                Ask::Approval(rpc) => self.respond(rpc, json!({ "decision": "cancel" })).await?,
+                Ask::Question { rpc, .. } => self.respond(rpc, json!({ "answers": {} })).await?,
+            }
+        }
+        self.interrupt().await?;
+        self.cancel_deadline = Some(Box::pin(sleep(CANCEL_GRACE)));
+        Ok(())
+    }
+
+    fn finish_turn(&mut self) {
+        self.busy = false;
+        self.turn = None;
+        self.cancelling = false;
+        self.cancel_deadline = None;
+        self.asks.clear();
+        let _ = self.notices.send(SessionNotice::TurnFinished {
+            session: self.session,
+            account: self.account,
+        });
+    }
+
+    fn fail_turn(&mut self, message: String) {
+        self.emit(AgentEvent::Error(ProviderError {
+            message,
+            retryable: true,
+        }));
+        self.queue.clear();
+        self.finish_turn();
+        self.status(SessionStatus::Failed);
+    }
+
+    async fn handle(&mut self, message: Value) -> Result<(), String> {
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            let method = method.to_owned();
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            return match message.get("id").cloned() {
+                Some(rpc) => self.server_request(rpc, &method, &params).await,
+                None => self.notification(&method, &params).await,
+            };
+        }
+        let Some(call) = message["id"].as_u64().and_then(|id| self.calls.remove(&id)) else {
+            return Ok(());
+        };
+        match (call, message.get("error")) {
+            (Call::Turn, Some(error)) => {
+                let text = rpc_error(&format!("{} could not start the turn", self.label), error);
+                self.fail_turn(text);
+            }
+            (Call::Turn, None) => {
+                if let Some(turn) = message.pointer("/result/turn/id").and_then(Value::as_str)
+                    && self.turn.is_none()
+                {
+                    self.turn = Some(turn.to_owned());
+                    if self.cancelling {
+                        self.interrupt().await?;
+                    }
+                }
+            }
+            (Call::Steer(text, attachments), Some(_)) => {
+                self.queue.push_front(Work::Prompt(text, attachments));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn notification(&mut self, method: &str, params: &Value) -> Result<(), String> {
+        if params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .is_some_and(|thread| thread != self.thread)
+        {
+            return Ok(());
+        }
+        let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
+        match method {
+            "turn/started" => {
+                if let Some(turn) = params.pointer("/turn/id").and_then(Value::as_str)
+                    && self.busy
+                    && self.turn.is_none()
+                {
+                    self.turn = Some(turn.to_owned());
+                    if self.cancelling {
+                        self.interrupt().await?;
+                    }
+                }
+            }
+            "item/agentMessage/delta" => {
+                let item = text("itemId").to_owned();
+                self.streamed.insert(item.clone());
+                self.text(&item, text("delta"));
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let delta = text("delta");
+                if !delta.is_empty() {
+                    self.emit(AgentEvent::ThoughtDelta(delta.to_owned()));
+                }
+            }
+            "item/commandExecution/outputDelta" => {
+                let item = text("itemId").to_owned();
+                let delta = text("delta").to_owned();
+                if let Some((command, output)) = self.tools.get_mut(&item) {
+                    output.push_str(&delta);
+                    let content = vec![ToolContent::Terminal {
+                        command: command.clone(),
+                        output: clip_tail(output, MAX_TOOL_OUTPUT),
+                        exit_code: None,
+                    }];
+                    self.emit(AgentEvent::ToolUpdate(ToolUpdate {
+                        id: ToolCallId::new(item),
+                        status: None,
+                        title: None,
+                        content: Some(content),
+                    }));
+                }
+            }
+            "item/started" => self.item_started(&params["item"]),
+            "item/completed" => self.item_completed(&params["item"]),
+            "turn/plan/updated" => {
+                let items = params
+                    .get("plan")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|step| PlanItem {
+                        content: step["step"].as_str().unwrap_or_default().to_owned(),
+                        status: match step["status"].as_str() {
+                            Some("completed") => PlanStatus::Completed,
+                            Some("inProgress") => PlanStatus::InProgress,
+                            _ => PlanStatus::Pending,
+                        },
+                    })
+                    .collect();
+                self.emit(AgentEvent::Plan(items));
+            }
+            "thread/tokenUsage/updated" => {
+                if let Some(usage) = token_usage(&params["tokenUsage"]) {
+                    let _ = self.events.send(EngineEvent::TokenUsage {
+                        session: self.session,
+                        usage,
+                    });
+                }
+            }
+            "thread/name/updated" => {
+                let title = text("threadName");
+                if !title.trim().is_empty() {
+                    let _ = self.notices.send(SessionNotice::Title {
+                        session: self.session,
+                        title: title.to_owned(),
+                    });
+                }
+            }
+            "error" if params["willRetry"].as_bool() == Some(true) => {
+                if let Some(message) = params.pointer("/error/message").and_then(Value::as_str) {
+                    self.emit(AgentEvent::StatusNote(message.to_owned()));
+                }
+            }
+            "turn/completed" if self.busy => {
+                let turn = &params["turn"];
+                match turn["status"].as_str() {
+                    Some("failed") => {
+                        let message = turn
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("The turn failed")
+                            .to_owned();
+                        self.fail_turn(message);
+                    }
+                    status => {
+                        self.emit(AgentEvent::TurnEnded(match status {
+                            Some("interrupted") => StopReason::Cancelled,
+                            _ => StopReason::EndTurn,
+                        }));
+                        self.finish_turn();
+                        if self.queue.is_empty() {
+                            self.status(SessionStatus::Idle);
+                        } else {
+                            self.start_next().await?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, item: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.last_text.as_deref().is_some_and(|last| last != item) {
+            self.emit(AgentEvent::TextDelta("\n\n".into()));
+        }
+        self.last_text = Some(item.to_owned());
+        self.emit(AgentEvent::TextDelta(delta.to_owned()));
+    }
+
+    fn start_tool(&mut self, id: &str, kind: ToolKind, title: String, content: Vec<ToolContent>) {
+        if !self.seen_tools.insert(id.to_owned()) {
+            return;
+        }
+        self.last_text = None;
+        self.emit(AgentEvent::ToolCall(ToolCall {
+            id: ToolCallId::new(id),
+            kind,
+            title,
+            status: ToolStatus::InProgress,
+            content,
+        }));
+    }
+
+    fn item_started(&mut self, item: &Value) {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some((kind, title, content)) = describe(item) else {
+            return;
+        };
+        if item["type"] == "commandExecution" {
+            let command = item["command"].as_str().unwrap_or_default().to_owned();
+            self.tools.insert(id.to_owned(), (command, String::new()));
+        }
+        self.start_tool(id, kind, title, content);
+    }
+
+    fn item_completed(&mut self, item: &Value) {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let kind = item["type"].as_str().unwrap_or_default();
+        match kind {
+            "agentMessage" | "plan" | "exitedReviewMode" => {
+                let body = item
+                    .get("text")
+                    .or_else(|| item.get("review"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !self.streamed.contains(id) {
+                    self.text(id, body);
+                }
+                return;
+            }
+            "contextCompaction" => {
+                self.emit(AgentEvent::Compacted {
+                    summary: String::new(),
+                    before_tokens: None,
+                    after_tokens: None,
+                });
+                return;
+            }
+            _ => {}
+        }
+        let Some((tool_kind, title, content)) = describe(item) else {
+            return;
+        };
+        self.start_tool(id, tool_kind, title, Vec::new());
+        let content = match kind {
+            "commandExecution" => {
+                let (command, streamed) = self.tools.remove(id).unwrap_or_default();
+                let output = item["aggregatedOutput"].as_str().unwrap_or(&streamed);
+                vec![ToolContent::Terminal {
+                    command: item["command"].as_str().map_or(command, str::to_owned),
+                    output: clip_tail(output, MAX_TOOL_OUTPUT),
+                    exit_code: item["exitCode"]
+                        .as_i64()
+                        .and_then(|code| i32::try_from(code).ok()),
+                }]
+            }
+            "mcpToolCall" => item
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    let parts: Vec<&str> = item
+                        .pointer("/result/content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect();
+                    (!parts.is_empty()).then(|| parts.join("\n"))
+                })
+                .map(|text| vec![ToolContent::Text(clip_tail(&text, MAX_TOOL_OUTPUT))])
+                .unwrap_or_default(),
+            _ => content,
+        };
+        let status = match item["status"].as_str() {
+            Some("failed" | "declined") => ToolStatus::Failed,
+            Some("inProgress") => ToolStatus::InProgress,
+            _ if item["success"].as_bool() == Some(false) => ToolStatus::Failed,
+            _ => ToolStatus::Completed,
+        };
+        self.emit(AgentEvent::ToolUpdate(ToolUpdate {
+            id: ToolCallId::new(id),
+            status: Some(status),
+            title: None,
+            content: (!content.is_empty()).then_some(content),
+        }));
+    }
+
+    async fn server_request(
+        &mut self,
+        rpc: Value,
+        method: &str,
+        params: &Value,
+    ) -> Result<(), String> {
+        let item = params
+            .get("itemId")
+            .and_then(Value::as_str)
+            .map(ToolCallId::new);
+        match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                let command = params.get("command").and_then(Value::as_str);
+                if let (Some(id), Some(command)) = (&item, command) {
+                    self.tools
+                        .entry(id.0.clone())
+                        .or_insert_with(|| (command.to_owned(), String::new()));
+                    self.start_tool(&id.0, ToolKind::Execute, command_title(command), Vec::new());
+                }
+                let title = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| command.map(|command| format!("Run {}", command_title(command))))
+                    .unwrap_or_else(|| "Apply these file changes?".into());
+                let options = [
+                    ("accept", "Allow once", PermissionKind::AllowOnce),
+                    (
+                        "acceptForSession",
+                        "Allow for this session",
+                        PermissionKind::AllowAlways,
+                    ),
+                    ("decline", "Decline", PermissionKind::RejectOnce),
+                ]
+                .map(|(id, label, kind)| PermissionOption {
+                    id: id.into(),
+                    label: label.into(),
+                    kind,
+                })
+                .to_vec();
+                let id = self.ask(Ask::Approval(rpc));
+                self.status(SessionStatus::WaitingPermission);
+                self.emit(AgentEvent::PermissionRequest {
+                    id,
+                    tool_call: item,
+                    title,
+                    options,
+                });
+            }
+            "item/tool/requestUserInput" => {
+                let mut ids = Vec::new();
+                let questions = params
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|question| {
+                        let header = question["header"].as_str().unwrap_or_default().to_owned();
+                        let id = question["id"].as_str().unwrap_or(&header).to_owned();
+                        ids.push((header.clone(), id));
+                        AgentQuestion {
+                            header,
+                            question: question["question"].as_str().unwrap_or_default().to_owned(),
+                            options: question["options"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|option| QuestionOption {
+                                    label: option["label"].as_str().unwrap_or_default().to_owned(),
+                                    description: option["description"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                })
+                                .collect(),
+                            multi_select: false,
+                        }
+                    })
+                    .collect();
+                let id = self.ask(Ask::Question { rpc, ids });
+                self.status(SessionStatus::WaitingPermission);
+                self.emit(AgentEvent::QuestionRequest {
+                    id,
+                    title: format!("{} has a question", self.label),
+                    questions,
+                });
+            }
+            _ => self.unsupported(rpc, method).await?,
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, ask: Ask) -> RequestId {
+        self.next_ask += 1;
+        let id = RequestId::new(format!("codex-ask-{}", self.next_ask));
+        self.asks.insert(id.clone(), ask);
+        id
+    }
+}
+
+fn describe(item: &Value) -> Option<(ToolKind, String, Vec<ToolContent>)> {
+    let field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
+    Some(match field("type") {
+        "commandExecution" => (
+            ToolKind::Execute,
+            command_title(field("command")),
+            Vec::new(),
+        ),
+        "fileChange" => {
+            let changes = item["changes"].as_array().cloned().unwrap_or_default();
+            let paths: Vec<String> = changes
+                .iter()
+                .filter_map(|change| change["path"].as_str())
+                .map(|path| {
+                    Path::new(path).file_name().map_or_else(
+                        || path.to_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+            let content = changes
+                .iter()
+                .filter_map(file_diff)
+                .map(ToolContent::Diff)
+                .collect();
+            (
+                ToolKind::Edit,
+                format!("Edit {}", paths.join(", ")),
+                content,
+            )
+        }
+        "mcpToolCall" => (
+            ToolKind::Other,
+            format!("{}: {}", field("server"), field("tool")),
+            Vec::new(),
+        ),
+        "dynamicToolCall" | "collabAgentToolCall" => {
+            (ToolKind::Other, field("tool").to_owned(), Vec::new())
+        }
+        "webSearch" => (
+            ToolKind::Fetch,
+            format!("Search {}", field("query")),
+            Vec::new(),
+        ),
+        "imageView" => (
+            ToolKind::Read,
+            format!("View {}", field("path")),
+            Vec::new(),
+        ),
+        _ => return None,
+    })
+}
+
+fn command_title(command: &str) -> String {
+    let line = command.lines().next().unwrap_or_default().trim();
+    match line.char_indices().nth(120) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
+}
+
+fn file_diff(change: &Value) -> Option<FileDiff> {
+    let path = change.get("path").and_then(Value::as_str)?;
+    let diff = change
+        .get("diff")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let kind = change.pointer("/kind/type").and_then(Value::as_str);
+    let hunked = diff.lines().any(|line| line.starts_with("@@"));
+    let (mut old, mut new) = (String::new(), String::new());
+    if hunked {
+        for line in diff.lines() {
+            if ["@@", "+++", "---", "diff ", "index "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+            {
+                continue;
+            }
+            let (marker, rest) = line.split_at(line.len().min(1));
+            if marker != "+" {
+                old.push_str(rest);
+                old.push('\n');
+            }
+            if marker != "-" {
+                new.push_str(rest);
+                new.push('\n');
+            }
+        }
+    } else if kind == Some("delete") {
+        old = diff.to_owned();
+    } else {
+        new = diff.to_owned();
+    }
+    Some(FileDiff {
+        path: PathBuf::from(path),
+        old_text: (kind != Some("add")).then_some(old),
+        new_text: new,
+    })
+}
+
+fn token_usage(value: &Value) -> Option<TokenUsage> {
+    let last = value.get("last")?;
+    let number = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let cached = number("cachedInputTokens");
+    Some(TokenUsage {
+        input_tokens: number("inputTokens").saturating_sub(cached),
+        output_tokens: number("outputTokens"),
+        cache_read_tokens: cached,
+        cache_write_tokens: number("cacheWriteInputTokens"),
+        context_window: value
+            .get("modelContextWindow")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cost_usd: None,
+    })
+}
+
+fn permission(value: Option<&str>) -> Option<(&'static str, &'static str, Value)> {
+    Some(match value? {
+        "read-only" => (
+            "on-request",
+            "read-only",
+            json!({ "type": "readOnly", "networkAccess": false }),
+        ),
+        "auto" => (
+            "on-request",
+            "workspace-write",
+            json!({
+                "type": "workspaceWrite",
+                "writableRoots": [],
+                "networkAccess": false,
+                "excludeTmpdirEnvVar": false,
+                "excludeSlashTmp": false
+            }),
+        ),
+        "full-access" => (
+            "never",
+            "danger-full-access",
+            json!({ "type": "dangerFullAccess" }),
+        ),
+        _ => return None,
+    })
+}
+
+fn review_target(target: &ReviewTarget) -> Value {
+    match target {
+        ReviewTarget::Uncommitted => json!({ "type": "uncommittedChanges" }),
+        ReviewTarget::BaseBranch(branch) => json!({ "type": "baseBranch", "branch": branch }),
+        ReviewTarget::Commit(sha) => json!({ "type": "commit", "sha": sha, "title": null }),
+        ReviewTarget::Custom(instructions) => {
+            json!({ "type": "custom", "instructions": instructions })
+        }
+    }
+}
+
+fn rpc_error(prefix: &str, error: &Value) -> String {
+    match error.get("message").and_then(Value::as_str) {
+        Some(message) => format!("{prefix}: {message}"),
+        None => format!("{prefix}: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{AgentCommand, Transport};
+    use std::future::Future;
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex};
+
+    struct Peer {
+        lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
+        writer: WriteHalf<DuplexStream>,
+    }
+
+    impl Peer {
+        async fn read(&mut self) -> Value {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("a client frame");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn expect(&mut self, method: &str) -> Value {
+            let message = self.read().await;
+            assert_eq!(message["method"], method, "{message}");
+            message
+        }
+
+        async fn send(&mut self, value: Value) {
+            let mut bytes = serde_json::to_vec(&value).unwrap();
+            bytes.push(b'\n');
+            self.writer.write_all(&bytes).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn reply(&mut self, request: &Value, result: Value) {
+            self.send(json!({ "id": request["id"], "result": result }))
+                .await;
+        }
+
+        async fn notify(&mut self, method: &str, params: Value) {
+            self.send(json!({ "method": method, "params": params }))
+                .await;
+        }
+
+        async fn handshake(&mut self, thread: &str) -> Value {
+            let init = self.expect("initialize").await;
+            assert_eq!(init["params"]["clientInfo"]["name"], "hyperlattice");
+            self.reply(&init, json!({ "userAgent": "test" })).await;
+            self.expect("initialized").await;
+            let start = self.read().await;
+            self.reply(
+                &start,
+                json!({ "thread": { "id": thread }, "model": "gpt-test" }),
+            )
+            .await;
+            let list = self.expect("model/list").await;
+            self.reply(
+                &list,
+                json!({ "data": [
+                    { "id": "gpt-test", "model": "gpt-test", "displayName": "GPT Test", "hidden": false },
+                    { "id": "secret", "model": "secret", "displayName": "Hidden", "hidden": true }
+                ] }),
+            )
+            .await;
+            start
+        }
+    }
+
+    fn connector<F, Fut>(server: F) -> Connector
+    where
+        F: Fn(Peer) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let server = Arc::new(server);
+        Arc::new(move |_| {
+            let server = Arc::clone(&server);
+            Box::pin(async move {
+                let (client, remote) = duplex(1 << 16);
+                let (client_read, client_write) = tokio::io::split(client);
+                let (remote_read, remote_write) = tokio::io::split(remote);
+                tokio::spawn(server(Peer {
+                    lines: BufReader::new(remote_read).lines(),
+                    writer: remote_write,
+                }));
+                Ok(Transport {
+                    reader: Box::pin(client_read),
+                    writer: Box::pin(client_write),
+                    stderr: Arc::new(Mutex::new(VecDeque::new())),
+                    _child: None,
+                })
+            })
+        })
+    }
+
+    fn spec(cwd: PathBuf, native_id: Option<&str>, config: SessionConfig) -> LaunchSpec {
+        LaunchSpec {
+            session: SessionId::random(),
+            account: hl_core::AccountSlot::CodexMain.id(),
+            label: "Codex",
+            handshake: Duration::from_secs(5),
+            cwd,
+            native_id: native_id.map(str::to_owned),
+            config,
+            command: Ok(AgentCommand::default()),
+        }
+    }
+
+    struct Watch {
+        events: mpsc::UnboundedReceiver<EngineEvent>,
+        notices: mpsc::UnboundedReceiver<SessionNotice>,
+    }
+
+    impl Watch {
+        async fn agent(&mut self) -> AgentEvent {
+            loop {
+                match timeout(Duration::from_secs(5), self.events.recv()).await {
+                    Ok(Some(EngineEvent::Agent { event, .. })) => return event,
+                    Ok(Some(_)) => {}
+                    other => panic!("no agent event: {other:?}"),
+                }
+            }
+        }
+
+        async fn status(&mut self, want: SessionStatus) {
+            loop {
+                match timeout(Duration::from_secs(5), self.events.recv()).await {
+                    Ok(Some(EngineEvent::SessionStatus { status, .. })) if status == want => {
+                        return;
+                    }
+                    Ok(Some(_)) => {}
+                    other => panic!("never reached {want:?}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    fn start(spec: LaunchSpec, connector: Connector) -> (AgentHandle, Watch) {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (notices_tx, notices) = mpsc::unbounded_channel();
+        let handle = spawn_session(spec, connector, events_tx, notices_tx);
+        (handle, Watch { events, notices })
+    }
+
+    fn prompt(text: &str) -> SessionControl {
+        SessionControl::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn streams_a_turn_with_tools_approvals_plans_and_usage_into_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SessionConfig {
+            permission: Some("auto".into()),
+            effort: Some("high".into()),
+            ..SessionConfig::default()
+        };
+        let spec = spec(dir.path().to_owned(), None, config);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let (handle, mut watch) = start(
+            spec,
+            connector(move |mut peer| {
+                let cwd = cwd.clone();
+                async move {
+                    let start = peer.handshake("thr-1").await;
+                    assert_eq!(start["method"], "thread/start");
+                    assert_eq!(start["params"]["cwd"], cwd);
+                    assert_eq!(start["params"]["approvalPolicy"], "on-request");
+                    assert_eq!(start["params"]["sandbox"], "workspace-write");
+                    let turn = peer.expect("turn/start").await;
+                    assert_eq!(turn["params"]["threadId"], "thr-1");
+                    assert_eq!(turn["params"]["input"][0]["text"], "make hello.txt");
+                    assert_eq!(turn["params"]["effort"], "high");
+                    assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+                    peer.reply(&turn, json!({ "turn": { "id": "turn-1" } }))
+                        .await;
+                    let thread = json!("thr-1");
+                    peer.notify(
+                        "item/reasoning/summaryTextDelta",
+                        json!({ "threadId": thread, "itemId": "r", "delta": "thinking" }),
+                    )
+                    .await;
+                    peer.notify(
+                        "item/agentMessage/delta",
+                        json!({ "threadId": thread, "itemId": "m1", "delta": "On it." }),
+                    )
+                    .await;
+                    peer.notify(
+                        "item/started",
+                        json!({ "threadId": thread, "item": {
+                            "type": "commandExecution", "id": "c1", "command": "echo hi > hello.txt"
+                        } }),
+                    )
+                    .await;
+                    peer.send(json!({
+                        "id": 0,
+                        "method": "item/commandExecution/requestApproval",
+                        "params": { "threadId": thread, "itemId": "c1", "command": "echo hi > hello.txt" }
+                    }))
+                    .await;
+                    let answer = peer.read().await;
+                    assert_eq!(answer["id"], 0);
+                    assert_eq!(answer["result"]["decision"], "acceptForSession");
+                    peer.notify(
+                        "item/commandExecution/outputDelta",
+                        json!({ "threadId": thread, "itemId": "c1", "delta": "hi" }),
+                    )
+                    .await;
+                    peer.notify(
+                        "item/completed",
+                        json!({ "threadId": thread, "item": {
+                            "type": "commandExecution", "id": "c1", "command": "echo hi > hello.txt",
+                            "status": "completed", "aggregatedOutput": "hi\n", "exitCode": 0
+                        } }),
+                    )
+                    .await;
+                    peer.notify(
+                        "item/completed",
+                        json!({ "threadId": thread, "item": {
+                            "type": "fileChange", "id": "f1", "status": "completed",
+                            "changes": [{
+                                "path": "src/lib.rs",
+                                "kind": { "type": "update", "move_path": null },
+                                "diff": "@@ -1 +1 @@\n-old\n+new\n"
+                            }]
+                        } }),
+                    )
+                    .await;
+                    peer.notify(
+                        "turn/plan/updated",
+                        json!({ "threadId": thread, "plan": [
+                            { "step": "write", "status": "completed" },
+                            { "step": "test", "status": "inProgress" }
+                        ] }),
+                    )
+                    .await;
+                    peer.notify(
+                        "thread/tokenUsage/updated",
+                        json!({ "threadId": thread, "tokenUsage": {
+                            "last": { "inputTokens": 100, "cachedInputTokens": 40, "outputTokens": 5, "cacheWriteInputTokens": 0 },
+                            "modelContextWindow": 1000
+                        } }),
+                    )
+                    .await;
+                    peer.notify(
+                        "item/agentMessage/delta",
+                        json!({ "threadId": "other", "itemId": "x", "delta": "not ours" }),
+                    )
+                    .await;
+                    peer.notify(
+                        "item/agentMessage/delta",
+                        json!({ "threadId": thread, "itemId": "m2", "delta": "Done." }),
+                    )
+                    .await;
+                    peer.notify(
+                        "turn/completed",
+                        json!({ "threadId": thread, "turn": { "id": "turn-1", "status": "completed" } }),
+                    )
+                    .await;
+                    let _ = peer.lines.next_line().await;
+                }
+            }),
+        );
+        handle.control.send(prompt("make hello.txt")).unwrap();
+
+        let (mut bound, mut models, mut model) = (None, None, None);
+        while bound.is_none() || models.is_none() || model.is_none() {
+            match timeout(Duration::from_secs(5), watch.notices.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                SessionNotice::Bound { native_id, .. } => bound = Some(native_id),
+                SessionNotice::Capabilities { models: list, .. } => models = list,
+                SessionNotice::ModelChanged { model: name, .. } => model = Some(name),
+                _ => {}
+            }
+        }
+        assert_eq!(bound.as_deref(), Some("thr-1"));
+        assert_eq!(model.as_deref(), Some("gpt-test"));
+        assert_eq!(
+            models.unwrap(),
+            [ModelInfo {
+                id: "gpt-test".into(),
+                label: "GPT Test".into()
+            }]
+        );
+
+        assert_eq!(
+            watch.agent().await,
+            AgentEvent::ThoughtDelta("thinking".into())
+        );
+        assert_eq!(watch.agent().await, AgentEvent::TextDelta("On it.".into()));
+        let AgentEvent::ToolCall(call) = watch.agent().await else {
+            panic!("expected the command tool call");
+        };
+        assert_eq!((call.id.0.as_str(), call.kind), ("c1", ToolKind::Execute));
+        let AgentEvent::PermissionRequest {
+            id,
+            tool_call,
+            options,
+            ..
+        } = watch.agent().await
+        else {
+            panic!("expected an approval request");
+        };
+        assert_eq!(tool_call, Some(ToolCallId::new("c1")));
+        let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
+        handle
+            .control
+            .send(SessionControl::RespondPermission {
+                request: id,
+                option: "acceptForSession".into(),
+            })
+            .unwrap();
+
+        let AgentEvent::ToolUpdate(streaming) = watch.agent().await else {
+            panic!("expected streamed output");
+        };
+        assert_eq!(streaming.status, None);
+        let AgentEvent::ToolUpdate(done) = watch.agent().await else {
+            panic!("expected the finished command");
+        };
+        assert_eq!(done.status, Some(ToolStatus::Completed));
+        assert_eq!(
+            done.content,
+            Some(vec![ToolContent::Terminal {
+                command: "echo hi > hello.txt".into(),
+                output: "hi\n".into(),
+                exit_code: Some(0),
+            }])
+        );
+        let AgentEvent::ToolCall(edit) = watch.agent().await else {
+            panic!("expected the edit tool call");
+        };
+        assert_eq!(
+            (edit.kind, edit.title.as_str()),
+            (ToolKind::Edit, "Edit lib.rs")
+        );
+        let AgentEvent::ToolUpdate(edited) = watch.agent().await else {
+            panic!("expected the edit result");
+        };
+        assert_eq!(
+            edited.content,
+            Some(vec![ToolContent::Diff(FileDiff {
+                path: "src/lib.rs".into(),
+                old_text: Some("old\n".into()),
+                new_text: "new\n".into(),
+            })])
+        );
+        assert_eq!(
+            watch.agent().await,
+            AgentEvent::Plan(vec![
+                PlanItem {
+                    content: "write".into(),
+                    status: PlanStatus::Completed
+                },
+                PlanItem {
+                    content: "test".into(),
+                    status: PlanStatus::InProgress
+                },
+            ])
+        );
+        assert_eq!(watch.agent().await, AgentEvent::TextDelta("Done.".into()));
+        assert_eq!(
+            watch.agent().await,
+            AgentEvent::TurnEnded(StopReason::EndTurn)
+        );
+        watch.status(SessionStatus::Idle).await;
+        handle.control.send(SessionControl::Close).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumes_the_native_thread_steers_and_cancels_with_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(
+            dir.path().to_owned(),
+            Some("thr-old"),
+            SessionConfig::default(),
+        );
+        let (handle, mut watch) = start(
+            spec,
+            connector(|mut peer| async move {
+                let resume = peer.handshake("thr-old").await;
+                assert_eq!(resume["method"], "thread/resume");
+                assert_eq!(resume["params"]["threadId"], "thr-old");
+                let turn = peer.expect("turn/start").await;
+                peer.reply(&turn, json!({ "turn": { "id": "turn-9" } }))
+                    .await;
+                let steer = peer.expect("turn/steer").await;
+                assert_eq!(steer["params"]["expectedTurnId"], "turn-9");
+                assert_eq!(steer["params"]["input"][0]["text"], "also add tests");
+                peer.reply(&steer, json!({})).await;
+                let interrupt = peer.expect("turn/interrupt").await;
+                assert_eq!(interrupt["params"]["turnId"], "turn-9");
+                peer.reply(&interrupt, json!({})).await;
+                peer.notify(
+                    "turn/completed",
+                    json!({ "threadId": "thr-old", "turn": { "id": "turn-9", "status": "interrupted" } }),
+                )
+                .await;
+                let _ = peer.lines.next_line().await;
+            }),
+        );
+        handle.control.send(prompt("go on")).unwrap();
+        watch.status(SessionStatus::Running).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handle
+            .control
+            .send(SessionControl::Steer {
+                text: "also add tests".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handle.control.send(SessionControl::Cancel).unwrap();
+        assert_eq!(
+            watch.agent().await,
+            AgentEvent::TurnEnded(StopReason::Cancelled)
+        );
+        watch.status(SessionStatus::Idle).await;
+        while let Ok(Some(notice)) = timeout(Duration::from_millis(300), watch.notices.recv()).await
+        {
+            assert!(
+                !matches!(notice, SessionNotice::Bound { .. }),
+                "a resumed thread keeps its id"
+            );
+        }
+        handle.control.send(SessionControl::Close).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reviews_use_review_start_and_a_failed_turn_reports_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path().to_owned(), None, SessionConfig::default());
+        let (handle, mut watch) = start(
+            spec,
+            connector(|mut peer| async move {
+                peer.handshake("thr-2").await;
+                let review = peer.expect("review/start").await;
+                assert_eq!(review["params"]["target"]["type"], "baseBranch");
+                assert_eq!(review["params"]["target"]["branch"], "main");
+                peer.reply(&review, json!({ "turn": { "id": "turn-r" } }))
+                    .await;
+                peer.notify(
+                    "item/completed",
+                    json!({ "threadId": "thr-2", "item": {
+                        "type": "exitedReviewMode", "id": "rv", "review": "Looks good."
+                    } }),
+                )
+                .await;
+                peer.notify(
+                    "turn/completed",
+                    json!({ "threadId": "thr-2", "turn": { "id": "turn-r", "status": "completed" } }),
+                )
+                .await;
+                let turn = peer.expect("turn/start").await;
+                peer.reply(&turn, json!({ "turn": { "id": "turn-3" } }))
+                    .await;
+                peer.notify(
+                    "turn/completed",
+                    json!({ "threadId": "thr-2", "turn": {
+                        "id": "turn-3", "status": "failed", "error": { "message": "usage limit reached" }
+                    } }),
+                )
+                .await;
+                let _ = peer.lines.next_line().await;
+            }),
+        );
+        handle
+            .control
+            .send(SessionControl::Review(ReviewTarget::BaseBranch(
+                "main".into(),
+            )))
+            .unwrap();
+        assert_eq!(
+            watch.agent().await,
+            AgentEvent::TextDelta("Looks good.".into())
+        );
+        assert_eq!(
+            watch.agent().await,
+            AgentEvent::TurnEnded(StopReason::EndTurn)
+        );
+        handle.control.send(prompt("next")).unwrap();
+        let AgentEvent::Error(error) = watch.agent().await else {
+            panic!("expected the turn error");
+        };
+        assert_eq!(error.message, "usage limit reached");
+        watch.status(SessionStatus::Failed).await;
+        handle.control.send(SessionControl::Close).unwrap();
+    }
+}

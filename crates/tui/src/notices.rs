@@ -1,5 +1,6 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
+use crate::picker::{Item, Kind, Purpose, Spec};
 use crate::theme::Role;
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{Notice, NoticeLevel};
@@ -12,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Clone, Debug, Default)]
 pub struct State {
     entries: VecDeque<Entry>,
+    warnings: Vec<(DateTime<Utc>, Notice)>,
 }
 
 #[derive(Clone, Debug)]
@@ -29,12 +31,24 @@ pub enum Msg {
 }
 
 pub fn commands() -> Vec<CommandSpec> {
-    vec![CommandSpec::new("notices.dismiss", "Notices: dismiss")]
+    vec![
+        CommandSpec::new("notices.dismiss", "Notices: dismiss"),
+        CommandSpec::new(
+            "notices.warnings",
+            "Warnings: inspect recent warnings & errors",
+        ),
+    ]
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Push(notice) => {
+            if matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error) {
+                state.warnings.push((cx.model.now, notice.clone()));
+                if state.warnings.len() > 50 {
+                    state.warnings.remove(0);
+                }
+            }
             let seconds = match notice.level {
                 NoticeLevel::Error | NoticeLevel::Warning => 10,
                 NoticeLevel::Info | NoticeLevel::Success => 5,
@@ -47,6 +61,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Tick => state.entries.retain(|entry| entry.expires > cx.model.now),
         Msg::Command(command) if command.id == "notices.dismiss" => {
             state.entries.pop_front();
+        }
+        Msg::Command(command) if command.id == "notices.warnings" => {
+            if state.warnings.is_empty() {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "No warnings or errors recorded in this session.".into(),
+                })];
+            }
+            let items = state
+                .warnings
+                .iter()
+                .rev()
+                .map(|(at, notice)| {
+                    let kind = match notice.level {
+                        NoticeLevel::Error => "error",
+                        NoticeLevel::Warning => "warning",
+                        _ => "info",
+                    };
+                    Item::new(notice.text.clone(), &notice.text)
+                        .detail(format!("{kind} · {}", at.format("%H:%M:%S")))
+                })
+                .collect();
+            return vec![Action::OpenPicker(Spec {
+                title: "Warnings & diagnostics (Enter copies)".into(),
+                kind: Kind::List(items),
+                purpose: Purpose::CopyChoice,
+            })];
         }
         Msg::Command(_) | Msg::Mouse(_) => {}
     }

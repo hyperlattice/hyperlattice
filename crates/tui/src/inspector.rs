@@ -561,11 +561,35 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
             if let Some(transcript) = model.active_transcript() {
                 out.push((
                     format!(
-                        "  Checkpoints       {} user turns · {} diffs",
+                        "  Checkpoints       {} user turns · {} items · {} diffs",
                         transcript.checkpoints().len(),
+                        transcript.items.len(),
                         transcript.diffs().len()
                     ),
                     Role::TextMuted,
+                ));
+            }
+            out.push((
+                format!("  Session           {} ({})", session.title, session.id),
+                Role::TextMuted,
+            ));
+            out.push((
+                format!(
+                    "  Directory         {}{}",
+                    crate::paths::display(&session.cwd),
+                    session
+                        .branch
+                        .as_deref()
+                        .map(|b| format!("  ·  branch {b}"))
+                        .unwrap_or_default()
+                ),
+                Role::TextMuted,
+            ));
+            if let Some(goal) = model.goals.get(&session.id) {
+                let state_tag = if goal.paused { " (paused)" } else { "" };
+                out.push((
+                    format!("  Goal{state_tag}             {}", goal.objective),
+                    Role::Accent,
                 ));
             }
             out

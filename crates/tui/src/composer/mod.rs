@@ -3,9 +3,9 @@ use crate::commands::{Command, CommandSpec, Registry};
 use crate::layout::{FooterLabels, Layout};
 use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, Preset};
 use crate::theme::Role;
-use crate::ui;
+use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting, SessionStatus,
@@ -15,7 +15,6 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Margin, Rect};
-use ratatui::style::Modifier;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use std::collections::{HashMap, VecDeque};
@@ -29,6 +28,13 @@ enum VimMode {
     Normal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Modal {
+    ScopedModels { cursor: usize },
+    StatusLine { cursor: usize },
+    Presets { cursor: usize },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
     input: TextArea<'static>,
@@ -37,12 +43,19 @@ pub struct State {
     drafts: HashMap<SessionId, Draft>,
     session: Option<SessionId>,
     slash: Option<usize>,
+    modal: Option<Modal>,
     mention_request: Option<(SessionId, usize, usize)>,
     history: Option<(usize, TextArea<'static>)>,
+    kill_ring: Vec<String>,
+    last_yank: Option<(usize, usize)>,
     vim_enabled: bool,
     vim_mode: VimMode,
     vim_pending: Option<char>,
     last_esc: Option<DateTime<Utc>>,
+    last_ctrl_c: Option<DateTime<Utc>>,
+    scoped_models: Vec<String>,
+    status_line: Option<Vec<String>>,
+    presets: Vec<Preset>,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +78,7 @@ pub enum Msg {
     Mouse(MouseEvent),
     Paste(String),
     InsertText(String),
+    SetText(String),
     ExternalEdited(String),
     SessionChanged,
     SessionRemoved(SessionId),
@@ -73,6 +87,7 @@ pub enum Msg {
         paths: Vec<String>,
     },
     TurnEnded(SessionId),
+    TurnCancelled(SessionId),
     Attach(Attachment),
     Picked {
         tag: String,
@@ -84,18 +99,35 @@ pub fn commands() -> Vec<CommandSpec> {
     [
         ("composer.clear", "Composer: clear the input"),
         ("composer.paste", "Composer: paste from the clipboard"),
-        (
-            "composer.account",
-            "Composer: choose an account for a new session",
-        ),
+        ("composer.account", "Composer: switch active account"),
         ("composer.model", "Composer: choose a model"),
+        (
+            "composer.cycleModelForward",
+            "Composer: cycle to next model",
+        ),
+        (
+            "composer.cycleModelBackward",
+            "Composer: cycle to previous model",
+        ),
+        (
+            "composer.scopedModels",
+            "Composer: configure scoped models for cycling",
+        ),
         ("composer.effort", "Composer: choose a reasoning level"),
+        ("composer.effortUp", "Composer: raise reasoning level"),
+        ("composer.effortDown", "Composer: lower reasoning level"),
+        (
+            "composer.cycleEffort",
+            "Composer: cycle reasoning / thinking level",
+        ),
         ("composer.mode", "Composer: choose an interaction mode"),
         ("composer.cycleMode", "Composer: toggle build / plan mode"),
         ("composer.plan", "Composer: switch to plan mode"),
         ("composer.permission", "Composer: choose a permission mode"),
         ("composer.fast", "Composer: toggle fast mode"),
         ("composer.vim", "Composer: toggle Vim editing mode"),
+        ("composer.statusline", "Composer: customize the command bar"),
+        ("composer.presets", "Composer: manage and run saved presets"),
         (
             "composer.searchHistory",
             "Composer: reverse search prompt history",
@@ -108,6 +140,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "composer.steer",
             "Composer: steer the running turn with current input",
         ),
+        ("composer.queue", "Composer: queue a follow-up prompt"),
         (
             "composer.popQueued",
             "Composer: edit the last queued prompt",
@@ -123,10 +156,16 @@ pub fn commands() -> Vec<CommandSpec> {
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.vim_enabled = prefs.vim_mode;
     state.vim_mode = VimMode::Insert;
+    state.scoped_models = prefs.scoped_models.clone();
+    state.status_line = prefs.status_line.clone();
+    state.presets = prefs.presets.clone();
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.vim_mode = state.vim_enabled;
+    prefs.scoped_models = state.scoped_models.clone();
+    prefs.status_line = state.status_line.clone();
+    prefs.presets = state.presets.clone();
 }
 
 pub fn vim_enabled(state: &State) -> bool {
@@ -138,11 +177,16 @@ pub fn is_vim_insert(state: &State) -> bool {
 }
 
 pub fn captures_input(state: &State) -> bool {
-    state.slash.is_some()
+    state.slash.is_some() || state.modal.is_some()
 }
 
 pub fn is_empty(state: &State) -> bool {
     state.input.is_empty() && state.attachments.is_empty()
+}
+
+pub(crate) fn draft_text(state: &State) -> Option<String> {
+    let text = state.input.lines().join("\n");
+    (!text.trim().is_empty()).then_some(text)
 }
 
 pub fn height(state: &State) -> u16 {
@@ -173,12 +217,17 @@ fn submit(session: SessionId, prompt: Prompt) -> Action {
     }
 }
 
-fn send(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
-    let Some(session) = cx.model.active else {
-        return vec![Action::Notify(Notice {
-            level: NoticeLevel::Info,
-            text: "Pick a chat on the left, or start one with Ctrl+N".into(),
-        })];
+fn start_chat(state: &mut State, text: String) -> Vec<Action> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    reset_input(state);
+    vec![Action::Command(Command::with_arg("session.start", text))]
+}
+
+fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    let Some(session) = cx.active else {
+        return start_chat(state, text);
     };
     if text.is_empty() && state.attachments.is_empty() {
         return Vec::new();
@@ -192,8 +241,34 @@ fn send(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
         state.queues.entry(session).or_default().push_back(prompt);
         Vec::new()
     } else {
-        vec![submit(session, prompt)]
+        dispatch_prompt(state, session, prompt, cx)
     }
+}
+
+fn send(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    let Some(session) = cx.active else {
+        return start_chat(state, text);
+    };
+    if text.is_empty() && state.attachments.is_empty() {
+        return Vec::new();
+    }
+    if cx.model.turn_running(session) {
+        let can_steer = cx
+            .model
+            .session(session)
+            .and_then(|meta| cx.model.capabilities.get(&meta.account))
+            .is_some_and(|caps| caps.steer);
+        if can_steer {
+            return steer(state, cx, text);
+        }
+        return enqueue(state, cx, text);
+    }
+    let prompt = Prompt {
+        text,
+        attachments: std::mem::take(&mut state.attachments),
+    };
+    reset_input(state);
+    vec![submit(session, prompt)]
 }
 
 fn is_shell_input(state: &State) -> bool {
@@ -204,8 +279,57 @@ fn is_shell_input(state: &State) -> bool {
         .is_some_and(|line| line.starts_with('!'))
 }
 
+fn is_local_shell_input(state: &State) -> bool {
+    state
+        .input
+        .lines()
+        .first()
+        .is_some_and(|line| line.starts_with("!!"))
+}
+
+fn push_kill(state: &mut State, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    state.kill_ring.push(text);
+    if state.kill_ring.len() > 24 {
+        state.kill_ring.remove(0);
+    }
+    state.last_yank = None;
+}
+
+fn yank(state: &mut State) {
+    let Some(text) = state.kill_ring.last().cloned() else {
+        return;
+    };
+    let len = text.chars().count();
+    state.input.insert_str(&text);
+    state.last_yank = Some((state.kill_ring.len() - 1, len));
+}
+
+fn yank_pop(state: &mut State) {
+    let Some((index, prev_len)) = state.last_yank else {
+        return;
+    };
+    if state.kill_ring.len() <= 1 {
+        return;
+    }
+    for _ in 0..prev_len {
+        state.input.delete_char();
+    }
+    let next = if index == 0 {
+        state.kill_ring.len() - 1
+    } else {
+        index - 1
+    };
+    let text = state.kill_ring[next].clone();
+    let len = text.chars().count();
+    state.input.insert_str(&text);
+    state.last_yank = Some((next, len));
+}
+
 fn steer(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
-    let Some(session) = cx.model.active else {
+    let Some(session) = cx.active else {
         return Vec::new();
     };
     if text.is_empty() && state.attachments.is_empty() {
@@ -234,10 +358,11 @@ fn reset_input(state: &mut State) {
     state.mention_request = None;
     state.history = None;
     state.vim_pending = None;
+    state.last_yank = None;
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
-    let Some(transcript) = cx.model.active_transcript() else {
+    let Some(transcript) = cx.active_transcript() else {
         return;
     };
     let next = match (&state.history, older) {
@@ -280,7 +405,7 @@ fn mention_query(state: &State, row: usize, start: usize) -> Option<String> {
 }
 
 fn configure(cx: &UpdateCx, kind: SettingKind, title: &str) -> Vec<Action> {
-    let Some(session) = cx.model.active_session() else {
+    let Some(session) = cx.active_session() else {
         return Vec::new();
     };
     let items: Vec<Item> = cx
@@ -330,27 +455,90 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) => match command.id.as_str() {
             "composer.clear" => {
-                reset_input(state);
-                state.attachments.clear();
+                if !is_empty(state) {
+                    reset_input(state);
+                    state.attachments.clear();
+                    state.last_ctrl_c = None;
+                } else {
+                    let now = cx.model.now;
+                    if let Some(prev) = state.last_ctrl_c
+                        && now - prev <= Duration::milliseconds(1500)
+                    {
+                        state.last_ctrl_c = None;
+                        return vec![Action::Command(Command::new("app.quit"))];
+                    }
+                    state.last_ctrl_c = Some(now);
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Press Ctrl+C again to exit (or Ctrl+D).".into(),
+                    })];
+                }
             }
             "composer.paste" => return vec![Action::Effect(Effect::ReadClipboard)],
-            "composer.account" => return vec![Action::Command(Command::new("session.new"))],
+            "composer.account" => {
+                return vec![Action::Command(Command {
+                    id: "accounts.switch".into(),
+                    arg: command.arg,
+                })];
+            }
             "composer.model" => {
                 if let Some(arg) = command.arg.filter(|v| !v.trim().is_empty())
-                    && let Some(session) = cx.model.active
+                    && let Some(session) = cx.active
                 {
-                    return vec![Action::Effect(Effect::Engine(
-                        EngineCommand::SetSessionConfig {
-                            session,
-                            setting: SessionSetting::Model(arg.trim().to_owned()),
-                        },
-                    ))];
+                    let mut actions = Vec::new();
+                    let mut model_name: Option<String> = None;
+                    for token in arg.split_whitespace() {
+                        if let Some(effort) = token
+                            .strip_prefix("--reasoning=")
+                            .or_else(|| token.strip_prefix("--effort="))
+                            .or_else(|| token.strip_prefix("--thinking="))
+                        {
+                            actions.push(Action::Effect(Effect::Engine(
+                                EngineCommand::SetSessionConfig {
+                                    session,
+                                    setting: SessionSetting::Effort(effort.to_owned()),
+                                },
+                            )));
+                        } else if let Some(speed) = token.strip_prefix("--speed=") {
+                            let fast = matches!(
+                                speed.to_ascii_lowercase().as_str(),
+                                "fast" | "on" | "true" | "1"
+                            );
+                            actions.push(Action::Effect(Effect::Engine(
+                                EngineCommand::SetSessionConfig {
+                                    session,
+                                    setting: SessionSetting::Fast(fast),
+                                },
+                            )));
+                        } else if model_name.is_none() {
+                            model_name = Some(token.to_owned());
+                        }
+                    }
+                    if let Some(model) = model_name {
+                        actions.push(Action::Effect(Effect::Engine(
+                            EngineCommand::SetSessionConfig {
+                                session,
+                                setting: SessionSetting::Model(model),
+                            },
+                        )));
+                    }
+                    if !actions.is_empty() {
+                        return actions;
+                    }
                 }
                 return configure(cx, SettingKind::Model, "Model");
             }
+            "composer.cycleModelForward" | "composer.cycleModelBackward" => {
+                let forward = command.id == "composer.cycleModelForward";
+                return cycle_model(state, cx, forward);
+            }
+            "composer.scopedModels" => {
+                state.slash = None;
+                state.modal = Some(Modal::ScopedModels { cursor: 0 });
+            }
             "composer.effort" => {
                 if let Some(arg) = command.arg.filter(|v| !v.trim().is_empty())
-                    && let Some(session) = cx.model.active
+                    && let Some(session) = cx.active
                 {
                     return vec![Action::Effect(Effect::Engine(
                         EngineCommand::SetSessionConfig {
@@ -361,10 +549,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 return configure(cx, SettingKind::Effort, "Reasoning level");
             }
+            "composer.effortUp" => return step_effort(cx, 1, false),
+            "composer.effortDown" => return step_effort(cx, -1, false),
+            "composer.cycleEffort" => return step_effort(cx, 1, true),
             "composer.mode" => return configure(cx, SettingKind::Mode, "Interaction mode"),
             "composer.plan" => {
-                if let Some(session) = cx.model.active {
-                    return vec![
+                if let Some(session) = cx.active {
+                    let mut actions = vec![
                         Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
                             session,
                             setting: SessionSetting::Mode("plan".into()),
@@ -374,10 +565,18 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             text: "Switched to plan mode.".into(),
                         }),
                     ];
+                    if let Some(prompt) = command.arg.filter(|v| !v.trim().is_empty()) {
+                        actions.push(Action::SubmitPrompt {
+                            session,
+                            text: prompt.trim().to_owned(),
+                            attachments: Vec::new(),
+                        });
+                    }
+                    return actions;
                 }
             }
             "composer.cycleMode" => {
-                if let Some(session) = cx.model.active_session()
+                if let Some(session) = cx.active_session()
                     && let Some(caps) = cx.model.capabilities.get(&session.account)
                     && !caps.modes.is_empty()
                 {
@@ -403,10 +602,21 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             "composer.permission" => {
+                if let Some(arg) = command.arg.filter(|v| !v.trim().is_empty())
+                    && let Some(session) = cx.active
+                {
+                    let first = arg.split_whitespace().next().unwrap_or(arg.trim());
+                    return vec![Action::Effect(Effect::Engine(
+                        EngineCommand::SetSessionConfig {
+                            session,
+                            setting: SessionSetting::Permission(first.to_owned()),
+                        },
+                    ))];
+                }
                 return configure(cx, SettingKind::Permission, "Permission mode");
             }
             "composer.fast" => {
-                if let Some(session) = cx.model.active {
+                if let Some(session) = cx.active {
                     let current = cx.model.configs.get(&session).is_some_and(|cfg| cfg.fast);
                     let next = !current;
                     return vec![
@@ -445,9 +655,62 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }),
                 ];
             }
+            "composer.statusline" => {
+                if let Some(arg) = command.arg.filter(|v| !v.trim().is_empty()) {
+                    let trimmed = arg.trim();
+                    if trimmed == "--clear" {
+                        state.status_line = Some(Vec::new());
+                        return vec![
+                            Action::Effect(Effect::SavePrefs),
+                            Action::Notify(Notice {
+                                level: NoticeLevel::Info,
+                                text: "Cleared status line items.".into(),
+                            }),
+                        ];
+                    }
+                    if trimmed == "--reset" {
+                        state.status_line = None;
+                        return vec![
+                            Action::Effect(Effect::SavePrefs),
+                            Action::Notify(Notice {
+                                level: NoticeLevel::Info,
+                                text: "Restored default status line items.".into(),
+                            }),
+                        ];
+                    }
+                    let items: Vec<String> = trimmed
+                        .split_whitespace()
+                        .filter(|id| STATUSLINE_ITEMS.iter().any(|(known, _)| known == id))
+                        .map(str::to_owned)
+                        .collect();
+                    if !items.is_empty() {
+                        state.status_line = Some(items);
+                        return vec![
+                            Action::Effect(Effect::SavePrefs),
+                            Action::Notify(Notice {
+                                level: NoticeLevel::Info,
+                                text: "Updated status line items.".into(),
+                            }),
+                        ];
+                    }
+                }
+                state.slash = None;
+                state.modal = Some(Modal::StatusLine { cursor: 0 });
+            }
+            "composer.presets" => {
+                if let Some(arg) = command.arg.filter(|v| !v.trim().is_empty())
+                    && let Ok(slot) = arg.trim().parse::<usize>()
+                    && slot >= 1
+                    && let Some(preset) = state.presets.get(slot - 1).cloned()
+                {
+                    return apply_preset(state, preset, cx);
+                }
+                state.slash = None;
+                state.modal = Some(Modal::Presets { cursor: 0 });
+            }
             "composer.searchHistory" => {
                 let mut seen = Vec::new();
-                if let Some(transcript) = cx.model.active_transcript() {
+                if let Some(transcript) = cx.active_transcript() {
                     for text in transcript.user_messages() {
                         if !seen.iter().any(|item: &String| item == text) {
                             seen.push(text.to_owned());
@@ -475,7 +738,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     })
                     .collect();
                 return vec![Action::OpenPicker(Spec {
-                    title: "Reverse search prompt history (Ctrl+R)".into(),
+                    title: "Reverse search prompt history (Ctrl+R/Ctrl+S)".into(),
                     kind: Kind::Search {
                         items,
                         initial: String::new(),
@@ -497,8 +760,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
                 return steer(state, cx, text);
             }
+            "composer.queue" => {
+                let text = command
+                    .arg
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
+                return enqueue(state, cx, text);
+            }
             "composer.popQueued" => {
-                if let Some(session) = cx.model.active
+                if let Some(session) = cx.active
                     && let Some(queue) = state.queues.get_mut(&session)
                     && let Some(prompt) = queue.pop_back()
                 {
@@ -512,7 +782,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             "composer.mention" => {
-                if let Some(session) = cx.model.active_session()
+                if let Some(session) = cx.active_session()
                     && cx
                         .model
                         .capabilities
@@ -527,6 +797,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                     let cursor = state.input.cursor();
                     state.mention_request = Some((session.id, cursor.0, cursor.1 - 1));
+                    if let Some(arg) = command.arg.filter(|v| !v.trim().is_empty()) {
+                        state.input.insert_str(arg.trim());
+                    }
                     return vec![
                         Action::Focus(Focus::Composer),
                         Action::Effect(Effect::ListProjectFiles {
@@ -549,7 +822,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::SessionChanged => {
-            if state.session != cx.model.active {
+            if state.session != cx.active {
                 let draft = Draft {
                     input: std::mem::take(&mut state.input),
                     attachments: std::mem::take(&mut state.attachments),
@@ -562,7 +835,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 {
                     state.drafts.insert(session, draft);
                 }
-                state.session = cx.model.active;
+                state.session = cx.active;
                 if let Some(session) = state.session
                     && let Some(draft) = state.drafts.remove(&session)
                 {
@@ -572,6 +845,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
             state.slash = None;
+            state.modal = None;
             state.mention_request = None;
         }
         Msg::SessionRemoved(session) => {
@@ -584,7 +858,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Files { session, paths }
-            if cx.model.active == Some(session)
+            if cx.active == Some(session)
                 && let Some((requested, row, start)) = state.mention_request
                 && requested == session =>
         {
@@ -610,8 +884,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Files { .. } => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
             if let Some(selected) = state.slash {
-                let entries =
-                    slash_entries(slash_query(state).unwrap_or(""), cx.model, cx.commands);
+                let entries = slash_entries(
+                    slash_query(state).unwrap_or(""),
+                    cx.model,
+                    cx.active,
+                    cx.commands,
+                );
                 let panel = slash_bounds(cx.layout, entries.len());
                 let inner = panel.inner(Margin::new(1, 1));
                 if ui::contains(inner, mouse.column, mouse.row) {
@@ -620,13 +898,36 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 state.slash = None;
             }
+            let controls = cx.layout.controls;
+            if ui::contains(controls, mouse.column, mouse.row) {
+                if send_button(controls)
+                    .is_some_and(|button| ui::contains(button, mouse.column, mouse.row))
+                {
+                    return submit_current_input(state, cx);
+                }
+                return framed_chips(
+                    state,
+                    cx.model,
+                    cx.active,
+                    cx.layout.footer_labels,
+                    controls,
+                )
+                .into_iter()
+                .find(|chip| (chip.x..chip.x + chip.width).contains(&mouse.column))
+                .map(|chip| Action::Command(Command::new(chip.command)))
+                .into_iter()
+                .collect();
+            }
             let footer = cx.layout.footer;
             if ui::contains(footer, mouse.column, mouse.row) {
                 let pill = u16::try_from(pane_name(cx.focus).len() + 2).unwrap_or(u16::MAX);
                 if mouse.column < footer.x.saturating_add(pill) {
                     return vec![Action::Command(Command::new("help.open"))];
                 }
-                return chips(cx.model, cx.layout.footer_labels, footer)
+                if cx.layout.composer_framed {
+                    return Vec::new();
+                }
+                return chips(state, cx.model, cx.active, cx.layout.footer_labels, footer)
                     .into_iter()
                     .find(|chip| (chip.x..chip.x + chip.width).contains(&mouse.column))
                     .map(|chip| Action::Command(Command::new(chip.command)))
@@ -637,8 +938,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value }
             if tag == "mention"
                 && let Some((id, row, start)) = state.mention_request.take()
-                && let Some(session) =
-                    cx.model.active_session().filter(|session| session.id == id)
+                && let Some(session) = cx.active_session().filter(|session| session.id == id)
                 && let Some(query) = mention_query(state, row, start) =>
         {
             state
@@ -660,8 +960,35 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.input.insert_str(&value);
             return vec![Action::Focus(Focus::Composer)];
         }
+        Msg::Picked { tag, value } if tag == "preset_prompt" && !value.trim().is_empty() => {
+            let prompt = value.trim().to_owned();
+            let name: String = prompt.chars().take(28).collect();
+            state.presets.push(Preset {
+                name,
+                prompt: Some(prompt),
+                model: None,
+                effort: None,
+                mode: None,
+                permission: None,
+                fast: false,
+            });
+            return vec![
+                Action::Effect(Effect::SavePrefs),
+                Action::Notify(Notice {
+                    level: NoticeLevel::Success,
+                    text: "Saved prompt preset.".into(),
+                }),
+            ];
+        }
         Msg::InsertText(text) => {
             state.input.insert_str(&text);
+            return vec![Action::Focus(Focus::Composer)];
+        }
+        Msg::SetText(text) => {
+            reset_input(state);
+            state
+                .input
+                .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             return vec![Action::Focus(Focus::Composer)];
         }
         Msg::ExternalEdited(text) => {
@@ -674,7 +1001,6 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Mouse(_) | Msg::Picked { .. } => {}
         Msg::Attach(attachment) => {
             let supported = cx
-                .model
                 .active_session()
                 .and_then(|session| cx.model.capabilities.get(&session.account))
                 .is_some_and(|caps| caps.images);
@@ -699,12 +1025,43 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.queues.remove(&session);
                 }
                 return prompt
-                    .map(|prompt| submit(session, prompt))
-                    .into_iter()
-                    .collect();
+                    .map(|prompt| dispatch_prompt(state, session, prompt, cx))
+                    .unwrap_or_default();
+            }
+        }
+        Msg::TurnCancelled(session) => {
+            if let Some(mut queue) = state.queues.remove(&session)
+                && !queue.is_empty()
+                && cx.active == Some(session)
+            {
+                let mut texts = Vec::new();
+                let mut attachments = Vec::new();
+                while let Some(prompt) = queue.pop_front() {
+                    if !prompt.text.is_empty() {
+                        texts.push(prompt.text);
+                    }
+                    attachments.extend(prompt.attachments);
+                }
+                let existing = state.input.lines().join("\n");
+                if !existing.trim().is_empty() {
+                    texts.push(existing);
+                }
+                state.input = TextArea::default();
+                state.input.insert_str(texts.join("\n\n"));
+                state.attachments.extend(attachments);
+                return vec![
+                    Action::Focus(Focus::Composer),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Restored queued message(s) to editor.".into(),
+                    }),
+                ];
             }
         }
         Msg::Key(key) => {
+            if state.modal.is_some() {
+                return handle_modal_key(state, key, cx);
+            }
             if let Some(selected) = state.slash {
                 match key.code {
                     KeyCode::Esc => {
@@ -716,15 +1073,39 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         return Vec::new();
                     }
                     KeyCode::Down => {
-                        let count =
-                            slash_entries(slash_query(state).unwrap_or(""), cx.model, cx.commands)
-                                .len();
+                        let count = slash_entries(
+                            slash_query(state).unwrap_or(""),
+                            cx.model,
+                            cx.active,
+                            cx.commands,
+                        )
+                        .len();
                         state.slash = Some((selected + 1).min(count.saturating_sub(1)));
                         return Vec::new();
                     }
+                    KeyCode::Tab if key.modifiers.is_empty() => {
+                        let entries = slash_entries(
+                            slash_query(state).unwrap_or(""),
+                            cx.model,
+                            cx.active,
+                            cx.commands,
+                        );
+                        if let Some(entry) =
+                            entries.get(selected.min(entries.len().saturating_sub(1)))
+                        {
+                            let completed = format!("/{} ", entry.name);
+                            reset_input(state);
+                            state.input.insert_str(completed);
+                        }
+                        return Vec::new();
+                    }
                     KeyCode::Enter if key.modifiers.is_empty() => {
-                        let entries =
-                            slash_entries(slash_query(state).unwrap_or(""), cx.model, cx.commands);
+                        let entries = slash_entries(
+                            slash_query(state).unwrap_or(""),
+                            cx.model,
+                            cx.active,
+                            cx.commands,
+                        );
                         if !entries.is_empty() {
                             return choose_slash(state, entries, selected);
                         }
@@ -734,6 +1115,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             if state.vim_enabled && state.vim_mode == VimMode::Normal && state.slash.is_none() {
                 return handle_vim_normal(state, key, cx);
+            }
+            let running = cx.active.is_some_and(|s| cx.model.turn_running(s));
+            if !(key.code == KeyCode::Char('y')
+                && key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+            {
+                state.last_yank = None;
             }
             match key.code {
                 KeyCode::Esc if state.vim_enabled && state.vim_mode == VimMode::Insert => {
@@ -752,12 +1141,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.last_esc = Some(now);
                     return Vec::new();
                 }
+                KeyCode::Tab if key.modifiers.is_empty() && running && !is_empty(state) => {
+                    let text = state.input.lines().join("\n").trim().to_owned();
+                    return enqueue(state, cx, text);
+                }
                 KeyCode::Enter
-                    if key.modifiers == KeyModifiers::ALT
-                        && cx.model.active.is_some_and(|s| cx.model.turn_running(s)) =>
+                    if key.modifiers == KeyModifiers::ALT && running && !is_empty(state) =>
                 {
                     let text = state.input.lines().join("\n").trim().to_owned();
-                    return steer(state, cx, text);
+                    return enqueue(state, cx, text);
                 }
                 KeyCode::Enter
                     if key
@@ -776,6 +1168,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::Up if key.modifiers == KeyModifiers::ALT => {
                     return vec![Action::Command(Command::new("composer.popQueued"))];
                 }
+                KeyCode::Left
+                    if key.modifiers == KeyModifiers::SHIFT
+                        && is_empty(state)
+                        && cx.active.is_some_and(|s| queued(state, s) > 0) =>
+                {
+                    return vec![Action::Command(Command::new("composer.popQueued"))];
+                }
                 KeyCode::Up if key.modifiers.is_empty() && state.input.cursor().0 == 0 => {
                     history(state, cx, true);
                 }
@@ -785,10 +1184,72 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 {
                     history(state, cx, false);
                 }
-                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                    state.input.delete_line_by_head();
+                KeyCode::Left
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    state.input.move_cursor(CursorMove::WordBack);
                 }
-                KeyCode::Char('_') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Right
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    state.input.move_cursor(CursorMove::WordForward);
+                }
+                KeyCode::Char('b') if key.modifiers == KeyModifiers::ALT => {
+                    state.input.move_cursor(CursorMove::WordBack);
+                }
+                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                    let cursor = state.input.cursor();
+                    let killed: String = state.input.lines()[cursor.0]
+                        .chars()
+                        .take(cursor.1)
+                        .collect();
+                    state.input.delete_line_by_head();
+                    push_kill(state, killed);
+                }
+                KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
+                    let cursor = state.input.cursor();
+                    let killed: String = state.input.lines()[cursor.0]
+                        .chars()
+                        .skip(cursor.1)
+                        .collect();
+                    state.input.delete_line_by_end();
+                    push_kill(state, killed);
+                }
+                KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                    let before = state.input.lines().join("\n");
+                    state.input.delete_word();
+                    let after = state.input.lines().join("\n");
+                    if let Some(killed) = deleted_slice(&before, &after) {
+                        push_kill(state, killed);
+                    }
+                }
+                KeyCode::Backspace if key.modifiers == KeyModifiers::ALT => {
+                    let before = state.input.lines().join("\n");
+                    state.input.delete_word();
+                    let after = state.input.lines().join("\n");
+                    if let Some(killed) = deleted_slice(&before, &after) {
+                        push_kill(state, killed);
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Delete if key.modifiers == KeyModifiers::ALT => {
+                    let before = state.input.lines().join("\n");
+                    state.input.delete_next_word();
+                    let after = state.input.lines().join("\n");
+                    if let Some(killed) = deleted_slice(&before, &after) {
+                        push_kill(state, killed);
+                    }
+                }
+                KeyCode::Char('y') if key.modifiers == KeyModifiers::CONTROL => {
+                    yank(state);
+                }
+                KeyCode::Char('y') if key.modifiers == KeyModifiers::ALT => {
+                    yank_pop(state);
+                }
+                KeyCode::Char('_' | '-' | 'z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     state.input.undo();
                 }
                 KeyCode::Backspace if state.input.is_empty() => {
@@ -835,14 +1296,17 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     let input = state.input.lines().join("\n");
     let text = input.trim();
     if state.attachments.is_empty()
-        && let Some(command) = text.strip_prefix('!')
+        && let Some(rest) = text.strip_prefix('!')
     {
-        let command = command.trim().to_owned();
+        let (local_only, command) = match rest.strip_prefix('!') {
+            Some(cmd) => (true, cmd.trim().to_owned()),
+            None => (false, rest.trim().to_owned()),
+        };
         reset_input(state);
         if command.is_empty() {
             return Vec::new();
         }
-        let Some(session) = cx.model.active_session() else {
+        let Some(session) = cx.active_session() else {
             return vec![Action::Notify(Notice {
                 level: NoticeLevel::Info,
                 text: "Open a session before running a shell command.".into(),
@@ -852,30 +1316,555 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             session: session.id,
             cwd: session.cwd.clone(),
             command,
+            local_only,
         })];
     }
     if state.attachments.is_empty()
-        && let Some(rest) = text.strip_prefix('/')
+        && let Some(command) = resolve_slash_command(text, cx)
     {
-        let (name, arg) = match rest.split_once(char::is_whitespace) {
-            Some((name, arg)) => (name, Some(arg.trim()).filter(|s| !s.is_empty())),
-            None => (rest, None),
-        };
-        if let Some(mut entry) = slash_entries(name, cx.model, cx.commands)
-            .into_iter()
-            .find(|entry| entry.name.eq_ignore_ascii_case(name))
-        {
-            if let Some(arg) = arg {
-                if entry.command.id == "composer.slash" {
-                    entry.command.arg = Some(format!("{} {arg}", entry.name));
-                } else {
-                    entry.command.arg = Some(arg.to_owned());
-                }
-            }
-            return run_slash(state, entry);
-        }
+        reset_input(state);
+        return vec![Action::Command(command)];
     }
     send(state, cx, text.to_owned())
+}
+
+fn resolve_slash_command(text: &str, cx: &UpdateCx) -> Option<Command> {
+    let rest = text.strip_prefix('/')?;
+    let (name, arg) = match rest.split_once(char::is_whitespace) {
+        Some((name, arg)) => (name, Some(arg.trim()).filter(|s| !s.is_empty())),
+        None => (rest, None),
+    };
+    let mut entry = slash_entries(name, cx.model, cx.active, cx.commands)
+        .into_iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
+    if let Some(arg) = arg {
+        if entry.command.id == "composer.slash" {
+            entry.command.arg = Some(format!("{} {arg}", entry.name));
+        } else {
+            entry.command.arg = Some(arg.to_owned());
+        }
+    }
+    Some(entry.command)
+}
+
+fn dispatch_prompt(
+    state: &mut State,
+    session: SessionId,
+    prompt: Prompt,
+    cx: &UpdateCx,
+) -> Vec<Action> {
+    let text = prompt.text.trim();
+    if prompt.attachments.is_empty()
+        && let Some(rest) = text.strip_prefix('!')
+    {
+        let (local_only, command) = match rest.strip_prefix('!') {
+            Some(cmd) => (true, cmd.trim().to_owned()),
+            None => (false, rest.trim().to_owned()),
+        };
+        if !command.is_empty()
+            && let Some(meta) = cx.model.session(session)
+        {
+            return vec![Action::Effect(Effect::RunShellCommand {
+                session,
+                cwd: meta.cwd.clone(),
+                command,
+                local_only,
+            })];
+        }
+    }
+    if prompt.attachments.is_empty()
+        && let Some(command) = resolve_slash_command(text, cx)
+    {
+        let _ = state;
+        return vec![Action::Command(command)];
+    }
+    vec![submit(session, prompt)]
+}
+
+fn deleted_slice(before: &str, after: &str) -> Option<String> {
+    if before.len() <= after.len() {
+        return None;
+    }
+    let prefix = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = before
+        .chars()
+        .rev()
+        .zip(after.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let chars: Vec<char> = before.chars().collect();
+    let end = chars.len().saturating_sub(suffix).max(prefix);
+    (end > prefix).then(|| chars[prefix..end].iter().collect())
+}
+
+fn step_effort(cx: &UpdateCx, delta: isize, wrap: bool) -> Vec<Action> {
+    let Some(session) = cx.active_session() else {
+        return Vec::new();
+    };
+    let Some(caps) = cx.model.capabilities.get(&session.account) else {
+        return Vec::new();
+    };
+    if caps.efforts.is_empty() {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Reasoning level is not configurable for this account.".into(),
+        })];
+    }
+    let current = cx
+        .model
+        .configs
+        .get(&session.id)
+        .and_then(|cfg| cfg.effort.as_deref())
+        .and_then(|cur| caps.efforts.iter().position(|e| e == cur))
+        .unwrap_or(0) as isize;
+    let len = caps.efforts.len() as isize;
+    let next_idx = if wrap {
+        (current + delta).rem_euclid(len) as usize
+    } else {
+        (current + delta).clamp(0, len - 1) as usize
+    };
+    let next = caps.efforts[next_idx].clone();
+    vec![
+        Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
+            session: session.id,
+            setting: SessionSetting::Effort(next.clone()),
+        })),
+        Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: format!("Reasoning level: {next}"),
+        }),
+    ]
+}
+
+fn active_model_pool(state: &State, cx: &UpdateCx) -> Vec<String> {
+    let Some(session) = cx.active_session() else {
+        return Vec::new();
+    };
+    let Some(caps) = cx.model.capabilities.get(&session.account) else {
+        return Vec::new();
+    };
+    let available: Vec<String> = caps.models.iter().map(|m| m.id.clone()).collect();
+    if state.scoped_models.is_empty() {
+        return available;
+    }
+    let scoped: Vec<String> = state
+        .scoped_models
+        .iter()
+        .filter(|id| available.contains(id))
+        .cloned()
+        .collect();
+    if scoped.is_empty() { available } else { scoped }
+}
+
+fn cycle_model(state: &State, cx: &UpdateCx, forward: bool) -> Vec<Action> {
+    let Some(session) = cx.active_session() else {
+        return Vec::new();
+    };
+    let pool = active_model_pool(state, cx);
+    if pool.is_empty() {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "No models available to cycle for this account.".into(),
+        })];
+    }
+    let current = cx
+        .model
+        .configs
+        .get(&session.id)
+        .and_then(|cfg| cfg.model.as_deref())
+        .and_then(|cur| pool.iter().position(|m| m == cur));
+    let len = pool.len();
+    let next_idx = match current {
+        Some(i) if forward => (i + 1) % len,
+        Some(i) => (i + len - 1) % len,
+        None => 0,
+    };
+    let next = pool[next_idx].clone();
+    vec![
+        Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
+            session: session.id,
+            setting: SessionSetting::Model(next.clone()),
+        })),
+        Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: format!("Model: {next}"),
+        }),
+    ]
+}
+
+fn apply_preset(state: &mut State, preset: Preset, cx: &UpdateCx) -> Vec<Action> {
+    let Some(session) = cx.active else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    if let Some(model) = preset.model {
+        actions.push(Action::Effect(Effect::Engine(
+            EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Model(model),
+            },
+        )));
+    }
+    if let Some(effort) = preset.effort {
+        actions.push(Action::Effect(Effect::Engine(
+            EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Effort(effort),
+            },
+        )));
+    }
+    if let Some(mode) = preset.mode {
+        actions.push(Action::Effect(Effect::Engine(
+            EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Mode(mode),
+            },
+        )));
+    }
+    if let Some(permission) = preset.permission {
+        actions.push(Action::Effect(Effect::Engine(
+            EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Permission(permission),
+            },
+        )));
+    }
+    if preset.fast {
+        actions.push(Action::Effect(Effect::Engine(
+            EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Fast(true),
+            },
+        )));
+    }
+    if let Some(prompt) = preset.prompt {
+        let dispatched = dispatch_prompt(
+            state,
+            session,
+            Prompt {
+                text: prompt,
+                attachments: Vec::new(),
+            },
+            cx,
+        );
+        actions.extend(dispatched);
+    } else {
+        actions.push(Action::Notify(Notice {
+            level: NoticeLevel::Success,
+            text: format!("Applied preset \"{}\".", preset.name),
+        }));
+    }
+    actions
+}
+
+const STATUSLINE_ITEMS: &[(&str, &str)] = &[
+    ("account", "Active account"),
+    ("model", "Model name"),
+    (
+        "model-with-reasoning",
+        "Model name with its reasoning level",
+    ),
+    ("effort", "Reasoning effort (intelligence)"),
+    ("fast", "Fast mode badge"),
+    ("mode", "Interaction mode (build/plan)"),
+    ("permission", "Approvals: ask, auto, full access or bypass"),
+    ("context", "Context window used"),
+    ("tokens", "Tokens used in this chat"),
+    ("five-hour-limit", "5-hour usage limit of this account"),
+    ("weekly-limit", "Weekly usage limit of this account"),
+    ("branch", "Git branch"),
+    ("cwd", "Working directory"),
+    ("goal", "Active task goal"),
+];
+
+const DEFAULT_STATUSLINE: &[&str] = &[
+    "account",
+    "model",
+    "effort",
+    "fast",
+    "mode",
+    "permission",
+    "context",
+];
+
+fn current_statusline(state: &State) -> Vec<String> {
+    state
+        .status_line
+        .clone()
+        .unwrap_or_else(|| DEFAULT_STATUSLINE.iter().map(|s| (*s).to_owned()).collect())
+}
+
+fn all_known_models(model: &Model, active: Option<SessionId>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(session) = active.and_then(|id| model.session(id))
+        && let Some(caps) = model.capabilities.get(&session.account)
+    {
+        for m in &caps.models {
+            if !out.contains(&m.id) {
+                out.push(m.id.clone());
+            }
+        }
+    }
+    for caps in model.capabilities.values() {
+        for m in &caps.models {
+            if !out.contains(&m.id) {
+                out.push(m.id.clone());
+            }
+        }
+    }
+    out
+}
+
+fn handle_modal_key(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Action> {
+    let Some(modal) = state.modal else {
+        return Vec::new();
+    };
+    match modal {
+        Modal::ScopedModels { mut cursor } => {
+            let models = all_known_models(cx.model, cx.active);
+            let limit = models.len().saturating_sub(1);
+            cursor = cursor.min(limit);
+            match key.code {
+                KeyCode::Esc => {
+                    state.modal = None;
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
+                    state.modal = None;
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        Action::Notify(Notice {
+                            level: NoticeLevel::Success,
+                            text: "Saved scoped models.".into(),
+                        }),
+                    ];
+                }
+                KeyCode::Up if key.modifiers == KeyModifiers::ALT => {
+                    if let Some(id) = models.get(cursor)
+                        && let Some(pos) = state.scoped_models.iter().position(|m| m == id)
+                        && pos > 0
+                    {
+                        state.scoped_models.swap(pos, pos - 1);
+                    }
+                    state.modal = Some(Modal::ScopedModels { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Down if key.modifiers == KeyModifiers::ALT => {
+                    if let Some(id) = models.get(cursor)
+                        && let Some(pos) = state.scoped_models.iter().position(|m| m == id)
+                        && pos + 1 < state.scoped_models.len()
+                    {
+                        state.scoped_models.swap(pos, pos + 1);
+                    }
+                    state.modal = Some(Modal::ScopedModels { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.modal = Some(Modal::ScopedModels {
+                        cursor: cursor.saturating_sub(1),
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.modal = Some(Modal::ScopedModels {
+                        cursor: (cursor + 1).min(limit),
+                    });
+                }
+                KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                    state.scoped_models = models;
+                    state.modal = Some(Modal::ScopedModels { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
+                    state.scoped_models.clear();
+                    state.modal = Some(Modal::ScopedModels { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    if let Some(id) = models.get(cursor) {
+                        if let Some(pos) = state.scoped_models.iter().position(|m| m == id) {
+                            state.scoped_models.remove(pos);
+                        } else {
+                            state.scoped_models.push(id.clone());
+                        }
+                    }
+                    state.modal = Some(Modal::ScopedModels { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                _ => {}
+            }
+        }
+        Modal::StatusLine { mut cursor } => {
+            let limit = STATUSLINE_ITEMS.len().saturating_sub(1);
+            cursor = cursor.min(limit);
+            match key.code {
+                KeyCode::Esc => {
+                    state.modal = None;
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
+                    state.modal = None;
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        Action::Notify(Notice {
+                            level: NoticeLevel::Success,
+                            text: "Saved status line layout.".into(),
+                        }),
+                    ];
+                }
+                KeyCode::Enter => {
+                    state.modal = None;
+                    return vec![
+                        Action::Effect(Effect::SavePrefs),
+                        Action::Notify(Notice {
+                            level: NoticeLevel::Success,
+                            text: "Saved the command bar.".into(),
+                        }),
+                    ];
+                }
+                KeyCode::Left | KeyCode::Up
+                    if key.modifiers == KeyModifiers::ALT || key.code == KeyCode::Left =>
+                {
+                    let mut list = current_statusline(state);
+                    let id = STATUSLINE_ITEMS[cursor].0;
+                    if let Some(pos) = list.iter().position(|item| item == id)
+                        && pos > 0
+                    {
+                        list.swap(pos, pos - 1);
+                        state.status_line = Some(list);
+                    }
+                    state.modal = Some(Modal::StatusLine { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Right | KeyCode::Down
+                    if key.modifiers == KeyModifiers::ALT || key.code == KeyCode::Right =>
+                {
+                    let mut list = current_statusline(state);
+                    let id = STATUSLINE_ITEMS[cursor].0;
+                    if let Some(pos) = list.iter().position(|item| item == id)
+                        && pos + 1 < list.len()
+                    {
+                        list.swap(pos, pos + 1);
+                        state.status_line = Some(list);
+                    }
+                    state.modal = Some(Modal::StatusLine { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.modal = Some(Modal::StatusLine {
+                        cursor: cursor.saturating_sub(1),
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.modal = Some(Modal::StatusLine {
+                        cursor: (cursor + 1).min(limit),
+                    });
+                }
+                KeyCode::Char('r') => {
+                    state.status_line = None;
+                    state.modal = Some(Modal::StatusLine { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                KeyCode::Char(' ') => {
+                    let mut list = current_statusline(state);
+                    let id = STATUSLINE_ITEMS[cursor].0;
+                    if let Some(pos) = list.iter().position(|item| item == id) {
+                        list.remove(pos);
+                    } else {
+                        list.push(id.to_owned());
+                    }
+                    state.status_line = Some(list);
+                    state.modal = Some(Modal::StatusLine { cursor });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                _ => {}
+            }
+        }
+        Modal::Presets { mut cursor } => {
+            let limit = state.presets.len().saturating_sub(1);
+            cursor = cursor.min(limit);
+            match key.code {
+                KeyCode::Esc => {
+                    state.modal = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.modal = Some(Modal::Presets {
+                        cursor: cursor.saturating_sub(1),
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.modal = Some(Modal::Presets {
+                        cursor: (cursor + 1).min(limit),
+                    });
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    let idx = (c as u8 - b'1') as usize;
+                    if let Some(preset) = state.presets.get(idx).cloned() {
+                        state.modal = None;
+                        return apply_preset(state, preset, cx);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(preset) = state.presets.get(cursor).cloned() {
+                        state.modal = None;
+                        return apply_preset(state, preset, cx);
+                    }
+                }
+                KeyCode::Char('s') => {
+                    if let Some(session) = cx.active
+                        && let Some(cfg) = cx.model.configs.get(&session)
+                    {
+                        let model = cfg.model.clone().unwrap_or_else(|| "default".into());
+                        let effort = cfg.effort.clone().unwrap_or_else(|| "default".into());
+                        let name = format!("{model} · {effort}");
+                        state.presets.push(Preset {
+                            name,
+                            prompt: None,
+                            model: cfg.model.clone(),
+                            effort: cfg.effort.clone(),
+                            mode: cfg.mode.clone(),
+                            permission: cfg.permission.clone(),
+                            fast: cfg.fast,
+                        });
+                        state.modal = Some(Modal::Presets {
+                            cursor: state.presets.len().saturating_sub(1),
+                        });
+                        return vec![
+                            Action::Effect(Effect::SavePrefs),
+                            Action::Notify(Notice {
+                                level: NoticeLevel::Success,
+                                text: "Saved current session configuration as a preset.".into(),
+                            }),
+                        ];
+                    }
+                }
+                KeyCode::Char('n') => {
+                    let initial = state.input.lines().join("\n").trim().to_owned();
+                    state.modal = None;
+                    return vec![Action::OpenPicker(Spec {
+                        title: "Save prompt or slash command preset".into(),
+                        kind: Kind::Input { initial },
+                        purpose: Purpose::Module {
+                            owner: "composer",
+                            tag: "preset_prompt".into(),
+                        },
+                    })];
+                }
+                KeyCode::Char('d') | KeyCode::Delete if cursor < state.presets.len() => {
+                    state.presets.remove(cursor);
+                    state.modal = Some(Modal::Presets {
+                        cursor: cursor.min(state.presets.len().saturating_sub(1)),
+                    });
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+                _ => {}
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Action> {
@@ -978,18 +1967,14 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
     Vec::new()
 }
 
-fn placeholder(model: &Model, width: u16) -> String {
-    let Some(session) = model.active_session() else {
-        return "Pick a chat on the left, or press Ctrl+N".into();
+fn placeholder(model: &Model, active: Option<SessionId>, width: u16) -> String {
+    let Some(session) = active.and_then(|id| model.session(id)) else {
+        return "Type to start a new chat".into();
     };
     let name = model
         .account(session.account)
         .map_or_else(|| "the agent".into(), |account| account.display_name());
-    let full = if model.hands_off(session.id) {
-        format!("Ask {name} anything  ·  Enter opens it in its CLI")
-    } else {
-        format!("Ask {name} anything")
-    };
+    let full = format!("Ask {name} anything");
     if full.width() <= usize::from(width) {
         full
     } else {
@@ -1022,6 +2007,22 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     if inner.is_empty() {
         return;
     }
+    if cx.layout.composer_framed {
+        let editor = cx.layout.input.intersection(inner);
+        if !state.attachments.is_empty() && editor.bottom() < inner.bottom() {
+            let count = state.attachments.len();
+            buf.set_stringn(
+                editor.x,
+                editor.bottom(),
+                format!("[{count} attached]"),
+                usize::from(editor.width),
+                cx.theme.fg(Role::Accent),
+            );
+        }
+        render_input(state, cx, editor, buf);
+        view_controls(state, cx, cx.layout.controls.intersection(inner), buf);
+        return;
+    }
     buf.set_stringn(
         inner.x,
         inner.y,
@@ -1050,27 +2051,75 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             cx.theme.fg(Role::TextMuted),
         );
     }
+    render_input(state, cx, editor, buf);
+}
+
+fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
+    if editor.is_empty() {
+        return;
+    }
+    let focused = cx.focus == Focus::Composer;
     let mut input = state.input.clone();
     input.set_wrap_mode(WrapMode::Glyph);
     input.set_style(cx.theme.pair(Role::Text, Role::ComposerBg));
     input.set_cursor_style(if focused {
-        cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+        cx.theme.pair(Role::Bg, Role::Text)
     } else {
         input.style()
     });
     input.set_cursor_line_style(input.style());
     input.set_selection_style(cx.theme.pair(Role::SelectionFg, Role::SelectionBg));
     if state.attachments.is_empty() {
-        input.set_placeholder_text(placeholder(cx.model, editor.width));
+        input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
     }
     (&input).render(editor, buf);
 }
 
+const SEND_BUTTON: &str = " ↑ ";
+
+fn send_button(controls: Rect) -> Option<Rect> {
+    let width = SEND_BUTTON.width() as u16;
+    (controls.width >= 30).then(|| Rect::new(controls.right() - width, controls.y, width, 1))
+}
+
+fn view_controls(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    if area.is_empty() {
+        return;
+    }
+    let theme = cx.theme;
+    for chip in framed_chips(state, cx.model, cx.active, cx.layout.footer_labels, area) {
+        let role = match chip.command {
+            "composer.account" | "composer.model" => Role::FooterText,
+            "composer.effort" | "inspector.context" => Role::TextFaint,
+            _ => Role::TextMuted,
+        };
+        buf.set_stringn(
+            chip.x,
+            area.y,
+            &chip.label,
+            usize::from(chip.width),
+            theme.fg(role),
+        );
+    }
+    if let Some(button) = send_button(area) {
+        let style = if is_empty(state) {
+            theme.pair(Role::TextMuted, Role::SelectionBg)
+        } else {
+            theme.pair(Role::TextInverse, Role::Text)
+        };
+        buf.set_stringn(button.x, button.y, SEND_BUTTON, 3, style);
+    }
+}
+
 pub fn view_footer(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let theme = cx.theme;
-    buf.set_style(area, theme.pair(Role::FooterText, Role::ComposerBg));
-    let chips = chips(cx.model, cx.layout.footer_labels, area);
+    buf.set_style(area, theme.pair(Role::FooterText, Role::Bg));
+    let chips = if cx.layout.composer_framed {
+        Vec::new()
+    } else {
+        chips(state, cx.model, cx.active, cx.layout.footer_labels, area)
+    };
     let left_end = chips
         .first()
         .map_or(area.right(), |chip| chip.x)
@@ -1080,6 +2129,8 @@ pub fn view_footer(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             VimMode::Normal => " NORMAL ".to_owned(),
             VimMode::Insert => " INSERT ".to_owned(),
         }
+    } else if cx.focus == Focus::Composer && is_local_shell_input(state) {
+        " LOCAL! ".to_owned()
     } else if cx.focus == Focus::Composer && is_shell_input(state) {
         " SHELL! ".to_owned()
     } else {
@@ -1090,11 +2141,9 @@ pub fn view_footer(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         area.y,
         &pill,
         usize::from(left_end.saturating_sub(area.x)),
-        theme
-            .pair(Role::TextInverse, Role::Accent)
-            .add_modifier(Modifier::BOLD),
+        theme.fg(Role::Accent),
     );
-    let status = footer_status(state, cx.model);
+    let status = footer_status(state, cx.model, cx.active);
     let mut x = pill_end + 1;
     if !status.is_empty() {
         buf.set_stringn(
@@ -1129,7 +2178,7 @@ pub fn view_footer(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         buf.set_stringn(
             chip.x,
             area.y,
-            format!(" {} ", chip.label),
+            &chip.label,
             usize::from(chip.width),
             theme.fg(Role::FooterText),
         );
@@ -1138,10 +2187,10 @@ pub fn view_footer(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 fn pane_name(focus: Focus) -> &'static str {
     match focus {
-        Focus::Composer => "PROMPT",
-        Focus::Sidebar => "CHATS",
-        Focus::Transcript => "HISTORY",
-        Focus::Terminal => "SHELL",
+        Focus::Composer => "Prompt",
+        Focus::Sidebar => "Chats",
+        Focus::Transcript => "History",
+        Focus::Terminal => "Shell",
     }
 }
 
@@ -1172,8 +2221,8 @@ fn hints(focus: Focus) -> &'static [&'static str] {
     }
 }
 
-fn footer_status(state: &State, model: &Model) -> String {
-    let Some(session) = model.active else {
+fn footer_status(state: &State, model: &Model, active: Option<SessionId>) -> String {
+    let Some(session) = active else {
         return String::new();
     };
     let status = match model.status_of(session) {
@@ -1195,8 +2244,118 @@ struct Chip {
     width: u16,
 }
 
-fn chips(model: &Model, labels: FooterLabels, area: Rect) -> Vec<Chip> {
-    let Some(session) = model.active_session() else {
+const CHIP_DROP_ORDER: [&str; 11] = [
+    "usage.open",
+    "session.goal",
+    "session.pwd",
+    "git.branch",
+    "inspector.context",
+    "composer.fast",
+    "composer.effort",
+    "composer.model",
+    "composer.mode",
+    "composer.permission",
+    "composer.account",
+];
+
+fn drop_to_fit(present: &mut Vec<(String, &'static str, u16)>, room: u16) {
+    for dropped in CHIP_DROP_ORDER {
+        if present.iter().map(|(_, _, width)| *width).sum::<u16>() <= room {
+            break;
+        }
+        present.retain(|(_, command, _)| *command != dropped);
+    }
+}
+
+fn framed_chips(
+    state: &State,
+    model: &Model,
+    active: Option<SessionId>,
+    labels: FooterLabels,
+    area: Rect,
+) -> Vec<Chip> {
+    let reserved = send_button(area).map_or(0, |button| button.width + 1);
+    let mut present: Vec<(String, &'static str, u16)> =
+        chip_entries(state, model, active, labels, false)
+            .into_iter()
+            .map(|(label, command)| {
+                let width = u16::try_from(label.width() + 2).unwrap_or(u16::MAX);
+                (label, command, width)
+            })
+            .collect();
+    drop_to_fit(&mut present, area.width.saturating_sub(reserved));
+    let mut chips: Vec<Chip> = Vec::new();
+    if let Some(index) = present
+        .iter()
+        .position(|(_, command, _)| *command == "composer.account")
+    {
+        let (label, command, width) = present.remove(index);
+        chips.push(Chip {
+            command,
+            label,
+            x: area.x,
+            width: width - 2,
+        });
+    }
+    for index in 1..present.len() {
+        if present[index].1 == "composer.effort" && present[index - 1].1 == "composer.model" {
+            present[index - 1].2 -= 1;
+        }
+    }
+    let total: u16 = present.iter().map(|(_, _, width)| *width).sum();
+    let mut x = (area.right() - reserved.min(area.width)).saturating_sub(total.saturating_sub(2));
+    for (label, command, width) in present {
+        chips.push(Chip {
+            command,
+            x,
+            width: u16::try_from(label.width()).unwrap_or(u16::MAX),
+            label,
+        });
+        x += width;
+    }
+    chips
+}
+
+fn chips(
+    state: &State,
+    model: &Model,
+    active: Option<SessionId>,
+    labels: FooterLabels,
+    area: Rect,
+) -> Vec<Chip> {
+    let mut present: Vec<(String, &'static str, u16)> =
+        chip_entries(state, model, active, labels, true)
+            .into_iter()
+            .map(|(label, command)| {
+                let width = u16::try_from(label.width() + 2).unwrap_or(u16::MAX);
+                (label, command, width)
+            })
+            .collect();
+    drop_to_fit(&mut present, area.width - area.width / 3);
+    let mut x = area.right() - present.iter().map(|(_, _, width)| *width).sum::<u16>();
+    present
+        .into_iter()
+        .map(|(label, command, width)| {
+            let chip = Chip {
+                command,
+                label: format!(" {label} "),
+                x,
+                width,
+            };
+            x += width;
+            chip
+        })
+        .collect()
+}
+
+fn chip_entries(
+    state: &State,
+    model: &Model,
+    active: Option<SessionId>,
+    labels: FooterLabels,
+    placeholders: bool,
+) -> Vec<(String, &'static str)> {
+    let Some(session) = active.and_then(|id| model.session(id)) else {
         return Vec::new();
     };
     let caps = model.capabilities.get(&session.account);
@@ -1206,7 +2365,7 @@ fn chips(model: &Model, labels: FooterLabels, area: Rect) -> Vec<Chip> {
         config
             .and_then(pick)
             .cloned()
-            .unwrap_or_else(|| fallback.to_owned())
+            .or_else(|| placeholders.then(|| fallback.to_owned()))
     };
     let ctx_label = model
         .token_usage
@@ -1216,74 +2375,90 @@ fn chips(model: &Model, labels: FooterLabels, area: Rect) -> Vec<Chip> {
     let fast_label = config
         .is_some_and(|cfg| cfg.fast)
         .then(|| "⚡fast".to_owned());
-    let entries = [
-        (ctx_label, "inspector.context"),
-        (fast_label, "composer.fast"),
-        (
-            model
+    let custom = state.status_line.is_some();
+    let order = current_statusline(state);
+    let mut out = Vec::new();
+    for item in order {
+        let entry = match item.as_str() {
+            "account" => model
                 .account(session.account)
-                .map(|account| account.display_name()),
-            "composer.account",
-        ),
-        (
-            (labels.model && has(|caps| !caps.models.is_empty()))
-                .then(|| value(|cfg| cfg.model.as_ref(), "Model")),
-            "composer.model",
-        ),
-        (
-            (labels.reasoning && has(|caps| !caps.efforts.is_empty()))
-                .then(|| value(|cfg| cfg.effort.as_ref(), "Reasoning")),
-            "composer.effort",
-        ),
-        (
-            (labels.mode && has(|caps| !caps.modes.is_empty()))
-                .then(|| value(|cfg| cfg.mode.as_ref(), "Mode")),
-            "composer.mode",
-        ),
-        (
-            has(|caps| !caps.permission_modes.is_empty())
-                .then(|| value(|cfg| cfg.permission.as_ref(), "Permission")),
-            "composer.permission",
-        ),
-    ];
-    let mut present: Vec<(String, &'static str, u16)> = entries
-        .into_iter()
-        .filter_map(|(label, command)| {
-            let label = label?;
-            let width = u16::try_from(label.width() + 2).unwrap_or(u16::MAX);
-            Some((label, command, width))
-        })
-        .collect();
-    let room = area.width - area.width / 3;
-    for dropped in [
-        "inspector.context",
-        "composer.fast",
-        "composer.effort",
-        "composer.model",
-        "composer.mode",
-        "composer.permission",
-        "composer.account",
-    ] {
-        if present.iter().map(|(_, _, width)| *width).sum::<u16>() <= room {
-            break;
+                .map(|account| (account.display_name(), "composer.account")),
+            "model" => ((custom || labels.model) && has(|caps| !caps.models.is_empty()))
+                .then(|| value(|cfg| cfg.model.as_ref(), "Model"))
+                .flatten()
+                .or_else(|| {
+                    (labels.model && has(|caps| !caps.models.is_empty()))
+                        .then(|| "Model".to_owned())
+                })
+                .map(|label| (label, "composer.model")),
+            "model-with-reasoning" => has(|caps| !caps.models.is_empty())
+                .then(|| value(|cfg| cfg.model.as_ref(), "Model"))
+                .flatten()
+                .map(|model| match value(|cfg| cfg.effort.as_ref(), "") {
+                    Some(effort) if !effort.is_empty() => format!("{model} {effort}"),
+                    _ => model,
+                })
+                .map(|label| (label, "composer.model")),
+            "tokens" => model
+                .token_usage
+                .get(&session.id)
+                .map(|usage| usage.input_tokens.saturating_add(usage.output_tokens))
+                .filter(|tokens| *tokens > 0)
+                .map(|tokens| {
+                    (
+                        format!("{} tokens", ui::tokens(tokens)),
+                        "inspector.context",
+                    )
+                }),
+            "five-hour-limit" | "weekly-limit" => {
+                let name = if item == "five-hour-limit" {
+                    "5h"
+                } else {
+                    "Week"
+                };
+                model
+                    .usage
+                    .get(&session.account)
+                    .into_iter()
+                    .flat_map(hl_core::UsageState::windows)
+                    .find(|window| ui::window_name(&window.label) == name)
+                    .map(|window| (format!("{name} {:.0}%", window.used_pct), "usage.open"))
+            }
+            "effort" => ((custom || labels.reasoning) && has(|caps| !caps.efforts.is_empty()))
+                .then(|| value(|cfg| cfg.effort.as_ref(), "Reasoning"))
+                .flatten()
+                .map(|label| (label, "composer.effort")),
+            "fast" => fast_label.clone().map(|label| (label, "composer.fast")),
+            "mode" => ((custom || labels.mode) && has(|caps| !caps.modes.is_empty()))
+                .then(|| value(|cfg| cfg.mode.as_ref(), "Mode"))
+                .flatten()
+                .map(|label| (label, "composer.mode")),
+            "permission" => has(|caps| !caps.permission_modes.is_empty())
+                .then(|| value(|cfg| cfg.permission.as_ref(), "Permission"))
+                .flatten()
+                .map(|label| (label, "composer.permission")),
+            "context" => ctx_label.clone().map(|label| (label, "inspector.context")),
+            "branch" => session
+                .branch
+                .as_ref()
+                .map(|branch| (format!("⎇ {branch}"), "git.branch")),
+            "cwd" => Some((paths::display(&session.cwd), "session.pwd")),
+            "goal" => model.goals.get(&session.id).map(|goal| {
+                let prefix = if goal.paused { "goal(paused)" } else { "goal" };
+                let short: String = goal.objective.chars().take(18).collect();
+                (format!("{prefix}: {short}"), "session.goal")
+            }),
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            out.push(entry);
         }
-        present.retain(|(_, command, _)| *command != dropped);
     }
-    let mut x = area.right() - present.iter().map(|(_, _, width)| *width).sum::<u16>();
-    present
-        .into_iter()
-        .map(|(label, command, width)| {
-            let chip = Chip {
-                command,
-                label,
-                x,
-                width,
-            };
-            x += width;
-            chip
-        })
-        .collect()
+    out.push((EDIT_BAR.to_owned(), "composer.statusline"));
+    out
 }
+
+const EDIT_BAR: &str = "⋯";
 
 struct SlashEntry {
     name: String,
@@ -1295,15 +2470,36 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("new", "session.new"),
     ("clear", "session.clear"),
     ("resume", "session.resume"),
+    ("next", "session.next"),
+    ("prev", "session.prev"),
+    ("tree", "session.tree"),
     ("fork", "session.fork"),
+    ("clone", "session.clone"),
+    ("side", "session.side"),
     ("rewind", "session.rewind"),
     ("undo", "session.rewind"),
     ("compact", "session.compact"),
+    ("recap", "session.recap"),
     ("review", "session.review"),
+    ("goal", "session.goal"),
+    ("pwd", "session.pwd"),
+    ("cwd", "session.pwd"),
+    ("cd", "session.cd"),
+    ("copy-path", "session.copyPath"),
     ("init", "session.init"),
     ("rename", "session.rename"),
+    ("name", "session.name"),
+    ("session", "session.info"),
+    ("archive", "session.archive"),
+    ("delete", "session.delete"),
     ("export", "session.export"),
-    ("copy", "transcript.copyLast"),
+    ("import", "session.import"),
+    ("copy", "transcript.copy"),
+    ("verbose", "transcript.toggleVerbose"),
+    ("thinking", "transcript.toggleThinking"),
+    ("raw", "transcript.toggleRaw"),
+    ("clear-view", "transcript.clearView"),
+    ("find", "transcript.search"),
     ("diff", "review.open"),
     ("branch", "git.branch"),
     ("commit", "git.commit"),
@@ -1311,35 +2507,70 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("pr", "git.pr"),
     ("worktree", "session.newWorktree"),
     ("model", "composer.model"),
+    ("scoped-models", "composer.scopedModels"),
     ("effort", "composer.effort"),
+    ("reasoning", "composer.effort"),
     ("mode", "composer.mode"),
     ("plan", "composer.plan"),
     ("fast", "composer.fast"),
     ("vim", "composer.vim"),
+    ("statusline", "composer.statusline"),
+    ("presets", "composer.presets"),
     ("steer", "composer.steer"),
+    ("queue", "composer.queue"),
+    ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
     ("context", "inspector.context"),
     ("cost", "inspector.context"),
     ("mcp", "inspector.mcp"),
     ("tasks", "inspector.tasks"),
     ("agents", "inspector.tasks"),
+    ("subagents", "inspector.tasks"),
+    ("ps", "inspector.tasks"),
+    ("stop", "terminal.stopAll"),
+    ("clean", "terminal.stopAll"),
     ("skills", "inspector.skills"),
     ("memory", "inspector.memory"),
+    ("memories", "inspector.memory"),
     ("hooks", "inspector.hooks"),
     ("plugins", "inspector.plugins"),
     ("doctor", "inspector.doctor"),
     ("scripts", "inspector.scripts"),
     ("add-dir", "project.add"),
+    ("editor", "project.openInEditor"),
     ("status", "usage.open"),
     ("usage", "usage.open"),
+    ("refresh", "usage.refresh"),
     ("theme", "settings.open"),
     ("keybindings", "settings.open"),
+    ("keymap", "settings.open"),
     ("config", "settings.open"),
     ("settings", "settings.open"),
+    ("account", "accounts.switch"),
     ("accounts", "accounts.open"),
+    ("add-account", "accounts.add"),
+    ("connect", "accounts.add"),
+    ("login", "accounts.open"),
+    ("logout", "accounts.logout"),
+    ("reload", "app.reload"),
+    ("warnings", "notices.warnings"),
+    ("changelog", "app.changelog"),
     ("terminal", "terminal.toggle"),
+    ("chat", "chat.toggle"),
+    ("grid", "terminal.grid"),
+    ("orchestrator", "terminal.grid"),
+    ("orchestrate", "terminal.grid"),
+    ("shell", "terminal.newShell"),
+    ("broadcast", "terminal.broadcast"),
+    ("sync", "terminal.broadcast"),
+    ("spawn", "terminal.spawn"),
+    ("pane", "terminal.focusPane"),
+    ("pane-name", "terminal.renamePane"),
+    ("sidebar", "sidebar.toggle"),
     ("sessions", "sidebar.toggle"),
+    ("group", "sidebar.group"),
     ("help", "help.open"),
+    ("hotkeys", "help.open"),
     ("search", "palette.open"),
     ("cli", "session.openInCli"),
     ("exit", "app.quit"),
@@ -1354,13 +2585,18 @@ fn slash_query(state: &State) -> Option<&str> {
         .filter(|query| !query.contains(char::is_whitespace))
 }
 
-fn slash_entries(query: &str, model: &Model, registry: &Registry) -> Vec<SlashEntry> {
+fn slash_entries(
+    query: &str,
+    model: &Model,
+    active: Option<SessionId>,
+    registry: &Registry,
+) -> Vec<SlashEntry> {
     let query = query.to_lowercase();
     let aliases = SLASH_ALIASES.iter().filter_map(|&(name, id)| {
         let spec = registry.get(id)?;
         let command = match name {
             "theme" => Command::with_arg(id, "theme"),
-            "keybindings" => Command::with_arg(id, "keybindings"),
+            "keybindings" | "keymap" => Command::with_arg(id, "keybindings"),
             _ => Command::new(id),
         };
         Some(SlashEntry {
@@ -1369,39 +2605,29 @@ fn slash_entries(query: &str, model: &Model, registry: &Registry) -> Vec<SlashEn
             command,
         })
     });
-    let native = model
-        .active_session()
+    let native = active
+        .and_then(|id| model.session(id))
         .and_then(|session| model.capabilities.get(&session.account))
         .into_iter()
         .flat_map(|caps| &caps.slash_commands)
-        .filter(|slash| {
-            !SLASH_ALIASES
-                .iter()
-                .any(|(name, _)| slash.name.eq_ignore_ascii_case(name))
-        })
-        .map(|slash| SlashEntry {
-            name: slash.name.clone(),
-            title: slash.description.clone(),
-            command: Command::with_arg("composer.slash", &slash.name),
-        });
-    let builtin = registry
-        .specs()
-        .iter()
-        .filter(|spec| {
-            spec.listed
-                && !matches!(
-                    spec.id.as_str(),
-                    "composer.slash" | "session.select" | "project.select"
-                )
-        })
-        .map(|spec| SlashEntry {
-            name: spec.id.clone(),
-            title: spec.title.clone(),
-            command: Command::new(&spec.id),
+        .filter_map(|slash| {
+            let name = slash.name.trim().trim_start_matches('/');
+            if name.is_empty()
+                || name.contains('.')
+                || SLASH_ALIASES
+                    .iter()
+                    .any(|(alias, _)| name.eq_ignore_ascii_case(alias))
+            {
+                return None;
+            }
+            Some(SlashEntry {
+                name: name.to_owned(),
+                title: slash.description.clone(),
+                command: Command::with_arg("composer.slash", name),
+            })
         });
     let mut entries: Vec<_> = aliases
         .chain(native)
-        .chain(builtin)
         .filter(|entry| entry.name.to_lowercase().contains(&query))
         .collect();
     entries.sort_by_key(|entry| {
@@ -1434,11 +2660,20 @@ fn slash_start(selected: usize, inner: Rect) -> usize {
     (selected + 1).saturating_sub(usize::from(inner.height))
 }
 
-pub fn view_overlay(state: &State, cx: &ViewCx, _area: Rect, buf: &mut Buffer) {
+pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    if let Some(modal) = state.modal {
+        view_modal(state, modal, cx, area, buf);
+        return;
+    }
     let Some(selected) = state.slash else {
         return;
     };
-    let entries = slash_entries(slash_query(state).unwrap_or(""), cx.model, cx.commands);
+    let entries = slash_entries(
+        slash_query(state).unwrap_or(""),
+        cx.model,
+        cx.active,
+        cx.commands,
+    );
     let panel = slash_bounds(cx.layout, entries.len());
     if panel.is_empty() {
         return;
@@ -1479,6 +2714,150 @@ pub fn view_overlay(state: &State, cx: &ViewCx, _area: Rect, buf: &mut Buffer) {
     }
 }
 
+fn view_modal(state: &State, modal: Modal, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    let preview = matches!(modal, Modal::StatusLine { .. }).then(|| {
+        let labels = FooterLabels {
+            reasoning: true,
+            model: true,
+            mode: true,
+        };
+        let chips: Vec<String> = chip_entries(state, cx.model, cx.active, labels, true)
+            .into_iter()
+            .map(|(label, _)| label)
+            .filter(|label| label != EDIT_BAR)
+            .collect();
+        if chips.is_empty() {
+            "Preview: (empty)".to_owned()
+        } else {
+            format!("Preview: {}", chips.join("  "))
+        }
+    });
+    let (title, hint, rows, cursor): (&str, &str, Vec<String>, usize) = match modal {
+        Modal::ScopedModels { cursor } => {
+            let models = all_known_models(cx.model, cx.active);
+            let rows = if models.is_empty() {
+                vec!["No models available for current accounts.".into()]
+            } else {
+                models
+                    .iter()
+                    .map(|id| {
+                        let mark = match state.scoped_models.iter().position(|m| m == id) {
+                            Some(pos) => format!("[x #{}]", pos + 1),
+                            None => "[ ]   ".into(),
+                        };
+                        format!("{mark}  {id}")
+                    })
+                    .collect()
+            };
+            (
+                "Scoped models (cycle order)",
+                "Space toggle · Alt+Up/Down reorder · Ctrl+A all · Ctrl+X clear · Ctrl+S save",
+                rows,
+                cursor,
+            )
+        }
+        Modal::StatusLine { cursor } => {
+            let active = current_statusline(state);
+            let rows = STATUSLINE_ITEMS
+                .iter()
+                .map(|(id, desc)| {
+                    let mark = match active.iter().position(|item| item == id) {
+                        Some(pos) => format!("[x #{}]", pos + 1),
+                        None => "[ ]   ".into(),
+                    };
+                    format!("{mark}  {id:<21} {desc}")
+                })
+                .collect();
+            (
+                "Command bar",
+                "Space show/hide · Left/Right move · R reset · Enter save · Esc close",
+                rows,
+                cursor,
+            )
+        }
+        Modal::Presets { cursor } => {
+            let rows = if state.presets.is_empty() {
+                vec![
+                    "No presets saved yet. Press S to save current config or N for a prompt."
+                        .into(),
+                ]
+            } else {
+                state
+                    .presets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let summary = match &p.prompt {
+                            Some(prompt) => format!("prompt: {prompt}"),
+                            None => format!(
+                                "config: {} · {}",
+                                p.model.as_deref().unwrap_or("default"),
+                                p.effort.as_deref().unwrap_or("default")
+                            ),
+                        };
+                        format!("[{}] {}  ·  {summary}", i + 1, p.name)
+                    })
+                    .collect()
+            };
+            (
+                "Presets",
+                "1-9 / Enter run · S save config · N save prompt · D delete · Esc close",
+                rows,
+                cursor,
+            )
+        }
+    };
+    let extra: u16 = if preview.is_some() { 1 } else { 0 };
+    let panel = ui::centered(area, 84, rows.len().clamp(1, 14) as u16 + 4 + extra);
+    let Some(inner) = ui::panel(panel, buf, title, cx.theme) else {
+        return;
+    };
+    let body = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(1 + extra),
+    );
+    if let Some(preview) = preview
+        && inner.height > 3
+    {
+        buf.set_stringn(
+            inner.x + 1,
+            inner.bottom() - 2,
+            preview,
+            usize::from(inner.width.saturating_sub(1)),
+            cx.theme.fg(Role::Accent),
+        );
+    }
+    let cursor = cursor.min(rows.len().saturating_sub(1));
+    let first = slash_start(cursor, body);
+    for (y, (index, line)) in (body.y..body.bottom()).zip(rows.into_iter().enumerate().skip(first))
+    {
+        let style = if index == cursor {
+            cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+        } else {
+            cx.theme.fg(Role::Text)
+        };
+        buf.set_style(Rect::new(body.x, y, body.width, 1), style);
+        buf.set_stringn(
+            body.x + 1,
+            y,
+            line,
+            usize::from(body.width.saturating_sub(1)),
+            style,
+        );
+    }
+    if inner.height > 1 {
+        buf.set_stringn(
+            inner.x + 1,
+            inner.bottom() - 1,
+            hint,
+            usize::from(inner.width.saturating_sub(1)),
+            cx.theme.fg(Role::TextFaint),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Msg;
@@ -1493,14 +2872,22 @@ mod tests {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton};
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
-        let footer = render(&state).lines().last().unwrap().to_owned();
-        let model = footer.find("codex-large").unwrap();
+        let screen = render(&state);
+        let (row, controls) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("codex-large"))
+            .unwrap();
+        assert!(row < 28, "the controls sit inside the composer frame");
+        let model = controls[..controls.find("codex-large").unwrap()]
+            .chars()
+            .count();
         update(
             &mut state,
             Action::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: model as u16,
-                row: 29,
+                row: row as u16,
                 modifiers: KeyModifiers::NONE,
             }),
         );
@@ -1516,11 +2903,42 @@ mod tests {
     }
 
     #[test]
+    fn the_send_button_inside_the_composer_sends_the_prompt() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "ship it");
+        let screen = render(&state);
+        let (row, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(" ↑ "))
+            .unwrap();
+        let column = line[..line.find('↑').unwrap()].chars().count();
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: column as u16,
+                    row: row as u16,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            ),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: state.model.active.unwrap(),
+                text: "ship it".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
     fn slash_commands_dispatch_builtins_and_provider_commands() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
-        type_text(&mut state, "/sidebar.tog");
-        assert!(render(&state).contains("/sidebar.toggle"));
+        type_text(&mut state, "/sidebar");
+        assert!(render(&state).contains("/sidebar"));
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
         assert!(render(&state).starts_with(" Chats"));
         type_text(&mut state, "/compact focus on auth");
@@ -1540,6 +2958,48 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn slash_menu_has_no_dotted_command_ids_and_supports_logout_and_sidebar() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let entries = super::slash_entries("", &state.model, state.model.active, &state.commands);
+        assert!(!entries.is_empty());
+        assert!(
+            entries.iter().all(|entry| !entry.name.contains('.')),
+            "found dotted slash command names: {:?}",
+            entries
+                .iter()
+                .filter(|entry| entry.name.contains('.'))
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>()
+        );
+        for &(name, id) in super::SLASH_ALIASES {
+            assert!(!name.contains('.'), "dotted alias {name}");
+            assert!(
+                state.commands.get(id).is_some(),
+                "alias /{name} points to unregistered command {id}"
+            );
+        }
+
+        let account = state.model.active_session().unwrap().account;
+        type_text(&mut state, "/accounts.logout");
+        assert!(render(&state).contains("No commands match"));
+        press(&mut state, "esc");
+        press(&mut state, "ctrl+c");
+
+        type_text(&mut state, "/logout");
+        assert!(render(&state).contains("/logout"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SignOut { account })]
+        );
+
+        let sidebar_before = crate::sidebar::is_open(&state.sidebar);
+        type_text(&mut state, "/sidebar");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_ne!(crate::sidebar::is_open(&state.sidebar), sidebar_before);
     }
 
     #[test]
@@ -1573,7 +3033,7 @@ mod tests {
         };
         update(&mut state, Action::Clipboard(Clip::Image(image.clone())));
         assert!(render(&state).contains("[2 attached]"));
-        assert!(press(&mut state, "enter").is_empty());
+        assert!(press(&mut state, "tab").is_empty());
         assert!(render(&state).contains("1 queued"));
         assert_eq!(
             update(
@@ -1605,6 +3065,7 @@ mod tests {
                 session: session.id,
                 cwd: session.cwd.clone(),
                 command: "git status".into(),
+                local_only: false,
             }]
         );
 
@@ -1636,11 +3097,7 @@ mod tests {
         );
 
         type_text(&mut state, "inudge it");
-        press(&mut state, "esc");
-        let effects = press(&mut state, "alt+enter");
-        assert!(effects.is_empty());
-        type_text(&mut state, "i");
-        let effects = press(&mut state, "alt+enter");
+        let effects = press(&mut state, "enter");
         assert_eq!(
             effects,
             vec![Effect::Engine(EngineCommand::SteerTurn {
@@ -1651,7 +3108,7 @@ mod tests {
         );
 
         type_text(&mut state, "queued item");
-        assert!(press(&mut state, "enter").is_empty());
+        assert!(press(&mut state, "alt+enter").is_empty());
         assert_eq!(super::queued(&state.composer, session.id), 1);
         press(&mut state, "alt+up");
         assert_eq!(super::queued(&state.composer, session.id), 0);
@@ -1681,5 +3138,193 @@ mod tests {
         press(&mut state, "esc");
         press(&mut state, "esc");
         assert!(render(&state).contains("Rewind to checkpoint"));
+    }
+
+    #[test]
+    fn codex_and_pi_composer_controls_work_end_to_end() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+
+        type_text(&mut state, "!!pwd");
+        assert!(render(&state).contains("LOCAL!"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::RunShellCommand {
+                session: session.id,
+                cwd: session.cwd.clone(),
+                command: "pwd".into(),
+                local_only: true,
+            }]
+        );
+
+        type_text(&mut state, "/mod");
+        press(&mut state, "tab");
+        assert!(render(&state).contains("/model "));
+        type_text(&mut state, "codex-small --reasoning=high --speed=fast");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session: session.id,
+                setting: SessionSetting::Model("codex-small".into()),
+            }))
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session: session.id,
+                setting: SessionSetting::Effort("high".into()),
+            }))
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session: session.id,
+                setting: SessionSetting::Fast(true),
+            }))
+        );
+
+        let effects = press(&mut state, "alt+.");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Engine(EngineCommand::SetSessionConfig {
+                setting: SessionSetting::Effort(_),
+                ..
+            })
+        )));
+        let effects = press(&mut state, "alt+,");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Engine(EngineCommand::SetSessionConfig {
+                setting: SessionSetting::Effort(_),
+                ..
+            })
+        )));
+
+        let effects = press(&mut state, "shift+tab");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Engine(EngineCommand::SetSessionConfig {
+                setting: SessionSetting::Mode(_),
+                ..
+            })
+        )));
+
+        let effects = press(&mut state, "alt+]");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Engine(EngineCommand::SetSessionConfig {
+                setting: SessionSetting::Model(_),
+                ..
+            })
+        )));
+
+        type_text(&mut state, "hello world");
+        press(&mut state, "ctrl+u");
+        assert!(!render(&state).contains("hello world"));
+        press(&mut state, "ctrl+y");
+        assert!(render(&state).contains("hello world"));
+        press(&mut state, "ctrl+c");
+
+        type_text(&mut state, "start turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "queued follow-up");
+        press(&mut state, "tab");
+        assert_eq!(super::queued(&state.composer, session.id), 1);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session: session.id,
+                status: hl_core::SessionStatus::Idle,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: session.id,
+                event: AgentEvent::TurnEnded(StopReason::Cancelled),
+            }),
+        );
+        assert_eq!(super::queued(&state.composer, session.id), 0);
+        assert!(render(&state).contains("queued follow-up"));
+
+        press(&mut state, "ctrl+c");
+        assert!(press(&mut state, "ctrl+c").is_empty());
+        assert_eq!(press(&mut state, "ctrl+c"), vec![Effect::Quit]);
+    }
+
+    #[test]
+    fn the_command_bar_button_opens_an_editor_that_adds_moves_and_saves_items() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(120, 30);
+        let screen = render(&state);
+        let (row, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains('⋯'))
+            .unwrap();
+        let column = line.chars().position(|c| c == '⋯').unwrap() as u16;
+        update(
+            &mut state,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("Command bar") && screen.contains("Preview: Codex work"));
+        for _ in 0..10 {
+            press(&mut state, "down");
+        }
+        press(&mut state, "space");
+        assert!(
+            render(&state)
+                .contains("Preview: Codex work  codex-large  high  build  read-only  Week 55%")
+        );
+        press(&mut state, "left");
+        press(&mut state, "left");
+        assert!(
+            render(&state)
+                .contains("Preview: Codex work  codex-large  high  build  Week 55%  read-only")
+        );
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        let screen = render(&state);
+        assert!(!screen.contains("Command bar"));
+        assert!(
+            screen.contains("build  Week 55%  read-only  ⋯  ↑"),
+            "{screen}"
+        );
+        assert_eq!(
+            state.prefs().status_line.unwrap()[4..7],
+            [
+                "mode".to_owned(),
+                "weekly-limit".into(),
+                "permission".into()
+            ]
+        );
+    }
+
+    #[test]
+    fn scoped_models_statusline_and_presets_modals_work() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+
+        type_text(&mut state, "/scoped-models");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Scoped models"));
+        assert_eq!(press(&mut state, "space"), vec![Effect::SavePrefs]);
+        assert!(render(&state).contains("[x #1]"));
+        assert_eq!(press(&mut state, "ctrl+s"), vec![Effect::SavePrefs]);
+
+        type_text(&mut state, "/statusline model context");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().status_line.as_deref() == Some(&["model".into(), "context".into()]));
+
+        type_text(&mut state, "/presets");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Presets"));
+        assert_eq!(press(&mut state, "s"), vec![Effect::SavePrefs]);
+        assert_eq!(state.prefs().presets.len(), 1);
+        press(&mut state, "esc");
     }
 }

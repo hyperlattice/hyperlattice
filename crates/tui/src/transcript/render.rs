@@ -12,28 +12,26 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(super) struct Row {
     pub line: Line<'static>,
     pub fold: Option<Fold>,
+    pub user_marker: bool,
 }
 
 pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width: u16) -> Vec<Row> {
     let mut rows = Vec::new();
-    let mut items = transcript.items.iter().enumerate().peekable();
+    let skip = state.cleared_from.min(transcript.items.len());
+    let mut items = transcript.items.iter().enumerate().skip(skip).peekable();
     while let Some((index, item)) = items.next() {
         if is_work(item) {
             let mut group = vec![(index, item)];
             while items.peek().is_some_and(|(_, item)| is_work(item)) {
                 group.extend(items.next());
             }
+            let surface = theme.pair(Role::WorkSummary, Role::WorkBg);
             let indent = if group.len() > 1 {
                 let fold = Fold::Group(index);
                 let open = state.verbose || state.expanded.contains(&fold);
                 let caret = if open { "▾" } else { "▸" };
                 let summary = format!("  {caret} {} work rows · {}", group.len(), work_title(item));
-                push(
-                    &mut rows,
-                    Line::styled(summary, theme.fg(Role::WorkSummary)),
-                    Some(fold),
-                    width,
-                );
+                push(&mut rows, Line::styled(summary, surface), Some(fold), width);
                 if !open {
                     rows.push(blank());
                     continue;
@@ -47,26 +45,28 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                 let open = state.verbose || state.expanded.contains(&fold);
                 let caret = if open { "▾" } else { "▸" };
                 let summary = format!("  {indent}{caret} {}", work_title(item));
-                push(
-                    &mut rows,
-                    Line::styled(summary, theme.fg(Role::WorkSummary)),
-                    Some(fold),
-                    width,
-                );
+                push(&mut rows, Line::styled(summary, surface), Some(fold), width);
                 if open {
-                    for line in work_body(item, theme) {
+                    for mut line in work_body(item, theme) {
+                        line.style = theme.bg(Role::WorkBg).patch(line.style);
                         push(&mut rows, line, None, width);
                     }
                 }
             }
         } else {
             match item {
-                Item::User(text) => plain(
-                    &mut rows,
-                    &format!("› {}", text.replace('\n', "\n  ")),
-                    theme.fg(Role::MessageUser).add_modifier(Modifier::BOLD),
-                    width,
-                ),
+                Item::User(text) => {
+                    let start = rows.len();
+                    plain(
+                        &mut rows,
+                        &format!("› {}", text.replace('\n', "\n  ")),
+                        theme.pair(Role::MessageUser, Role::MessageUserBg),
+                        width,
+                    );
+                    if let Some(first) = rows.get_mut(start) {
+                        first.user_marker = true;
+                    }
+                }
                 Item::Assistant(text) => {
                     for line in markdown(text, theme) {
                         push(&mut rows, line, None, width);
@@ -79,7 +79,9 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                     plain(
                         &mut rows,
                         &format!("thinking  {text}"),
-                        theme.fg(Role::MessageThought),
+                        theme
+                            .fg(Role::MessageThought)
+                            .add_modifier(Modifier::ITALIC),
                         width,
                     );
                 }
@@ -174,84 +176,27 @@ pub(super) struct Banner {
     pub tips: Vec<String>,
 }
 
-fn fit(text: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0;
-    for c in text.chars() {
-        let cells = c.width().unwrap_or(0);
-        if used + cells > width {
-            if let Some(last) = out.pop() {
-                used -= last.width().unwrap_or(0);
-            }
-            if used < width {
-                out.push('…');
-                used += 1;
-            }
-            break;
-        }
-        out.push(c);
-        used += cells;
-    }
-    out.push_str(&" ".repeat(width.saturating_sub(used)));
-    out
-}
-
 pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
-    let row = |line: Line<'static>| Row { line, fold: None };
     let mut rows = vec![blank()];
-    let title = Span::styled(
-        "◆ Hyperlattice",
-        theme.fg(Role::Accent).add_modifier(Modifier::BOLD),
+    push(
+        &mut rows,
+        Line::styled(
+            "  ◆ Hyperlattice",
+            theme.fg(Role::Accent).add_modifier(Modifier::BOLD),
+        ),
+        None,
+        width,
     );
-    let version = Span::styled(
-        format!("  v{}", env!("CARGO_PKG_VERSION")),
-        theme.fg(Role::TextMuted),
-    );
-    let border = theme.fg(Role::Border);
-    let inner = usize::from(width.min(76)).saturating_sub(4);
-    if inner < 24 {
-        rows.push(row(Line::from(vec![title, version])));
-        for (label, value) in &banner.facts {
-            push(
-                &mut rows,
-                Line::from(vec![
-                    Span::styled(format!("{label} "), theme.fg(Role::TextMuted)),
-                    Span::styled(value.clone(), theme.fg(Role::Text)),
-                ]),
-                None,
-                width,
-            );
+    for (label, value) in &banner.facts {
+        let mut spans = vec![Span::raw("  ")];
+        if !label.is_empty() {
+            spans.push(Span::styled(
+                format!("{label}  "),
+                theme.fg(Role::TextFaint),
+            ));
         }
-    } else {
-        let framed = |content: Vec<Span<'static>>| {
-            let mut spans = vec![Span::styled("│ ", border)];
-            spans.extend(content);
-            spans.push(Span::styled(" │", border));
-            row(Line::from(spans))
-        };
-        rows.push(row(Line::styled(
-            format!("╭{}╮", "─".repeat(inner + 2)),
-            border,
-        )));
-        let heading = format!("◆ Hyperlattice  v{}", env!("CARGO_PKG_VERSION"));
-        let mut head = vec![title, version];
-        head.push(Span::raw(" ".repeat(inner.saturating_sub(heading.width()))));
-        rows.push(framed(head));
-        rows.push(framed(vec![Span::raw(" ".repeat(inner))]));
-        for (label, value) in &banner.facts {
-            let label = format!("{label:<11}");
-            rows.push(framed(vec![
-                Span::styled(label.clone(), theme.fg(Role::TextMuted)),
-                Span::styled(
-                    fit(value, inner.saturating_sub(label.width())),
-                    theme.fg(Role::Text),
-                ),
-            ]));
-        }
-        rows.push(row(Line::styled(
-            format!("╰{}╯", "─".repeat(inner + 2)),
-            border,
-        )));
+        spans.push(Span::styled(value.clone(), theme.fg(Role::TextMuted)));
+        push(&mut rows, Line::from(spans), None, width);
     }
     if !banner.tips.is_empty() {
         rows.push(blank());
@@ -263,7 +208,7 @@ pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
                     plain(
                         &mut rows,
                         &format!("  {}", line.trim()),
-                        theme.fg(Role::TextMuted),
+                        theme.fg(Role::TextFaint),
                         width,
                     );
                     line.clear();
@@ -275,7 +220,7 @@ pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
             plain(
                 &mut rows,
                 &format!("  {}", line.trim()),
-                theme.fg(Role::TextMuted),
+                theme.fg(Role::TextFaint),
                 width,
             );
         }
@@ -288,6 +233,7 @@ fn blank() -> Row {
     Row {
         line: Line::default(),
         fold: None,
+        user_marker: false,
     }
 }
 
@@ -300,39 +246,53 @@ fn plain(rows: &mut Vec<Row>, text: &str, style: Style, width: u16) {
 fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16) {
     let width = usize::from(width.max(1));
     if line.width() <= width {
-        rows.push(Row { line, fold });
+        rows.push(Row {
+            line,
+            fold,
+            user_marker: false,
+        });
         return;
     }
-    let mut spans = Vec::new();
-    let mut occupied = 0;
-    for span in line.spans {
-        let mut text = String::new();
-        for c in span.content.chars() {
-            let cells = c.width().unwrap_or(0);
-            if cells > width {
-                continue;
+    let cells: Vec<(char, Style)> = line
+        .spans
+        .iter()
+        .flat_map(|span| span.content.chars().map(|c| (c, span.style)))
+        .filter(|(c, _)| c.width().unwrap_or(0) <= width)
+        .collect();
+    let mut start = 0;
+    while start < cells.len() {
+        let mut used = 0;
+        let mut end = start;
+        while let Some((c, _)) = cells.get(end) {
+            let cell = c.width().unwrap_or(0);
+            if used + cell > width {
+                break;
             }
-            if occupied + cells > width {
-                if !text.is_empty() {
-                    spans.push(Span::styled(std::mem::take(&mut text), span.style));
-                }
-                rows.push(Row {
-                    line: Line::from(std::mem::take(&mut spans)),
-                    fold,
-                });
-                occupied = 0;
+            used += cell;
+            end += 1;
+        }
+        if end < cells.len()
+            && let Some(space) = cells[start..end]
+                .iter()
+                .rposition(|(c, _)| *c == ' ')
+                .filter(|&space| space > 0)
+        {
+            end = start + space + 1;
+        }
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for &(c, style) in &cells[start..end] {
+            match spans.last_mut() {
+                Some(span) if span.style == style => span.content.to_mut().push(c),
+                _ => spans.push(Span::styled(c.to_string(), style)),
             }
-            text.push(c);
-            occupied += cells;
         }
-        if !text.is_empty() {
-            spans.push(Span::styled(text, span.style));
-        }
+        rows.push(Row {
+            line: Line::from(spans).style(line.style),
+            fold,
+            user_marker: false,
+        });
+        start = end;
     }
-    rows.push(Row {
-        line: Line::from(spans),
-        fold,
-    });
 }
 
 fn is_work(item: &Item) -> bool {
@@ -385,14 +345,18 @@ fn work_title(item: &Item) -> String {
             format!("{mark} agent [{}] {}", agent.kind, agent.title)
         }
         Item::Shell {
-            command, exit_code, ..
+            command,
+            exit_code,
+            local_only,
+            ..
         } => {
             let mark = match exit_code {
                 Some(0) => "✓",
                 Some(_) => "×",
                 None => "●",
             };
-            format!("{mark} ! {command}")
+            let prefix = if *local_only { "!! (local)" } else { "!" };
+            format!("{mark} {prefix} {command}")
         }
         _ => String::new(),
     }
@@ -454,6 +418,7 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
             command,
             output,
             exit_code,
+            ..
         } => {
             body.push(Line::styled(
                 format!("    $ {command}"),
@@ -650,7 +615,7 @@ fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>
             if start < text.len() {
                 segments.push(code_span(&text[start..], &stack, theme));
             }
-            Line::from(segments)
+            Line::from(segments).style(base)
         })
         .collect()
 }

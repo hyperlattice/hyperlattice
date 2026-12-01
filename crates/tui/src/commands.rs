@@ -1,6 +1,6 @@
 use crate::{
     app, composer, dialog, help, inspector, notices, palette, review, settings, sidebar, terminal,
-    transcript,
+    transcript, tree,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -71,6 +71,7 @@ impl Registry {
             review::commands(),
             notices::commands(),
             help::commands(),
+            tree::commands(),
         ]
         .concat();
         Self { specs }

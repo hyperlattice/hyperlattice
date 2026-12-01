@@ -111,10 +111,18 @@ pub(super) async fn read(home: Option<PathBuf>) -> Result<Reading, Failure> {
     if account.is_null() {
         return Err(Failure::SignedOut);
     }
-    let identity = account["email"].as_str().map(|email| Identity {
-        email: email.to_owned(),
-        plan: account["planType"].as_str().map(str::to_owned),
-    });
+    let identity = account["email"]
+        .as_str()
+        .map(|email| Identity {
+            email: email.to_owned(),
+            plan: account["planType"].as_str().map(str::to_owned),
+        })
+        .or_else(|| {
+            (account["type"] == "apiKey").then(|| Identity {
+                email: "API key".to_owned(),
+                plan: Some("API".to_owned()),
+            })
+        });
     let windows = if account["type"] == "chatgpt" {
         let limits = server
             .request("account/rateLimits/read", Value::Null)
@@ -181,6 +189,58 @@ pub(super) async fn login(home: PathBuf, link: super::Link) -> Result<(), &'stat
                 .ok_or("Codex browser sign-in failed");
         }
     }
+}
+
+pub(super) async fn save_api_key(home: PathBuf, key: &str) -> Result<(), &'static str> {
+    let key = key.trim();
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Paste the OpenAI API key on one line");
+    }
+    let spawn = |name: &str| {
+        let mut command = Command::new(name);
+        command
+            .args([
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
+                "login",
+                "--with-api-key",
+            ])
+            .env("CODEX_HOME", &home)
+            .env_remove("CODEX_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_ACCESS_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command.spawn()
+    };
+    let mut child = match spawn("codex") {
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => spawn("codex.cmd"),
+        result => result,
+    }
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "Codex CLI not found",
+        _ => "Could not start Codex",
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("Could not open Codex login input")?;
+    stdin
+        .write_all(format!("{key}\n").as_bytes())
+        .await
+        .map_err(|_| "Could not send API key to Codex")?;
+    drop(stdin);
+    let status = child
+        .wait()
+        .await
+        .map_err(|_| "Could not finish Codex API key login")?;
+    status
+        .success()
+        .then_some(())
+        .ok_or("Codex did not accept that API key")
 }
 
 #[cfg(test)]

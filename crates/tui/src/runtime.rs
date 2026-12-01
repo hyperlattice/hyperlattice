@@ -4,7 +4,7 @@ use crate::keymap::Keymap;
 use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
-use crate::theme::Theme;
+use crate::theme::{ColorDepth, Theme};
 use crate::{composer, inspector, review, settings, terminal as shell};
 use chrono::Utc;
 use color_eyre::Result;
@@ -107,14 +107,14 @@ pub async fn run(
     }
     let (keymap, keymap_warnings) = Keymap::load(&paths.keybindings());
     let (theme, theme_warnings) = Theme::load(&paths.config, prefs.theme.as_deref());
-    let true_color = terminal_supports_true_color();
+    let color_depth = terminal_color_depth();
     let (actions, mut inbox) = mpsc::unbounded_channel::<Action>();
 
     let _restore = TerminalRestore;
     let mut terminal = enter_terminal()?;
     let size = terminal.size()?;
     let mut state = AppState::new(AppOptions {
-        theme: theme.for_terminal(true_color),
+        theme: theme.for_terminal(color_depth),
         themes: Theme::available(&paths.config),
         keymap,
         prefs,
@@ -158,7 +158,7 @@ pub async fn run(
             input: &input,
         },
         &paths,
-        true_color,
+        color_depth,
     );
     tokio::select! {
         result = app => result,
@@ -176,11 +176,14 @@ fn interrupt_guard() -> Option<tokio::signal::unix::Signal> {
     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok()
 }
 
-fn terminal_supports_true_color() -> bool {
-    std::env::var("COLORTERM").is_ok_and(|value| {
-        value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
-    }) || std::env::var("TERM").is_ok_and(|value| value.ends_with("-direct"))
-        || std::env::var_os("WT_SESSION").is_some_and(|value| !value.is_empty())
+fn terminal_color_depth() -> ColorDepth {
+    let var = |name| std::env::var(name).ok();
+    ColorDepth::detect(
+        var("COLORTERM").as_deref(),
+        var("TERM").as_deref(),
+        std::env::var_os("WT_SESSION").is_some_and(|value| !value.is_empty()),
+        cfg!(windows),
+    )
 }
 
 struct Channels<'a> {
@@ -195,7 +198,7 @@ async fn event_loop(
     inbox: &mut mpsc::UnboundedReceiver<Action>,
     channels: Channels<'_>,
     paths: &Paths,
-    true_color: bool,
+    color_depth: ColorDepth,
 ) -> Result<()> {
     let Channels {
         actions,
@@ -266,6 +269,7 @@ async fn event_loop(
                     session,
                     cwd,
                     command,
+                    local_only,
                 } => {
                     let actions = actions.clone();
                     tokio::task::spawn_blocking(move || {
@@ -275,6 +279,7 @@ async fn event_loop(
                             command,
                             output,
                             exit_code,
+                            local_only,
                         });
                     });
                     None
@@ -302,6 +307,59 @@ async fn event_loop(
                         Err(error) => Some(format!("Could not export transcript: {error}")),
                     }
                 }
+                Effect::ImportSessionFile(path) => match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        let (title, events) = crate::transcript::Transcript::from_jsonl(&content);
+                        if events.is_empty() {
+                            Some(format!("No session messages found in {}.", path.display()))
+                        } else {
+                            let title = title.unwrap_or_else(|| {
+                                path.file_stem()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "Imported session".into())
+                            });
+                            let cwd = path
+                                .parent()
+                                .filter(|p| p.is_dir())
+                                .map(Path::to_path_buf)
+                                .or_else(|| std::env::current_dir().ok())
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            let _ = actions.send(Action::SessionImported { title, cwd, events });
+                            None
+                        }
+                    }
+                    Err(error) => Some(format!("Could not read {}: {error}", path.display())),
+                },
+                Effect::ReloadConfig => {
+                    let prefs = Prefs::load(&paths.prefs());
+                    let (keymap, keymap_warnings) = Keymap::load(&paths.keybindings());
+                    let (theme, theme_warnings) =
+                        Theme::load(&paths.config, prefs.theme.as_deref());
+                    let themes = Theme::available(&paths.config);
+                    let _ = actions.send(Action::ConfigReloaded {
+                        keymap,
+                        theme: theme.for_terminal(color_depth),
+                        themes,
+                        prefs,
+                    });
+                    keymap_warnings
+                        .into_iter()
+                        .chain(theme_warnings)
+                        .reduce(|all, next| format!("{all} {next}"))
+                }
+                Effect::SaveKeybinding {
+                    key,
+                    command,
+                    arg,
+                    when,
+                } => save_keybinding(
+                    &paths.keybindings(),
+                    &key,
+                    &command,
+                    arg.as_deref(),
+                    when.as_deref(),
+                )
+                .err(),
                 Effect::Git(git_action) => {
                     let actions = actions.clone();
                     tokio::task::spawn_blocking(move || {
@@ -322,7 +380,7 @@ async fn event_loop(
                     if theme.name == name {
                         let _ = actions.send(Action::ThemeLoaded {
                             name,
-                            theme: theme.for_terminal(true_color),
+                            theme: theme.for_terminal(color_depth),
                         });
                     }
                     warnings
@@ -535,6 +593,38 @@ fn shell_operation(
             None
         }
     }
+}
+
+fn save_keybinding(
+    path: &Path,
+    key: &str,
+    command: &str,
+    arg: Option<&str>,
+    when: Option<&str>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
+    }
+    let mut existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("Could not read {}: {err}", path.display())),
+    };
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push('\n');
+    }
+    existing.push_str("\n[[bind]]\n");
+    existing.push_str(&format!("key = {:?}\n", key));
+    existing.push_str(&format!("command = {:?}\n", command));
+    if let Some(arg) = arg {
+        existing.push_str(&format!("arg = {:?}\n", arg));
+    }
+    if let Some(when) = when {
+        existing.push_str(&format!("when = {:?}\n", when));
+    }
+    std::fs::write(path, existing)
+        .map_err(|err| format!("Could not write {}: {err}", path.display()))
 }
 
 fn executable(name: &str) -> PathBuf {
@@ -895,6 +985,9 @@ fn launch_command(launch: &NativeLaunch) -> tokio::process::Command {
         } else {
             command.arg(arg);
         }
+    }
+    for key in &launch.env_remove {
+        command.env_remove(key);
     }
     command.envs(launch.env.iter().map(|(key, value)| (key, value)));
     if let Some(cwd) = &launch.cwd {
@@ -1405,11 +1498,11 @@ fn run_doctor(config_dir: &Path, data_dir: &Path) -> Vec<inspector::DoctorCheck>
     }
     checks.push(inspector::DoctorCheck {
         name: "true-color".into(),
-        ok: terminal_supports_true_color(),
-        detail: if terminal_supports_true_color() {
-            "24-bit color enabled".into()
-        } else {
-            "16-color fallback".into()
+        ok: terminal_color_depth() == ColorDepth::TrueColor,
+        detail: match terminal_color_depth() {
+            ColorDepth::TrueColor => "24-bit color enabled".into(),
+            ColorDepth::Indexed => "256-color fallback".into(),
+            ColorDepth::Basic => "16-color fallback".into(),
         },
     });
     checks.push(inspector::DoctorCheck {

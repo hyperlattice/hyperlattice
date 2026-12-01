@@ -8,8 +8,9 @@ use crate::EngineHandle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, McpServerStatus, McpState,
-    Notice, NoticeLevel, PlanDecision, Project, ProjectId, SessionConfig, SessionId, SessionMeta,
-    SessionSetting, SessionStatus, StopReason, SubagentInfo, TokenUsage, ToolStatus, UsageState,
+    Notice, NoticeLevel, PlanDecision, Project, ProjectId, SessionConfig, SessionGoal, SessionId,
+    SessionMeta, SessionSetting, SessionStatus, StopReason, SubagentInfo, TokenUsage, ToolStatus,
+    UsageState,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,9 +56,11 @@ struct World {
     now: DateTime<Utc>,
     step_delay: Duration,
     events: mpsc::UnboundedSender<EngineEvent>,
+    accounts: Vec<hl_core::Account>,
     projects: Vec<Project>,
     sessions: Vec<SessionMeta>,
     configs: HashMap<SessionId, SessionConfig>,
+    goals: HashMap<SessionId, SessionGoal>,
     histories: HashMap<SessionId, Vec<AgentEvent>>,
     tokens: HashMap<SessionId, TokenUsage>,
     mcp: HashMap<AccountId, Vec<McpServerStatus>>,
@@ -86,9 +89,11 @@ async fn run(
         now: options.now,
         step_delay: options.step_delay,
         events,
+        accounts: fixture.snapshot.accounts.clone(),
         projects: fixture.snapshot.projects.clone(),
         sessions: fixture.snapshot.sessions.clone(),
         configs: HashMap::new(),
+        goals: HashMap::new(),
         histories: HashMap::new(),
         tokens: HashMap::new(),
         mcp: HashMap::new(),
@@ -134,6 +139,13 @@ impl World {
     fn tick(&mut self) -> DateTime<Utc> {
         self.counter += 1;
         self.now + ChronoDuration::seconds(i64::from(self.counter))
+    }
+
+    fn account_name(&self, account: AccountId) -> String {
+        self.accounts
+            .iter()
+            .find(|candidate| candidate.id == account)
+            .map_or_else(|| "account".into(), |candidate| candidate.display_name())
     }
 
     fn emit_default_config(&mut self, session: &SessionMeta) {
@@ -260,6 +272,7 @@ impl World {
                     updated_at: self.tick(),
                     archived: false,
                     worktree: false,
+                    parent: None,
                 };
                 self.sessions.push(session.clone());
                 self.emit(EngineEvent::SessionUpserted(session.clone()));
@@ -291,6 +304,7 @@ impl World {
                     updated_at: self.tick(),
                     archived: false,
                     worktree: true,
+                    parent: None,
                 };
                 self.sessions.push(session.clone());
                 self.emit(EngineEvent::SessionUpserted(session.clone()));
@@ -309,6 +323,7 @@ impl World {
                     id: SessionId::random(),
                     title: format!("{} (fork)", original.title),
                     updated_at: self.tick(),
+                    parent: Some(session),
                     ..original
                 };
                 let mut history = self.histories.get(&session).cloned().unwrap_or_default();
@@ -345,6 +360,195 @@ impl World {
                         usage,
                     });
                 }
+            }
+            EngineCommand::CloneSession { session } => {
+                let Some(original) = self
+                    .sessions
+                    .iter()
+                    .find(|meta| meta.id == session)
+                    .cloned()
+                else {
+                    return self.warn("The session no longer exists.");
+                };
+                let cloned = SessionMeta {
+                    id: SessionId::random(),
+                    title: format!("{} (clone)", original.title),
+                    updated_at: self.tick(),
+                    parent: Some(session),
+                    ..original
+                };
+                let history = self.histories.get(&session).cloned().unwrap_or_default();
+                self.sessions.push(cloned.clone());
+                self.histories.insert(cloned.id, history.clone());
+                let config = self.configs.get(&session).cloned().unwrap_or_else(|| {
+                    self.capabilities
+                        .iter()
+                        .find(|(account, _)| *account == cloned.account)
+                        .map(|(_, capabilities)| default_config(capabilities))
+                        .unwrap_or_default()
+                });
+                self.configs.insert(cloned.id, config.clone());
+                self.emit(EngineEvent::SessionUpserted(cloned.clone()));
+                self.emit(EngineEvent::SessionConfig {
+                    session: cloned.id,
+                    config,
+                });
+                self.emit(EngineEvent::History {
+                    session: cloned.id,
+                    events: history,
+                });
+                if let Some(usage) = self.tokens.get(&session).cloned() {
+                    self.tokens.insert(cloned.id, usage.clone());
+                    self.emit(EngineEvent::TokenUsage {
+                        session: cloned.id,
+                        usage,
+                    });
+                }
+            }
+            EngineCommand::CreateSideSession { parent } => {
+                let Some(original) = self.sessions.iter().find(|meta| meta.id == parent).cloned()
+                else {
+                    return self.warn("The parent session no longer exists.");
+                };
+                let side = SessionMeta {
+                    id: SessionId::random(),
+                    title: format!("Side: {}", original.title),
+                    updated_at: self.tick(),
+                    parent: Some(parent),
+                    ..original
+                };
+                let history = vec![AgentEvent::StatusNote(format!(
+                    "Side chat linked to {}",
+                    original.title
+                ))];
+                self.sessions.push(side.clone());
+                self.histories.insert(side.id, history.clone());
+                self.emit(EngineEvent::SessionUpserted(side.clone()));
+                self.emit_default_config(&side);
+                self.emit(EngineEvent::History {
+                    session: side.id,
+                    events: history,
+                });
+            }
+            EngineCommand::ChangeDirectory { session, cwd } => {
+                self.update_session(session, |meta| meta.cwd = cwd.clone());
+                self.emit(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("Working directory changed to {}.", cwd.display()),
+                }));
+            }
+            EngineCommand::SwitchAccount { session, account } => {
+                let Some(original) = self
+                    .sessions
+                    .iter()
+                    .find(|meta| meta.id == session)
+                    .cloned()
+                else {
+                    return self.warn("The session no longer exists.");
+                };
+                let name = self.account_name(account);
+                if original.account == account {
+                    return self.emit(EngineEvent::Notice(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!("Already using {name}."),
+                    }));
+                }
+                let empty = self.histories.get(&session).is_none_or(Vec::is_empty);
+                if empty && !self.turn_is_live(session) {
+                    let updated_at = self.tick();
+                    self.update_session(session, |meta| {
+                        meta.account = account;
+                        meta.updated_at = updated_at;
+                    });
+                    if let Some(updated) = self
+                        .sessions
+                        .iter()
+                        .find(|meta| meta.id == session)
+                        .cloned()
+                    {
+                        self.emit_default_config(&updated);
+                    }
+                    self.emit(EngineEvent::Notice(Notice {
+                        level: NoticeLevel::Success,
+                        text: format!("Switched account to {name}."),
+                    }));
+                } else {
+                    let switched = SessionMeta {
+                        id: SessionId::random(),
+                        account,
+                        title: NEW_SESSION_TITLE.into(),
+                        updated_at: self.tick(),
+                        parent: Some(session),
+                        ..original
+                    };
+                    let history = vec![AgentEvent::StatusNote(format!(
+                        "Switched account to {name} (previous chat kept in sidebar)"
+                    ))];
+                    self.sessions.push(switched.clone());
+                    self.histories.insert(switched.id, history.clone());
+                    self.emit(EngineEvent::SessionUpserted(switched.clone()));
+                    self.emit_default_config(&switched);
+                    self.emit(EngineEvent::History {
+                        session: switched.id,
+                        events: history,
+                    });
+                    if let Some(goal) = self.goals.get(&session).cloned() {
+                        self.goals.insert(switched.id, goal.clone());
+                        self.emit(EngineEvent::SessionGoal {
+                            session: switched.id,
+                            goal: Some(goal),
+                        });
+                    }
+                    self.emit(EngineEvent::Notice(Notice {
+                        level: NoticeLevel::Success,
+                        text: format!("Switched to {name} in this workspace."),
+                    }));
+                }
+            }
+            EngineCommand::SetGoal { session, goal } => {
+                match &goal {
+                    Some(g) => {
+                        self.goals.insert(session, g.clone());
+                    }
+                    None => {
+                        self.goals.remove(&session);
+                    }
+                }
+                self.emit(EngineEvent::SessionGoal { session, goal });
+            }
+            EngineCommand::ImportSession {
+                account,
+                project,
+                title,
+                cwd,
+                events,
+            } => {
+                let session = SessionMeta {
+                    id: SessionId::random(),
+                    account,
+                    project,
+                    title,
+                    cwd,
+                    branch: Some("main".into()),
+                    updated_at: self.tick(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                };
+                self.sessions.push(session.clone());
+                self.histories.insert(session.id, events.clone());
+                self.emit(EngineEvent::SessionUpserted(session.clone()));
+                self.emit_default_config(&session);
+                self.emit(EngineEvent::History {
+                    session: session.id,
+                    events,
+                });
+            }
+            EngineCommand::SignOut { .. } => {
+                self.emit(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Signed out of account (demo engine).".into(),
+                }));
             }
             EngineCommand::RevertSession {
                 session,
@@ -543,8 +747,118 @@ impl World {
                     }));
                 }
             }
-            EngineCommand::SignIn { .. }
-            | EngineCommand::LoadHistory { .. }
+            EngineCommand::AddAccount {
+                provider,
+                label,
+                method,
+                value,
+            } => {
+                let label = label.trim();
+                let label = if label.is_empty() {
+                    format!("extra {}", self.accounts.len() + 1)
+                } else {
+                    label.to_owned()
+                };
+                let id = AccountId::random();
+                let profile = match method {
+                    hl_core::LoginMethod::Token => hl_core::Profile::ApiKey {
+                        secret_ref: format!("{}-{}", provider.slug(), label.to_lowercase()),
+                    },
+                    hl_core::LoginMethod::Folder => hl_core::Profile::Isolated(PathBuf::from(
+                        value.as_deref().unwrap_or("/profile"),
+                    )),
+                    _ => hl_core::Profile::Isolated(PathBuf::from(format!(
+                        "accounts/{}-{}",
+                        provider.slug(),
+                        label.to_lowercase()
+                    ))),
+                };
+                let account = hl_core::Account {
+                    id,
+                    provider,
+                    label: label.clone(),
+                    identity: Some(hl_core::Identity {
+                        email: if method == hl_core::LoginMethod::Token {
+                            "API key".into()
+                        } else {
+                            format!("{label}@example.com")
+                        },
+                        plan: Some(match method {
+                            hl_core::LoginMethod::Token => "API".into(),
+                            hl_core::LoginMethod::Acp => "ACP".into(),
+                            _ => "Pro".into(),
+                        }),
+                    }),
+                    profile,
+                    login: provider.login_methods().to_vec(),
+                    removable: true,
+                };
+                let caps = self
+                    .capabilities
+                    .iter()
+                    .find_map(|(existing_id, caps)| {
+                        self.accounts
+                            .iter()
+                            .find(|a| a.id == *existing_id && a.provider == provider)
+                            .map(|_| caps.clone())
+                    })
+                    .unwrap_or_default();
+                let usage = if method == hl_core::LoginMethod::Token {
+                    UsageState::Unavailable("Connected · API key".into())
+                } else {
+                    UsageState::Fresh(vec![hl_core::UsageWindow {
+                        label: "5h".into(),
+                        used_pct: 4.0,
+                        resets_at: Some(self.now + ChronoDuration::hours(5)),
+                    }])
+                };
+                let display = account.display_name();
+                self.accounts.push(account.clone());
+                self.capabilities.push((id, caps.clone()));
+                self.usage.push((id, usage.clone()));
+                self.emit(EngineEvent::AccountUpserted(account));
+                self.emit(EngineEvent::Capabilities {
+                    account: id,
+                    capabilities: caps,
+                });
+                self.emit(EngineEvent::Usage {
+                    account: id,
+                    state: usage,
+                });
+                self.emit(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Success,
+                    text: format!("{display} connected via {}.", method.short_label()),
+                }));
+            }
+            EngineCommand::RemoveAccount { account } => {
+                let name = self.account_name(account);
+                let before = self.accounts.len();
+                self.accounts.retain(|a| !(a.id == account && a.removable));
+                if self.accounts.len() < before {
+                    self.capabilities.retain(|(id, _)| *id != account);
+                    self.usage.retain(|(id, _)| *id != account);
+                    self.emit(EngineEvent::AccountRemoved(account));
+                    self.emit(EngineEvent::Notice(Notice {
+                        level: NoticeLevel::Success,
+                        text: format!("Removed {name}."),
+                    }));
+                } else {
+                    self.emit(EngineEvent::Notice(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!("{name} cannot be removed."),
+                    }));
+                }
+            }
+            EngineCommand::SignIn {
+                account, method, ..
+            } => {
+                let name = self.account_name(account);
+                self.emit(EngineEvent::Notice(Notice {
+                    level: NoticeLevel::Success,
+                    text: format!("{name} connected via {}.", method.short_label()),
+                }));
+            }
+            EngineCommand::LoadHistory { .. }
             | EngineCommand::OpenInCli { .. }
             | EngineCommand::LaunchEnded { .. }
             | EngineCommand::Shutdown => {}
@@ -1000,5 +1314,65 @@ mod tests {
             )
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn switch_account_updates_empty_session_in_place_and_spawns_linked_for_active_history() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let claude = snapshot.accounts[0].id;
+        let codex_personal = snapshot.accounts[2].id;
+        let workspace = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.title == "Workspace")
+            .unwrap()
+            .id;
+        let with_history = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.title == "refactor-db")
+            .unwrap()
+            .id;
+
+        engine
+            .commands
+            .send(EngineCommand::SwitchAccount {
+                session: workspace,
+                account: claude,
+            })
+            .unwrap();
+        let EngineEvent::SessionUpserted(updated) = next_matching(
+            &mut engine,
+            |event| matches!(event, EngineEvent::SessionUpserted(meta) if meta.id == workspace),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(updated.account, claude);
+
+        engine
+            .commands
+            .send(EngineCommand::SwitchAccount {
+                session: with_history,
+                account: codex_personal,
+            })
+            .unwrap();
+        let EngineEvent::SessionUpserted(switched) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::SessionUpserted(meta) if meta.parent == Some(with_history))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(switched.account, codex_personal);
+        assert_ne!(switched.id, with_history);
     }
 }

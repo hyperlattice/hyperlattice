@@ -22,6 +22,8 @@ pub struct SessionMeta {
     pub archived: bool,
     #[serde(default)]
     pub worktree: bool,
+    #[serde(default)]
+    pub parent: Option<SessionId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

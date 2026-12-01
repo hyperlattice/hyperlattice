@@ -8,6 +8,12 @@ pub struct UsageWindow {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenSpend {
+    pub five_hours: u64,
+    pub week: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum UsageState {
     Fresh(Vec<UsageWindow>),
@@ -16,13 +22,14 @@ pub enum UsageState {
         as_of: DateTime<Utc>,
     },
     Unavailable(String),
+    SignedOut,
 }
 
 impl UsageState {
     pub fn windows(&self) -> &[UsageWindow] {
         match self {
             UsageState::Fresh(windows) | UsageState::Stale { windows, .. } => windows,
-            UsageState::Unavailable(_) => &[],
+            UsageState::Unavailable(_) | UsageState::SignedOut => &[],
         }
     }
 

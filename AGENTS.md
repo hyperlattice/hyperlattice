@@ -25,7 +25,13 @@ cargo run -q -p hyperlattice --example frame -- 100 30 ctrl+p text:new
 
 The `frame` example and `crate::testing::booted` use the fake engine's fixture. To check the live engine against real data, spawn `hl_engine::live::spawn` with `adopt: true` and a temporary data directory, feed its events into `app::update`, send the `Effect::Engine` commands back, then `render`.
 
-Sending a message in the live engine emits `EngineEvent::Launch`. `runtime.rs` pauses its input reader, leaves the alternate screen, runs the CLI with inherited stdio, then restores the screen and sends `EngineCommand::LaunchEnded`. The pty test `sending_a_prompt_hands_the_terminal_to_the_cli_and_comes_back` covers this with a fake `codex` script on `PATH`.
+Sending a message never leaves Hyperlattice. The live engine runs each chat as a child process and streams its events into the transcript: `codex app-server` through `codex_app.rs`, and ACP through `acp.rs` for `devin acp` and the Claude adapter (`claude-agent-acp` on `PATH`, else `npx -y @agentclientprotocol/claude-agent-acp` at the version pinned in `live.rs`). `agent.rs` holds the shared session controls and the process spawn. Engine tests pass their own `Connector`, so they never start a real CLI. The pty test `sending_a_prompt_streams_the_reply_inside_hyperlattice` puts a fake `codex` on `PATH` that runs the test binary as an app-server.
+
+`spend.rs` adds up the tokens each Codex and Claude account spent in the last 5 hours and 7 days from the session logs, reading only what was appended since the last pass, and emits `EngineEvent::TokenSpend`. Devin does not log tokens, so it has no reading. `settings/usage.rs` draws the Accounts & usage page. It is the only account screen, and it holds sign-in actions, usage bars, reset times and tokens for every signed-in account. `usage.open`, `accounts.open`, the header meter and the sidebar usage rows all open it. Signed-out accounts are hidden everywhere. `Model::signed_in` decides which accounts count as signed in, and the Add account picker offers sign-in for the hidden ones. `ui::reset_at` shows a reset time only when the window has usage and the time is still in the future, so the UI never invents a number.
+
+Split-screen panes are Hyperlattice chats, not shells. They open side by side on the right half. The bottom placement is only a fallback for narrow windows. Dragging the divider sets `Prefs::side_chat_width`. `Ctrl+Shift+G` asks how many chats to show. `terminal.rs` owns the pane tree, each pane's `PaneKind` and the chat bound to it. Only `terminal.splitShell` (`Ctrl+Alt+D`, the `+ Shell` button), `terminal.newShell` (`/shell`), `terminal.spawn` and `!` commands open shells. `app.rs` keeps one live transcript and composer. They belong to the target surface: the main chat column, or the chat pane you last focused. `model.active` is always the target's chat, so a sidebar pick lands in the focused pane. `retarget` moves the live parts between surfaces, and `reconcile` runs after every update to keep the pane binding, the target and the focus consistent. Other surfaces render from idle states with their own `ViewCx::active`. `layout::surface` lays out the chat inside a pane.
+
+Only `EngineCommand::OpenInCli` and terminal sign-in emit `EngineEvent::Launch`. `runtime.rs` pauses its input reader, leaves the alternate screen, runs the CLI with inherited stdio, then restores the screen and sends `EngineCommand::LaunchEnded`.
 
 Review a changed snapshot with `cargo insta review`, or accept all of them with `INSTA_UPDATE=always cargo test`.
 
@@ -34,7 +40,7 @@ Review a changed snapshot with `cargo insta review`, or accept all of them with 
 | Crate | Path | Holds |
 | --- | --- | --- |
 | `hl-core` | `crates/core` | Domain types and the engine protocol. No IO |
-| `hl-engine` | `crates/engine` | `EngineHandle`, the live engine in `live.rs`, account profiles, usage and login in `accounts/`, chat import in `history/`, and the fake engine in `fake/` |
+| `hl-engine` | `crates/engine` | `EngineHandle`, the live engine in `live.rs`, in-app agent clients in `agent.rs`, `acp.rs` and `codex_app.rs`, account profiles, usage and login in `accounts/`, chat import in `history/`, and the fake engine in `fake/` |
 | `hyperlattice` | `crates/tui` | The UI library and the binary |
 
 The UI depends on `hl-core` and `hl-engine` only. It sends `EngineCommand` values and receives `EngineEvent` values. Both types must stay serializable.

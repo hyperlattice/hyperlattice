@@ -1,12 +1,16 @@
 use crate::EngineHandle;
 use crate::accounts::{self, Failure, Profiles, Reading};
-use crate::history::{self, Found, Source, Stores};
+use crate::agent::{
+    self, AgentCommand, AgentHandle, Connector, LaunchSpec, SessionControl, SessionNotice,
+};
+use crate::history::{self, AccountRef, Found, Source, Stores};
+use crate::{acp, codex_app, spend};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
-    AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, LoginMethod,
+    AccountId, AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, LoginMethod,
     McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch, Notice, NoticeLevel, Project,
-    ProjectId, ProviderId, ReviewTarget, SessionConfig, SessionId, SessionMeta, SessionSetting,
-    SessionStatus, SlashCommand, Snapshot, UsageState,
+    ProjectId, ProviderId, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting,
+    SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,21 +31,25 @@ pub struct LiveOptions {
 }
 
 pub fn spawn(options: LiveOptions) -> EngineHandle {
+    spawn_with(options, agent::process_connector())
+}
+
+fn spawn_with(options: LiveOptions, connector: Connector) -> EngineHandle {
     let (commands, inbox) = mpsc::unbounded_channel();
     let (outbox, events) = mpsc::unbounded_channel();
-    tokio::spawn(run(options, inbox, outbox));
+    tokio::spawn(run(options, connector, inbox, outbox));
     EngineHandle { commands, events }
 }
 
 #[derive(Default)]
-struct SlotState {
+struct AccountState {
     current: Option<(Reading, DateTime<Utc>)>,
     pending: Option<u64>,
 }
 
 struct Entry {
     meta: SessionMeta,
-    slot: AccountSlot,
+    account: AccountId,
     native: Option<String>,
     source: Option<Source>,
 }
@@ -52,7 +60,7 @@ enum Pending {
         started: DateTime<Utc>,
     },
     Login {
-        slot: AccountSlot,
+        account: AccountId,
         swap: Option<Swap>,
     },
 }
@@ -64,26 +72,34 @@ struct Swap {
 }
 
 enum Job {
-    Reading(AccountSlot, u64, Result<Reading, Failure>),
-    Login(AccountSlot, Result<(), &'static str>),
+    Reading(AccountId, u64, Result<Reading, Failure>),
+    Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, Result<Vec<AgentEvent>, String>),
     Rescan {
         found: Vec<Found>,
         after: Option<(SessionId, DateTime<Utc>)>,
     },
+    Spend(Vec<(AccountId, TokenSpend)>),
 }
 
 struct Live {
     profiles: Profiles,
-    usage: HashMap<AccountSlot, SlotState>,
+    usage: HashMap<AccountId, AccountState>,
+    capabilities: HashMap<AccountId, Capabilities>,
     sessions: HashMap<SessionId, Entry>,
     configs: HashMap<SessionId, SessionConfig>,
+    goals: HashMap<SessionId, SessionGoal>,
     projects: HashMap<ProjectId, Project>,
     owners: BTreeMap<String, String>,
     launches: HashMap<u64, Pending>,
+    agents: HashMap<SessionId, AgentHandle>,
+    agent_notices: mpsc::UnboundedSender<SessionNotice>,
+    connector: Connector,
+    ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
+    spend: HashMap<AccountId, TokenSpend>,
     tasks: JoinSet<Job>,
     next_ticket: u64,
-    signing_in: Option<AccountSlot>,
+    signing_in: Option<AccountId>,
     events: mpsc::UnboundedSender<EngineEvent>,
 }
 
@@ -127,7 +143,6 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             subagents: true,
             mcp_status: true,
             session_list: true,
-            native_handoff: true,
             models: models(&["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["ask", "accept-edits", "bypass"]),
@@ -153,7 +168,6 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             mcp_status: true,
             in_app_login: true,
             session_list: true,
-            native_handoff: true,
             models: models(&["gpt-5.4", "gpt-5.3-codex", "o4-mini"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["read-only", "auto", "full-access"]),
@@ -171,7 +185,6 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             images: true,
             mentions: true,
             session_list: true,
-            native_handoff: true,
             models: models(&["devin-adaptive", "devin-fast"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["ask", "accept-edits"]),
@@ -195,8 +208,17 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     history::project_id(a) == history::project_id(b)
 }
 
+fn first_line_title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(match line.char_indices().nth(80) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    })
+}
+
 async fn run(
     options: LiveOptions,
+    connector: Connector,
     mut commands: mpsc::UnboundedReceiver<EngineCommand>,
     events: mpsc::UnboundedSender<EngineEvent>,
 ) {
@@ -205,14 +227,27 @@ async fn run(
         .ok()
         .and_then(|text| toml::from_str(&text).ok())
         .unwrap_or_default();
+    let (agent_notices, mut agent_rx) = mpsc::unbounded_channel();
+    let initial_capabilities: HashMap<AccountId, Capabilities> = profiles
+        .accounts()
+        .iter()
+        .map(|record| (record.id, capabilities(record.provider)))
+        .collect();
     let mut live = Live {
         profiles,
         usage: HashMap::new(),
+        capabilities: initial_capabilities,
         sessions: HashMap::new(),
         configs: HashMap::new(),
+        goals: HashMap::new(),
         projects: HashMap::new(),
         owners,
         launches: HashMap::new(),
+        agents: HashMap::new(),
+        agent_notices,
+        connector,
+        ledger: std::sync::Arc::default(),
+        spend: HashMap::new(),
         tasks: JoinSet::new(),
         next_ticket: 0,
         signing_in: None,
@@ -238,39 +273,51 @@ async fn run(
         .map(|entry| entry.meta.clone())
         .collect();
     sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+    let account_ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
     live.emit(EngineEvent::Snapshot(Snapshot {
-        accounts: AccountSlot::ALL
-            .map(|slot| live.profiles.account(slot, None))
-            .to_vec(),
+        accounts: account_ids
+            .iter()
+            .filter_map(|&id| live.profiles.account(id, None))
+            .collect(),
         projects: live.projects.values().cloned().collect(),
         sessions,
-        usage: AccountSlot::USAGE
-            .map(|slot| (slot.id(), checking()))
-            .to_vec(),
-        capabilities: AccountSlot::ALL
-            .map(|slot| (slot.id(), capabilities(slot.provider())))
-            .to_vec(),
+        usage: account_ids.iter().map(|&id| (id, checking())).collect(),
+        capabilities: account_ids
+            .iter()
+            .filter_map(|&id| live.capabilities.get(&id).map(|c| (id, c.clone())))
+            .collect(),
         workspace,
     }));
-    for slot in AccountSlot::USAGE {
-        live.refresh(slot);
+    for id in account_ids {
+        live.refresh(id);
     }
+    live.tally();
     let mut interval = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
     loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(EngineCommand::Shutdown) | None => break,
+                Some(EngineCommand::Shutdown) | None => {
+                    live.close_all_agents();
+                    break;
+                }
                 Some(command) => live.handle(command),
             },
+            notice = agent_rx.recv() => {
+                if let Some(notice) = notice {
+                    live.handle_notice(notice);
+                }
+            }
             result = live.tasks.join_next(), if !live.tasks.is_empty() => {
                 if let Some(Ok(job)) = result {
                     live.complete(job);
                 }
             }
             _ = interval.tick() => {
-                for slot in AccountSlot::USAGE {
-                    live.refresh(slot);
+                let ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
+                for id in ids {
+                    live.refresh(id);
                 }
+                live.tally();
             }
         }
     }
@@ -288,32 +335,81 @@ impl Live {
         }));
     }
 
-    fn label(&self, slot: AccountSlot) -> String {
-        self.profiles.account(slot, None).display_name()
+    fn label(&self, account: AccountId) -> String {
+        self.profiles
+            .account(account, None)
+            .map_or_else(|| "Account".into(), |a| a.display_name())
     }
 
-    fn stores(&self, slot: Option<AccountSlot>) -> Stores {
-        let wanted = |candidate: AccountSlot| slot.is_none_or(|slot| slot == candidate);
-        let mut codex: Vec<(AccountSlot, PathBuf)> = Vec::new();
-        for candidate in [AccountSlot::CodexMain, AccountSlot::CodexAlt] {
-            if let Some(home) = self.profiles.codex_store(candidate)
-                && wanted(candidate)
-                && !codex.iter().any(|(_, known)| same_dir(known, &home))
-            {
-                codex.push((candidate, home));
+    fn provider_of(&self, account: AccountId) -> Option<ProviderId> {
+        self.profiles.get(account).map(|record| record.provider)
+    }
+
+    fn account_ref(&self, account: AccountId) -> Option<AccountRef> {
+        let record = self.profiles.get(account)?;
+        Some(AccountRef {
+            id: record.id,
+            provider: record.provider,
+            slug: record.slug.clone(),
+        })
+    }
+
+    fn stores(&self, account: Option<AccountId>) -> Stores {
+        let wanted = |candidate: AccountId| account.is_none_or(|id| id == candidate);
+        let mut codex: Vec<(AccountRef, PathBuf)> = Vec::new();
+        let mut claude: Vec<(AccountRef, PathBuf)> = Vec::new();
+        for record in self.profiles.accounts() {
+            if !wanted(record.id) {
+                continue;
+            }
+            match record.provider {
+                ProviderId::Codex => {
+                    if let Some(home) = self.profiles.codex_store(record.id)
+                        && !codex.iter().any(|(_, known)| same_dir(known, &home))
+                    {
+                        codex.push((
+                            AccountRef {
+                                id: record.id,
+                                provider: record.provider,
+                                slug: record.slug.clone(),
+                            },
+                            home,
+                        ));
+                    }
+                }
+                ProviderId::Claude => {
+                    if let Some(home) = self.profiles.claude_store(record.id)
+                        && home.join("projects").is_dir()
+                        && !claude.iter().any(|(_, known)| same_dir(known, &home))
+                    {
+                        claude.push((
+                            AccountRef {
+                                id: record.id,
+                                provider: record.provider,
+                                slug: record.slug.clone(),
+                            },
+                            home,
+                        ));
+                    }
+                }
+                ProviderId::Devin => {}
             }
         }
-        let shared = if self.profiles.adopt {
-            Stores::detect(Vec::new())
+        let devin_wanted = account
+            .and_then(|id| self.provider_of(id))
+            .is_none_or(|provider| provider == ProviderId::Devin);
+        let devin = if self.profiles.adopt && devin_wanted {
+            Stores::default_devin_db().and_then(|db| {
+                self.account_ref(AccountSlot::DevinMain.id())
+                    .map(|account_ref| (account_ref, db))
+            })
         } else {
-            Stores::default()
+            None
         };
         Stores {
             codex,
-            claude: shared.claude.filter(|_| wanted(AccountSlot::ClaudeMain)),
-            devin: shared
-                .devin
-                .filter(|_| slot.is_none_or(|slot| slot.provider() == ProviderId::Devin)),
+            claude,
+            devin,
         }
     }
 
@@ -328,19 +424,27 @@ impl Live {
     }
 
     fn insert(&mut self, mut found: Found) -> (SessionMeta, bool, bool) {
-        if let Some(slot) = self
+        if let Some(owner) = self
             .owners
             .get(&found.native_id)
-            .and_then(|slug| {
-                AccountSlot::ALL
-                    .into_iter()
-                    .find(|slot| slot.slug() == slug)
-            })
-            .filter(|slot| slot.provider() == found.slot.provider())
+            .and_then(|slug| self.profiles.by_slug(slug))
+            .filter(|record| record.provider == found.account.provider)
         {
-            found.slot = slot;
+            found.account = AccountRef {
+                id: owner.id,
+                provider: owner.provider,
+                slug: owner.slug.clone(),
+            };
         }
-        let id = found.session_id();
+        let id = self
+            .sessions
+            .iter()
+            .find_map(|(&existing_id, entry)| {
+                (entry.account == found.account.id
+                    && entry.native.as_deref() == Some(found.native_id.as_str()))
+                .then_some(existing_id)
+            })
+            .unwrap_or_else(|| found.session_id());
         let new_project = !self.projects.contains_key(&history::project_id(&found.cwd));
         let project = self.project_for(&found.cwd);
         let previous = self.sessions.get(&id).map(|entry| &entry.meta);
@@ -348,7 +452,7 @@ impl Live {
             .is_none_or(|meta| meta.updated_at != found.updated_at || meta.title != found.title);
         let meta = SessionMeta {
             id,
-            account: found.slot.id(),
+            account: found.account.id,
             project,
             title: previous
                 .filter(|meta| meta.title != found.title && !changed)
@@ -358,12 +462,13 @@ impl Live {
             updated_at: found.updated_at,
             archived: previous.is_some_and(|meta| meta.archived),
             worktree: previous.is_some_and(|meta| meta.worktree),
+            parent: previous.and_then(|meta| meta.parent),
         };
         self.sessions.insert(
             id,
             Entry {
                 meta: meta.clone(),
-                slot: found.slot,
+                account: found.account.id,
                 native: Some(found.native_id),
                 source: Some(found.source),
             },
@@ -412,6 +517,7 @@ impl Live {
                     .map(|entry| entry.meta.id)
                     .collect();
                 for session in removed {
+                    self.close_agent(session);
                     self.sessions.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
                 }
@@ -419,8 +525,8 @@ impl Live {
                 self.emit(EngineEvent::ProjectRemoved(project));
             }
             EngineCommand::CreateSession { account, project } => {
-                let (Some(slot), Some(root)) = (
-                    AccountSlot::for_id(account),
+                let (Some(_), Some(root)) = (
+                    self.profiles.get(account),
                     self.projects
                         .get(&project)
                         .map(|project| project.root.clone()),
@@ -437,12 +543,13 @@ impl Live {
                     updated_at: Utc::now(),
                     archived: false,
                     worktree: false,
+                    parent: None,
                 };
                 self.sessions.insert(
                     meta.id,
                     Entry {
                         meta: meta.clone(),
-                        slot,
+                        account,
                         native: None,
                         source: None,
                     },
@@ -454,8 +561,8 @@ impl Live {
                 project,
                 branch,
             } => {
-                let (Some(slot), Some(root)) = (
-                    AccountSlot::for_id(account),
+                let (Some(_), Some(root)) = (
+                    self.profiles.get(account),
                     self.projects
                         .get(&project)
                         .map(|project| project.root.clone()),
@@ -483,12 +590,13 @@ impl Live {
                             updated_at: Utc::now(),
                             archived: false,
                             worktree: true,
+                            parent: None,
                         };
                         self.sessions.insert(
                             meta.id,
                             Entry {
                                 meta: meta.clone(),
-                                slot,
+                                account,
                                 native: None,
                                 source: None,
                             },
@@ -518,16 +626,17 @@ impl Live {
                     id: SessionId::random(),
                     title: format!("{} (fork)", entry.meta.title),
                     updated_at: Utc::now(),
+                    parent: Some(session),
                     ..entry.meta.clone()
                 };
-                let slot = entry.slot;
+                let account = entry.account;
                 let source = entry.source.clone();
                 let native = entry.native.clone();
                 self.sessions.insert(
                     forked.id,
                     Entry {
                         meta: forked.clone(),
-                        slot,
+                        account,
                         native,
                         source,
                     },
@@ -535,6 +644,218 @@ impl Live {
                 let id = forked.id;
                 self.emit(EngineEvent::SessionUpserted(forked));
                 self.load_history(id);
+            }
+            EngineCommand::CloneSession { session } => {
+                let Some(entry) = self.sessions.get(&session) else {
+                    return;
+                };
+                let cloned = SessionMeta {
+                    id: SessionId::random(),
+                    title: format!("{} (clone)", entry.meta.title),
+                    updated_at: Utc::now(),
+                    parent: Some(session),
+                    ..entry.meta.clone()
+                };
+                let account = entry.account;
+                let source = entry.source.clone();
+                let native = entry.native.clone();
+                self.sessions.insert(
+                    cloned.id,
+                    Entry {
+                        meta: cloned.clone(),
+                        account,
+                        native,
+                        source,
+                    },
+                );
+                let id = cloned.id;
+                self.emit(EngineEvent::SessionUpserted(cloned));
+                self.load_history(id);
+            }
+            EngineCommand::CreateSideSession { parent } => {
+                let Some(entry) = self.sessions.get(&parent) else {
+                    return;
+                };
+                let side = SessionMeta {
+                    id: SessionId::random(),
+                    title: format!("Side: {}", entry.meta.title),
+                    updated_at: Utc::now(),
+                    parent: Some(parent),
+                    ..entry.meta.clone()
+                };
+                let account = entry.account;
+                self.sessions.insert(
+                    side.id,
+                    Entry {
+                        meta: side.clone(),
+                        account,
+                        native: None,
+                        source: None,
+                    },
+                );
+                self.emit(EngineEvent::SessionUpserted(side));
+            }
+            EngineCommand::ChangeDirectory { session, cwd } => {
+                if !cwd.is_dir() {
+                    return self.notice(
+                        NoticeLevel::Warning,
+                        format!("{} is not a directory.", cwd.display()),
+                    );
+                }
+                self.close_agent(session);
+                self.update(session, |meta| meta.cwd = cwd.clone());
+                self.notice(
+                    NoticeLevel::Info,
+                    format!("Working directory changed to {}.", cwd.display()),
+                );
+            }
+            EngineCommand::SwitchAccount { session, account } => {
+                if self.provider_of(account).is_none() {
+                    return self.notice(NoticeLevel::Warning, "That account is unavailable.");
+                }
+                let Some(existing) = self.sessions.get(&session).map(|entry| {
+                    (
+                        entry.meta.clone(),
+                        entry.native.is_none() && entry.source.is_none(),
+                    )
+                }) else {
+                    return self.notice(NoticeLevel::Warning, "That session no longer exists.");
+                };
+                let name = self.label(account);
+                let (original, is_draft) = existing;
+                if original.account == account {
+                    return self.notice(NoticeLevel::Info, format!("Already using {name}."));
+                }
+                let default_cfg = SessionConfig::default();
+                if is_draft {
+                    self.close_agent(session);
+                    if let Some(entry) = self.sessions.get_mut(&session) {
+                        entry.meta.account = account;
+                        entry.meta.updated_at = Utc::now();
+                        entry.account = account;
+                        let meta = entry.meta.clone();
+                        self.emit(EngineEvent::SessionUpserted(meta));
+                    }
+                    self.configs.insert(session, default_cfg.clone());
+                    self.emit(EngineEvent::SessionConfig {
+                        session,
+                        config: default_cfg,
+                    });
+                    self.notice(NoticeLevel::Success, format!("Switched account to {name}."));
+                } else {
+                    let meta = SessionMeta {
+                        id: SessionId::random(),
+                        account,
+                        title: DRAFT_TITLE.into(),
+                        updated_at: Utc::now(),
+                        parent: Some(session),
+                        ..original
+                    };
+                    let id = meta.id;
+                    self.sessions.insert(
+                        id,
+                        Entry {
+                            meta: meta.clone(),
+                            account,
+                            native: None,
+                            source: None,
+                        },
+                    );
+                    self.configs.insert(id, default_cfg.clone());
+                    self.emit(EngineEvent::SessionUpserted(meta));
+                    self.emit(EngineEvent::SessionConfig {
+                        session: id,
+                        config: default_cfg,
+                    });
+                    if let Some(goal) = self.goals.get(&session).cloned() {
+                        self.goals.insert(id, goal.clone());
+                        self.emit(EngineEvent::SessionGoal {
+                            session: id,
+                            goal: Some(goal),
+                        });
+                    }
+                    self.notice(
+                        NoticeLevel::Success,
+                        format!("Switched to {name} in this workspace."),
+                    );
+                }
+            }
+            EngineCommand::SetGoal { session, goal } => {
+                match &goal {
+                    Some(g) => {
+                        self.goals.insert(session, g.clone());
+                    }
+                    None => {
+                        self.goals.remove(&session);
+                    }
+                }
+                self.emit(EngineEvent::SessionGoal { session, goal });
+            }
+            EngineCommand::ImportSession {
+                account,
+                project,
+                title,
+                cwd,
+                events,
+            } => {
+                if self.profiles.get(account).is_none() {
+                    return self.notice(NoticeLevel::Warning, "That account is unavailable.");
+                }
+                let meta = SessionMeta {
+                    id: SessionId::random(),
+                    account,
+                    project,
+                    title,
+                    cwd,
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                };
+                let id = meta.id;
+                self.sessions.insert(
+                    id,
+                    Entry {
+                        meta: meta.clone(),
+                        account,
+                        native: None,
+                        source: None,
+                    },
+                );
+                self.emit(EngineEvent::SessionUpserted(meta));
+                self.emit(EngineEvent::History {
+                    session: id,
+                    events,
+                });
+            }
+            EngineCommand::AddAccount {
+                provider,
+                label,
+                method,
+                value,
+            } => self.add_account(provider, label, method, value),
+            EngineCommand::RemoveAccount { account } => self.remove_account(account),
+            EngineCommand::SignOut { account } => {
+                let name = self.label(account);
+                match accounts::sign_out(&self.profiles, account) {
+                    Ok(true) => {
+                        self.usage.entry(account).or_default().current = None;
+                        if let Some(updated) = self.profiles.account(account, None) {
+                            self.emit(EngineEvent::AccountUpserted(updated));
+                        }
+                        self.emit(EngineEvent::Usage {
+                            account,
+                            state: UsageState::SignedOut,
+                        });
+                        self.notice(NoticeLevel::Success, format!("Signed out of {name}."));
+                    }
+                    Ok(false) => self.notice(
+                        NoticeLevel::Info,
+                        format!("Sign out of {name} from its CLI or remove its profile folder."),
+                    ),
+                    Err(error) => self.notice(NoticeLevel::Warning, format!("{name}: {error}")),
+                }
             }
             EngineCommand::RevertSession { session, turn, .. } => {
                 self.emit(EngineEvent::SessionReverted { session, turn });
@@ -544,6 +865,7 @@ impl Live {
                 );
             }
             EngineCommand::ClearSession { session } => {
+                self.close_agent(session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = None;
                     entry.source = None;
@@ -557,21 +879,17 @@ impl Live {
                 session,
                 instructions,
             } => {
-                let prompt = match instructions.filter(|text| !text.trim().is_empty()) {
-                    Some(text) => format!("/compact {text}"),
-                    None => "/compact".into(),
-                };
-                self.launch(session, Some(prompt));
+                self.dispatch(session, SessionControl::Compact { instructions });
             }
-            EngineCommand::SteerTurn { session, text, .. } => self.launch(session, Some(text)),
+            EngineCommand::SteerTurn {
+                session,
+                text,
+                attachments,
+            } => {
+                self.dispatch(session, SessionControl::Steer { text, attachments });
+            }
             EngineCommand::StartReview { session, target } => {
-                let prompt = match target {
-                    ReviewTarget::Uncommitted => "/review".into(),
-                    ReviewTarget::BaseBranch(branch) => format!("/review {branch}"),
-                    ReviewTarget::Commit(commit) => format!("/review {commit}"),
-                    ReviewTarget::Custom(note) => format!("/review {note}"),
-                };
-                self.launch(session, Some(prompt));
+                self.dispatch(session, SessionControl::Review(target));
             }
             EngineCommand::RenameSession { session, title } => {
                 self.update(session, |meta| meta.title = title);
@@ -580,6 +898,7 @@ impl Live {
                 self.update(session, |meta| meta.archived = true);
             }
             EngineCommand::DeleteSession { session } => {
+                self.close_agent(session);
                 if let Some(entry) = self.sessions.remove(&session) {
                     self.configs.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
@@ -591,16 +910,29 @@ impl Live {
                     }
                 }
             }
-            EngineCommand::Prompt { session, text, .. } => self.launch(session, Some(text)),
-            EngineCommand::OpenInCli { session } => self.launch(session, None),
+            EngineCommand::Prompt {
+                session,
+                text,
+                attachments,
+            } => {
+                self.dispatch(session, SessionControl::Prompt { text, attachments });
+            }
+            EngineCommand::OpenInCli { session } => {
+                self.close_agent(session);
+                self.launch(session, None);
+            }
             EngineCommand::LoadHistory { session } => self.load_history(session),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
-                for slot in AccountSlot::USAGE
-                    .into_iter()
-                    .filter(|slot| account.is_none_or(|id| id == slot.id()))
-                {
-                    self.refresh(slot);
+                let ids: Vec<AccountId> = self
+                    .profiles
+                    .accounts()
+                    .iter()
+                    .map(|record| record.id)
+                    .filter(|&id| account.is_none_or(|wanted| wanted == id))
+                    .collect();
+                for id in ids {
+                    self.refresh(id);
                 }
             }
             EngineCommand::RefreshMcp { account } => {
@@ -609,13 +941,17 @@ impl Live {
                     .values()
                     .next()
                     .map(|project| project.root.clone());
-                for slot in AccountSlot::ALL
-                    .into_iter()
-                    .filter(|slot| account.is_none_or(|id| id == slot.id()))
-                {
-                    let servers = read_mcp_servers(slot.provider(), cwd.as_deref());
+                let records: Vec<(AccountId, ProviderId)> = self
+                    .profiles
+                    .accounts()
+                    .iter()
+                    .filter(|record| account.is_none_or(|wanted| wanted == record.id))
+                    .map(|record| (record.id, record.provider))
+                    .collect();
+                for (id, provider) in records {
+                    let servers = read_mcp_servers(provider, cwd.as_deref());
                     self.emit(EngineEvent::McpStatus {
-                        account: slot.id(),
+                        account: id,
                         servers,
                     });
                 }
@@ -629,29 +965,50 @@ impl Live {
             }
             EngineCommand::SetSessionConfig { session, setting } => {
                 let config = self.configs.entry(session).or_default();
-                match setting {
-                    SessionSetting::Model(value) => config.model = Some(value),
-                    SessionSetting::Effort(value) => config.effort = Some(value),
-                    SessionSetting::Mode(value) => config.mode = Some(value),
-                    SessionSetting::Permission(value) => config.permission = Some(value),
-                    SessionSetting::Fast(value) => config.fast = value,
+                match &setting {
+                    SessionSetting::Model(value) => config.model = Some(value.clone()),
+                    SessionSetting::Effort(value) => config.effort = Some(value.clone()),
+                    SessionSetting::Mode(value) => config.mode = Some(value.clone()),
+                    SessionSetting::Permission(value) => config.permission = Some(value.clone()),
+                    SessionSetting::Fast(value) => config.fast = *value,
                 }
                 let config = config.clone();
                 self.emit(EngineEvent::SessionConfig { session, config });
+                self.forward(session, SessionControl::SetSetting(setting));
             }
             EngineCommand::SignIn {
                 account,
                 method,
                 value,
             } => {
-                if let Some(slot) = AccountSlot::for_id(account) {
-                    self.sign_in(slot, method, value);
+                if self.profiles.get(account).is_some() {
+                    self.sign_in(account, method, value, false);
                 }
             }
-            EngineCommand::CancelTurn { .. }
-            | EngineCommand::RespondPermission { .. }
-            | EngineCommand::RespondQuestion { .. }
-            | EngineCommand::RespondPlan { .. }
+            EngineCommand::CancelTurn { session } => {
+                self.forward(session, SessionControl::Cancel);
+            }
+            EngineCommand::RespondPermission {
+                session,
+                request,
+                option,
+            } => {
+                self.forward(
+                    session,
+                    SessionControl::RespondPermission { request, option },
+                );
+            }
+            EngineCommand::RespondQuestion {
+                session,
+                request,
+                answers,
+            } => {
+                self.forward(
+                    session,
+                    SessionControl::RespondQuestion { request, answers },
+                );
+            }
+            EngineCommand::RespondPlan { .. }
             | EngineCommand::StopSubagent { .. }
             | EngineCommand::Shutdown => {}
         }
@@ -684,17 +1041,198 @@ impl Live {
         self.next_ticket
     }
 
+    fn forward(&self, session: SessionId, control: SessionControl) {
+        if let Some(handle) = self.agents.get(&session) {
+            let _ = handle.control.send(control);
+        }
+    }
+
+    fn close_agent(&mut self, session: SessionId) {
+        if let Some(handle) = self.agents.remove(&session) {
+            let _ = handle.control.send(SessionControl::Close);
+        }
+    }
+
+    fn close_all_agents(&mut self) {
+        for (_, handle) in self.agents.drain() {
+            let _ = handle.control.send(SessionControl::Close);
+        }
+    }
+
+    fn dispatch(&mut self, session: SessionId, control: SessionControl) {
+        let prompt = match &control {
+            SessionControl::Prompt { text, attachments }
+            | SessionControl::Steer { text, attachments } => {
+                if text.trim().is_empty() && attachments.is_empty() {
+                    return;
+                }
+                Some(text.as_str())
+            }
+            _ => None,
+        };
+        let Some(entry) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        if entry.meta.title == DRAFT_TITLE
+            && let Some(title) = prompt.and_then(first_line_title)
+        {
+            entry.meta.title = title;
+        }
+        entry.meta.updated_at = Utc::now();
+        let meta = entry.meta.clone();
+        let account = entry.account;
+        let cwd = entry.meta.cwd.clone();
+        let native_id = entry.native.clone();
+        self.emit(EngineEvent::SessionUpserted(meta));
+        self.emit(EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::Running,
+        });
+        let control = match self.agents.remove(&session) {
+            Some(handle) => match handle.control.send(control) {
+                Ok(()) => {
+                    self.agents.insert(session, handle);
+                    return;
+                }
+                Err(error) => error.0,
+            },
+            None => control,
+        };
+        let Some(provider) = self.provider_of(account) else {
+            return;
+        };
+        let (label, handshake) = match provider {
+            ProviderId::Codex => ("Codex", Duration::from_secs(60)),
+            ProviderId::Claude => ("Claude Code", Duration::from_secs(600)),
+            ProviderId::Devin => ("Devin", Duration::from_secs(60)),
+        };
+        let spec = LaunchSpec {
+            session,
+            account,
+            label,
+            handshake,
+            cwd,
+            native_id,
+            config: self.configs.get(&session).cloned().unwrap_or_default(),
+            command: agent_command(&self.profiles, account, provider),
+        };
+        let connector = self.connector.clone();
+        let (events, notices) = (self.events.clone(), self.agent_notices.clone());
+        let handle = match provider {
+            ProviderId::Codex => codex_app::spawn_session(spec, connector, events, notices),
+            ProviderId::Claude | ProviderId::Devin => {
+                acp::spawn_session(spec, connector, events, notices)
+            }
+        };
+        let _ = handle.control.send(control);
+        self.agents.insert(session, handle);
+    }
+
+    fn handle_notice(&mut self, notice: SessionNotice) {
+        match notice {
+            SessionNotice::Bound { session, native_id } => {
+                if let Some(entry) = self.sessions.get_mut(&session) {
+                    entry.native = Some(native_id.clone());
+                    let account = entry.account;
+                    if account != AccountSlot::DevinMain.id()
+                        && let Some(record) = self.profiles.get(account)
+                    {
+                        self.owners.insert(native_id, record.slug.clone());
+                        if let Ok(text) = toml::to_string(&self.owners) {
+                            let _ = std::fs::write(self.profiles.data.join(OWNERS_FILE), text);
+                        }
+                    }
+                }
+            }
+            SessionNotice::Title { session, title } => {
+                if !title.trim().is_empty() {
+                    self.update(session, |meta| meta.title = title);
+                }
+            }
+            SessionNotice::Capabilities {
+                account,
+                models,
+                modes,
+                slash_commands,
+            } => {
+                let provider = self.provider_of(account).unwrap_or(ProviderId::Devin);
+                let caps = self
+                    .capabilities
+                    .entry(account)
+                    .or_insert_with(|| capabilities(provider));
+                let mut changed = false;
+                if let Some(models) = models
+                    && !models.is_empty()
+                    && caps.models != models
+                {
+                    caps.models = models;
+                    changed = true;
+                }
+                if let Some(modes) = modes
+                    && !modes.is_empty()
+                    && caps.modes != modes
+                {
+                    caps.modes = modes;
+                    changed = true;
+                }
+                if let Some(commands) = slash_commands
+                    && caps.slash_commands != commands
+                {
+                    caps.slash_commands = commands;
+                    changed = true;
+                }
+                if changed {
+                    let updated = caps.clone();
+                    self.emit(EngineEvent::Capabilities {
+                        account,
+                        capabilities: updated,
+                    });
+                }
+            }
+            SessionNotice::ModeChanged { session, mode } => {
+                let config = self.configs.entry(session).or_default();
+                if config.mode.as_deref() != Some(mode.as_str()) {
+                    config.mode = Some(mode);
+                    let config = config.clone();
+                    self.emit(EngineEvent::SessionConfig { session, config });
+                }
+            }
+            SessionNotice::ModelChanged { session, model } => {
+                let config = self.configs.entry(session).or_default();
+                if config.model.as_deref() != Some(model.as_str()) {
+                    config.model = Some(model);
+                    let config = config.clone();
+                    self.emit(EngineEvent::SessionConfig { session, config });
+                }
+            }
+            SessionNotice::TurnFinished { session, account } => {
+                if let Some(entry) = self.sessions.get_mut(&session) {
+                    entry.meta.updated_at = Utc::now();
+                    let meta = entry.meta.clone();
+                    self.emit(EngineEvent::SessionUpserted(meta));
+                }
+                self.rescan(account, None);
+                self.refresh(account);
+            }
+            SessionNotice::Disconnected { session } => {
+                self.agents.remove(&session);
+            }
+        }
+    }
+
     fn launch(&mut self, session: SessionId, prompt: Option<String>) {
         let Some(entry) = self.sessions.get(&session) else {
             return;
         };
         let prompt = prompt.filter(|text| !text.trim().is_empty());
-        let mut launch = native_session(
+        let Some(mut launch) = native_session(
             &self.profiles,
-            entry.slot,
+            entry.account,
             entry.native.as_deref(),
             prompt.as_deref(),
-        );
+        ) else {
+            return self.notice(NoticeLevel::Warning, "That account is unavailable.");
+        };
         launch.cwd = Some(entry.meta.cwd.clone()).filter(|cwd| cwd.is_dir());
         launch.id = self.next_id();
         self.launches.insert(
@@ -718,54 +1256,69 @@ impl Live {
                     session,
                     status: SessionStatus::Idle,
                 });
-                let Some(slot) = self.sessions.get(&session).map(|entry| entry.slot) else {
+                let Some(account) = self.sessions.get(&session).map(|entry| entry.account) else {
                     return;
                 };
                 if !success {
                     self.notice(
                         NoticeLevel::Warning,
-                        format!("{} exited with an error", self.label(slot)),
+                        format!("{} exited with an error", self.label(account)),
                     );
                 }
-                self.rescan(slot, Some((session, started)));
-                if AccountSlot::USAGE.contains(&slot) {
-                    self.refresh(slot);
-                }
+                self.rescan(account, Some((session, started)));
+                self.refresh(account);
             }
-            Some(Pending::Login { slot, swap }) => {
+            Some(Pending::Login { account, swap }) => {
                 let moved = swap.map(|swap| finish_swap(&swap));
                 match moved {
                     Some(Err(error)) => self.notice(
                         NoticeLevel::Warning,
-                        format!("{}: {error}", self.label(slot)),
+                        format!("{}: {error}", self.label(account)),
                     ),
                     Some(Ok(())) | None if success => self.notice(
                         NoticeLevel::Success,
-                        format!("{} signed in. Checking usage", self.label(slot)),
+                        format!("{} signed in. Checking status", self.label(account)),
                     ),
                     _ => self.notice(
                         NoticeLevel::Warning,
-                        format!("{} sign-in did not finish", self.label(slot)),
+                        format!("{} sign-in did not finish", self.label(account)),
                     ),
                 }
-                self.emit(EngineEvent::AccountUpserted(
-                    self.profiles.account(slot, None),
-                ));
-                self.usage.entry(slot).or_default().current = None;
-                self.refresh(slot);
-                self.rescan(slot, None);
+                if let Some(updated) = self.profiles.account(account, None) {
+                    self.emit(EngineEvent::AccountUpserted(updated));
+                }
+                self.usage.entry(account).or_default().current = None;
+                self.refresh(account);
+                self.rescan(account, None);
             }
             None => {}
         }
     }
 
-    fn rescan(&mut self, slot: AccountSlot, after: Option<(SessionId, DateTime<Utc>)>) {
-        let stores = self.stores(Some(slot));
+    fn rescan(&mut self, account: AccountId, after: Option<(SessionId, DateTime<Utc>)>) {
+        let stores = self.stores(Some(account));
         self.tasks.spawn(async move {
             let found = tokio::task::spawn_blocking(move || history::scan(&stores))
                 .await
                 .unwrap_or_default();
             Job::Rescan { found, after }
+        });
+        self.tally();
+    }
+
+    fn tally(&mut self) {
+        let stores = self.stores(None);
+        let ledger = std::sync::Arc::clone(&self.ledger);
+        self.tasks.spawn(async move {
+            let spend = tokio::task::spawn_blocking(move || {
+                ledger
+                    .lock()
+                    .map(|mut ledger| ledger.tally(&stores, Utc::now()))
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            Job::Spend(spend)
         });
     }
 
@@ -780,17 +1333,20 @@ impl Live {
             }
             return self.load_history(session);
         }
-        let (slot, cwd) = (entry.slot, entry.meta.cwd.clone());
+        let (account, cwd) = (entry.account, entry.meta.cwd.clone());
+        let Some(target_ref) = self.account_ref(account) else {
+            return;
+        };
         let candidate = found
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                item.slot.provider() == slot.provider()
+                item.account.provider == target_ref.provider
                     && same_dir(&item.cwd, &cwd)
                     && item.updated_at >= started - ChronoDuration::seconds(10)
                     && !self
                         .sessions
-                        .contains_key(&history::session_id(slot, &item.native_id))
+                        .contains_key(&history::session_id(&target_ref.slug, &item.native_id))
             })
             .max_by_key(|(_, item)| item.updated_at)
             .map(|(index, _)| index);
@@ -798,13 +1354,13 @@ impl Live {
             return;
         };
         let mut item = found.remove(index);
-        if item.slot != slot {
+        if item.account.id != target_ref.id {
             self.owners
-                .insert(item.native_id.clone(), slot.slug().to_owned());
+                .insert(item.native_id.clone(), target_ref.slug.clone());
             if let Ok(text) = toml::to_string(&self.owners) {
                 let _ = std::fs::write(self.profiles.data.join(OWNERS_FILE), text);
             }
-            item.slot = slot;
+            item.account = target_ref;
         }
         let (meta, new_project, _) = self.insert(item);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
@@ -819,30 +1375,190 @@ impl Live {
         self.load_history(id);
     }
 
-    fn sign_in(&mut self, slot: AccountSlot, method: LoginMethod, value: Option<String>) {
-        let label = self.label(slot);
+    fn add_account(
+        &mut self,
+        provider: ProviderId,
+        label: String,
+        method: LoginMethod,
+        value: Option<String>,
+    ) {
+        if method == LoginMethod::Folder {
+            let path = expand_home_path(value.as_deref().unwrap_or_default());
+            let home = match accounts::check_home(provider, &path) {
+                Ok(home) => home,
+                Err(error) => {
+                    return self.notice(
+                        NoticeLevel::Warning,
+                        format!("{}: {error}", provider.name()),
+                    );
+                }
+            };
+            let record = match self.profiles.add(provider, label, Some(home.clone())) {
+                Ok(record) => record,
+                Err(error) => {
+                    return self.notice(
+                        NoticeLevel::Error,
+                        format!("Could not save account: {error}"),
+                    );
+                }
+            };
+            self.register_account(record.id, provider, checking());
+            self.notice(
+                NoticeLevel::Success,
+                format!("Added {} using {}", self.label(record.id), home.display()),
+            );
+            self.refresh(record.id);
+            self.rescan(record.id, None);
+            return;
+        }
+        if method == LoginMethod::Token
+            && value.as_deref().is_none_or(|token| token.trim().is_empty())
+        {
+            return self.notice(NoticeLevel::Warning, "Paste a key or token first");
+        }
+        let record = match self.profiles.add(provider, label, None) {
+            Ok(record) => record,
+            Err(error) => {
+                return self.notice(
+                    NoticeLevel::Error,
+                    format!("Could not create account: {error}"),
+                );
+            }
+        };
+        let initial_state = if method == LoginMethod::Token {
+            UsageState::Unavailable("Verifying key…".into())
+        } else {
+            UsageState::Unavailable("Signing in…".into())
+        };
+        self.register_account(record.id, provider, initial_state);
+        self.sign_in(record.id, method, value, method == LoginMethod::Token);
+    }
+
+    fn register_account(&mut self, account: AccountId, provider: ProviderId, usage: UsageState) {
+        let caps = capabilities(provider);
+        self.capabilities.insert(account, caps.clone());
+        if let Some(meta) = self.profiles.account(account, None) {
+            self.emit(EngineEvent::AccountUpserted(meta));
+        }
+        self.emit(EngineEvent::Capabilities {
+            account,
+            capabilities: caps,
+        });
+        self.emit(EngineEvent::Usage {
+            account,
+            state: usage,
+        });
+    }
+
+    fn remove_account(&mut self, account: AccountId) {
+        let name = self.label(account);
+        let sessions_to_close: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.account == account)
+            .map(|(&id, _)| id)
+            .collect();
+        for session in sessions_to_close {
+            self.close_agent(session);
+        }
+        match self.profiles.remove(account) {
+            Ok(Some(_)) => {
+                if self.signing_in == Some(account) {
+                    self.signing_in = None;
+                }
+                self.usage.remove(&account);
+                self.capabilities.remove(&account);
+                self.emit(EngineEvent::AccountRemoved(account));
+                self.notice(
+                    NoticeLevel::Success,
+                    format!("Removed {name}. Local profile files were kept."),
+                );
+            }
+            Ok(None) => self.notice(
+                NoticeLevel::Info,
+                format!("{name} is a built-in account. Sign out instead."),
+            ),
+            Err(error) => self.notice(
+                NoticeLevel::Error,
+                format!("Could not remove {name}: {error}"),
+            ),
+        }
+    }
+
+    fn sign_in(
+        &mut self,
+        account: AccountId,
+        method: LoginMethod,
+        value: Option<String>,
+        rollback_on_err: bool,
+    ) {
+        let Some(provider) = self.provider_of(account) else {
+            return;
+        };
+        let label = self.label(account);
         match method {
+            LoginMethod::Browser if provider == ProviderId::Claude => {
+                match native_login(&self.profiles, account, false) {
+                    Ok((mut launch, swap)) => {
+                        launch.id = self.next_id();
+                        self.launches
+                            .insert(launch.id, Pending::Login { account, swap });
+                        self.emit(EngineEvent::Launch(launch));
+                    }
+                    Err(error) => self.notice(NoticeLevel::Warning, format!("{label}: {error}")),
+                }
+            }
             LoginMethod::Browser => {
                 if self.signing_in.is_some() {
-                    return self.notice(NoticeLevel::Info, "Finish the open browser sign-in first");
+                    return self.notice(NoticeLevel::Info, "Finish the open sign-in first");
                 }
-                self.signing_in = Some(slot);
-                self.usage.entry(slot).or_default().pending = None;
+                self.signing_in = Some(account);
+                self.usage.entry(account).or_default().pending = None;
+                self.emit(EngineEvent::Usage {
+                    account,
+                    state: UsageState::Unavailable("Signing in…".into()),
+                });
                 let profiles = self.profiles.clone();
                 let events = self.events.clone();
-                let account = slot.id();
                 let link: accounts::Link = Box::new(move |url| {
                     let _ = events.send(EngineEvent::LoginLink { account, url });
                 });
                 self.tasks.spawn(async move {
-                    Job::Login(slot, accounts::sign_in(&profiles, slot, link).await)
+                    Job::Login(
+                        account,
+                        rollback_on_err,
+                        accounts::sign_in(&profiles, account, link).await,
+                    )
                 });
             }
-            LoginMethod::Terminal => match native_login(&self.profiles, slot) {
+            LoginMethod::Acp => {
+                if self.signing_in.is_some() {
+                    return self.notice(NoticeLevel::Info, "Finish the open sign-in first");
+                }
+                self.signing_in = Some(account);
+                self.usage.entry(account).or_default().pending = None;
+                self.emit(EngineEvent::Usage {
+                    account,
+                    state: UsageState::Unavailable("Signing in via ACP…".into()),
+                });
+                self.notice(
+                    NoticeLevel::Info,
+                    format!("Starting ACP sign-in for {label}. Complete login in your browser."),
+                );
+                let profiles = self.profiles.clone();
+                self.tasks.spawn(async move {
+                    Job::Login(
+                        account,
+                        rollback_on_err,
+                        accounts::acp_sign_in(&profiles, account).await,
+                    )
+                });
+            }
+            LoginMethod::Terminal => match native_login(&self.profiles, account, true) {
                 Ok((mut launch, swap)) => {
                     launch.id = self.next_id();
                     self.launches
-                        .insert(launch.id, Pending::Login { slot, swap });
+                        .insert(launch.id, Pending::Login { account, swap });
                     self.emit(EngineEvent::Launch(launch));
                 }
                 Err(error) => self.notice(NoticeLevel::Warning, format!("{label}: {error}")),
@@ -852,34 +1568,34 @@ impl Live {
                     return self.notice(NoticeLevel::Warning, "Paste a key or token first");
                 };
                 let profiles = self.profiles.clone();
-                self.usage.entry(slot).or_default().pending = None;
+                self.usage.entry(account).or_default().pending = None;
+                self.emit(EngineEvent::Usage {
+                    account,
+                    state: UsageState::Unavailable("Verifying key…".into()),
+                });
                 self.tasks.spawn(async move {
-                    Job::Login(slot, accounts::save_token(&profiles, slot, &token).await)
+                    Job::Login(
+                        account,
+                        rollback_on_err,
+                        accounts::save_token(&profiles, account, &token).await,
+                    )
                 });
             }
             LoginMethod::Folder => {
-                let text = value.unwrap_or_default();
-                let text = text.trim().trim_matches('"');
-                let path = match (text.strip_prefix('~'), dirs::home_dir()) {
-                    (Some(rest), Some(home)) => home.join(rest.trim_start_matches(['/', '\\'])),
-                    _ => PathBuf::from(text),
-                };
-                let checked = match slot.provider() {
-                    ProviderId::Codex => accounts::check_codex_home(&path),
-                    _ => Err("This account does not use a profile folder"),
-                };
-                match checked.map(|home| self.profiles.set_home(slot, home)) {
+                let path = expand_home_path(value.as_deref().unwrap_or_default());
+                let checked = accounts::check_home(provider, &path);
+                match checked.map(|home| self.profiles.set_home(account, home)) {
                     Ok(Ok(())) => {
                         self.notice(
                             NoticeLevel::Success,
                             format!("{label} now uses {}", path.display()),
                         );
-                        self.emit(EngineEvent::AccountUpserted(
-                            self.profiles.account(slot, None),
-                        ));
-                        self.usage.entry(slot).or_default().current = None;
-                        self.refresh(slot);
-                        self.rescan(slot, None);
+                        if let Some(updated) = self.profiles.account(account, None) {
+                            self.emit(EngineEvent::AccountUpserted(updated));
+                        }
+                        self.usage.entry(account).or_default().current = None;
+                        self.refresh(account);
+                        self.rescan(account, None);
                     }
                     Ok(Err(error)) => self.notice(
                         NoticeLevel::Error,
@@ -915,9 +1631,12 @@ impl Live {
         }
     }
 
-    fn refresh(&mut self, slot: AccountSlot) {
-        let state = self.usage.entry(slot).or_default();
-        if state.pending.is_some() || self.signing_in == Some(slot) {
+    fn refresh(&mut self, account: AccountId) {
+        if self.profiles.get(account).is_none() {
+            return;
+        }
+        let state = self.usage.entry(account).or_default();
+        if state.pending.is_some() || self.signing_in == Some(account) {
             return;
         }
         let profiles = self.profiles.clone();
@@ -925,37 +1644,55 @@ impl Live {
         let ticket = self.next_ticket;
         state.pending = Some(ticket);
         self.tasks.spawn(async move {
-            Job::Reading(slot, ticket, accounts::read(&profiles, slot).await)
+            Job::Reading(account, ticket, accounts::read(&profiles, account).await)
         });
     }
 
     fn complete(&mut self, job: Job) {
         match job {
-            Job::Login(slot, result) => {
-                if self.signing_in == Some(slot) {
+            Job::Login(account, rollback_on_err, result) => {
+                if self.signing_in == Some(account) {
                     self.signing_in = None;
                 }
-                let label = self.label(slot);
+                let label = self.label(account);
                 match result {
                     Ok(()) => {
-                        self.usage.entry(slot).or_default().current = None;
-                        self.emit(EngineEvent::AccountUpserted(
-                            self.profiles.account(slot, None),
-                        ));
+                        self.usage.entry(account).or_default().current = None;
+                        if let Some(updated) = self.profiles.account(account, None) {
+                            self.emit(EngineEvent::AccountUpserted(updated));
+                        }
                         self.emit(EngineEvent::Usage {
-                            account: slot.id(),
+                            account,
                             state: checking(),
                         });
                         self.notice(NoticeLevel::Success, format!("{label} signed in"));
+                        self.refresh(account);
+                        self.rescan(account, None);
                     }
-                    Err(error) => self.notice(NoticeLevel::Warning, format!("{label}: {error}")),
+                    Err(error) => {
+                        if rollback_on_err && self.profiles.remove(account).ok().flatten().is_some()
+                        {
+                            self.usage.remove(&account);
+                            self.capabilities.remove(&account);
+                            self.emit(EngineEvent::AccountRemoved(account));
+                        } else {
+                            self.refresh(account);
+                        }
+                        self.notice(NoticeLevel::Warning, format!("{label}: {error}"));
+                    }
                 }
-                self.refresh(slot);
             }
             Job::History(session, result) => match result {
                 Ok(events) => self.emit(EngineEvent::History { session, events }),
                 Err(error) => self.notice(NoticeLevel::Warning, error),
             },
+            Job::Spend(readings) => {
+                for (account, spend) in readings {
+                    if self.spend.insert(account, spend) != Some(spend) {
+                        self.emit(EngineEvent::TokenSpend { account, spend });
+                    }
+                }
+            }
             Job::Rescan { mut found, after } => {
                 if let Some((session, started)) = after {
                     self.resolve(&mut found, session, started);
@@ -964,8 +1701,11 @@ impl Live {
                     self.upsert(item);
                 }
             }
-            Job::Reading(slot, ticket, result) => {
-                let state = self.usage.entry(slot).or_default();
+            Job::Reading(account, ticket, result) => {
+                if self.profiles.get(account).is_none() {
+                    return;
+                }
+                let state = self.usage.entry(account).or_default();
                 if state.pending != Some(ticket) {
                     return;
                 }
@@ -991,6 +1731,7 @@ impl Live {
                                     as_of: *as_of,
                                 }
                             }
+                            _ if matches!(error, Failure::SignedOut) => UsageState::SignedOut,
                             _ => UsageState::Unavailable(error.message().into()),
                         }
                     }
@@ -999,15 +1740,23 @@ impl Live {
                     .current
                     .as_ref()
                     .and_then(|(reading, _)| reading.identity.clone());
-                self.emit(EngineEvent::AccountUpserted(
-                    self.profiles.account(slot, identity),
-                ));
+                if let Some(updated) = self.profiles.account(account, identity) {
+                    self.emit(EngineEvent::AccountUpserted(updated));
+                }
                 self.emit(EngineEvent::Usage {
-                    account: slot.id(),
+                    account,
                     state: usage,
                 });
             }
         }
+    }
+}
+
+fn expand_home_path(text: &str) -> PathBuf {
+    let text = text.trim().trim_matches('"');
+    match (text.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches(['/', '\\'])),
+        _ => PathBuf::from(text),
     }
 }
 
@@ -1083,30 +1832,104 @@ fn read_mcp_servers(provider: ProviderId, cwd: Option<&Path>) -> Vec<McpServerSt
 
 fn codex_profile(
     profiles: &Profiles,
-    slot: AccountSlot,
+    account: AccountId,
     env: &mut Vec<(String, String)>,
+    env_remove: &mut Vec<String>,
     args: &mut Vec<String>,
 ) {
-    if !profiles.adopted(slot) {
-        env.push((
-            "CODEX_HOME".into(),
-            profiles.directory(slot).to_string_lossy().into_owned(),
-        ));
+    if !profiles.adopted(account)
+        && let Some(dir) = profiles.directory(account)
+    {
+        env.push(("CODEX_HOME".into(), dir.to_string_lossy().into_owned()));
+        env_remove.extend([
+            "CODEX_API_KEY".into(),
+            "OPENAI_API_KEY".into(),
+            "CODEX_ACCESS_TOKEN".into(),
+        ]);
         args.extend(["-c".into(), "cli_auth_credentials_store=\"file\"".into()]);
     }
 }
 
+fn claude_profile(
+    profiles: &Profiles,
+    account: AccountId,
+    env: &mut Vec<(String, String)>,
+    env_remove: &mut Vec<String>,
+) {
+    if !profiles.adopted(account)
+        && let Some(dir) = profiles.directory(account)
+    {
+        env.push((
+            "CLAUDE_CONFIG_DIR".into(),
+            dir.to_string_lossy().into_owned(),
+        ));
+        if let Some(key) = profiles.claude_api_key(account) {
+            env.push(("ANTHROPIC_API_KEY".into(), key));
+        } else {
+            env_remove.push("ANTHROPIC_API_KEY".into());
+        }
+    }
+}
+
+const CLAUDE_ACP: &str = "@agentclientprotocol/claude-agent-acp@0.109.1";
+
+fn agent_command(
+    profiles: &Profiles,
+    account: AccountId,
+    provider: ProviderId,
+) -> Result<AgentCommand, String> {
+    let mut command = AgentCommand::default();
+    match provider {
+        ProviderId::Codex => {
+            let mut args = vec!["app-server".to_owned()];
+            codex_profile(
+                profiles,
+                account,
+                &mut command.env,
+                &mut command.env_remove,
+                &mut args,
+            );
+            command.programs.push(("codex".into(), args));
+        }
+        ProviderId::Claude => {
+            claude_profile(profiles, account, &mut command.env, &mut command.env_remove);
+            command.programs.extend([
+                ("claude-agent-acp".into(), Vec::new()),
+                ("npx".into(), vec!["-y".into(), CLAUDE_ACP.into()]),
+            ]);
+        }
+        ProviderId::Devin => {
+            let key = profiles.devin_key(account);
+            if key.is_none() && !profiles.adopted(account) {
+                return Err("Sign in to this Devin account before sending a message.".into());
+            }
+            command
+                .env
+                .extend(key.map(|key| ("WINDSURF_API_KEY".into(), key)));
+            command.programs.push((
+                "devin".into(),
+                ["acp", "--process-model", "in-process"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ));
+        }
+    }
+    Ok(command)
+}
+
 pub fn native_session(
     profiles: &Profiles,
-    slot: AccountSlot,
+    account: AccountId,
     native: Option<&str>,
     prompt: Option<&str>,
-) -> NativeLaunch {
+) -> Option<NativeLaunch> {
+    let record = profiles.get(account)?;
     let mut env = Vec::new();
+    let mut env_remove = Vec::new();
     let mut args: Vec<String> = Vec::new();
-    let program = match slot.provider() {
+    let program = match record.provider {
         ProviderId::Codex => {
-            codex_profile(profiles, slot, &mut env, &mut args);
+            codex_profile(profiles, account, &mut env, &mut env_remove, &mut args);
             if let Some(native) = native {
                 args.extend(["resume".into(), native.into()]);
             }
@@ -1114,6 +1937,7 @@ pub fn native_session(
             "codex"
         }
         ProviderId::Claude => {
+            claude_profile(profiles, account, &mut env, &mut env_remove);
             if let Some(native) = native {
                 args.extend(["--resume".into(), native.into()]);
             }
@@ -1121,7 +1945,7 @@ pub fn native_session(
             "claude"
         }
         ProviderId::Devin => {
-            if let Some(key) = profiles.devin_key(slot) {
+            if let Some(key) = profiles.devin_key(account) {
                 env.push(("WINDSURF_API_KEY".into(), key));
                 args.extend(["--process-model".into(), "in-process".into()]);
             }
@@ -1134,35 +1958,62 @@ pub fn native_session(
             "devin"
         }
     };
-    NativeLaunch {
+    Some(NativeLaunch {
         id: 0,
-        title: profiles.account(slot, None).display_name(),
+        title: profiles.account(account, None)?.display_name(),
         program: program.into(),
         args,
         env,
+        env_remove,
         cwd: None,
-    }
+    })
 }
 
 fn native_login(
     profiles: &Profiles,
-    slot: AccountSlot,
+    account: AccountId,
+    interactive_cli: bool,
 ) -> Result<(NativeLaunch, Option<Swap>), String> {
+    let record = profiles
+        .get(account)
+        .ok_or_else(|| "Account not found".to_owned())?;
     let mut env = Vec::new();
+    let mut env_remove = Vec::new();
     let mut args: Vec<String> = Vec::new();
     let mut swap = None;
-    let program = match slot.provider() {
+    let program = match record.provider {
         ProviderId::Codex => {
-            if !profiles.adopted(slot) {
-                std::fs::create_dir_all(profiles.directory(slot))
+            if !profiles.adopted(account)
+                && let Some(dir) = profiles.directory(account)
+            {
+                std::fs::create_dir_all(&dir)
                     .map_err(|error| format!("Could not create the profile: {error}"))?;
             }
-            codex_profile(profiles, slot, &mut env, &mut args);
+            codex_profile(profiles, account, &mut env, &mut env_remove, &mut args);
             args.extend(["login".into(), "--device-auth".into()]);
             "codex"
         }
+        ProviderId::Claude => {
+            let dir = profiles
+                .target_directory(account)
+                .ok_or_else(|| "Could not resolve the Claude profile".to_owned())?;
+            if !profiles.adopted(account) {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|error| format!("Could not create the profile: {error}"))?;
+                env.push((
+                    "CLAUDE_CONFIG_DIR".into(),
+                    dir.to_string_lossy().into_owned(),
+                ));
+                env_remove.push("ANTHROPIC_API_KEY".into());
+            }
+            args.extend(["auth".into(), "login".into()]);
+            if !interactive_cli {
+                args.push("--claudeai".into());
+            }
+            "claude"
+        }
         ProviderId::Devin => {
-            if !profiles.adopted(slot) {
+            if !profiles.adopted(account) {
                 let cli = accounts::devin_cli_credentials()
                     .ok_or("Could not find the Devin CLI profile")?;
                 let backup = cli.with_file_name(DEVIN_BACKUP);
@@ -1172,7 +2023,9 @@ fn native_login(
                         backup.display()
                     ));
                 }
-                let target = profiles.directory(slot);
+                let target = profiles
+                    .directory(account)
+                    .ok_or("Could not resolve the Devin profile")?;
                 std::fs::create_dir_all(&target)
                     .map_err(|error| format!("Could not create the profile: {error}"))?;
                 if cli.exists() {
@@ -1194,15 +2047,18 @@ fn native_login(
             ]);
             "devin"
         }
-        ProviderId::Claude => return Err("Sign in with Claude Code".into()),
     };
+    let display = profiles
+        .account(account, None)
+        .map_or_else(|| "Account".into(), |a| a.display_name());
     Ok((
         NativeLaunch {
             id: 0,
-            title: format!("Sign in to {}", profiles.account(slot, None).display_name()),
+            title: format!("Sign in to {display}"),
             program: program.into(),
             args,
             env,
+            env_remove,
             cwd: None,
         },
         swap,
@@ -1241,14 +2097,27 @@ mod tests {
     #[test]
     fn resuming_uses_each_cli_and_the_account_profile() {
         let (_data, profiles) = profiles();
-        let codex = native_session(&profiles, AccountSlot::CodexAlt, Some("abc"), Some("go on"));
+        let codex = native_session(
+            &profiles,
+            AccountSlot::CodexAlt.id(),
+            Some("abc"),
+            Some("go on"),
+        )
+        .unwrap();
         assert_eq!(codex.program, "codex");
         assert_eq!(codex.args[2..], ["resume", "abc", "go on"]);
         assert_eq!(codex.env[0].0, "CODEX_HOME");
-        let claude = native_session(&profiles, AccountSlot::ClaudeMain, Some("5f0c"), None);
+        let claude =
+            native_session(&profiles, AccountSlot::ClaudeMain.id(), Some("5f0c"), None).unwrap();
         assert_eq!(claude.args, ["--resume", "5f0c"]);
         assert!(claude.env.is_empty());
-        let devin = native_session(&profiles, AccountSlot::DevinMain, None, Some("plan it"));
+        let devin = native_session(
+            &profiles,
+            AccountSlot::DevinMain.id(),
+            None,
+            Some("plan it"),
+        )
+        .unwrap();
         assert_eq!(devin.args, ["--", "plan it"]);
     }
 
@@ -1290,20 +2159,63 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&cli).unwrap(), "main");
     }
 
+    type Spawned = (&'static str, PathBuf, AgentCommand);
+
+    fn recording_connector() -> (Connector, mpsc::UnboundedReceiver<Spawned>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let connector: Connector = std::sync::Arc::new(move |spec: &LaunchSpec| {
+            let command = spec.command.clone().expect("a runnable agent command");
+            let _ = sender.send((spec.label, spec.cwd.clone(), command));
+            Box::pin(async { Err("recorded".to_owned()) })
+        });
+        (connector, receiver)
+    }
+
+    async fn runs_in_app(
+        engine: &mut EngineHandle,
+        spawned: &mut mpsc::UnboundedReceiver<Spawned>,
+        session: SessionId,
+    ) -> Spawned {
+        loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::Launch(launch)) => {
+                    panic!(
+                        "a prompt must stay in Hyperlattice, not launch {}",
+                        launch.program
+                    )
+                }
+                Some(EngineEvent::Agent {
+                    session: id,
+                    event: AgentEvent::Error(error),
+                }) if id == session => {
+                    assert_eq!(error.message, "recorded");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        }
+        spawned.recv().await.expect("the prompt started an agent")
+    }
+
     #[tokio::test]
     async fn starts_with_every_account_and_the_launch_folder() {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let mut engine = spawn(LiveOptions {
-            data: data.path().to_owned(),
-            adopt: false,
-            workspace: Some(workspace.path().to_owned()),
-        });
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+            },
+            connector,
+        );
         let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
             panic!("expected a snapshot first");
         };
         assert_eq!(snapshot.accounts.len(), AccountSlot::ALL.len());
-        assert_eq!(snapshot.usage.len(), AccountSlot::USAGE.len());
+        assert_eq!(snapshot.usage.len(), AccountSlot::ALL.len());
         assert!(snapshot.sessions.is_empty());
         let project = snapshot.workspace.expect("the launch folder is a project");
         assert_eq!(snapshot.projects[0].root, workspace.path());
@@ -1327,16 +2239,683 @@ mod tests {
                 attachments: Vec::new(),
             })
             .unwrap();
+        let (label, cwd, command) = runs_in_app(&mut engine, &mut spawned, draft.id).await;
+        assert_eq!(label, "Codex");
+        assert_eq!(cwd, workspace.path());
+        let (program, args) = &command.programs[0];
+        assert_eq!(program, "codex");
+        assert_eq!(args[0], "app-server");
+        assert!(command.env.iter().any(|(key, _)| key == "CODEX_HOME"));
+    }
+
+    #[tokio::test]
+    async fn switching_account_updates_draft_in_place_and_runs_the_new_account_in_app() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected snapshot");
+        };
+        let project = snapshot.workspace.unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+            })
+            .unwrap();
+        let draft = loop {
+            if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await {
+                break meta;
+            }
+        };
+        engine
+            .commands
+            .send(EngineCommand::SwitchAccount {
+                session: draft.id,
+                account: AccountSlot::ClaudeMain.id(),
+            })
+            .unwrap();
+        let switched = loop {
+            if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await {
+                break meta;
+            }
+        };
+        assert_eq!(switched.id, draft.id);
+        assert_eq!(switched.account, AccountSlot::ClaudeMain.id());
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: draft.id,
+                text: "hello claude".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let (label, _, command) = runs_in_app(&mut engine, &mut spawned, draft.id).await;
+        assert_eq!(label, "Claude Code");
+        let programs: Vec<&str> = command
+            .programs
+            .iter()
+            .map(|(program, _)| program.as_str())
+            .collect();
+        assert_eq!(programs, ["claude-agent-acp", "npx"]);
+        assert_eq!(command.programs[1].1, ["-y", CLAUDE_ACP]);
+    }
+
+    type MockLines =
+        tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
+    type MockWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+    fn mock_devin_connector<F, Fut>(server: F) -> Connector
+    where
+        F: Fn(Option<String>, bool, MockLines, MockWriter) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let server = std::sync::Arc::new(server);
+        std::sync::Arc::new(move |spec| {
+            let server = std::sync::Arc::clone(&server);
+            let api_key = spec.command.as_ref().ok().and_then(|command| {
+                command
+                    .env
+                    .iter()
+                    .find(|(key, _)| key == "WINDSURF_API_KEY")
+                    .map(|(_, value)| value.clone())
+            });
+            let adopted = api_key.is_none();
+            Box::pin(async move {
+                use tokio::io::AsyncBufReadExt;
+                let (client_io, server_io) = tokio::io::duplex(65536);
+                let (client_read, client_write) = tokio::io::split(client_io);
+                let (server_read, server_write) = tokio::io::split(server_io);
+                let lines = tokio::io::BufReader::new(server_read).lines();
+                tokio::spawn(server(api_key, adopted, lines, server_write));
+                Ok(agent::Transport {
+                    reader: Box::pin(client_read),
+                    writer: Box::pin(client_write),
+                    stderr: std::sync::Arc::new(std::sync::Mutex::new(
+                        std::collections::VecDeque::new(),
+                    )),
+                    _child: None,
+                })
+            })
+        })
+    }
+
+    async fn read_rpc(lines: &mut MockLines) -> serde_json::Value {
+        let line = lines.next_line().await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn send_rpc(writer: &mut MockWriter, value: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let mut bytes = serde_json::to_vec(&value).unwrap();
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn devin_prompt_runs_in_app_with_streaming_tools_and_permissions_without_launch() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let connector = mock_devin_connector(|_, _, mut lines, mut writer| async move {
+            let init = read_rpc(&mut lines).await;
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }),
+            )
+            .await;
+            let created = read_rpc(&mut lines).await;
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "devin-native-42" }
+                }),
+            )
+            .await;
+            let prompt = read_rpc(&mut lines).await;
+            assert_eq!(prompt["method"], "session/prompt");
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "devin-native-42",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-1",
+                            "title": "Run cargo test",
+                            "kind": "execute",
+                            "status": "pending"
+                        }
+                    }
+                }),
+            )
+            .await;
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 55,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "devin-native-42",
+                        "toolCall": { "toolCallId": "tc-1", "title": "Run cargo test?" },
+                        "options": [
+                            { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" }
+                        ]
+                    }
+                }),
+            )
+            .await;
+            let perm = read_rpc(&mut lines).await;
+            assert_eq!(perm["id"], 55);
+            assert_eq!(perm["result"]["outcome"]["optionId"], "allow-once");
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "devin-native-42",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "All green in-app." }
+                        }
+                    }
+                }),
+            )
+            .await;
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn" }
+                }),
+            )
+            .await;
+        });
+
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected snapshot");
+        };
+        let project = snapshot.workspace.unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::DevinMain.id(),
+                project,
+            })
+            .unwrap();
+        let draft = loop {
+            if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await {
+                break meta;
+            }
+        };
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: draft.id,
+                text: "run tests".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        let mut saw_tool = false;
+        let mut saw_text = false;
+        let mut saw_turn_end = false;
+        let mut saw_idle = false;
+        let mut upserts = 0usize;
+        while let Some(event) = engine.events.recv().await {
+            match event {
+                EngineEvent::Launch(_) => panic!("Devin prompt must not emit EngineEvent::Launch"),
+                EngineEvent::SessionUpserted(meta) if meta.id == draft.id => {
+                    upserts += 1;
+                }
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::ToolCall(call),
+                } if session == draft.id => {
+                    assert_eq!(call.id, hl_core::ToolCallId::new("tc-1"));
+                    saw_tool = true;
+                }
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::PermissionRequest { id, .. },
+                } if session == draft.id => {
+                    engine
+                        .commands
+                        .send(EngineCommand::RespondPermission {
+                            session: draft.id,
+                            request: id,
+                            option: "allow-once".into(),
+                        })
+                        .unwrap();
+                }
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::TextDelta(text),
+                } if session == draft.id => {
+                    assert_eq!(text, "All green in-app.");
+                    saw_text = true;
+                }
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+                } if session == draft.id => {
+                    saw_turn_end = true;
+                }
+                EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Idle,
+                } if session == draft.id && saw_turn_end => {
+                    saw_idle = true;
+                }
+                _ => {}
+            }
+            if saw_idle && upserts >= 2 {
+                break;
+            }
+        }
+        assert!(saw_tool);
+        assert!(saw_text);
+        assert!(saw_turn_end);
+
+        engine
+            .commands
+            .send(EngineCommand::OpenInCli { session: draft.id })
+            .unwrap();
         let launch = loop {
             if let Some(EngineEvent::Launch(launch)) = engine.events.recv().await {
                 break launch;
             }
         };
-        assert_eq!(launch.program, "codex");
-        assert_eq!(
-            launch.args.last().map(String::as_str),
-            Some("fix the build")
+        assert_eq!(launch.program, "devin");
+        assert!(
+            launch
+                .args
+                .windows(2)
+                .any(|w| w == ["-r", "devin-native-42"])
         );
-        assert_eq!(launch.cwd.as_deref(), Some(workspace.path()));
+    }
+
+    #[tokio::test]
+    async fn devin_cancel_turn_cancels_active_in_app_turn() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let connector = mock_devin_connector(|_, _, mut lines, mut writer| async move {
+            let init = read_rpc(&mut lines).await;
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }),
+            )
+            .await;
+            let created = read_rpc(&mut lines).await;
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "devin-cancel-live" }
+                }),
+            )
+            .await;
+            let prompt = read_rpc(&mut lines).await;
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "devin-cancel-live",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "working..." }
+                        }
+                    }
+                }),
+            )
+            .await;
+            let cancel = read_rpc(&mut lines).await;
+            assert_eq!(cancel["method"], "session/cancel");
+            send_rpc(
+                &mut writer,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "cancelled" }
+                }),
+            )
+            .await;
+        });
+
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected snapshot");
+        };
+        let project = snapshot.workspace.unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::DevinMain.id(),
+                project,
+            })
+            .unwrap();
+        let draft = loop {
+            if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await {
+                break meta;
+            }
+        };
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: draft.id,
+                text: "slow task".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        let mut saw_cancelled = false;
+        while let Some(event) = engine.events.recv().await {
+            match event {
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::TextDelta(_),
+                } if session == draft.id => {
+                    engine
+                        .commands
+                        .send(EngineCommand::CancelTurn { session: draft.id })
+                        .unwrap();
+                }
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::TurnEnded(hl_core::StopReason::Cancelled),
+                } if session == draft.id => {
+                    saw_cancelled = true;
+                }
+                EngineEvent::SessionStatus {
+                    session,
+                    status: SessionStatus::Idle,
+                } if session == draft.id && saw_cancelled => break,
+                _ => {}
+            }
+        }
+        assert!(saw_cancelled);
+    }
+
+    #[tokio::test]
+    async fn switching_account_to_devin_alt_passes_api_key_and_runs_in_app() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let alt_dir = data.path().join("accounts").join("devin-alt");
+        std::fs::create_dir_all(&alt_dir).unwrap();
+        std::fs::write(
+            alt_dir.join("credentials.toml"),
+            "windsurf_api_key = \"alt-secret-key\"\napi_server_url = \"https://server.codeium.com\"\n",
+        )
+        .unwrap();
+
+        let seen_key = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_key_clone = std::sync::Arc::clone(&seen_key);
+        let connector = mock_devin_connector(move |api_key, adopted, mut lines, mut writer| {
+            let seen_key = std::sync::Arc::clone(&seen_key_clone);
+            async move {
+                assert!(!adopted);
+                *seen_key.lock().unwrap() = api_key;
+                let init = read_rpc(&mut lines).await;
+                send_rpc(
+                    &mut writer,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                )
+                .await;
+                let created = read_rpc(&mut lines).await;
+                send_rpc(
+                    &mut writer,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": created["id"],
+                        "result": { "sessionId": "devin-alt-9" }
+                    }),
+                )
+                .await;
+                let prompt = read_rpc(&mut lines).await;
+                send_rpc(
+                    &mut writer,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "devin-alt-9",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "hello from alt" }
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send_rpc(
+                    &mut writer,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                )
+                .await;
+            }
+        });
+
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected snapshot");
+        };
+        let project = snapshot.workspace.unwrap();
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project,
+            })
+            .unwrap();
+        let draft = loop {
+            if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await {
+                break meta;
+            }
+        };
+        engine
+            .commands
+            .send(EngineCommand::SwitchAccount {
+                session: draft.id,
+                account: AccountSlot::DevinAlt.id(),
+            })
+            .unwrap();
+        let switched = loop {
+            if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await {
+                break meta;
+            }
+        };
+        assert_eq!(switched.account, AccountSlot::DevinAlt.id());
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: draft.id,
+                text: "hi alt".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let mut reply = String::new();
+        while let Some(event) = engine.events.recv().await {
+            match event {
+                EngineEvent::Launch(_) => panic!("Devin Alt prompt must not emit Launch"),
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::TextDelta(text),
+                } if session == draft.id => reply.push_str(&text),
+                EngineEvent::Agent {
+                    session,
+                    event: AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+                } if session == draft.id => break,
+                _ => {}
+            }
+        }
+        assert_eq!(reply, "hello from alt");
+        assert_eq!(seen_key.lock().unwrap().as_deref(), Some("alt-secret-key"));
+    }
+
+    #[tokio::test]
+    async fn adding_claude_api_key_and_browser_accounts_isolates_profiles_and_supports_removal() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected snapshot");
+        };
+        let project = snapshot.workspace.unwrap();
+
+        engine
+            .commands
+            .send(EngineCommand::AddAccount {
+                provider: ProviderId::Claude,
+                label: "API".into(),
+                method: LoginMethod::Token,
+                value: Some("sk-ant-test-key".into()),
+            })
+            .unwrap();
+        let added = loop {
+            if let Some(EngineEvent::AccountUpserted(account)) = engine.events.recv().await
+                && account.provider == ProviderId::Claude
+                && account.label == "API"
+                && matches!(account.profile, hl_core::Profile::ApiKey { .. })
+            {
+                break account;
+            }
+        };
+        assert!(added.removable);
+
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: added.id,
+                project,
+            })
+            .unwrap();
+        let session = loop {
+            if let Some(EngineEvent::SessionUpserted(meta)) = engine.events.recv().await
+                && meta.account == added.id
+            {
+                break meta;
+            }
+        };
+        engine
+            .commands
+            .send(EngineCommand::Prompt {
+                session: session.id,
+                text: "hello api".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        let (_, _, command) = runs_in_app(&mut engine, &mut spawned, session.id).await;
+        assert!(command.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR"));
+        assert!(
+            command
+                .env
+                .iter()
+                .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v == "sk-ant-test-key")
+        );
+
+        engine
+            .commands
+            .send(EngineCommand::AddAccount {
+                provider: ProviderId::Claude,
+                label: "Work".into(),
+                method: LoginMethod::Browser,
+                value: None,
+            })
+            .unwrap();
+        let browser_launch = loop {
+            if let Some(EngineEvent::Launch(launch)) = engine.events.recv().await {
+                break launch;
+            }
+        };
+        assert_eq!(browser_launch.program, "claude");
+        assert_eq!(browser_launch.args, ["auth", "login", "--claudeai"]);
+        assert!(
+            browser_launch
+                .env
+                .iter()
+                .any(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+        );
+        assert!(
+            browser_launch
+                .env_remove
+                .iter()
+                .any(|k| k == "ANTHROPIC_API_KEY")
+        );
+
+        engine
+            .commands
+            .send(EngineCommand::RemoveAccount { account: added.id })
+            .unwrap();
+        let removed = loop {
+            if let Some(EngineEvent::AccountRemoved(id)) = engine.events.recv().await {
+                break id;
+            }
+        };
+        assert_eq!(removed, added.id);
     }
 }

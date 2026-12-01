@@ -21,8 +21,8 @@ impl Screen {
     }
 
     fn wait_for_prompt(&mut self, draft: &str) -> Result<(), String> {
-        let prompt = format!("› {draft}");
-        let indented = format!("›  {draft}");
+        let prompt = format!("│ {draft}");
+        let indented = format!("│  {draft}");
         self.wait_until(&prompt, |text| {
             text.contains(&prompt) || text.contains(&indented)
         })
@@ -139,7 +139,7 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
     };
 
     let checks = (|| {
-        screen.wait_for("[=] Workspace · Codex work")?;
+        screen.wait_for("≡  Workspace")?;
         screen.wait_for("Ask Codex work anything")?;
         #[cfg(not(windows))]
         if screen.parser.screen().cell(0, 5).unwrap().fgcolor()
@@ -164,7 +164,7 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
         screen.send(&[0x0c]);
         screen.wait_for("Codex personal")?;
         screen.send(&[0x0c]);
-        screen.wait_for("[=] Workspace")?;
+        screen.wait_for("≡  Workspace")?;
         screen.send(b"from the pty\x01hello \x05");
         #[cfg(windows)]
         screen.send(b"\x1b[13;28;13;1;16;1_");
@@ -190,38 +190,43 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
         screen.send(b"/resume\r");
         screen.wait_for("Resume a session")?;
         screen.send(b"fix-auth\r");
-        screen.wait_for("fix-auth-bug · Claude main")?;
+        screen.wait_for("Ask Claude main anything")?;
         screen.wait_for("Run `cargo test`?")?;
         screen.escape();
         screen.wait_for("I did not run the tests.")?;
         screen.send(&[0x14]);
-        screen.wait_for("Terminal 1/1")?;
+        screen.wait_for("[1] New chat")?;
+        screen.wait_for("Type to start a new chat")?;
+        screen.send(&[0x14]);
+        screen.wait_for_prompt("Ask Claude main")?;
+        #[cfg(windows)]
+        screen.send(b"\x1b[68;32;4;1;10;1_");
+        #[cfg(not(windows))]
+        screen.send(b"\x1b[100;7u");
+        screen.wait_for("[1] New chat")?;
+        screen.wait_for("] Shell 2")?;
         screen.wait_for("HL_SHELL>")?;
         #[cfg(windows)]
         screen.send(b"set /a 137+86\r");
         #[cfg(not(windows))]
         screen.send(b"echo $((137+86))\r");
         screen.wait_for("223")?;
-        screen.send(&[0x04]);
-        screen.wait_for("Shell 2")?;
-        screen.wait_for("2 pane(s)")?;
+        #[cfg(windows)]
+        screen.send(b"\x1b[68;32;4;1;10;1_");
+        #[cfg(not(windows))]
+        screen.send(b"\x1b[100;7u");
+        screen.wait_for("] Shell 3")?;
         screen.send(&[0x17]);
-        screen.wait_for("1 pane(s)")?;
+        screen.wait_until("the second shell closes", |text| !text.contains("Shell 3"))?;
         #[cfg(windows)]
         screen.send(b"\x1b[68;32;4;1;24;1_");
         #[cfg(not(windows))]
         screen.send(b"\x1b[100;6u");
-        screen.wait_for("Shell 3")?;
-        screen.wait_for("2 pane(s)")?;
+        screen.wait_for("[3] New chat")?;
         #[cfg(windows)]
         screen.send(b"\x1b[90;44;26;1;24;1_");
         #[cfg(not(windows))]
         screen.send(b"\x1b[122;6u");
-        screen.wait_for("Zoomed")?;
-        screen.send(&[0x0e]);
-        screen.wait_for("Terminal 2/2")?;
-        screen.send(&[0x17]);
-        screen.wait_for("Terminal 1/1")?;
         screen.wait_for("Zoomed")?;
         screen.send(&[0x14]);
         screen.wait_for_prompt("Ask Claude main")?;
@@ -310,7 +315,7 @@ fn starting_in_a_system_folder_opens_the_home_folder_instead() {
     };
     let checks = (|| {
         screen.wait_for("a system folder")?;
-        screen.wait_for("directory  ~")?;
+        screen.wait_for("  ~")?;
         screen.send(&[0x11]);
         Ok::<(), String>(())
     })();
@@ -323,20 +328,60 @@ fn starting_in_a_system_folder_opens_the_home_folder_instead() {
 }
 
 #[test]
-fn sending_a_prompt_hands_the_terminal_to_the_cli_and_comes_back() {
-    let home = std::env::temp_dir().join(format!("hl-pty-handoff-{}", uuid::Uuid::new_v4()));
+fn fake_codex_app_server() {
+    if std::env::var_os("HL_FAKE_CODEX").is_none() {
+        return;
+    }
+    let mut out = std::io::stdout();
+    let mut send = |value: serde_json::Value| {
+        writeln!(out, "{value}").unwrap();
+        out.flush().unwrap();
+    };
+    for line in std::io::stdin().lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line.unwrap()) else {
+            continue;
+        };
+        let (Some(id), Some(method)) = (message.get("id"), message["method"].as_str()) else {
+            continue;
+        };
+        let result = match method {
+            "thread/start" => serde_json::json!({ "thread": { "id": "fake-thread" } }),
+            "turn/start" => serde_json::json!({ "turn": { "id": "fake-turn" } }),
+            _ => serde_json::json!({}),
+        };
+        send(serde_json::json!({ "id": id, "result": result }));
+        if method == "turn/start" {
+            let text = message["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            send(
+                serde_json::json!({ "method": "item/agentMessage/delta", "params": {
+                "threadId": "fake-thread", "itemId": "m", "delta": format!("FAKE CODEX heard {text}")
+            } }),
+            );
+            send(serde_json::json!({ "method": "turn/completed", "params": {
+                "threadId": "fake-thread", "turn": { "id": "fake-turn", "status": "completed" }
+            } }));
+        }
+    }
+}
+
+#[test]
+fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
+    let home = std::env::temp_dir().join(format!("hl-pty-in-app-{}", uuid::Uuid::new_v4()));
     let bin = home.join("bin");
     let workspace = home.join("workspace");
     for dir in [&bin, &workspace, &home.join("config"), &home.join("data")] {
         fs::create_dir_all(dir).unwrap();
     }
-    let answer = home.join("answer.txt");
+    let me = std::env::current_exe().unwrap();
+    let serve = "fake_codex_app_server --exact --quiet --nocapture --test-threads=1";
     #[cfg(windows)]
     fs::write(
         bin.join("codex.cmd"),
         format!(
-            "@echo off\r\necho FAKE CODEX %*\r\nset /p reply=Reply: \r\necho %reply%> \"{}\"\r\n",
-            answer.display()
+            "@echo off\r\nset HL_FAKE_CODEX=1\r\n\"{}\" {serve}\r\n",
+            me.display()
         ),
     )
     .unwrap();
@@ -347,8 +392,8 @@ fn sending_a_prompt_hands_the_terminal_to_the_cli_and_comes_back() {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho FAKE CODEX \"$@\"\nprintf 'Reply: '\nread reply\necho \"$reply\" > '{}'\n",
-                answer.display()
+                "#!/bin/sh\nHL_FAKE_CODEX=1 exec '{}' {serve}\n",
+                me.display()
             ),
         )
         .unwrap();
@@ -394,17 +439,15 @@ fn sending_a_prompt_hands_the_terminal_to_the_cli_and_comes_back() {
     let checks = (|| {
         screen.wait_for("Ask Codex Main anything")?;
         screen.send(b"fix the build\r");
-        screen.wait_for("FAKE CODEX")?;
-        screen.wait_for("fix the build")?;
-        screen.wait_for("Reply:")?;
-        screen.send(b"typed in the cli\r");
-        screen.wait_for("Ask Codex Main anything")?;
-        let reply = fs::read_to_string(&answer).map_err(|error| error.to_string())?;
-        if !reply.contains("typed in the cli") {
-            return Err(format!("the CLI did not get the keystrokes: {reply:?}"));
+        screen.wait_until("the reply next to the composer", |text| {
+            text.contains("FAKE CODEX heard fix the build") && text.contains("Ask Codex Main")
+        })?;
+        if screen.parser.screen().alternate_screen() {
+            screen.send(&[0x11]);
+            Ok::<(), String>(())
+        } else {
+            Err("Hyperlattice left its own screen".into())
         }
-        screen.send(&[0x11]);
-        Ok::<(), String>(())
     })();
     if checks.is_err() {
         let _ = child.kill();

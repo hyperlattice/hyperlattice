@@ -1,8 +1,8 @@
 # Hyperlattice
 
-Hyperlattice is a terminal hub for coding agents. It lists your real Codex, Claude Code and Devin chats in one sidebar, shows each chat's history, and tracks usage for every Codex and Devin account, including Alt accounts.
+Hyperlattice is a terminal hub for coding agents. It lists your real Codex, Claude Code and Devin chats in one sidebar, shows each chat's history, and tracks usage for every signed-in account, including Alt accounts.
 
-When you send a message, Hyperlattice hands the whole terminal to that account's own CLI, such as `codex resume`, `claude --resume` or `devin -r`. When you exit the CLI, you come back and the chat shows the new turns. Hyperlattice does not stream agent replies itself yet.
+When you send a message, Hyperlattice runs that account's agent in the background and streams the reply into the chat. Type `/cli` to open the chat in the agent's own CLI instead. When you exit the CLI, you come back and the chat shows the new turns.
 
 ## Run
 
@@ -53,13 +53,15 @@ Hyperlattice imports the 200 most recent chats from each store:
 | `/` | List commands such as `/new`, `/resume`, `/model`, and `/permissions` |
 | `Alt+P` and `Shift+Tab` | Open the model or permission picker |
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
-| `Ctrl+B` | Toggle the session sidebar |
-| `Ctrl+T` | Toggle the local shell drawer |
+| `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |
+| `Ctrl+T` | Open or close the split screen |
+| `Ctrl+Shift+G` | Split the right side into a grid of chats |
+| `Ctrl+Alt+D` | Split with a shell |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
-| `F6` and `Shift+F6` | Move focus between the chats list, history, prompt and shell |
+| `F6` and `Shift+F6` | Move focus between the chats list, the main chat and each split pane |
 | `Esc` in the chats list or history | Go back to the prompt |
 | `?` on an empty prompt | Show every shortcut |
-| Mouse | Click a pane to focus it, click a chat to open it, click a header button, or scroll |
+| Mouse | Click a pane to focus it, click a chat to open it, click the usage meter, or scroll |
 
 The pill at the bottom left names the focused pane, and the hints next to it list that pane's keys. The focused pane also has a highlighted edge.
 
@@ -67,9 +69,9 @@ Use `--config-dir` and `--data-dir` to keep a demo run separate from your usual 
 
 ## Connect usage accounts
 
-The sidebar shows Codex Main, Codex Alt, Devin Main, and Devin Alt. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing Codex and Devin CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir` starts with separate profiles.
+Hyperlattice has five built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt and Claude Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir` starts with separate profiles.
 
-Type `/accounts` or click **Accounts**, select a slot, and press `Enter`. Choose one of these ways to connect:
+Type `/accounts`, press `Ctrl+U`, or click the usage meter to open **Accounts & usage**. To connect a signed-out slot, choose **+ Add account**. Signed-out slots are listed at the top as "Sign in to …". Choose one of these ways to connect:
 
 | Method | Accounts | What happens |
 | --- | --- | --- |
@@ -82,13 +84,19 @@ For Devin Alt, the CLI method moves your Devin Main login aside while `devin aut
 
 You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt` from your shell. That command prints the sign-in link.
 
-Click **Usage** or type `/status` to see each provider's usage windows and reset times. Press `R` to refresh. The sidebar shows the highest usage percentage for each account. A tilde marks a stale reading. The panel refreshes every five minutes.
+**Accounts & usage** shows each signed-in account with its plan, its usage windows, reset times and the tokens it used in the last 5 hours and 7 days. Press `Enter` to sign in again, `X` to sign out, `D` to remove an added account and `R` to refresh. The sidebar shows each account's highest usage percentage and when that limit resets. A tilde marks a stale reading. A reset time appears only when the window has usage and the provider reports when it resets. Usage refreshes every five minutes.
 
-Codex usage needs the Codex CLI. Devin usage needs the Devin CLI and `curl`. It uses the same account status service as the Devin CLI. Claude Code chats appear in the sidebar, but Hyperlattice does not read Claude usage yet.
+Codex usage needs the Codex CLI. Devin usage needs the Devin CLI and `curl`. It uses the same account status service as the Devin CLI. Claude shows token counts from its session logs but no limit windows.
 
-## Shell tabs and splits
+## Command bar
 
-With the shell focused, use `Ctrl+N` to open a tab and `Ctrl+PageUp` or `Ctrl+PageDown` to switch tabs. Split the focused shell to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the split layout. `Ctrl+W` closes the focused shell.
+The row under the prompt shows the account, model, reasoning effort, mode and approvals. Click an item to change it. Click `⋯` or type `/statusline` to choose which items appear and in what order. You can add the model with its reasoning level, tokens used, context used, the 5-hour and weekly limits, the Git branch, the working folder and the goal. `Space` shows or hides an item, `Left` and `Right` move it, and `Enter` saves.
+
+## Split screen
+
+`Ctrl+T` opens a split on the right half of the window. Each new pane is a Hyperlattice chat with only its conversation and prompt. Type in an empty pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
+
+Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `Ctrl+Alt+D`, the **+ Shell** button or `/shell` opens a shell instead. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
 
 ## Review Git changes
 

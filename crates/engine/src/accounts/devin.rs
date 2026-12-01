@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -359,6 +359,189 @@ async fn finish_login(
     save(directory, credentials_for(token)).await
 }
 
+struct AcpSwapGuard {
+    cli: PathBuf,
+    backup: PathBuf,
+    target: PathBuf,
+    committed: bool,
+}
+
+impl AcpSwapGuard {
+    fn prepare(target: PathBuf) -> Result<Self, &'static str> {
+        let cli = default_credentials().map_err(|_| "Could not find the Devin CLI profile")?;
+        let backup = cli.with_file_name("credentials.hyperlattice-backup.toml");
+        if backup.exists() {
+            return Err("An earlier Devin sign-in did not finish. Check your Devin profile folder");
+        }
+        if cli.exists() {
+            std::fs::rename(&cli, &backup)
+                .map_err(|_| "Could not set your Devin CLI login aside")?;
+        }
+        Ok(Self {
+            cli,
+            backup,
+            target,
+            committed: false,
+        })
+    }
+
+    fn finish(mut self) -> Result<(), &'static str> {
+        let moved = if self.cli.exists() {
+            std::fs::copy(&self.cli, self.target.join("credentials.toml"))
+                .and_then(|_| std::fs::remove_file(&self.cli))
+                .map_err(|_| "Could not save the new Devin login")
+        } else {
+            Err("Devin ACP did not save a login")
+        };
+        if self.backup.exists() {
+            std::fs::rename(&self.backup, &self.cli)
+                .map_err(|_| "Could not restore your Devin CLI login")?;
+        }
+        self.committed = true;
+        moved
+    }
+}
+
+impl Drop for AcpSwapGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.cli);
+            if self.backup.exists() {
+                let _ = std::fs::rename(&self.backup, &self.cli);
+            }
+        }
+    }
+}
+
+pub(super) async fn acp_login(target: Option<PathBuf>) -> Result<(), &'static str> {
+    let guard = match target {
+        Some(dir) => Some(AcpSwapGuard::prepare(dir)?),
+        None => None,
+    };
+    let spawn = |program: &str| {
+        let mut command = Command::new(program);
+        command
+            .args(["acp", "--process-model", "in-process"])
+            .env_remove("WINDSURF_API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command.spawn()
+    };
+    let mut child = match spawn("devin") {
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match spawn("devin.exe") {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => spawn("devin.cmd"),
+            result => result,
+        },
+        result => result,
+    }
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "Devin CLI not found",
+        _ => "Could not start Devin ACP",
+    })?;
+    let stdin = child.stdin.take().ok_or("Could not open Devin ACP input")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Could not open Devin ACP output")?;
+    acp_authenticate(stdout, stdin).await?;
+    drop(child);
+    match guard {
+        Some(guard) => guard.finish(),
+        None => Ok(()),
+    }
+}
+
+async fn acp_authenticate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: R,
+    mut writer: W,
+) -> Result<(), &'static str> {
+    let mut lines = BufReader::new(reader).lines();
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "hyperlattice",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    writer
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .map_err(|_| "Could not talk to Devin ACP")?;
+    writer
+        .flush()
+        .await
+        .map_err(|_| "Could not talk to Devin ACP")?;
+
+    let init_result = loop {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|_| "Could not read Devin ACP response")?
+            .ok_or("Devin ACP closed before initialize")?;
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if message["id"].as_u64() == Some(1) && message.get("method").is_none() {
+            if message.get("error").is_some() {
+                return Err("Devin ACP initialize failed");
+            }
+            break message.get("result").cloned().unwrap_or(Value::Null);
+        }
+    };
+
+    let method_id = init_result["authMethods"]
+        .as_array()
+        .and_then(|methods| {
+            methods
+                .iter()
+                .find(|m| m["id"].as_str() == Some("devin-browser"))
+                .or_else(|| methods.first())
+                .and_then(|m| m["id"].as_str())
+        })
+        .unwrap_or("devin-browser");
+
+    let auth = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "authenticate",
+        "params": { "methodId": method_id }
+    });
+    writer
+        .write_all(format!("{auth}\n").as_bytes())
+        .await
+        .map_err(|_| "Could not start Devin ACP authentication")?;
+    writer
+        .flush()
+        .await
+        .map_err(|_| "Could not start Devin ACP authentication")?;
+
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|_| "Could not read Devin ACP authentication result")?
+            .ok_or("Devin ACP closed during sign-in")?;
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if message["id"].as_u64() == Some(2) && message.get("method").is_none() {
+            if message.get("error").is_some() {
+                return Err("Devin ACP sign-in failed");
+            }
+            return Ok(());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +591,78 @@ mod tests {
                 _ => panic!("callback did not match the requested state"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn acp_authenticate_discovers_browser_method_and_handles_errors() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_read).lines();
+            let init: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(init["method"], "initialize");
+            server_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "protocolVersion": 1,
+                                "authMethods": [{"id": "devin-browser", "name": "Log in with browser"}]
+                            }
+                        })
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let auth: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(auth["method"], "authenticate");
+            assert_eq!(auth["params"]["methodId"], "devin-browser");
+            server_write
+                .write_all(
+                    format!("{}\n", json!({"jsonrpc": "2.0", "id": 2, "result": {}})).as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        acp_authenticate(client_read, client_write).await.unwrap();
+        server.await.unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, mut server_write) = tokio::io::split(server_io);
+        let server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_read).lines();
+            let _ = lines.next_line().await.unwrap();
+            server_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let _ = lines.next_line().await.unwrap();
+            server_write
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -1, "message": "cancelled"}})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        assert!(acp_authenticate(client_read, client_write).await.is_err());
+        server.await.unwrap();
     }
 }

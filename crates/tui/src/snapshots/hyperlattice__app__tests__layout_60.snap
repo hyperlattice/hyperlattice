@@ -2,19 +2,15 @@
 source: crates/tui/src/app.rs
 expression: "render(&booted(60, 30))"
 ---
- Workspace · Codex work · main
+ Workspace  main                          5h 40%  Week 55%
 
-╭──────────────────────────────────────────────────────────╮
-│ ◆ Hyperlattice  v0.1.0                                   │
-│                                                          │
-│ account    Codex work  ·  work@example.com  ·  Pro       │
-│ directory  /home/dev/code/hyperlattice                   │
-╰──────────────────────────────────────────────────────────╯
 
-  Type a message and press Enter to send it
-  / commands  ·  @ mention a file  ·  ? shortcuts
-  Ctrl+N new chat  ·  Ctrl+P search everything  ·  Ctrl+B
-  show or hide chats
+     ◆ Hyperlattice
+     Codex work  ·  work@example.com  ·  Pro
+     /home/dev/code/hyperlattice
+
+     Ctrl+N new chat  ·  Ctrl+P search  ·  Ctrl+B
+     chats  ·  @ mention a file
 
 
 
@@ -28,7 +24,11 @@ expression: "render(&booted(60, 30))"
 
 
 
-╭──────────────────────────────────────────────────────────╮
-│›  Ask Codex work anything                                │
-╰──────────────────────────────────────────────────────────╯
- PROMPT  Enter send            Codex work  build  read-only
+
+
+ ╭────────────────────────────────────────────────────────╮
+ │  Ask Codex work anything                               │
+ │                                                        │
+ │ Codex work                     build  read-only  ⋯  ↑  │
+ ╰────────────────────────────────────────────────────────╯
+  Prompt  Enter send  ·  / commands  ·  ? shortcuts

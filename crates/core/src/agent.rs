@@ -33,6 +33,8 @@ pub enum AgentEvent {
         command: String,
         output: String,
         exit_code: Option<i32>,
+        #[serde(default)]
+        local_only: bool,
     },
     StatusNote(String),
     TurnEnded(StopReason),
@@ -229,4 +231,11 @@ pub enum ReviewTarget {
     BaseBranch(String),
     Commit(String),
     Custom(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGoal {
+    pub objective: String,
+    #[serde(default)]
+    pub paused: bool,
 }

@@ -2,7 +2,8 @@ use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
 use hl_core::{
     Account, AccountId, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
-    SessionConfig, SessionId, SessionMeta, SessionStatus, TokenUsage, UsageState,
+    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend, TokenUsage,
+    UsageState,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -26,8 +27,10 @@ pub struct Model {
     pub usage_read_at: HashMap<AccountId, DateTime<Utc>>,
     pub capabilities: HashMap<AccountId, Capabilities>,
     pub configs: HashMap<SessionId, SessionConfig>,
+    pub goals: HashMap<SessionId, SessionGoal>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
+    pub spend: HashMap<AccountId, TokenSpend>,
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
     pub active: Option<SessionId>,
     pub workspace: Option<ProjectId>,
@@ -46,19 +49,15 @@ impl Model {
             usage_read_at: HashMap::new(),
             capabilities: HashMap::new(),
             configs: HashMap::new(),
+            goals: HashMap::new(),
             transcripts: HashMap::new(),
             token_usage: HashMap::new(),
+            spend: HashMap::new(),
             mcp: HashMap::new(),
             active: None,
             workspace: None,
             now,
         }
-    }
-
-    pub fn hands_off(&self, session: SessionId) -> bool {
-        self.session(session)
-            .and_then(|meta| self.capabilities.get(&meta.account))
-            .is_some_and(|caps| caps.native_handoff)
     }
 
     pub fn apply(&mut self, event: EngineEvent) {
@@ -84,6 +83,7 @@ impl Model {
                 self.accounts.retain(|known| known.id != account);
                 self.usage.remove(&account);
                 self.usage_read_at.remove(&account);
+                self.spend.remove(&account);
                 self.capabilities.remove(&account);
                 self.mcp.remove(&account);
             }
@@ -102,6 +102,14 @@ impl Model {
             EngineEvent::SessionConfig { session, config } => {
                 self.configs.insert(session, config);
             }
+            EngineEvent::SessionGoal { session, goal } => match goal {
+                Some(goal) => {
+                    self.goals.insert(session, goal);
+                }
+                None => {
+                    self.goals.remove(&session);
+                }
+            },
             EngineEvent::Capabilities {
                 account,
                 capabilities,
@@ -125,6 +133,7 @@ impl Model {
             EngineEvent::SessionCleared { session } => {
                 self.transcripts.insert(session, Transcript::default());
                 self.token_usage.remove(&session);
+                self.goals.remove(&session);
             }
             EngineEvent::History { session, events } => {
                 let mut transcript = Transcript::default();
@@ -154,6 +163,9 @@ impl Model {
                 }
                 self.usage.insert(account, state);
             }
+            EngineEvent::TokenSpend { account, spend } => {
+                self.spend.insert(account, spend);
+            }
             EngineEvent::Notice(_) => {}
         }
     }
@@ -163,6 +175,7 @@ impl Model {
         self.status.retain(|session, _| known.contains(session));
         self.unread.retain(|session| known.contains(session));
         self.configs.retain(|session, _| known.contains(session));
+        self.goals.retain(|session, _| known.contains(session));
         self.transcripts
             .retain(|session, _| known.contains(session));
         self.token_usage
@@ -176,16 +189,37 @@ impl Model {
         self.accounts.iter().find(|account| account.id == id)
     }
 
+    pub fn signed_in(&self, account: &Account) -> bool {
+        account.identity.is_some()
+            || matches!(
+                self.usage.get(&account.id),
+                Some(UsageState::Fresh(_) | UsageState::Stale { .. })
+            )
+    }
+
+    pub fn signed_in_accounts(&self) -> impl Iterator<Item = &Account> {
+        self.accounts
+            .iter()
+            .filter(|account| self.signed_in(account))
+    }
+
+    pub fn signed_out_accounts(&self) -> impl Iterator<Item = &Account> {
+        self.accounts
+            .iter()
+            .filter(|account| matches!(self.usage.get(&account.id), Some(UsageState::SignedOut)))
+    }
+
     pub fn usage_accounts(&self) -> impl Iterator<Item = &Account> {
         self.accounts
             .iter()
-            .filter(|account| self.usage.contains_key(&account.id))
+            .filter(|account| self.usage.contains_key(&account.id) && self.signed_in(account))
     }
 
     pub fn session_accounts(&self) -> impl Iterator<Item = &Account> {
-        self.accounts
-            .iter()
-            .filter(|account| self.capabilities.contains_key(&account.id))
+        self.accounts.iter().filter(|account| {
+            self.capabilities.contains_key(&account.id)
+                && !matches!(self.usage.get(&account.id), Some(UsageState::SignedOut))
+        })
     }
 
     pub fn project(&self, id: ProjectId) -> Option<&Project> {
@@ -260,6 +294,7 @@ impl Model {
         match self.usage.get(&account) {
             None => "no reading yet".into(),
             Some(UsageState::Unavailable(reason)) => reason.clone(),
+            Some(UsageState::SignedOut) => "Signed out".into(),
             Some(state) => state
                 .windows()
                 .iter()

@@ -22,4 +22,5 @@ pub mod terminal;
 pub mod testing;
 pub mod theme;
 pub mod transcript;
+pub mod tree;
 pub mod ui;

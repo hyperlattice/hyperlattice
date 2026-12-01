@@ -3,8 +3,8 @@ use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Capabilities, EngineEvent, Identity, McpServerStatus, McpState,
     ModeInfo, ModelInfo, Profile, Project, ProjectId, ProviderId, SessionConfig, SessionId,
-    SessionMeta, SessionStatus, SlashCommand, Snapshot, StopReason, TokenUsage, UsageState,
-    UsageWindow,
+    SessionMeta, SessionStatus, SlashCommand, Snapshot, StopReason, TokenSpend, TokenUsage,
+    UsageState, UsageWindow,
 };
 use std::path::PathBuf;
 
@@ -13,6 +13,7 @@ pub struct Fixture {
     pub histories: Vec<(SessionId, Vec<AgentEvent>)>,
     pub statuses: Vec<(SessionId, SessionStatus)>,
     pub tokens: Vec<(SessionId, TokenUsage)>,
+    pub spend: Vec<(AccountId, TokenSpend)>,
     pub mcp: Vec<(AccountId, Vec<McpServerStatus>)>,
     pub waiting: SessionId,
     pub streaming: SessionId,
@@ -81,6 +82,11 @@ impl Fixture {
             self.tokens
                 .into_iter()
                 .map(|(session, usage)| EngineEvent::TokenUsage { session, usage }),
+        );
+        events.extend(
+            self.spend
+                .into_iter()
+                .map(|(account, spend)| EngineEvent::TokenSpend { account, spend }),
         );
         events.extend(
             self.mcp
@@ -340,6 +346,29 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
             workspace: None,
         },
         histories,
+        spend: vec![
+            (
+                CLAUDE_MAIN,
+                TokenSpend {
+                    five_hours: 1_840_000,
+                    week: 21_300_000,
+                },
+            ),
+            (
+                CODEX_WORK,
+                TokenSpend {
+                    five_hours: 612_000,
+                    week: 38_900_000,
+                },
+            ),
+            (
+                CODEX_PERSONAL,
+                TokenSpend {
+                    five_hours: 0,
+                    week: 2_450_000,
+                },
+            ),
+        ],
         statuses: vec![
             (FIX_AUTH_BUG, SessionStatus::WaitingPermission),
             (DEPLOY_PREVIEW, SessionStatus::Failed),
@@ -367,7 +396,8 @@ fn account(
             plan: Some(plan.into()),
         }),
         profile,
-        login: Vec::new(),
+        login: provider.login_methods().to_vec(),
+        removable: false,
     }
 }
 
@@ -401,6 +431,7 @@ fn session(
         updated_at,
         archived: false,
         worktree: false,
+        parent: None,
     }
 }
 
@@ -482,7 +513,6 @@ fn capabilities(provider: ProviderId) -> Capabilities {
                 ("status", "Show session and account status"),
                 ("insights", "Show provider session insights"),
             ]),
-            ..Capabilities::default()
         },
         ProviderId::Devin => Capabilities {
             images: true,

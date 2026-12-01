@@ -8,6 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
 use std::collections::HashSet;
 
 const INITIAL_SESSIONS: usize = 10;
@@ -165,7 +166,10 @@ fn first_visible(cursor: usize, height: u16) -> usize {
     (cursor + 1).saturating_sub(usize::from(height))
 }
 
-const NEW_BUTTON: &str = "+ New";
+const NEW_BUTTON: &str = "+";
+const COLLAPSE_BUTTON: &str = "«";
+const FULL_CHROME_HEIGHT: u16 = 16;
+const LINKS: [(&str, &str, Option<&str>); 1] = [("≡ Settings", "settings.open", None)];
 
 fn content(sidebar: Rect) -> Rect {
     Rect::new(
@@ -176,26 +180,53 @@ fn content(sidebar: Rect) -> Rect {
     )
 }
 
-fn title_row(sidebar: Rect) -> Rect {
-    let area = content(sidebar);
-    Rect::new(area.x, area.y, area.width, area.height.min(1))
+struct Areas {
+    title: Rect,
+    tree: Rect,
+    usage: Rect,
+    links: Rect,
+    rules: [Rect; 2],
 }
 
-fn new_button(sidebar: Rect) -> Rect {
-    let title = title_row(sidebar);
-    let width = (NEW_BUTTON.len() as u16 + 2).min(title.width);
-    Rect::new(title.right() - width, title.y, width, title.height)
-}
-
-fn areas(sidebar: Rect, accounts: usize) -> (Rect, Rect) {
+fn areas(sidebar: Rect, accounts: usize) -> Areas {
     let area = content(sidebar);
-    let title = area.height.min(1);
-    let body = area.height - title;
+    let full = area.height >= FULL_CHROME_HEIGHT;
+    let top = if full { 2 } else { area.height.min(1) };
+    let links = if full { LINKS.len() as u16 } else { 0 };
+    let links_rule = u16::from(full);
+    let usage_rule = u16::from(full && accounts > 0);
+    let body = area.height - top - links - links_rule - usage_rule;
     let usage = u16::try_from(accounts.saturating_add(1))
         .unwrap_or(u16::MAX)
         .min(body / 2);
-    let tree = Rect::new(area.x, area.y + title, area.width, body - usage);
-    (tree, Rect::new(area.x, tree.bottom(), area.width, usage))
+    let row = |y: u16, height: u16| Rect::new(area.x, y, area.width, height);
+    let tree = row(area.y + top, body - usage);
+    let links = row(area.bottom() - links, links);
+    Areas {
+        title: row(area.y, top.min(1)),
+        tree,
+        usage: row(tree.bottom() + usage_rule, usage),
+        links,
+        rules: [
+            row(tree.bottom(), usage_rule),
+            row(links.y - links_rule, links_rule),
+        ],
+    }
+}
+
+fn collapse_button(title: Rect) -> Rect {
+    let width = 3.min(title.width);
+    Rect::new(title.right() - width, title.y, width, title.height)
+}
+
+fn new_button(title: Rect) -> Rect {
+    let right = collapse_button(title).x;
+    let width = (NEW_BUTTON.len() as u16 + 2).min(right - title.x);
+    Rect::new(right - width, title.y, width, title.height)
+}
+
+fn plus_column(tree: Rect) -> u16 {
+    tree.right().saturating_sub(2)
 }
 
 fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
@@ -376,11 +407,26 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             let Some(area) = cx.layout.sidebar else {
                 return Vec::new();
             };
-            let (tree, usage) = areas(area, cx.model.usage_accounts().count());
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && ui::contains(new_button(area), mouse.column, mouse.row)
-            {
+            let Areas {
+                title,
+                tree,
+                usage,
+                links,
+                ..
+            } = areas(area, cx.model.usage_accounts().count());
+            let click = mouse.kind == MouseEventKind::Down(MouseButton::Left);
+            if click && ui::contains(new_button(title), mouse.column, mouse.row) {
                 return vec![Action::Command(Command::new("session.new"))];
+            }
+            if click && ui::contains(collapse_button(title), mouse.column, mouse.row) {
+                return vec![Action::Command(Command::new("sidebar.toggle"))];
+            }
+            if click && ui::contains(links, mouse.column, mouse.row) {
+                let (_, id, arg) = LINKS[usize::from(mouse.row - links.y)];
+                return vec![Action::Command(match arg {
+                    Some(arg) => Command::with_arg(id, arg),
+                    None => Command::new(id),
+                })];
             }
             if ui::contains(usage, mouse.column, mouse.row) {
                 match mouse.kind {
@@ -403,6 +449,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             } else if ui::contains(tree, mouse.column, mouse.row) {
                 let index = first_visible(selected, tree.height) + usize::from(mouse.row - tree.y);
                 match (mouse.kind, rows.get(index).copied()) {
+                    (
+                        MouseEventKind::Down(MouseButton::Left),
+                        Some(row @ Row::Project(project)),
+                    ) if mouse.column + 1 >= plus_column(tree) => {
+                        state.cursor = Some(row);
+                        return vec![cmd("session.new", project)];
+                    }
                     (MouseEventKind::Down(MouseButton::Left), Some(row)) => {
                         state.cursor = Some(row);
                         return vec![row_command(row)];
@@ -431,40 +484,60 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let theme = cx.theme;
     buf.set_style(area, theme.pair(Role::Text, Role::SidebarBg));
     let focused_pane = cx.focus == Focus::Sidebar;
-    let edge = if focused_pane {
-        theme.fg(Role::BorderFocus)
-    } else {
-        theme.fg(Role::Border)
-    };
-    for y in area.y..area.bottom() {
-        buf.set_stringn(area.right() - 1, y, "│", 1, edge);
+    let Areas {
+        title,
+        tree,
+        usage,
+        links,
+        rules,
+    } = areas(area, cx.model.usage_accounts().count());
+    for rule in rules.into_iter().filter(|rule| rule.width > 2) {
+        for y in rule.y..rule.bottom() {
+            buf.set_stringn(
+                rule.x + 1,
+                y,
+                "─".repeat(usize::from(rule.width - 2)),
+                usize::from(rule.width - 2),
+                theme.fg(Role::Border),
+            );
+        }
     }
-    let title = title_row(area);
     if !title.is_empty() {
         let heading = if focused_pane {
             theme.fg(Role::Accent).add_modifier(Modifier::BOLD)
         } else {
-            theme.fg(Role::SidebarHeading).add_modifier(Modifier::BOLD)
+            theme.fg(Role::TextMuted)
         };
-        buf.set_stringn(
-            title.x,
-            title.y,
-            " Chats",
-            usize::from(title.width),
-            heading,
-        );
-        let button = new_button(area);
-        if button.x > title.x + 7 {
-            buf.set_stringn(
-                button.x,
-                button.y,
-                format!(" {NEW_BUTTON} "),
-                usize::from(button.width),
-                theme.fg(Role::Accent),
-            );
+        let label = if state.by_account {
+            " Accounts"
+        } else {
+            " Chats"
+        };
+        buf.set_stringn(title.x, title.y, label, usize::from(title.width), heading);
+        for (button, label) in [
+            (new_button(title), NEW_BUTTON),
+            (collapse_button(title), COLLAPSE_BUTTON),
+        ] {
+            if button.x > title.x + 10 {
+                buf.set_stringn(
+                    button.x,
+                    button.y,
+                    format!(" {label} "),
+                    usize::from(button.width),
+                    theme.fg(Role::TextMuted),
+                );
+            }
         }
     }
-    let (tree, usage) = areas(area, cx.model.usage_accounts().count());
+    for (y, (label, _, _)) in (links.y..links.bottom()).zip(LINKS) {
+        buf.set_stringn(
+            links.x,
+            y,
+            format!(" {label}"),
+            usize::from(links.width),
+            theme.fg(Role::TextMuted),
+        );
+    }
     let area = content(area);
     let rows = rows(state, cx.model);
     let selected = cursor(state, &rows);
@@ -501,10 +574,26 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     buf.set_stringn(
                         area.x,
                         y,
-                        format!(" {caret} {}", project.name),
+                        format!(" {caret}"),
                         width,
+                        style.fg(theme.color(Role::TextFaint)),
+                    );
+                    buf.set_stringn(
+                        area.x + 3,
+                        y,
+                        &project.name,
+                        width.saturating_sub(6),
                         style.fg(theme.color(Role::SidebarHeading)),
                     );
+                    if tree.width > 12 {
+                        buf.set_stringn(
+                            plus_column(tree),
+                            y,
+                            "+",
+                            1,
+                            style.fg(theme.color(Role::TextFaint)),
+                        );
+                    }
                 }
             }
             Row::Session(session) => {
@@ -516,7 +605,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     StatusMark::Running => ('●', Role::StatusRunning),
                     StatusMark::Waiting => ('?', Role::StatusWaiting),
                     StatusMark::Failed => ('!', Role::StatusFailed),
-                    StatusMark::Unread => ('•', Role::StatusUnread),
+                    StatusMark::Unread => ('●', Role::StatusUnread),
                 };
                 buf.set_stringn(
                     area.x + 2,
@@ -525,12 +614,17 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     1,
                     style.fg(theme.color(role)),
                 );
+                let title = if focused || active {
+                    style
+                } else {
+                    style.fg(theme.color(Role::TextMuted))
+                };
                 buf.set_stringn(
                     area.x + 4,
                     y,
                     &session.title,
                     width.saturating_sub(14),
-                    style,
+                    title,
                 );
                 let badge = cx
                     .model
@@ -542,13 +636,13 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     y,
                     badge,
                     2,
-                    style.fg(theme.color(Role::TextMuted)),
+                    style.fg(theme.color(Role::TextFaint)),
                 );
                 buf.set_stringn(
-                    area.right() - 6,
+                    area.right() - 5,
                     y,
-                    age(cx.model, session.updated_at),
-                    5,
+                    format!("{:>4}", age(cx.model, session.updated_at)),
+                    4,
                     style.fg(theme.color(Role::TextFaint)),
                 );
             }
@@ -558,7 +652,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     y,
                     "Show more",
                     width.saturating_sub(4),
-                    style.fg(theme.color(Role::Accent)),
+                    style.fg(theme.color(Role::TextFaint)),
                 );
             }
         }
@@ -581,76 +675,90 @@ fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     let theme = cx.theme;
     let width = usize::from(area.width);
-    buf.set_stringn(
-        area.x,
-        area.y,
-        " Usage",
-        width,
-        theme.fg(Role::SidebarHeading),
-    );
+    buf.set_stringn(area.x, area.y, " Usage", width, theme.fg(Role::TextMuted));
+    let week: u64 = cx.model.spend.values().map(|spend| spend.week).sum();
+    if week > 0 {
+        let total = format!("{} this week", ui::tokens(week));
+        let total_width = total.chars().count() as u16;
+        if area.width > total_width + 8 {
+            buf.set_stringn(
+                area.right() - total_width,
+                area.y,
+                total,
+                usize::from(total_width),
+                theme.fg(Role::TextFaint),
+            );
+        }
+    }
     let mut accounts: Vec<_> = cx.model.usage_accounts().collect();
     let peak = |id| {
-        cx.model
-            .usage
-            .get(&id)
-            .and_then(hl_core::UsageState::peak_pct)
+        cx.model.usage.get(&id).and_then(|usage| {
+            usage
+                .windows()
+                .iter()
+                .max_by(|left, right| left.used_pct.total_cmp(&right.used_pct))
+        })
     };
+    let pct = |id| peak(id).map_or(-1.0, |window| window.used_pct);
     let live = accounts
         .iter()
         .any(|account| AccountSlot::for_id(account.id).is_some());
     if !live {
-        accounts.sort_by(|left, right| {
-            peak(right.id)
-                .unwrap_or(-1.0)
-                .total_cmp(&peak(left.id).unwrap_or(-1.0))
-        });
+        accounts.sort_by(|left, right| pct(right.id).total_cmp(&pct(left.id)));
     }
     let offset = state.usage_offset.min(
         accounts
             .len()
             .saturating_sub(usize::from(area.height.saturating_sub(1))),
     );
+    const METER: u16 = 14;
+    let name_width = usize::from(area.width.saturating_sub(METER + 2)).min(width);
     for (y, account) in (area.y + 1..area.bottom()).zip(accounts.into_iter().skip(offset)) {
         let (label_end, _) = buf.set_stringn(
             area.x,
             y,
             format!(" {}", account.display_name()),
-            width.min(16),
+            name_width,
             theme.fg(Role::TextMuted),
         );
-        if let Some(pct) = peak(account.id) {
-            let filled = (pct.clamp(0.0, 100.0) / 20.0).round() as usize;
-            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(5 - filled));
-            let role = if pct >= 85.0 {
-                Role::UsageHigh
-            } else if pct >= 60.0 {
-                Role::UsageMid
-            } else {
-                Role::UsageLow
-            };
-            buf.set_stringn(area.x + 17, y, bar, 5, theme.fg(role));
-            let stale = live
-                && matches!(
-                    cx.model.usage.get(&account.id),
-                    Some(UsageState::Stale { .. })
+        match peak(account.id) {
+            Some(window) if area.width > METER + 6 => {
+                let stale = live
+                    && matches!(
+                        cx.model.usage.get(&account.id),
+                        Some(UsageState::Stale { .. })
+                    );
+                let [filled, track] = ui::meter(window.used_pct, 5, theme);
+                let reset = ui::reset_at(cx.model.now, window)
+                    .map(|at| ui::until_short(cx.model.now, at))
+                    .unwrap_or_default();
+                let line = Line::from(vec![
+                    filled,
+                    track,
+                    Span::styled(
+                        format!(
+                            " {:>4}",
+                            format!("{}{:.0}%", if stale { "~" } else { "" }, window.used_pct)
+                        ),
+                        theme.fg(ui::usage_role(window.used_pct)),
+                    ),
+                    Span::styled(format!(" {reset:>3}"), theme.fg(Role::TextFaint)),
+                ]);
+                buf.set_line(area.right() - METER, y, &line, METER);
+            }
+            Some(_) => {}
+            None => {
+                let summary = cx.model.usage_summary(account.id);
+                let room = area.right().saturating_sub(label_end + 1);
+                let width = (summary.chars().count() as u16).min(room);
+                buf.set_stringn(
+                    area.right() - width,
+                    y,
+                    summary,
+                    usize::from(width),
+                    theme.fg(Role::TextFaint),
                 );
-            let mark = if stale { "~" } else { "" };
-            buf.set_stringn(
-                area.x + 23,
-                y,
-                format!("{mark}{pct:.0}%"),
-                8,
-                theme.fg(Role::TextMuted),
-            );
-        } else {
-            let x = label_end + 1;
-            buf.set_stringn(
-                x,
-                y,
-                cx.model.usage_summary(account.id),
-                usize::from(area.right().saturating_sub(x)),
-                theme.fg(Role::TextFaint),
-            );
+            }
         }
     }
 }
@@ -696,22 +804,17 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             })
         };
-        assert!(render(&state).starts_with(" Chats"));
+        let line = |state: &_, row| render(state).lines().nth(row).unwrap().to_owned();
+        assert!(line(&state, 0).starts_with(" Chats"));
         assert_eq!(
-            update(&mut state, mouse(MouseButton::Left, 1)),
+            update(&mut state, mouse(MouseButton::Left, 2)),
             vec![Effect::SavePrefs]
         );
-        assert!(
-            render(&state)
-                .lines()
-                .nth(1)
-                .unwrap()
-                .starts_with(" ▸ hyperlattice")
-        );
+        assert!(line(&state, 2).starts_with(" ▸ hyperlattice"));
         assert!(!render(&state).contains("tui-plan"));
         assert_eq!(state.prefs().collapsed_projects.len(), 1);
-        update(&mut state, mouse(MouseButton::Left, 1));
-        update(&mut state, mouse(MouseButton::Right, 2));
+        update(&mut state, mouse(MouseButton::Left, 2));
+        update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
         for _ in 0..3 {
             press(&mut state, "down");
@@ -734,5 +837,98 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn the_project_plus_and_the_settings_links_dispatch_their_commands() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let click = |state: &mut _, column, row| {
+            update(
+                state,
+                Action::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+        };
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let screen = render(&state);
+        let plus = screen
+            .lines()
+            .nth(2)
+            .unwrap()
+            .chars()
+            .position(|c| c == '+')
+            .unwrap() as u16;
+        click(&mut state, plus, 2);
+        assert!(crate::picker::captures_input(&state.picker));
+        press(&mut state, "esc");
+        let screen = render(&state);
+        let row = screen
+            .lines()
+            .position(|line| line.contains("≡ Settings"))
+            .unwrap() as u16;
+        assert!(!screen.contains("Keybindings"));
+        click(&mut state, 4, row);
+        assert!(crate::settings::captures_input(&state.settings));
+    }
+
+    #[test]
+    fn the_collapse_button_hides_the_sidebar() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let title = render(&state).lines().next().unwrap().to_owned();
+        let column = title.chars().position(|c| c == '«').unwrap() as u16;
+        let effects = update(
+            &mut state,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert!(state.layout.sidebar.is_none());
+        assert!(render(&state).starts_with(" ≡"));
+    }
+
+    #[test]
+    fn a_rule_separates_the_chats_from_usage_and_the_links() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let screen = render(&state);
+        let lines: Vec<&str> = screen.lines().collect();
+        let usage = lines
+            .iter()
+            .position(|line| line.starts_with(" Usage"))
+            .unwrap();
+        let links = lines
+            .iter()
+            .position(|line| line.starts_with(" ≡ Settings"))
+            .unwrap();
+        for row in [usage - 1, links - 1] {
+            let sidebar: String = lines[row].chars().take(31).collect();
+            let sidebar = sidebar.trim_end();
+            assert_eq!(sidebar, format!(" {}", "─".repeat(29)));
+        }
+        let click = |row: usize| {
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert_eq!(update(&mut state, click(usage - 1)), Vec::new());
+        assert_eq!(update(&mut state, click(links - 1)), Vec::new());
+        assert!(!crate::settings::captures_input(&state.settings));
+        update(&mut state, click(usage));
+        assert!(crate::settings::captures_input(&state.settings));
     }
 }

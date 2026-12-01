@@ -1,7 +1,7 @@
 use crate::app::{Action, UpdateCx, ViewCx};
 use crate::theme::Role;
 use crate::ui;
-use hl_core::{AccountId, LoginMethod, ProjectId, SessionId};
+use hl_core::{AccountId, LoginMethod, ProjectId, ProviderId, SessionId};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -49,6 +49,7 @@ pub enum Purpose {
     NewSession {
         project: ProjectId,
     },
+    SwitchAccount,
     NewWorktreeAccount {
         project: ProjectId,
     },
@@ -75,6 +76,19 @@ pub enum Purpose {
     },
     ExportPath {
         session: SessionId,
+    },
+    ImportPath,
+    ChangeDir {
+        session: SessionId,
+    },
+    SetGoal {
+        session: SessionId,
+    },
+    CopyChoice,
+    RebindKey {
+        command: String,
+        arg: Option<String>,
+        when: Option<String>,
     },
     GitBranch {
         session: SessionId,
@@ -105,6 +119,20 @@ pub enum Purpose {
         account: AccountId,
         method: LoginMethod,
     },
+    AddAccountProvider,
+    AddAccountLabel {
+        provider: ProviderId,
+    },
+    AddAccountMethod {
+        provider: ProviderId,
+        label: String,
+    },
+    AddAccountValue {
+        provider: ProviderId,
+        label: String,
+        method: LoginMethod,
+    },
+    RemoveAccount(AccountId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -267,6 +295,34 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 (Kind::List(_) | Kind::Search { .. }, KeyCode::Up) => {
                     open.selected = open.selected.saturating_sub(1)
                 }
+                (Kind::List(_) | Kind::Search { .. }, KeyCode::PageDown) => {
+                    open.selected = (open.selected + 8).min(open.items().len().saturating_sub(1));
+                }
+                (Kind::List(_) | Kind::Search { .. }, KeyCode::PageUp) => {
+                    open.selected = open.selected.saturating_sub(8);
+                }
+                (Kind::Search { .. }, KeyCode::Char('r'))
+                    if key.modifiers == KeyModifiers::CONTROL =>
+                {
+                    let count = open.items().len();
+                    if count > 0 {
+                        open.selected = (open.selected + 1) % count;
+                    }
+                }
+                (Kind::Search { .. }, KeyCode::Char('s'))
+                    if key.modifiers == KeyModifiers::CONTROL =>
+                {
+                    let count = open.items().len();
+                    if count > 0 {
+                        open.selected = (open.selected + count - 1) % count;
+                    }
+                }
+                (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char('u'))
+                    if key.modifiers == KeyModifiers::CONTROL =>
+                {
+                    open.input.clear();
+                    open.selected = 0;
+                }
                 (_, KeyCode::Enter) => return pick(state),
                 (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Backspace) => {
                     open.input.pop();
@@ -295,13 +351,12 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     };
     if open.input_row() {
-        let secret = matches!(
-            open.spec.purpose,
-            Purpose::SignInValue {
-                method: LoginMethod::Token,
-                ..
+        let secret = match open.spec.purpose {
+            Purpose::SignInValue { method, .. } | Purpose::AddAccountValue { method, .. } => {
+                method.is_secret()
             }
-        );
+            _ => false,
+        };
         let shown = if secret {
             "•".repeat(open.input.chars().count().min(48))
         } else {

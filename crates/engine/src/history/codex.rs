@@ -1,10 +1,11 @@
-use super::{Builder, Found, Source, header_lines, lines, modified, text_of, title_from};
-use hl_core::AccountSlot;
+use super::{
+    AccountRef, Builder, Found, Source, header_lines, lines, modified, text_of, title_from,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-pub(super) fn scan(slot: AccountSlot, home: &Path, limit: usize) -> Vec<Found> {
+pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found> {
     let names = thread_names(home);
     let mut files = Vec::new();
     collect(&home.join("sessions"), 0, &mut files);
@@ -15,7 +16,7 @@ pub(super) fn scan(slot: AccountSlot, home: &Path, limit: usize) -> Vec<Found> {
         .filter_map(|path| {
             let (id, cwd, first) = header(&path)?;
             Some(Found {
-                slot,
+                account: account.clone(),
                 title: names
                     .get(&id)
                     .cloned()
@@ -159,7 +160,11 @@ mod tests {
             r#"{"id":"abc","thread_name":"Add retry"}"#,
         )
         .unwrap();
-        let found = scan(AccountSlot::CodexAlt, home.path(), 10);
+        let found = scan(
+            &AccountRef::from_slot(hl_core::AccountSlot::CodexAlt),
+            home.path(),
+            10,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Add retry");
         assert_eq!(found[0].cwd, PathBuf::from("/code/api"));

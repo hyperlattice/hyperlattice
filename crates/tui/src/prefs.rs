@@ -8,9 +8,24 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preset {
+    pub name: String,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub permission: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
     pub sidebar_open: bool,
+    #[serde(default = "default_true")]
+    pub chat_open: bool,
+    pub side_chat_width: Option<u16>,
     pub collapsed_projects: Vec<ProjectId>,
     pub sidebar_by_account: bool,
     pub last_session: Option<SessionId>,
@@ -20,12 +35,18 @@ pub struct Prefs {
     #[serde(default = "default_true")]
     pub show_thinking: bool,
     pub verbose_transcript: bool,
+    pub raw_output: bool,
+    pub scoped_models: Vec<String>,
+    pub status_line: Option<Vec<String>>,
+    pub presets: Vec<Preset>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             sidebar_open: false,
+            chat_open: true,
+            side_chat_width: None,
             collapsed_projects: Vec::new(),
             sidebar_by_account: false,
             last_session: None,
@@ -34,6 +55,10 @@ impl Default for Prefs {
             vim_mode: false,
             show_thinking: true,
             verbose_transcript: false,
+            raw_output: false,
+            scoped_models: Vec::new(),
+            status_line: None,
+            presets: Vec::new(),
         }
     }
 }
@@ -64,6 +89,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("hl-prefs-{}.toml", SessionId::random()));
         let prefs = Prefs {
             sidebar_open: false,
+            chat_open: false,
+            side_chat_width: Some(64),
             collapsed_projects: vec![ProjectId::from_u128(7)],
             sidebar_by_account: true,
             last_session: Some(SessionId::from_u128(9)),
@@ -72,6 +99,18 @@ mod tests {
             vim_mode: true,
             show_thinking: false,
             verbose_transcript: true,
+            raw_output: true,
+            scoped_models: vec!["codex-large".into(), "claude-large".into()],
+            status_line: Some(vec!["model".into(), "effort".into(), "context".into()]),
+            presets: vec![Preset {
+                name: "Review".into(),
+                prompt: Some("/review".into()),
+                model: None,
+                effort: Some("high".into()),
+                mode: None,
+                permission: None,
+                fast: false,
+            }],
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);

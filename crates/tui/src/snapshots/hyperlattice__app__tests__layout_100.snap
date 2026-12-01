@@ -2,33 +2,33 @@
 source: crates/tui/src/app.rs
 expression: render(&compact)
 ---
- [=] fix-auth-bug · Claude main · main                               + New   Search   Accounts   ?
-▎
-▎╭──────────────────────────────────────────────────────────────────────────╮
-▎│ ◆ Hyperlattice  v0.1.0                                                   │
-▎│                                                                          │
-▎│ account    Claude main  ·  main@example.com  ·  Max                      │
-▎│ directory  /home/dev/code/api                                            │
-▎╰──────────────────────────────────────────────────────────────────────────╯
-▎
-▎› add retry to the token refresh
-▎
-▎thinking  The token refresh has no retry. I should read src/auth.rs before I change it.
-▎
-▎I'll start by reading src/auth.rs to see how the token refresh works.
-▎
-▎  ▸ 5 work rows · Plan · 2/3 complete
-▎
-▎The refresh now retries up to three times. Next I'll run the tests.
-▎
-▎  ▸ ○ $ cargo test
-▎
-▎  ? Run `cargo test`?  [y] once [a] always [n] reject
-▎
-▎
-▎
-▎
-╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
-│›  Ask Claude main anything                                                                       │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- HISTORY  Permission needed                  ctx 33%  Claude main  claude-large  medium  build  ask
+ ≡  fix-auth-bug  main                                                            5h 62%  Week 21%
+
+ ▎
+ ▎   ◆ Hyperlattice
+ ▎   Claude main  ·  main@example.com  ·  Max
+ ▎   /home/dev/code/api
+ ▎
+ ▎ › add retry to the token refresh
+ ▎
+ ▎ thinking  The token refresh has no retry. I should read src/auth.rs before I change it.
+ ▎
+ ▎ I'll start by reading src/auth.rs to see how the token refresh works.
+ ▎
+ ▎   ▸ 5 work rows · Plan · 2/3 complete
+ ▎
+ ▎ The refresh now retries up to three times. Next I'll run the tests.
+ ▎
+ ▎   ▸ ○ $ cargo test
+ ▎
+ ▎   ? Run `cargo test`?  [y] once [a] always [n] reject
+ ▎
+ ▎
+ ▎
+ ▎
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │  Ask Claude main anything                                                                      │
+ │                                                                                                │
+ │ Claude main                                    claude-large medium  build  ask  ctx 33%  ⋯  ↑  │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+  History  Permission needed

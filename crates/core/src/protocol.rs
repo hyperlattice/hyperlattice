@@ -1,11 +1,11 @@
-use crate::account::{Account, LoginMethod};
+use crate::account::{Account, LoginMethod, ProviderId};
 use crate::agent::{
-    AgentEvent, McpServerStatus, PlanDecision, RevertScope, ReviewTarget, TokenUsage,
+    AgentEvent, McpServerStatus, PlanDecision, RevertScope, ReviewTarget, SessionGoal, TokenUsage,
 };
 use crate::capabilities::Capabilities;
 use crate::ids::{AccountId, ProjectId, RequestId, SessionId};
 use crate::session::{Project, SessionConfig, SessionMeta, SessionStatus};
-use crate::usage::UsageState;
+use crate::usage::{TokenSpend, UsageState};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -29,6 +29,31 @@ pub enum EngineCommand {
     ForkSession {
         session: SessionId,
         at_turn: Option<usize>,
+    },
+    CloneSession {
+        session: SessionId,
+    },
+    CreateSideSession {
+        parent: SessionId,
+    },
+    ChangeDirectory {
+        session: SessionId,
+        cwd: PathBuf,
+    },
+    SwitchAccount {
+        session: SessionId,
+        account: AccountId,
+    },
+    SetGoal {
+        session: SessionId,
+        goal: Option<SessionGoal>,
+    },
+    ImportSession {
+        account: AccountId,
+        project: ProjectId,
+        title: String,
+        cwd: PathBuf,
+        events: Vec<AgentEvent>,
     },
     RevertSession {
         session: SessionId,
@@ -102,10 +127,22 @@ pub enum EngineCommand {
         account: AccountId,
         server: String,
     },
+    AddAccount {
+        provider: ProviderId,
+        label: String,
+        method: LoginMethod,
+        value: Option<String>,
+    },
+    RemoveAccount {
+        account: AccountId,
+    },
     SignIn {
         account: AccountId,
         method: LoginMethod,
         value: Option<String>,
+    },
+    SignOut {
+        account: AccountId,
     },
     LoadHistory {
         session: SessionId,
@@ -127,6 +164,8 @@ pub struct NativeLaunch {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub env_remove: Vec<String>,
     pub cwd: Option<PathBuf>,
 }
 
@@ -178,6 +217,10 @@ pub enum EngineEvent {
         session: SessionId,
         config: SessionConfig,
     },
+    SessionGoal {
+        session: SessionId,
+        goal: Option<SessionGoal>,
+    },
     Capabilities {
         account: AccountId,
         capabilities: Capabilities,
@@ -201,6 +244,10 @@ pub enum EngineEvent {
     Usage {
         account: AccountId,
         state: UsageState,
+    },
+    TokenSpend {
+        account: AccountId,
+        spend: TokenSpend,
     },
     Notice(Notice),
 }

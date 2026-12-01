@@ -27,6 +27,44 @@ impl ProviderId {
             ProviderId::Devin => 'D',
         }
     }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            ProviderId::Codex => "codex",
+            ProviderId::Claude => "claude",
+            ProviderId::Devin => "devin",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.slug().eq_ignore_ascii_case(trimmed))
+    }
+
+    pub fn login_methods(self) -> &'static [LoginMethod] {
+        match self {
+            ProviderId::Codex => &[
+                LoginMethod::Browser,
+                LoginMethod::Token,
+                LoginMethod::Terminal,
+                LoginMethod::Folder,
+            ],
+            ProviderId::Claude => &[
+                LoginMethod::Browser,
+                LoginMethod::Token,
+                LoginMethod::Terminal,
+                LoginMethod::Folder,
+            ],
+            ProviderId::Devin => &[
+                LoginMethod::Browser,
+                LoginMethod::Acp,
+                LoginMethod::Token,
+                LoginMethod::Terminal,
+            ],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,25 +83,51 @@ pub enum Profile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LoginMethod {
     Browser,
+    Acp,
     Terminal,
     Token,
     Folder,
 }
 
 impl LoginMethod {
+    pub const ALL: [Self; 5] = [
+        Self::Browser,
+        Self::Acp,
+        Self::Terminal,
+        Self::Token,
+        Self::Folder,
+    ];
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Browser => "browser",
+            Self::Acp => "acp",
             Self::Terminal => "terminal",
             Self::Token => "token",
             Self::Folder => "folder",
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Browser => "Browser",
+            Self::Acp => "ACP",
+            Self::Terminal => "CLI",
+            Self::Token => "API key",
+            Self::Folder => "Folder",
+        }
+    }
+
+    pub fn needs_input(self) -> bool {
+        matches!(self, Self::Token | Self::Folder)
+    }
+
+    pub fn is_secret(self) -> bool {
+        matches!(self, Self::Token)
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Browser, Self::Terminal, Self::Token, Self::Folder]
-            .into_iter()
-            .find(|method| method.id() == text)
+        Self::ALL.into_iter().find(|method| method.id() == text)
     }
 }
 
@@ -141,6 +205,8 @@ pub struct Account {
     pub profile: Profile,
     #[serde(default)]
     pub login: Vec<LoginMethod>,
+    #[serde(default)]
+    pub removable: bool,
 }
 
 impl Account {
@@ -152,6 +218,25 @@ impl Account {
 
     pub fn display_name(&self) -> String {
         format!("{} {}", self.provider.name(), self.label)
+    }
+
+    pub fn slug(&self) -> String {
+        let mut out = String::from(self.provider.slug());
+        out.push('-');
+        let mut last_dash = true;
+        for ch in self.label.chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch.to_ascii_lowercase());
+                last_dash = false;
+            } else if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+        while out.ends_with('-') {
+            out.pop();
+        }
+        out
     }
 }
 
@@ -168,8 +253,10 @@ mod tests {
             identity: None,
             profile: Profile::Adopted,
             login: Vec::new(),
+            removable: false,
         };
         assert_eq!(account.badge(), "Xw");
         assert_eq!(account.display_name(), "Codex Work");
+        assert_eq!(account.slug(), "codex-work");
     }
 }

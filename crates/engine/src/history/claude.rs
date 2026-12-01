@@ -1,9 +1,10 @@
-use super::{Builder, Found, Source, header_lines, lines, modified, text_of, title_from};
-use hl_core::AccountSlot;
+use super::{
+    AccountRef, Builder, Found, Source, header_lines, lines, modified, text_of, title_from,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub(super) fn scan(home: &Path, limit: usize) -> Vec<Found> {
+pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found> {
     let mut files: Vec<(chrono::DateTime<chrono::Utc>, PathBuf)> =
         std::fs::read_dir(home.join("projects"))
             .into_iter()
@@ -32,7 +33,7 @@ pub(super) fn scan(home: &Path, limit: usize) -> Vec<Found> {
         .filter_map(|(updated_at, path)| {
             let (cwd, title) = header(&path)?;
             Some(Found {
-                slot: AccountSlot::ClaudeMain,
+                account: account.clone(),
                 native_id: path.file_stem()?.to_string_lossy().into_owned(),
                 title: title?,
                 cwd,
@@ -156,7 +157,11 @@ mod tests {
             .join("\n"),
         )
         .unwrap();
-        let found = scan(home.path(), 10);
+        let found = scan(
+            &AccountRef::from_slot(hl_core::AccountSlot::ClaudeMain),
+            home.path(),
+            10,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Fix the red build");
         assert_eq!(found[0].native_id, "5f0c");
