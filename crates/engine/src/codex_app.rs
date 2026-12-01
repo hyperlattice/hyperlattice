@@ -1,6 +1,6 @@
 use crate::agent::{
     AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, SessionControl, SessionNotice,
-    clip_tail, fail_session, last_stderr,
+    auto_approval, clip_tail, fail_session, last_stderr,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
@@ -49,7 +49,11 @@ enum Call {
 }
 
 enum Ask {
-    Approval(Value),
+    Approval {
+        rpc: Value,
+        kind: ToolKind,
+        options: Vec<PermissionOption>,
+    },
     Question {
         rpc: Value,
         ids: Vec<(String, String)>,
@@ -439,10 +443,7 @@ impl Client {
                     }
                     Some(SessionControl::Cancel) => self.cancel().await?,
                     Some(SessionControl::RespondPermission { request, option }) => {
-                        if let Some(Ask::Approval(rpc)) = self.asks.remove(&request) {
-                            self.respond(rpc, json!({ "decision": option })).await?;
-                            self.resume_running();
-                        }
+                        self.approve(&request, &option).await?;
                     }
                     Some(SessionControl::RespondQuestion { request, answers }) => {
                         if let Some(Ask::Question { rpc, ids }) = self.asks.remove(&request) {
@@ -456,7 +457,10 @@ impl Client {
                             self.resume_running();
                         }
                     }
-                    Some(SessionControl::SetSetting(setting)) => self.apply(setting),
+                    Some(SessionControl::SetSetting(setting)) => {
+                        self.apply(setting);
+                        self.approve_allowed().await?;
+                    }
                     Some(SessionControl::Close) | None => {
                         if self.busy {
                             let _ = self.interrupt().await;
@@ -475,6 +479,39 @@ impl Client {
                 }
             }
         }
+    }
+
+    async fn approve(&mut self, request: &RequestId, option: &str) -> Result<(), String> {
+        if !matches!(self.asks.get(request), Some(Ask::Approval { .. })) {
+            return Ok(());
+        }
+        if let Some(Ask::Approval { rpc, .. }) = self.asks.remove(request) {
+            self.respond(rpc, json!({ "decision": option })).await?;
+            self.resume_running();
+        }
+        Ok(())
+    }
+
+    async fn approve_allowed(&mut self) -> Result<(), String> {
+        let approved: Vec<(RequestId, String)> = self
+            .asks
+            .iter()
+            .filter_map(|(request, ask)| match ask {
+                Ask::Approval { kind, options, .. } => {
+                    auto_approval(self.config.permission.as_deref(), *kind, options)
+                        .map(|option| (request.clone(), option))
+                }
+                Ask::Question { .. } => None,
+            })
+            .collect();
+        for (request, option) in approved {
+            self.emit(AgentEvent::PermissionResolved {
+                id: request.clone(),
+                option: option.clone(),
+            });
+            self.approve(&request, &option).await?;
+        }
+        Ok(())
     }
 
     fn resume_running(&self) {
@@ -574,7 +611,9 @@ impl Client {
         self.cancelling = true;
         for (_, ask) in std::mem::take(&mut self.asks) {
             match ask {
-                Ask::Approval(rpc) => self.respond(rpc, json!({ "decision": "cancel" })).await?,
+                Ask::Approval { rpc, .. } => {
+                    self.respond(rpc, json!({ "decision": "cancel" })).await?
+                }
                 Ask::Question { rpc, .. } => self.respond(rpc, json!({ "answers": {} })).await?,
             }
         }
@@ -916,7 +955,21 @@ impl Client {
                     kind,
                 })
                 .to_vec();
-                let id = self.ask(Ask::Approval(rpc));
+                let kind = if method == "item/fileChange/requestApproval" {
+                    ToolKind::Edit
+                } else {
+                    ToolKind::Execute
+                };
+                if let Some(option) =
+                    auto_approval(self.config.permission.as_deref(), kind, &options)
+                {
+                    return self.respond(rpc, json!({ "decision": option })).await;
+                }
+                let id = self.ask(Ask::Approval {
+                    rpc,
+                    kind,
+                    options: options.clone(),
+                });
                 self.status(SessionStatus::WaitingPermission);
                 self.emit(AgentEvent::PermissionRequest {
                     id,
@@ -1511,6 +1564,91 @@ mod tests {
             AgentEvent::TurnEnded(StopReason::EndTurn)
         );
         watch.status(SessionStatus::Idle).await;
+        handle.control.send(SessionControl::Close).unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_access_set_mid_turn_accepts_the_waiting_and_later_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SessionConfig {
+            permission: Some("auto".into()),
+            ..SessionConfig::default()
+        };
+        let spec = spec(dir.path().to_owned(), None, config);
+        let (handle, mut watch) = start(
+            spec,
+            connector(|mut peer| async move {
+                peer.handshake("thr-a").await;
+                let turn = peer.expect("turn/start").await;
+                peer.reply(&turn, json!({ "turn": { "id": "turn-a" } }))
+                    .await;
+                let approval = |id: u64, method: &str| {
+                    json!({
+                        "id": id,
+                        "method": method,
+                        "params": { "threadId": "thr-a", "itemId": format!("i{id}"), "command": "rm -rf build" }
+                    })
+                };
+                peer.send(approval(0, "item/commandExecution/requestApproval"))
+                    .await;
+                let first = peer.read().await;
+                assert_eq!(
+                    (first["id"].clone(), first["result"]["decision"].clone()),
+                    (json!(0), json!("accept"))
+                );
+                peer.send(approval(1, "item/fileChange/requestApproval"))
+                    .await;
+                let second = peer.read().await;
+                assert_eq!(
+                    (second["id"].clone(), second["result"]["decision"].clone()),
+                    (json!(1), json!("accept"))
+                );
+                peer.notify(
+                    "turn/completed",
+                    json!({ "threadId": "thr-a", "turn": { "id": "turn-a", "status": "completed" } }),
+                )
+                .await;
+                let _ = peer.lines.next_line().await;
+            }),
+        );
+        handle.control.send(prompt("clean")).unwrap();
+        let id = loop {
+            if let AgentEvent::PermissionRequest { id, .. } = watch.agent().await {
+                break id;
+            }
+        };
+        handle
+            .control
+            .send(SessionControl::SetSetting(SessionSetting::Permission(
+                "full-access".into(),
+            )))
+            .unwrap();
+        let mut rest = Vec::new();
+        loop {
+            match watch.agent().await {
+                AgentEvent::TurnEnded(reason) => {
+                    assert_eq!(reason, StopReason::EndTurn);
+                    break;
+                }
+                event => rest.push(event),
+            }
+        }
+        let asks: Vec<&AgentEvent> = rest
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentEvent::PermissionRequest { .. } | AgentEvent::PermissionResolved { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            asks,
+            [&AgentEvent::PermissionResolved {
+                id,
+                option: "accept".into()
+            }]
+        );
         handle.control.send(SessionControl::Close).unwrap();
     }
 

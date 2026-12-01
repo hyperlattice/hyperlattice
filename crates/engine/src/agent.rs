@@ -1,6 +1,7 @@
 use hl_core::{
-    AccountId, AgentEvent, Attachment, EngineEvent, ModeInfo, ModelInfo, ProviderError, RequestId,
-    ReviewTarget, SessionConfig, SessionId, SessionSetting, SessionStatus, SlashCommand,
+    AccountId, AgentEvent, Attachment, EngineEvent, ModeInfo, ModelInfo, PermissionKind,
+    PermissionOption, ProviderError, RequestId, ReviewTarget, SessionConfig, SessionId,
+    SessionSetting, SessionStatus, SlashCommand, ToolKind,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -243,4 +244,65 @@ pub(crate) fn clip_tail(text: &str, limit: usize) -> String {
         start += 1;
     }
     format!("…{}", &text[start..])
+}
+
+pub(crate) fn auto_approval(
+    permission: Option<&str>,
+    kind: ToolKind,
+    options: &[PermissionOption],
+) -> Option<String> {
+    let approves = match permission? {
+        "bypass" | "full-access" => true,
+        "accept-edits" => matches!(kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move),
+        _ => false,
+    };
+    if !approves {
+        return None;
+    }
+    [PermissionKind::AllowOnce, PermissionKind::AllowAlways]
+        .iter()
+        .find_map(|wanted| options.iter().find(|option| option.kind == *wanted))
+        .map(|option| option.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> Vec<PermissionOption> {
+        [
+            ("always", PermissionKind::AllowAlways),
+            ("once", PermissionKind::AllowOnce),
+            ("reject", PermissionKind::RejectOnce),
+        ]
+        .map(|(id, kind)| PermissionOption {
+            id: id.into(),
+            label: id.into(),
+            kind,
+        })
+        .to_vec()
+    }
+
+    #[test]
+    fn the_permission_mode_decides_which_requests_are_approved_without_asking() {
+        let pick = |mode, kind| auto_approval(mode, kind, &options());
+        assert_eq!(pick(Some("bypass"), ToolKind::Execute), Some("once".into()));
+        assert_eq!(
+            pick(Some("full-access"), ToolKind::Fetch),
+            Some("once".into())
+        );
+        assert_eq!(
+            pick(Some("accept-edits"), ToolKind::Edit),
+            Some("once".into())
+        );
+        assert_eq!(pick(Some("accept-edits"), ToolKind::Execute), None);
+        assert_eq!(pick(Some("ask"), ToolKind::Edit), None);
+        assert_eq!(pick(Some("auto"), ToolKind::Execute), None);
+        assert_eq!(pick(None, ToolKind::Edit), None);
+        let reject_only = &options()[2..];
+        assert_eq!(
+            auto_approval(Some("bypass"), ToolKind::Edit, reject_only),
+            None
+        );
+    }
 }

@@ -1,6 +1,6 @@
 use crate::agent::{
     AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, SessionControl, SessionNotice,
-    compact_prompt, fail_session, last_stderr, review_prompt,
+    auto_approval, compact_prompt, fail_session, last_stderr, review_prompt,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
@@ -161,7 +161,14 @@ struct AcpClient {
     model_config_id: Option<String>,
     mode_config_id: Option<String>,
     active_prompt_id: Option<u64>,
-    pending_permissions: HashMap<RequestId, Value>,
+    permission: Option<String>,
+    pending_permissions: HashMap<RequestId, PendingPermission>,
+}
+
+struct PendingPermission {
+    rpc: Value,
+    kind: ToolKind,
+    options: Vec<PermissionOption>,
 }
 
 async fn connect_and_initialize(
@@ -191,6 +198,7 @@ async fn connect_and_initialize(
         model_config_id: None,
         mode_config_id: None,
         active_prompt_id: None,
+        permission: spec.config.permission.clone(),
         pending_permissions: HashMap::new(),
     };
     let init_res = client
@@ -377,6 +385,9 @@ async fn run_connected(
                         cancel_deadline = Some(Box::pin(sleep(CANCEL_GRACE)));
                     }
                 }
+                Some(SessionControl::SetSetting(SessionSetting::Permission(mode))) => {
+                    client.set_permission(mode).await?;
+                }
                 Some(SessionControl::SetSetting(setting)) => {
                     if client.active_prompt_id.is_none() {
                         let _ = client.apply_setting(&setting).await;
@@ -560,7 +571,11 @@ impl AcpClient {
             }
         }))
         .await?;
-        let pending: Vec<Value> = self.pending_permissions.drain().map(|(_, id)| id).collect();
+        let pending: Vec<Value> = self
+            .pending_permissions
+            .drain()
+            .map(|(_, pending)| pending.rpc)
+            .collect();
         for rpc_id in pending {
             self.send_json(&json!({
                 "jsonrpc": "2.0",
@@ -581,9 +596,17 @@ impl AcpClient {
         request: &RequestId,
         option: &str,
     ) -> Result<(), String> {
-        let Some(rpc_id) = self.pending_permissions.remove(request) else {
+        let Some(pending) = self.pending_permissions.remove(request) else {
             return Ok(());
         };
+        self.select_option(pending.rpc, option).await?;
+        if self.pending_permissions.is_empty() && self.active_prompt_id.is_some() {
+            self.emit_status(SessionStatus::Running);
+        }
+        Ok(())
+    }
+
+    async fn select_option(&mut self, rpc_id: Value, option: &str) -> Result<(), String> {
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": rpc_id,
@@ -594,15 +617,35 @@ impl AcpClient {
                 }
             }
         }))
-        .await?;
-        if self.pending_permissions.is_empty() && self.active_prompt_id.is_some() {
-            self.emit_status(SessionStatus::Running);
+        .await
+    }
+
+    async fn set_permission(&mut self, mode: String) -> Result<(), String> {
+        self.permission = Some(mode);
+        let approved: Vec<(RequestId, String)> = self
+            .pending_permissions
+            .iter()
+            .filter_map(|(request, pending)| {
+                auto_approval(self.permission.as_deref(), pending.kind, &pending.options)
+                    .map(|option| (request.clone(), option))
+            })
+            .collect();
+        for (request, option) in approved {
+            self.emit_agent(AgentEvent::PermissionResolved {
+                id: request.clone(),
+                option: option.clone(),
+            });
+            self.respond_permission(&request, &option).await?;
         }
         Ok(())
     }
 
     async fn apply_setting(&mut self, setting: &SessionSetting) -> Result<(), String> {
         match setting {
+            SessionSetting::Permission(mode) => {
+                self.permission = Some(mode.clone());
+                Ok(())
+            }
             SessionSetting::Mode(mode) if self.advertised_modes.contains(mode) => {
                 let id = self.next_id();
                 if let Some(config_id) = &self.mode_config_id {
@@ -665,7 +708,8 @@ impl AcpClient {
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             if let Some(rpc_id) = message.get("id") {
                 if method == "session/request_permission" {
-                    self.handle_permission_request(rpc_id.clone(), &message["params"]);
+                    self.handle_permission_request(rpc_id.clone(), &message["params"])
+                        .await?;
                 } else {
                     self.send_method_not_supported(rpc_id, method).await?;
                 }
@@ -709,8 +753,13 @@ impl AcpClient {
         Ok(TurnState::Completed)
     }
 
-    fn handle_permission_request(&mut self, rpc_id: Value, params: &Value) {
+    async fn handle_permission_request(
+        &mut self,
+        rpc_id: Value,
+        params: &Value,
+    ) -> Result<(), String> {
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let kind = parse_tool_kind(tool_call.get("kind").and_then(Value::as_str));
         let tool_call_id = tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
@@ -729,7 +778,7 @@ impl AcpClient {
             self.seen_tools.insert(id.0.clone());
             self.emit_agent(AgentEvent::ToolCall(ToolCall {
                 id: id.clone(),
-                kind: parse_tool_kind(tool_call.get("kind").and_then(Value::as_str)),
+                kind,
                 title: title.clone(),
                 status: parse_tool_status(tool_call.get("status").and_then(Value::as_str))
                     .unwrap_or(ToolStatus::Pending),
@@ -773,9 +822,20 @@ impl AcpClient {
             ];
         }
 
+        if let Some(option) = auto_approval(self.permission.as_deref(), kind, &options) {
+            return self.select_option(rpc_id, &option).await;
+        }
+
         self.next_perm_id += 1;
         let request_id = RequestId::new(format!("acp-perm-{}", self.next_perm_id));
-        self.pending_permissions.insert(request_id.clone(), rpc_id);
+        self.pending_permissions.insert(
+            request_id.clone(),
+            PendingPermission {
+                rpc: rpc_id,
+                kind,
+                options: options.clone(),
+            },
+        );
         self.emit_status(SessionStatus::WaitingPermission);
         self.emit_agent(AgentEvent::PermissionRequest {
             id: request_id,
@@ -783,6 +843,7 @@ impl AcpClient {
             title,
             options,
         });
+        Ok(())
     }
 
     fn handle_session_update(&mut self, params: &Value, suppress_replay: bool) {
@@ -1973,6 +2034,94 @@ mod tests {
             }
         }
         assert!(saw_cancelled);
+    }
+
+    #[tokio::test]
+    async fn switching_to_bypass_answers_the_waiting_request_and_skips_later_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = test_spec(dir.path().to_owned(), None);
+        let connector = duplex_connector(Vec::new(), |mut peer| async move {
+            let init = peer.read().await;
+            peer.send(
+                json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await;
+            let created = peer.read().await;
+            peer.send(json!({ "jsonrpc": "2.0", "id": created["id"], "result": { "sessionId": "devin-bypass" } }))
+                .await;
+            let prompt = peer.read().await;
+            let ask = |id: u64, tool: &str| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "devin-bypass",
+                        "toolCall": { "toolCallId": tool, "title": "Run command", "kind": "execute" },
+                        "options": [
+                            { "optionId": "always", "name": "Always", "kind": "allow_always" },
+                            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                            { "optionId": "reject", "name": "Reject", "kind": "reject_once" }
+                        ]
+                    }
+                })
+            };
+            peer.send(ask(7, "c1")).await;
+            let first = peer.read().await;
+            assert_eq!(first["id"], 7);
+            assert_eq!(first["result"]["outcome"]["optionId"], "allow");
+            peer.send(ask(8, "c2")).await;
+            let second = peer.read().await;
+            assert_eq!(second["id"], 8);
+            assert_eq!(second["result"]["outcome"]["optionId"], "allow");
+            peer.send(json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": { "stopReason": "end_turn" } }))
+                .await;
+        });
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
+        let handle = spawn_session(spec, connector, events_tx, notices_tx);
+        handle
+            .control
+            .send(SessionControl::Prompt {
+                text: "run tests".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        let (mut asked, mut resolved, mut ended) = (Vec::new(), Vec::new(), false);
+        while let Ok(Some(event)) = timeout(Duration::from_secs(5), events_rx.recv()).await {
+            match event {
+                EngineEvent::Agent {
+                    event: AgentEvent::PermissionRequest { id, .. },
+                    ..
+                } => {
+                    asked.push(id);
+                    handle
+                        .control
+                        .send(SessionControl::SetSetting(SessionSetting::Permission(
+                            "bypass".into(),
+                        )))
+                        .unwrap();
+                }
+                EngineEvent::Agent {
+                    event: AgentEvent::PermissionResolved { id, option },
+                    ..
+                } => resolved.push((id, option)),
+                EngineEvent::Agent {
+                    event: AgentEvent::TurnEnded(StopReason::EndTurn),
+                    ..
+                } => ended = true,
+                EngineEvent::SessionStatus {
+                    status: SessionStatus::Idle | SessionStatus::Failed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert!(ended);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(resolved, vec![(asked[0].clone(), "allow".to_owned())]);
     }
 
     #[tokio::test]

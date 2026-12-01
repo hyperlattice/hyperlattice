@@ -10,8 +10,8 @@ use crate::theme::{Role, Theme};
 use crate::{paths, ui};
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
-    PlanItem, PlanProposal, ProviderError, RequestId, StopReason, SubagentInfo, ToolCall,
-    ToolCallId, ToolContent,
+    PlanItem, PlanProposal, ProviderError, RequestId, SessionStatus, StopReason, SubagentInfo,
+    ToolCall, ToolCallId, ToolContent,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -138,6 +138,7 @@ impl Transcript {
                 options: options.clone(),
                 answer: None,
             })),
+            AgentEvent::PermissionResolved { id, option } => self.answer_permission(id, option),
             AgentEvent::QuestionRequest {
                 id,
                 title,
@@ -612,6 +613,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
 enum Fold {
     Group(usize),
     Item(usize),
+    Thinking,
 }
 
 impl Fold {
@@ -619,10 +621,14 @@ impl Fold {
         match self {
             Self::Group(index) => format!("group:{index}"),
             Self::Item(index) => format!("item:{index}"),
+            Self::Thinking => "thinking".into(),
         }
     }
 
     fn parse(text: &str) -> Option<Self> {
+        if text == "thinking" {
+            return Some(Self::Thinking);
+        }
         let (kind, index) = text.split_once(':')?;
         let index = index.parse().ok()?;
         match kind {
@@ -839,11 +845,20 @@ fn all_rows(
     } else {
         render::banner(&banner(model, active, keymap), theme, width)
     };
-    if let Some(transcript) = active.and_then(|id| model.transcripts.get(&id)) {
-        rows.extend(render::rows(state, transcript, theme, width));
+    if let Some(id) = active {
+        let transcript = model.transcripts.get(&id);
+        if let Some(transcript) = transcript {
+            rows.extend(render::rows(state, transcript, theme, width));
+        }
+        if model.status_of(id) == SessionStatus::Running {
+            let frame = model.now.timestamp_millis().div_euclid(THINKING_FRAME_MS);
+            rows.extend(render::thinking(state, transcript, frame, theme, width));
+        }
     }
     rows
 }
+
+const THINKING_FRAME_MS: i64 = 400;
 
 fn top(state: &State, rows: usize, height: u16) -> usize {
     let max = rows.saturating_sub(usize::from(height));
@@ -1305,7 +1320,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if !state.expanded.remove(&fold) {
                             state.expanded.insert(fold);
                         }
-                        state.top = Some(first);
+                        if fold != Fold::Thinking || state.top.is_some() {
+                            state.top = Some(first);
+                        }
                         state.selected = Some(fold);
                     }
                 }
@@ -1500,6 +1517,62 @@ mod tests {
     }
 
     #[test]
+    fn switching_permission_mode_at_a_prompt_lets_the_engine_answer_it() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let agent = |event| Action::Engine(EngineEvent::Agent { session, event });
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::WaitingPermission,
+            }),
+        );
+        for event in turn_events("add retry", 1) {
+            dispatch(&mut state, agent(event));
+        }
+        let request = state
+            .model
+            .active_transcript()
+            .and_then(Transcript::pending_permission)
+            .expect("pending")
+            .id
+            .clone();
+        assert!(render(&state).contains("[y] once [a] always [n] reject"));
+
+        press(&mut state, "alt+a");
+        assert!(render(&state).contains("full-access"));
+        press(&mut state, "down");
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(hl_core::EngineCommand::SetSessionConfig {
+                setting: hl_core::SessionSetting::Permission(mode),
+                ..
+            }) if mode == "full-access"
+        )));
+
+        dispatch(
+            &mut state,
+            agent(AgentEvent::PermissionResolved {
+                id: request,
+                option: "allow-once".into(),
+            }),
+        );
+        assert!(!render(&state).contains("[y] once [a] always [n] reject"));
+        assert!(
+            state
+                .model
+                .active_transcript()
+                .unwrap()
+                .pending_permission()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_cancelled_turn_leaves_no_pending_permission() {
         let mut transcript = replay(&turn_events("add retry", 1));
         transcript.apply(&AgentEvent::TurnEnded(StopReason::Cancelled));
@@ -1569,6 +1642,73 @@ mod tests {
         press(&mut state, "tab");
         press(&mut state, "enter");
         assert!(render(&state).contains("+new line"));
+    }
+
+    #[test]
+    fn a_running_turn_shows_a_thinking_bar_that_expands_to_its_commands() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let at = |ms| chrono::DateTime::from_timestamp_millis(ms).unwrap();
+        dispatch(&mut state, Action::Tick(at(0)));
+        assert!(!render(&state).contains("thinking."));
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Running,
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("▸ thinking.") && !screen.contains("thinking.."));
+        dispatch(&mut state, Action::Tick(at(THINKING_FRAME_MS)));
+        assert!(render(&state).contains("thinking.."));
+        dispatch(&mut state, Action::Tick(at(2 * THINKING_FRAME_MS)));
+        assert!(render(&state).contains("thinking..."));
+
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::ToolCall(ToolCall {
+                    id: ToolCallId::new("probe"),
+                    kind: hl_core::ToolKind::Execute,
+                    title: "cargo test -p probe".into(),
+                    status: hl_core::ToolStatus::InProgress,
+                    content: Vec::new(),
+                }),
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("thinking...  · 1 command"));
+        let (row, _) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("▸ thinking"))
+            .unwrap();
+        let column = screen.lines().nth(row).unwrap().find('▸').unwrap();
+        let column = screen.lines().nth(row).unwrap()[..column].chars().count();
+        dispatch(
+            &mut state,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: column as u16,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("▾ thinking"));
+        assert!(screen.contains("      ● $ cargo test -p probe"));
+
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        assert!(!render(&state).contains("thinking..."));
     }
 
     #[test]

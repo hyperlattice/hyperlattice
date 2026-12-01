@@ -171,6 +171,71 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
     rows
 }
 
+pub(super) fn thinking(
+    state: &State,
+    transcript: Option<&Transcript>,
+    frame: i64,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Row> {
+    let commands: Vec<String> = transcript
+        .map(|transcript| {
+            let turn = transcript
+                .items
+                .iter()
+                .rposition(|item| matches!(item, Item::User(_)))
+                .map_or(0, |index| index + 1);
+            transcript.items[turn..]
+                .iter()
+                .filter(|item| is_work(item) && !matches!(item, Item::Plan(_) | Item::Diff(_)))
+                .map(work_title)
+                .collect()
+        })
+        .unwrap_or_default();
+    let open = state.verbose || state.expanded.contains(&Fold::Thinking);
+    let caret = if open { "▾" } else { "▸" };
+    let dots = ".".repeat(frame.rem_euclid(3) as usize + 1);
+    let count = match commands.len() {
+        0 => String::new(),
+        1 => "  · 1 command".into(),
+        n => format!("  · {n} commands"),
+    };
+    let mut rows = Vec::new();
+    push(
+        &mut rows,
+        Line::from(vec![
+            Span::styled(format!("  {caret} "), theme.fg(Role::TextMuted)),
+            Span::styled(
+                format!("thinking{dots:<3}"),
+                theme.fg(Role::StatusRunning).add_modifier(Modifier::ITALIC),
+            ),
+            Span::styled(count, theme.fg(Role::TextMuted)),
+        ]),
+        Some(Fold::Thinking),
+        width,
+    );
+    if open {
+        if commands.is_empty() {
+            push(
+                &mut rows,
+                Line::styled("      No commands yet", theme.fg(Role::TextMuted)),
+                None,
+                width,
+            );
+        }
+        for command in commands {
+            push(
+                &mut rows,
+                Line::styled(format!("      {command}"), theme.fg(Role::WorkSummary)),
+                None,
+                width,
+            );
+        }
+    }
+    rows.push(blank());
+    rows
+}
+
 pub(super) struct Banner {
     pub facts: Vec<(&'static str, String)>,
     pub tips: Vec<String>,

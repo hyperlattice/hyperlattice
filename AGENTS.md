@@ -33,6 +33,10 @@ Split-screen panes are Hyperlattice chats, not shells. They open side by side on
 
 The prompt box's bottom row is the only status bar. `composer::bar` lays it out: the `/statusline` items on the left (model, effort and speed by default, with `default model` and `default effort` until the agent reports real values), then any run status and the `Alt+Enter new line` hint on the right. When the composer is framed, `layout::compute` reserves no footer row, so nothing is drawn under the prompt box. The header's top right ends with a clickable `Ctrl+T to split` hint read from the keymap. Speed is only a stored setting: no agent client sends `SessionConfig::fast` yet.
 
+While the target chat's status is `SessionStatus::Running`, the transcript ends with a `thinking.` / `thinking..` / `thinking...` row (`render::thinking`). The dots advance every `THINKING_FRAME_MS` of `model.now`, so tests drive them with `Action::Tick`. The row is `Fold::Thinking`: clicking it or pressing Enter on it lists the current turn's tool, shell and subagent commands.
+
+`agent::auto_approval` decides which permission requests the chosen permission mode answers without asking: `bypass` and `full-access` approve everything, and `accept-edits` approves edits. `acp.rs` and `codex_app.rs` apply it to new requests, and also to waiting ones when the mode changes mid-turn. A waiting request answered this way is reported as `AgentEvent::PermissionResolved`. `Alt+A` opens the permission picker from a waiting prompt too.
+
 Only `EngineCommand::OpenInCli` and terminal sign-in emit `EngineEvent::Launch`. `runtime.rs` pauses its input reader, leaves the alternate screen, runs the CLI with inherited stdio, then restores the screen and sends `EngineCommand::LaunchEnded`.
 
 Review a changed snapshot with `cargo insta review`, or accept all of them with `INSTA_UPDATE=always cargo test`.

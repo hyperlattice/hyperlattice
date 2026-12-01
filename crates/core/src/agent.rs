@@ -18,6 +18,10 @@ pub enum AgentEvent {
         title: String,
         options: Vec<PermissionOption>,
     },
+    PermissionResolved {
+        id: RequestId,
+        option: String,
+    },
     QuestionRequest {
         id: RequestId,
         title: String,

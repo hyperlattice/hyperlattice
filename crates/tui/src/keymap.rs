@@ -656,7 +656,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("composerFocus"),
     ),
-    ("alt+a", "composer.permission", None, Some("composerFocus")),
+    (
+        "alt+a",
+        "composer.permission",
+        None,
+        Some("composerFocus || (permissionPending && transcriptFocus)"),
+    ),
     ("alt+.", "composer.effortUp", None, Some("composerFocus")),
     ("shift+up", "composer.effortUp", None, Some("composerFocus")),
     ("alt+,", "composer.effortDown", None, Some("composerFocus")),
