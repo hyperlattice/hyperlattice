@@ -277,31 +277,20 @@ fn tail_values(
     Ok(Some(records))
 }
 
-fn header_text(path: &Path) -> String {
-    let mut bytes = Vec::new();
-    let _ =
-        std::fs::File::open(path).and_then(|file| file.take(HEADER_BYTES).read_to_end(&mut bytes));
-    let valid = match std::str::from_utf8(&bytes) {
-        Ok(_) => bytes.len(),
-        Err(error) => line_end(&bytes[..error.valid_up_to()]),
+fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
     };
-    bytes.truncate(valid);
-    String::from_utf8(bytes).unwrap_or_default()
-}
-
-fn line_end(bytes: &[u8]) -> usize {
-    bytes
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .map_or(0, |at| at + 1)
-}
-
-fn header_lines(path: &Path) -> impl Iterator<Item = String> {
-    std::fs::File::open(path).ok().into_iter().flat_map(|file| {
-        BufReader::new(file.take(HEADER_BYTES))
-            .lines()
-            .map_while(Result::ok)
-    })
+    let mut reader = BufReader::new(file.take(HEADER_BYTES));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if inspect(&line) => {}
+            Ok(_) => break,
+        }
+    }
 }
 
 fn title_from(text: &str) -> Option<String> {
@@ -630,11 +619,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chat.jsonl");
         std::fs::write(&path, b"first\r\nsecond\n\xffbad\nafter\n").unwrap();
-        assert_eq!(
-            header_text(&path).lines().collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-        assert_eq!(header_lines(&path).collect::<Vec<_>>(), ["first", "second"]);
+        let mut seen = Vec::new();
+        scan_header(&path, |line| {
+            seen.push(line.trim_end().to_owned());
+            true
+        });
+        assert_eq!(seen, ["first", "second"]);
     }
 
     #[test]
@@ -647,7 +637,12 @@ mod tests {
         let record = format!("{prefix}{padding}{suffix}");
         assert_eq!(record.len(), HEADER_BYTES as usize);
         std::fs::write(&path, record).unwrap();
-        assert_eq!(header_text(&path).len(), HEADER_BYTES as usize);
+        let mut length = 0;
+        scan_header(&path, |line| {
+            length += line.len();
+            true
+        });
+        assert_eq!(length, HEADER_BYTES as usize);
     }
 
     #[test]
