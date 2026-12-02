@@ -1253,6 +1253,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             state.pending_carry_draft = None;
         }
         EngineEvent::History { session, .. } => touches_active = active == Some(*session),
+        EngineEvent::SessionCleared { session } => {
+            state.context_alerts.remove(session);
+        }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
@@ -1275,7 +1278,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                             NoticeLevel::Info
                         },
                         format!(
-                            "{} is at {pct:.0}% context. Use /compact before the window fills.",
+                            "Context {pct:.0}%: use /compact before the window fills ({}).",
                             title(*session)
                         ),
                     ));
@@ -3007,7 +3010,7 @@ mod tests {
             }),
         );
         let screen = render(&state);
-        assert!(screen.contains("85% context") && screen.contains("/compact"));
+        assert!(screen.contains("Context 85%") && screen.contains("/compact"));
 
         update(
             &mut state,
@@ -3020,7 +3023,13 @@ mod tests {
                 },
             }),
         );
-        assert!(render(&state).contains("96% context"));
+        assert!(render(&state).contains("Context 96%"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        assert!(!state.context_alerts.contains_key(&session));
     }
 
     #[test]
