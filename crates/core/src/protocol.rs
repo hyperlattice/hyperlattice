@@ -158,6 +158,13 @@ pub enum EngineCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCommand {
+    pub name: String,
+    pub description: String,
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeLaunch {
     pub id: u64,
     pub title: String,
@@ -216,6 +223,10 @@ pub enum EngineEvent {
     SessionConfig {
         session: SessionId,
         config: SessionConfig,
+    },
+    PromptCommands {
+        session: SessionId,
+        commands: Vec<PromptCommand>,
     },
     SessionGoal {
         session: SessionId,

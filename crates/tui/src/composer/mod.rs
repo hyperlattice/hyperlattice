@@ -18,7 +18,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Margin, Rect};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
@@ -846,7 +846,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             "composer.slash" => {
                 if let Some(name) = command.arg {
-                    let text = format!("/{name}");
+                    let raw = name.clone();
+                    let (name, args) = match name.split_once(char::is_whitespace) {
+                        Some((name, args)) => (name, args.trim()),
+                        None => (name.as_str(), ""),
+                    };
+                    let project = command
+                        .target
+                        .or(cx.active)
+                        .and_then(|session| cx.model.prompt_commands.get(&session))
+                        .into_iter()
+                        .flatten()
+                        .find(|entry| entry.name.eq_ignore_ascii_case(name));
+                    let text = if let Some(project) = project {
+                        let mut text = if project.prompt.contains("$ARGUMENTS") {
+                            project.prompt.replace("$ARGUMENTS", args)
+                        } else if args.is_empty() {
+                            project.prompt.clone()
+                        } else {
+                            format!("{}\n\n{args}", project.prompt)
+                        };
+                        if text.ends_with('\n') {
+                            text.pop();
+                        }
+                        text
+                    } else {
+                        format!("/{raw}")
+                    };
                     if let Some(session) = command.target {
                         return vec![submit(
                             session,
@@ -2600,6 +2626,21 @@ fn slash_entries(
     let aliases = SLASH_NAMES
         .iter()
         .filter_map(|&(name, id)| builtin_slash_entry(name, id, registry, keymap));
+    let project = active
+        .and_then(|id| model.prompt_commands.get(&id))
+        .into_iter()
+        .flatten()
+        .filter_map(|slash| {
+            if builtin_slash_name(&slash.name) {
+                return None;
+            }
+            Some(SlashEntry {
+                name: slash.name.clone(),
+                title: slash.description.clone(),
+                command: Command::with_arg("composer.slash", slash.name.clone()),
+                key: None,
+            })
+        });
     let native = active
         .and_then(|id| model.session(id))
         .and_then(|session| model.capabilities.get(&session.account))
@@ -2625,9 +2666,12 @@ fn slash_entries(
             .find(|(name, _)| query.eq_ignore_ascii_case(name))
             .map(|(_, id)| *id)
     };
+    let mut seen = HashSet::new();
     let mut entries: Vec<_> = aliases
+        .chain(project)
         .chain(native)
         .filter(|entry| entry.name.to_lowercase().contains(&query))
+        .filter(|entry| seen.insert(entry.name.to_lowercase()))
         .collect();
     if let Some(alias_target) = exact_alias
         && !entries.iter().any(|entry| entry.command.id == alias_target)
@@ -2994,6 +3038,33 @@ mod tests {
             vec![Effect::Engine(EngineCommand::Prompt {
                 session: state.model.active.unwrap(),
                 text: "/insights".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn project_slash_commands_expand_markdown_prompts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        type_text(&mut state, "/audit this change");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit this change carefully".into(),
                 attachments: Vec::new(),
             })]
         );
