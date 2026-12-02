@@ -407,6 +407,10 @@ struct Builder {
 impl Builder {
     fn enough(&self) -> bool {
         self.events.len() > MAX_EVENTS
+            && self
+                .events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::UserMessage(_)))
     }
 
     fn user(&mut self, text: &str) {
@@ -484,6 +488,17 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tail_without_a_turn_start_is_not_enough() {
+        let mut builder = Builder::default();
+        for _ in 0..=MAX_EVENTS {
+            builder.assistant("answer");
+        }
+        assert!(!builder.enough());
+        builder.user("question");
+        assert!(builder.enough());
+    }
 
     #[test]
     fn injected_context_is_not_a_user_message() {
