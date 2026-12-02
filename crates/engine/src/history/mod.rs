@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::thread;
 
 const PER_STORE: usize = 200;
 const MAX_EVENTS: usize = 1200;
@@ -95,6 +96,36 @@ fn hash(text: &str) -> u128 {
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);
     u128::from_be_bytes(bytes)
+}
+
+fn parallel_filter_map<T, U>(items: &[T], filter: impl Fn(&T) -> Option<U> + Sync) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+{
+    if items.len() < 8 {
+        return items.iter().filter_map(filter).collect();
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(items.len());
+    if threads == 1 {
+        return items.iter().filter_map(filter).collect();
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    thread::scope(|scope| {
+        let jobs: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let filter = &filter;
+                scope.spawn(move || chunk.iter().filter_map(filter).collect::<Vec<_>>())
+            })
+            .collect();
+        jobs.into_iter()
+            .flat_map(|job| job.join().unwrap())
+            .collect()
+    })
 }
 
 pub fn scan(stores: &Stores) -> Vec<Found> {
@@ -403,6 +434,34 @@ mod tests {
             user_text("plain <b>question</b>"),
             Some("plain <b>question</b>".into())
         );
+    }
+
+    #[test]
+    fn parallel_scans_preserve_the_recency_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        for index in 0..12 {
+            std::fs::write(
+                day.join(format!("rollout-2026-01-01T00-00-{index:02}.jsonl")),
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"s{index}\",\"cwd\":\"/code/api\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":\"question {index}\"}}}}"
+                ),
+            )
+            .unwrap();
+        }
+        let stores = Stores {
+            codex: vec![(
+                AccountRef::from_slot(AccountSlot::CodexMain),
+                dir.path().to_path_buf(),
+            )],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let found = scan(&stores);
+        assert_eq!(found.len(), 12);
+        assert_eq!(found[0].native_id, "s11");
+        assert_eq!(found[11].native_id, "s0");
     }
 
     #[test]
