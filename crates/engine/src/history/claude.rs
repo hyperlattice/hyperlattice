@@ -48,7 +48,7 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut generated = None;
     let mut first = None;
     scan_header(path, |line| {
-        let wanted = cwd.is_none()
+        let wanted = (cwd.is_none() && line.contains("\"cwd\""))
             || line.contains("\"custom-title\"")
             || line.contains("\"ai-title\"")
             || (first.is_none() && line.contains("\"user\""));
