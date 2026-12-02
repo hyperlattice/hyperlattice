@@ -9,7 +9,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 const INITIAL_SESSIONS: usize = 10;
 
@@ -23,6 +25,8 @@ pub struct State {
     menu: Option<Menu>,
     usage_offset: usize,
     by_account: bool,
+    shape_revision: u64,
+    rows_cache: RefCell<Option<RowsCache>>,
 }
 
 impl Default for State {
@@ -36,8 +40,17 @@ impl Default for State {
             menu: None,
             usage_offset: 0,
             by_account: false,
+            shape_revision: 0,
+            rows_cache: RefCell::new(None),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct RowsCache {
+    model_revision: (u64, u64),
+    shape_revision: u64,
+    rows: Rc<Vec<Row>>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,11 +94,7 @@ fn pinned_first<'a>(
 
 pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
     if state.by_account {
-        let mut sessions: Vec<_> = model
-            .sessions
-            .iter()
-            .filter(|meta| !meta.archived)
-            .collect();
+        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
         let mut ordered = Vec::new();
@@ -116,14 +125,10 @@ pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId
         .collect()
 }
 
-fn rows(state: &State, model: &Model) -> Vec<Row> {
+fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let mut rows = Vec::new();
     if state.by_account {
-        let mut sessions: Vec<_> = model
-            .sessions
-            .iter()
-            .filter(|meta| !meta.archived)
-            .collect();
+        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
         for account in model.session_accounts() {
@@ -163,6 +168,26 @@ fn rows(state: &State, model: &Model) -> Vec<Row> {
     rows
 }
 
+fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
+    let model_revision = model.sidebar_revisions();
+    let shape_revision = state.shape_revision;
+    let cached = state.rows_cache.borrow().as_ref().and_then(|cache| {
+        (cache.model_revision == model_revision && cache.shape_revision == shape_revision)
+            .then(|| Rc::clone(&cache.rows))
+    });
+    if let Some(rows) = cached {
+        return rows;
+    }
+
+    let rows = Rc::new(uncached_rows(state, model));
+    *state.rows_cache.borrow_mut() = Some(RowsCache {
+        model_revision,
+        shape_revision,
+        rows: Rc::clone(&rows),
+    });
+    rows
+}
+
 pub fn commands() -> Vec<CommandSpec> {
     [
         ("sidebar.toggle", "Sidebar: show or hide"),
@@ -193,6 +218,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.by_account = prefs.sidebar_by_account;
+    state.shape_revision += 1;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -378,6 +404,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             "sidebar.group" => {
                 state.by_account = !state.by_account;
+                state.shape_revision += 1;
                 state.cursor = cx.model.active.map(Row::Session);
                 return vec![Action::Effect(Effect::SavePrefs)];
             }
@@ -417,6 +444,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if let Some(project) = project.filter(|&id| cx.model.project(id).is_some()) {
                     if command.id == "sidebar.more" {
                         state.expanded.insert(project);
+                        state.shape_revision += 1;
                         if state.cursor == Some(Row::More(project))
                             && let Some(session) =
                                 cx.model.sessions_of(project).get(INITIAL_SESSIONS)
@@ -427,6 +455,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if !state.collapsed.remove(&project) {
                             state.collapsed.insert(project);
                         }
+                        state.shape_revision += 1;
                         state.cursor = Some(Row::Project(project));
                         return vec![Action::Effect(Effect::SavePrefs)];
                     }
@@ -627,7 +656,9 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let selected = cursor(state, &rows);
     let first = first_visible(selected, tree.height);
     let width = usize::from(area.width);
-    for (y, (index, row)) in (tree.y..tree.bottom()).zip(rows.into_iter().enumerate().skip(first)) {
+    for (y, (index, row)) in
+        (tree.y..tree.bottom()).zip(rows.iter().copied().enumerate().skip(first))
+    {
         let focused = cx.focus == Focus::Sidebar && selected == index;
         let active = matches!(row, Row::Session(session) if cx.model.active == Some(session));
         let style = if focused || active {
@@ -886,6 +917,23 @@ mod tests {
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
     #[test]
+    fn sidebar_rows_refresh_after_session_upserts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let _ = render(&state);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "sideprobe".into();
+        renamed.updated_at = chrono::Utc::now();
+        renamed.archived = false;
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        assert!(render(&state).contains("sideprobe"));
+    }
+
+    #[test]
     fn the_sidebar_expands_projects_and_dispatches_session_menu_commands() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton};
         let mut state = booted(100, 30);
@@ -944,8 +992,7 @@ mod tests {
 
         let pinned = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.title == "pricing-table")
             .unwrap()
             .id;
@@ -993,8 +1040,7 @@ mod tests {
         let mut state = booted(100, 30);
         let older = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.title == "tui-plan")
             .unwrap()
             .id;
@@ -1011,8 +1057,7 @@ mod tests {
         let mut state = booted(100, 30);
         let project = state
             .model
-            .projects
-            .iter()
+            .projects()
             .find(|project| project.name == "website")
             .unwrap()
             .id;
@@ -1059,8 +1104,7 @@ mod tests {
         let mut state = booted(100, 30);
         let saved = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.title == "deploy-preview")
             .unwrap()
             .id;

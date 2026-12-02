@@ -11,12 +11,15 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Margin, Rect};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
     open: bool,
     query: String,
     selected: usize,
+    entries: RefCell<Option<EntryCache>>,
 }
 
 #[derive(Clone, Debug)]
@@ -45,13 +48,30 @@ const UNLISTED: [&str; 7] = [
     "accounts.signIn",
 ];
 
+#[derive(Clone, Debug)]
 struct Entry {
     label: String,
     detail: String,
     command: Command,
 }
 
-fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
+#[derive(Clone, Debug)]
+struct EntryCache {
+    revision: u64,
+    query: String,
+    entries: Rc<Vec<Entry>>,
+}
+
+fn matches(state: &State, registry: &Registry, model: &Model) -> Rc<Vec<Entry>> {
+    let revision = model.session_order_revision();
+    let cached = state.entries.borrow().as_ref().and_then(|cache| {
+        (cache.revision == revision && cache.query == state.query)
+            .then(|| Rc::clone(&cache.entries))
+    });
+    if let Some(entries) = cached {
+        return entries;
+    }
+
     let commands = registry
         .specs()
         .iter()
@@ -87,24 +107,32 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
             command: Command::with_arg("settings.open", page.id()),
         });
     let entries = commands.chain(projects).chain(sessions).chain(settings);
-    if state.query.trim().is_empty() {
-        return entries.collect();
-    }
-    let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
-    let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
-    let mut chars = Vec::new();
-    let mut matches: Vec<_> = entries
-        .filter_map(|entry| {
-            let mut score =
-                |text: &str| pattern.score(Utf32Str::new(text, &mut chars), &mut matcher);
-            let rank = score(&entry.label)
-                .or_else(|| score(&entry.command.id))
-                .or_else(|| score(&format!("{} {}", entry.detail, entry.label)))?;
-            Some((rank, entry))
-        })
-        .collect();
-    matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
-    matches.into_iter().map(|(_, entry)| entry).collect()
+    let entries = if state.query.trim().is_empty() {
+        entries.collect()
+    } else {
+        let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
+        let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+        let mut chars = Vec::new();
+        let mut matches: Vec<_> = entries
+            .filter_map(|entry| {
+                let mut score =
+                    |text: &str| pattern.score(Utf32Str::new(text, &mut chars), &mut matcher);
+                let rank = score(&entry.label)
+                    .or_else(|| score(&entry.command.id))
+                    .or_else(|| score(&format!("{} {}", entry.detail, entry.label)))?;
+                Some((rank, entry))
+            })
+            .collect();
+        matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+        matches.into_iter().map(|(_, entry)| entry).collect()
+    };
+    let entries = Rc::new(entries);
+    *state.entries.borrow_mut() = Some(EntryCache {
+        revision,
+        query: state.query.clone(),
+        entries: Rc::clone(&entries),
+    });
+    entries
 }
 
 fn bounds(area: Rect, count: usize) -> Rect {
@@ -118,12 +146,12 @@ fn first_visible(selected: usize, count: usize, inner: Rect) -> usize {
         .saturating_sub(usize::from(inner.height.saturating_sub(1)))
 }
 
-fn choose(state: &mut State, entries: Vec<Entry>, index: usize) -> Vec<Action> {
-    let Some(entry) = entries.into_iter().nth(index) else {
+fn choose(state: &mut State, entries: Rc<Vec<Entry>>, index: usize) -> Vec<Action> {
+    let Some(entry) = entries.get(index) else {
         return Vec::new();
     };
     state.open = false;
-    vec![Action::Command(entry.command)]
+    vec![Action::Command(entry.command.clone())]
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -212,7 +240,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let first = first_visible(state.selected, found.len(), inner);
     let selected = state.selected.min(found.len().saturating_sub(1));
     for (index, (row, entry)) in (inner.y + 1..inner.bottom())
-        .zip(found.into_iter().skip(first))
+        .zip(found.iter().skip(first))
         .enumerate()
     {
         let style = if first + index == selected {
@@ -222,7 +250,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         };
         buf.set_style(Rect::new(inner.x, row, inner.width, 1), style);
         let hint = if !entry.detail.is_empty() {
-            entry.detail
+            entry.detail.clone()
         } else {
             cx.keymap
                 .key_for(&entry.command.id)
@@ -269,7 +297,7 @@ mod tests {
         let entries = matches(&State::default(), &Registry::builtin(), &state.model);
         let mut labels = HashSet::new();
         let mut commands = HashSet::new();
-        for entry in &entries {
+        for entry in entries.iter() {
             assert!(labels.insert(entry.label.clone()), "{}", entry.label);
             assert!(commands.insert(entry.command.clone()), "{}", entry.label);
         }
@@ -358,5 +386,21 @@ mod tests {
                 .unwrap()
                 .contains(" Default account ")
         );
+    }
+    #[test]
+    fn palette_entries_refresh_after_session_upserts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "palette-cache-probe");
+        let _ = render(&state);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "palette-cache-probe".into();
+        renamed.updated_at = chrono::Utc::now();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        assert!(render(&state).contains("palette-cache-probe"));
     }
 }

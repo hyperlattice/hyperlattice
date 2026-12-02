@@ -1934,8 +1934,7 @@ mod tests {
         let mut state = booted(120, 40);
         let session = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|s| s.title == "tui-plan")
             .unwrap()
             .id;

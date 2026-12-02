@@ -970,9 +970,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             })]
         }
         Action::GitBranchChanged { session, branch } => {
-            if let Some(meta) = state.model.sessions.iter_mut().find(|s| s.id == session) {
-                meta.branch = Some(branch.clone());
-            }
+            state
+                .model
+                .set_session_branch(session, Some(branch.clone()));
             vec![notice(
                 NoticeLevel::Success,
                 format!("Switched to branch {branch}."),
@@ -1455,7 +1455,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
 
 fn new_chat(state: &mut AppState, project: ProjectId) -> Option<Action> {
     let accounts: Vec<AccountId> = state.model.session_accounts().map(|a| a.id).collect();
-    let mut recent: Vec<_> = state.model.sessions.iter().collect();
+    let mut recent: Vec<_> = state.model.sessions().collect();
     recent.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
     let account = settings::default_account(&state.settings)
         .filter(|id| accounts.contains(id))
