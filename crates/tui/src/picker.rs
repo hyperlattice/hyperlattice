@@ -58,6 +58,7 @@ pub enum Purpose {
         project: ProjectId,
     },
     ResumeSession,
+    UnarchiveSession,
     RenameSession(SessionId),
     DeleteSession(SessionId),
     RewindTurn {

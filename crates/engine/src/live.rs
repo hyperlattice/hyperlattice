@@ -931,6 +931,9 @@ impl Live {
             EngineCommand::ArchiveSession { session } => {
                 self.update(session, |meta| meta.archived = true);
             }
+            EngineCommand::UnarchiveSession { session } => {
+                self.update(session, |meta| meta.archived = false);
+            }
             EngineCommand::DeleteSession { session } => {
                 self.close_agent(session);
                 if let Some(entry) = self.sessions.remove(&session) {

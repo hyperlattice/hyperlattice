@@ -582,6 +582,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.rename", "Session: rename"),
         ("session.name", "Session: view or set session display name"),
         ("session.archive", "Session: archive"),
+        ("session.unarchive", "Session: restore an archived chat"),
         ("session.delete", "Session: delete"),
         ("session.copyPath", "Session: copy the working directory"),
         (
@@ -1994,6 +1995,45 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         },
         "session.archive" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
+        "session.unarchive" => match &command.arg {
+            Some(arg) => arg.parse::<SessionId>().ok().and_then(|session| {
+                state
+                    .model
+                    .session(session)
+                    .filter(|meta| meta.archived)
+                    .map(|_| vec![engine(EngineCommand::UnarchiveSession { session })])
+            }),
+            None => {
+                let items: Vec<_> = state
+                    .model
+                    .sessions
+                    .iter()
+                    .filter(|meta| meta.archived)
+                    .map(|meta| {
+                        let item = picker::Item::new(meta.id.to_string(), &meta.title);
+                        match state.model.project(meta.project) {
+                            Some(project) => item.detail(&project.name),
+                            None => item,
+                        }
+                    })
+                    .collect();
+                if items.is_empty() {
+                    Some(vec![notice(
+                        NoticeLevel::Info,
+                        "No archived sessions.".to_owned(),
+                    )])
+                } else {
+                    Some(vec![Action::OpenPicker(picker::Spec {
+                        title: "Restore an archived session".into(),
+                        kind: picker::Kind::Search {
+                            items,
+                            initial: String::new(),
+                        },
+                        purpose: Purpose::UnarchiveSession,
+                    })])
+                }
+            }
+        },
         "session.delete" => target_session(state, &command).map(|session| {
             let title = state
                 .model
@@ -2505,6 +2545,11 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             }))]
         }
         Purpose::ResumeSession => vec![Action::Command(Command::with_arg("session.select", value))],
+        Purpose::UnarchiveSession => value
+            .parse::<SessionId>()
+            .ok()
+            .map(|session| engine(EngineCommand::UnarchiveSession { session }))
+            .unwrap_or_default(),
         Purpose::RenameSession(session) if !value.is_empty() => {
             engine(EngineCommand::RenameSession {
                 session,
@@ -3188,6 +3233,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unarchive_restores_a_hidden_session() {
+        let mut state = booted(120, 30);
+        let target = state.model.sessions.first().unwrap().id;
+        state.model.sessions.first_mut().unwrap().archived = true;
+
+        type_text(&mut state, "/unarchive");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Restore an archived session"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: target
+            })]
+        );
     }
 
     #[test]
