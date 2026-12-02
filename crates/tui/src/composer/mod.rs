@@ -1146,6 +1146,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Key(key) => {
+            if state.input.lines().join("\n").trim().is_empty() {
+                state.suppress_input_shortcuts = false;
+            }
             if state.modal.is_some() {
                 return handle_modal_key(state, key, cx);
             }
@@ -1429,7 +1432,7 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
         .flatten()
         .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
     if !state.suppress_input_shortcuts
-        && (state.attachments.is_empty() || project_slash)
+        && (state.attachments.is_empty() || (project_slash && !builtin_slash_name(slash_name)))
         && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
@@ -3342,6 +3345,101 @@ mod tests {
             effect,
             Effect::Engine(EngineCommand::Prompt { text, .. }) if text.is_empty()
         )));
+    }
+
+    #[test]
+    fn attached_builtin_names_are_not_claimed_by_project_prompts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "quit".into(),
+                    description: "Project prompt".into(),
+                    prompt: "expanded".into(),
+                }],
+            }),
+        );
+        let image = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![1],
+        };
+        update(&mut state, Action::Clipboard(Clip::Image(image.clone())));
+        type_text(&mut state, "/quit");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "/quit".into(),
+                attachments: vec![image],
+            })]
+        );
+    }
+
+    #[test]
+    fn erasing_a_restored_project_prompt_reenables_slash_expansion() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        let account = state.model.active_session().unwrap().account;
+        let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
+        capabilities.steer = false;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Capabilities {
+                account,
+                capabilities,
+            }),
+        );
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/audit");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("composer.popQueued")),
+        );
+        let restored = state.composer.input.lines().join("\n");
+        for _ in 0..restored.chars().count() {
+            press(&mut state, "backspace");
+        }
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        type_text(&mut state, "/audit this change");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit this change carefully".into(),
+                attachments: Vec::new(),
+            })]
+        );
     }
 
     #[test]
