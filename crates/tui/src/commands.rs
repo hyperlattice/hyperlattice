@@ -111,6 +111,19 @@ mod tests {
     }
 
     #[test]
+    fn listed_command_titles_are_unique() {
+        let registry = Registry::builtin();
+        let mut titles = HashSet::new();
+        for spec in registry.specs().iter().filter(|spec| spec.listed) {
+            assert!(
+                titles.insert(spec.title.as_str()),
+                "duplicate command title {}",
+                spec.title
+            );
+        }
+    }
+
+    #[test]
     fn every_default_key_points_at_a_registered_command() {
         let registry = Registry::builtin();
         for binding in Keymap::defaults().bindings() {
