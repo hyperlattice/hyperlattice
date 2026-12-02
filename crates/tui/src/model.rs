@@ -5,7 +5,9 @@ use hl_core::{
     SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend, TokenUsage,
     UsageState,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusMark {
@@ -44,6 +46,30 @@ pub struct Model {
     pub active: Option<SessionId>,
     pub workspace: Option<ProjectId>,
     pub now: DateTime<Utc>,
+    session_order_revision: u64,
+    session_order_cache: SessionOrderCache,
+}
+
+#[derive(Clone, Default)]
+struct SessionOrderCache(RefCell<Option<Rc<SessionOrder>>>);
+
+impl std::fmt::Debug for SessionOrderCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionOrderCache").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for SessionOrderCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SessionOrder {
+    revision: u64,
+    projects: Vec<usize>,
+    groups: Vec<(usize, Vec<usize>)>,
 }
 
 impl Model {
@@ -68,6 +94,8 @@ impl Model {
             active: None,
             workspace: None,
             now,
+            session_order_revision: 0,
+            session_order_cache: SessionOrderCache::default(),
         }
     }
 
@@ -87,6 +115,7 @@ impl Model {
                     .collect();
                 self.capabilities = snapshot.capabilities.into_iter().collect();
                 self.workspace = snapshot.workspace;
+                self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
             EngineEvent::AccountUpserted(account) => upsert(&mut self.accounts, account, |a| a.id),
@@ -98,13 +127,21 @@ impl Model {
                 self.capabilities.remove(&account);
                 self.mcp.remove(&account);
             }
-            EngineEvent::ProjectUpserted(project) => upsert(&mut self.projects, project, |p| p.id),
+            EngineEvent::ProjectUpserted(project) => {
+                upsert(&mut self.projects, project, |p| p.id);
+                self.session_order_revision += 1;
+            }
             EngineEvent::ProjectRemoved(project) => {
                 self.projects.retain(|known| known.id != project);
+                self.session_order_revision += 1;
             }
-            EngineEvent::SessionUpserted(session) => upsert(&mut self.sessions, session, |s| s.id),
+            EngineEvent::SessionUpserted(session) => {
+                upsert(&mut self.sessions, session, |s| s.id);
+                self.session_order_revision += 1;
+            }
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
+                self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
             EngineEvent::SessionStatus { session, status } => {
@@ -135,6 +172,7 @@ impl Model {
                 let id = new.id;
                 self.sessions.retain(|known| known.id != old);
                 upsert(&mut self.sessions, new, |s| s.id);
+                self.session_order_revision += 1;
                 if self.active == Some(old) {
                     self.active = Some(id);
                 }
@@ -359,23 +397,92 @@ impl Model {
         sessions
     }
 
+    fn session_order(&self) -> Rc<SessionOrder> {
+        if let Some(order) = self
+            .session_order_cache
+            .0
+            .borrow()
+            .as_ref()
+            .filter(|order| order.revision == self.session_order_revision)
+            .cloned()
+        {
+            return order;
+        }
+
+        let mut newest = HashMap::new();
+        let mut grouped: HashMap<ProjectId, Vec<usize>> = HashMap::new();
+        for (index, session) in self.sessions.iter().enumerate() {
+            if session.archived {
+                continue;
+            }
+            newest
+                .entry(session.project)
+                .and_modify(|at: &mut DateTime<Utc>| *at = (*at).max(session.updated_at))
+                .or_insert(session.updated_at);
+            grouped.entry(session.project).or_default().push(index);
+        }
+        for sessions in grouped.values_mut() {
+            sessions.sort_by(|&a, &b| {
+                let a = &self.sessions[a];
+                let b = &self.sessions[b];
+                b.updated_at.cmp(&a.updated_at).then(a.title.cmp(&b.title))
+            });
+        }
+        let mut projects: Vec<usize> = (0..self.projects.len()).collect();
+        projects.sort_by(|&a, &b| {
+            let a_project = &self.projects[a];
+            let b_project = &self.projects[b];
+            newest
+                .get(&b_project.id)
+                .cmp(&newest.get(&a_project.id))
+                .then(a_project.name.cmp(&b_project.name))
+        });
+        let groups = projects
+            .iter()
+            .map(|&project| {
+                let sessions = grouped
+                    .remove(&self.projects[project].id)
+                    .unwrap_or_default();
+                (project, sessions)
+            })
+            .collect();
+        let order = Rc::new(SessionOrder {
+            revision: self.session_order_revision,
+            projects,
+            groups,
+        });
+        *self.session_order_cache.0.borrow_mut() = Some(Rc::clone(&order));
+        order
+    }
+
     pub fn projects_newest_first(&self) -> Vec<&Project> {
-        let newest = |project: &Project| {
-            self.sessions
-                .iter()
-                .filter(|session| session.project == project.id && !session.archived)
-                .map(|session| session.updated_at)
-                .max()
-        };
-        let mut projects: Vec<&Project> = self.projects.iter().collect();
-        projects.sort_by(|a, b| newest(b).cmp(&newest(a)).then(a.name.cmp(&b.name)));
-        projects
+        self.session_order()
+            .projects
+            .iter()
+            .map(|&index| &self.projects[index])
+            .collect()
+    }
+
+    pub fn sessions_by_project_newest_first(&self) -> Vec<(&Project, Vec<&SessionMeta>)> {
+        self.session_order()
+            .groups
+            .iter()
+            .map(|&(project, ref sessions)| {
+                (
+                    &self.projects[project],
+                    sessions
+                        .iter()
+                        .map(|&index| &self.sessions[index])
+                        .collect(),
+                )
+            })
+            .collect()
     }
 
     pub fn sessions_in_sidebar_order(&self) -> Vec<SessionId> {
-        self.projects_newest_first()
+        self.sessions_by_project_newest_first()
             .into_iter()
-            .flat_map(|project| self.sessions_of(project.id))
+            .flat_map(|(_, sessions)| sessions)
             .map(|session| session.id)
             .collect()
     }
@@ -399,5 +506,76 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> K) {
     match items.iter_mut().find(|known| key(known) == key(&item)) {
         Some(known) => *known = item,
         None => items.push(item),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_core::Snapshot;
+    use std::path::PathBuf;
+
+    fn project(index: u128, name: &str) -> Project {
+        Project {
+            id: ProjectId::from_u128(index),
+            root: PathBuf::from(format!("/{name}")),
+            name: name.into(),
+        }
+    }
+
+    fn session(index: u128, project: ProjectId, minutes: i64, archived: bool) -> SessionMeta {
+        SessionMeta {
+            id: SessionId::from_u128(index),
+            account: AccountId::from_u128(1),
+            project,
+            title: format!("session-{index}"),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: Utc::now() - chrono::Duration::minutes(minutes),
+            archived,
+            worktree: false,
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn session_order_refreshes_after_session_upserts() {
+        let first = project(1, "first");
+        let second = project(2, "second");
+        let older = session(3, first.id, 20, false);
+        let newer = session(4, second.id, 10, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![first.clone(), second.clone()],
+            sessions: vec![older.clone(), newer],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+
+        assert_eq!(
+            model.projects_newest_first()[0].id,
+            second.id,
+            "newest session orders its project first"
+        );
+        assert_eq!(
+            model.sessions_by_project_newest_first()[0].1[0].id,
+            SessionId::from_u128(4)
+        );
+
+        let mut updated = older;
+        updated.updated_at = Utc::now();
+        model.apply(EngineEvent::SessionUpserted(updated));
+
+        assert_eq!(
+            model.projects_newest_first()[0].id,
+            first.id,
+            "an upsert invalidates the cached project order"
+        );
+        assert_eq!(
+            model.sessions_by_project_newest_first()[0].1[0].id,
+            SessionId::from_u128(3)
+        );
     }
 }
