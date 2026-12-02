@@ -1,0 +1,60 @@
+use chrono::{Duration, Utc};
+use hl_core::{Project, ProjectId, SessionId, SessionMeta};
+use hyperlattice::app::AppState;
+use hyperlattice::testing::{booted, press, render, type_text};
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn seeded() -> AppState {
+    let mut state = booted(120, 40);
+    let account = state.model.accounts[0].id;
+    let now = Utc::now();
+    state.model.projects = (0..100)
+        .map(|i| Project {
+            id: ProjectId::from_u128(i + 1),
+            root: PathBuf::from(format!("/project-{i}")),
+            name: format!("project-{i}"),
+        })
+        .collect();
+    state.model.sessions = (0..10_000u128)
+        .map(|i| SessionMeta {
+            id: SessionId::from_u128(i + 10_000),
+            account,
+            project: ProjectId::from_u128(i % 100 + 1),
+            title: format!("session-{i}"),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: now - Duration::minutes((i % 100000) as i64),
+            archived: false,
+            worktree: false,
+            parent: None,
+        })
+        .collect();
+    state
+}
+
+fn measure(query: &str) -> f64 {
+    let iterations = 20;
+    let mut state = seeded();
+    type_text(&mut state, "/resume");
+    press(&mut state, "enter");
+    if !query.is_empty() {
+        type_text(&mut state, query);
+    }
+    for _ in 0..5 {
+        let _ = render(&state);
+    }
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let _ = render(&state);
+    }
+    start.elapsed().as_secs_f64() * 1000.0 / (iterations as f64)
+}
+
+fn main() {
+    for query in ["", "9999"] {
+        let mut samples: Vec<f64> = (0..5).map(|_| measure(query)).collect();
+        samples.sort_by(f64::total_cmp);
+        println!("query={query:?} median_ms={:.3}", samples[2]);
+    }
+}
