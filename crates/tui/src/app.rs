@@ -1767,7 +1767,10 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         }),
         "session.cd" => command_session_meta(state, &command).map(|meta| {
             let session = meta.id;
-            if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0 {
+            if command.target.is_none()
+                && (state.model.turn_running(session)
+                    || composer::queued(&state.composer, session) > 0)
+            {
                 return vec![notice(
                     NoticeLevel::Warning,
                     "Wait until the session is idle with no queued prompts before changing directory.",
