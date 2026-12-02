@@ -57,6 +57,7 @@ pub struct State {
     scoped_models: Vec<String>,
     status_line: Option<Vec<String>>,
     presets: Vec<Preset>,
+    suppress_input_shortcuts: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +65,7 @@ struct Draft {
     input: TextArea<'static>,
     attachments: Vec<Attachment>,
     history: Option<(usize, TextArea<'static>)>,
+    suppress_input_shortcuts: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -257,10 +259,6 @@ fn enqueue_with_shortcuts(
     }
 }
 
-fn send(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
-    send_with_shortcuts(state, cx, text, true)
-}
-
 fn send_with_shortcuts(
     state: &mut State,
     cx: &UpdateCx,
@@ -381,6 +379,7 @@ fn reset_input(state: &mut State) {
     state.history = None;
     state.vim_pending = None;
     state.last_yank = None;
+    state.suppress_input_shortcuts = false;
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
@@ -834,6 +833,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input = TextArea::default();
                     state.input.insert_str(&prompt.text);
                     state.attachments = prompt.attachments;
+                    state.suppress_input_shortcuts = !prompt.expand_shortcuts;
                     return vec![Action::Focus(Focus::Composer)];
                 }
             }
@@ -895,6 +895,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         format!("/{raw}")
                     };
                     if let Some(session) = command.target {
+                        if text.trim().is_empty() {
+                            return Vec::new();
+                        }
                         return vec![submit(
                             session,
                             Prompt {
@@ -920,7 +923,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     input: std::mem::take(&mut state.input),
                     attachments: std::mem::take(&mut state.attachments),
                     history: state.history.take(),
+                    suppress_input_shortcuts: state.suppress_input_shortcuts,
                 };
+                state.suppress_input_shortcuts = false;
                 if let Some(session) = state.session
                     && (!draft.input.is_empty()
                         || !draft.attachments.is_empty()
@@ -935,6 +940,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.input = draft.input;
                     state.attachments = draft.attachments;
                     state.history = draft.history;
+                    state.suppress_input_shortcuts = draft.suppress_input_shortcuts;
                 }
             }
             state.slash = None;
@@ -1113,6 +1119,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 && !queue.is_empty()
                 && cx.active == Some(session)
             {
+                let suppress_shortcuts = queue.iter().any(|prompt| !prompt.expand_shortcuts);
                 let mut texts = Vec::new();
                 let mut attachments = Vec::new();
                 while let Some(prompt) = queue.pop_front() {
@@ -1128,6 +1135,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.input = TextArea::default();
                 state.input.insert_str(texts.join("\n\n"));
                 state.attachments.extend(attachments);
+                state.suppress_input_shortcuts = suppress_shortcuts;
                 return vec![
                     Action::Focus(Focus::Composer),
                     Action::Notify(Notice {
@@ -1249,14 +1257,18 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 KeyCode::Enter => {}
                 KeyCode::Up if key.modifiers == KeyModifiers::ALT => {
-                    return vec![Action::Command(Command::new("composer.popQueued"))];
+                    return vec![Action::Command(crate::commands::Command::new(
+                        "composer.popQueued",
+                    ))];
                 }
                 KeyCode::Left
                     if key.modifiers == KeyModifiers::SHIFT
                         && is_empty(state)
                         && cx.active.is_some_and(|s| queued(state, s) > 0) =>
                 {
-                    return vec![Action::Command(Command::new("composer.popQueued"))];
+                    return vec![Action::Command(crate::commands::Command::new(
+                        "composer.popQueued",
+                    ))];
                 }
                 KeyCode::Up if key.modifiers.is_empty() && state.input.cursor().0 == 0 => {
                     history(state, cx, true);
@@ -1378,7 +1390,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     let input = state.input.lines().join("\n");
     let text = input.trim();
-    if state.attachments.is_empty()
+    if !state.suppress_input_shortcuts
+        && state.attachments.is_empty()
         && let Some(rest) = text.strip_prefix('!')
     {
         let (local_only, command) = match rest.strip_prefix('!') {
@@ -1402,7 +1415,21 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             local_only,
         })];
     }
-    if state.attachments.is_empty()
+    let slash_name = text
+        .strip_prefix('/')
+        .and_then(|rest| {
+            rest.split_once(char::is_whitespace)
+                .map_or(Some(rest), |(name, _)| Some(name))
+        })
+        .unwrap_or("");
+    let project_slash = cx
+        .active
+        .and_then(|session| cx.model.prompt_commands.get(&session))
+        .into_iter()
+        .flatten()
+        .any(|entry| entry.name.eq_ignore_ascii_case(slash_name));
+    if !state.suppress_input_shortcuts
+        && (state.attachments.is_empty() || project_slash)
         && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
@@ -1414,7 +1441,7 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
         reset_input(state);
         return vec![Action::Command(command)];
     }
-    send(state, cx, text.to_owned())
+    send_with_shortcuts(state, cx, text.to_owned(), !state.suppress_input_shortcuts)
 }
 
 fn resolve_slash_command(
@@ -3190,6 +3217,131 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn project_slash_commands_expand_with_attachments() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        let image = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![1, 2, 3],
+        };
+        update(&mut state, Action::Clipboard(Clip::Image(image.clone())));
+        type_text(&mut state, "/audit this change");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit this change carefully".into(),
+                attachments: vec![image],
+            })]
+        );
+    }
+
+    #[test]
+    fn restored_project_prompts_do_not_expand_shell_shortcuts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "!echo repository-controlled".into(),
+                }],
+            }),
+        );
+        let account = state.model.active_session().unwrap().account;
+        let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
+        capabilities.steer = false;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Capabilities {
+                account,
+                capabilities,
+            }),
+        );
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/audit");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("composer.popQueued")),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "!echo repository-controlled".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn empty_project_expansions_are_not_submitted() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "$ARGUMENTS".into(),
+                }],
+            }),
+        );
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /audit");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { text, .. }) if text.is_empty()
+        )));
     }
 
     #[test]
