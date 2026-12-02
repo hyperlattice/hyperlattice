@@ -1295,6 +1295,12 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     if state.attachments.is_empty()
         && let Some(command) = resolve_slash_command(text, cx, cx.active)
     {
+        if command.id == "session.bugCatcher" && cx.active.is_none() {
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: "Open or start a chat before running /bug-catcher.".into(),
+            })];
+        }
         reset_input(state);
         return vec![Action::Command(command)];
     }
@@ -2968,6 +2974,21 @@ mod tests {
                 })] if *id == session.id && instructions.contains("parser state")
             ),
             "unexpected effects: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn bug_catcher_in_an_empty_pane_keeps_the_input_and_explains_why() {
+        let mut state = booted(150, 32);
+        press(&mut state, "ctrl+t");
+        assert_eq!(state.model.active, None);
+        type_text(&mut state, "/bug-catcher parser state");
+        assert!(press(&mut state, "enter").is_empty());
+        let screen = render(&state);
+        assert!(screen.contains("/bug-catcher parser state"), "{screen}");
+        assert!(
+            screen.contains("Open or start a chat before running /bug-catcher."),
+            "{screen}"
         );
     }
 
