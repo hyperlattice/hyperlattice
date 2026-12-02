@@ -3207,6 +3207,47 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_session_command_uses_the_originating_chat_context() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        let original_cwd = state.model.session(session).unwrap().cwd.clone();
+        state
+            .model
+            .sessions
+            .iter_mut()
+            .find(|meta| meta.id == other)
+            .unwrap()
+            .cwd = "/tmp/other-chat".into();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /pwd");
+        press(&mut state, "enter");
+        update(&mut state, Action::SelectSession(other));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::CopyText(
+                original_cwd.to_string_lossy().into_owned()
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn a_file_mention_and_clipboard_image_stay_with_the_queued_message() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
