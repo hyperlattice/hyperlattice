@@ -1549,16 +1549,15 @@ fn apply_preset(state: &mut State, preset: Preset, cx: &UpdateCx) -> Vec<Action>
         )));
     }
     if let Some(prompt) = preset.prompt {
-        let dispatched = dispatch_prompt(
-            state,
-            session,
-            Prompt {
-                text: prompt,
-                attachments: Vec::new(),
-            },
-            cx,
-        );
-        actions.extend(dispatched);
+        let prompt = Prompt {
+            text: prompt,
+            attachments: Vec::new(),
+        };
+        if cx.model.turn_running(session) {
+            state.queues.entry(session).or_default().push_back(prompt);
+        } else {
+            actions.extend(dispatch_prompt(state, session, prompt, cx));
+        }
     } else {
         actions.push(Action::Notify(Notice {
             level: NoticeLevel::Success,
@@ -3001,6 +3000,29 @@ mod tests {
             })]
         );
         assert!(render(&state).contains("draft in the other chat"));
+    }
+
+    #[test]
+    fn a_prompt_preset_waits_behind_the_running_turn() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        state.composer.presets.push(crate::prefs::Preset {
+            name: "insights".into(),
+            prompt: Some("/insights".into()),
+            model: None,
+            effort: None,
+            mode: None,
+            permission: None,
+            fast: false,
+        });
+        type_text(&mut state, "/presets");
+        press(&mut state, "enter");
+        assert_eq!(press(&mut state, "enter"), Vec::new());
+        assert!(!render(&state).contains("/insights"));
+        press(&mut state, "alt+up");
+        assert!(render(&state).contains("/insights"));
     }
 
     #[test]
