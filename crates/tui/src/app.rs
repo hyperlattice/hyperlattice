@@ -2004,16 +2004,40 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     .map(|_| vec![engine(EngineCommand::UnarchiveSession { session })])
             }),
             None => {
-                let items: Vec<_> = state
+                let archived: Vec<_> = state
                     .model
                     .sessions
                     .iter()
                     .filter(|meta| meta.archived)
+                    .collect();
+                let mut counts = std::collections::HashMap::new();
+                for meta in &archived {
+                    *counts.entry((&meta.title, meta.project)).or_insert(0) += 1;
+                }
+                let items: Vec<_> = archived
+                    .iter()
                     .map(|meta| {
                         let item = picker::Item::new(meta.id.to_string(), &meta.title);
-                        match state.model.project(meta.project) {
-                            Some(project) => item.detail(&project.name),
-                            None => item,
+                        let duplicate = counts
+                            .get(&(&meta.title, meta.project))
+                            .copied()
+                            .unwrap_or(0)
+                            > 1;
+                        let project = state
+                            .model
+                            .project(meta.project)
+                            .map(|project| project.name.as_str())
+                            .unwrap_or_default();
+                        if duplicate {
+                            let id = meta.id.to_string();
+                            let id = id.chars().take(8).collect::<String>();
+                            item.detail(if project.is_empty() {
+                                id
+                            } else {
+                                format!("{project} · {id}")
+                            })
+                        } else {
+                            item.detail(project)
                         }
                     })
                     .collect();
@@ -3239,11 +3263,18 @@ mod tests {
     fn unarchive_restores_a_hidden_session() {
         let mut state = booted(120, 30);
         let target = state.model.sessions.first().unwrap().id;
-        state.model.sessions.first_mut().unwrap().archived = true;
+        let project = state.model.sessions.first().unwrap().project;
+        for meta in state.model.sessions.iter_mut().take(2) {
+            meta.project = project;
+            meta.title = "same title".into();
+            meta.archived = true;
+        }
 
         type_text(&mut state, "/unarchive");
         assert!(press(&mut state, "enter").is_empty());
-        assert!(render(&state).contains("Restore an archived session"));
+        let screen = render(&state);
+        assert!(screen.contains("Restore an archived session"));
+        assert!(screen.contains(&target.to_string()[..8]));
         assert_eq!(
             press(&mut state, "enter"),
             vec![Effect::Engine(EngineCommand::UnarchiveSession {
