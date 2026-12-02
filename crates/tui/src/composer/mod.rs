@@ -2387,6 +2387,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("queue", "composer.queue"),
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
+    ("pin", "sidebar.pin"),
     ("context", "inspector.context"),
     ("cost", "inspector.context"),
     ("mcp", "inspector.mcp"),
