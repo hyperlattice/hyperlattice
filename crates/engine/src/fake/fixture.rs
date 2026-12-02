@@ -529,6 +529,8 @@ fn capabilities(provider: ProviderId) -> Capabilities {
         ProviderId::Devin => Capabilities {
             images: true,
             mentions: true,
+            subagents: true,
+            stop_subagents: true,
             session_list: true,
             models: models(&["devin-adaptive", "devin-fast"]),
             modes: modes(&["build", "plan"]),
