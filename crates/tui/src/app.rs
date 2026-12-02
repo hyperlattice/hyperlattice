@@ -149,6 +149,7 @@ pub enum GitAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
+    Alert,
     Engine(EngineCommand),
     Quit,
     CopyText(String),
@@ -576,6 +577,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "Session: show session information and statistics",
         ),
         ("session.next", "Session: next"),
+        (
+            "session.nextAttention",
+            "Session: next chat needing attention",
+        ),
         ("session.resume", "Session: resume"),
         ("session.prev", "Session: previous"),
         ("session.select", "Session: switch"),
@@ -770,7 +775,15 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Inspector(msg) => inspector::update(&mut state.inspector, msg, &cx!(state)),
         Action::Palette(msg) => palette::update(&mut state.palette, msg, &cx!(state)),
         Action::Picker(msg) => picker::update(&mut state.picker, msg, &cx!(state)),
-        Action::Terminal(msg) => terminal::update(&mut state.terminal, msg, &cx!(state)),
+        Action::Terminal(msg) => {
+            let before = terminal::shell_tasks(&state.terminal);
+            let mut actions = terminal::update(&mut state.terminal, msg, &cx!(state));
+            let after = terminal::shell_tasks(&state.terminal);
+            if before != after {
+                actions.push(Action::Inspector(inspector::Msg::SyncTasks(after)));
+            }
+            actions
+        }
         Action::Settings(msg) => settings::update(&mut state.settings, msg, &cx!(state)),
         Action::Review(msg) => review::update(&mut state.review, msg, &cx!(state)),
         Action::Notices(msg) => notices::update(&mut state.notices, msg, &cx!(state)),
@@ -837,6 +850,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             if let Some(transcript) = state.model.transcripts.get_mut(&session) {
                 transcript.answer_question(&request, answers.clone());
             }
+            state.model.refresh_attention(session);
             effects.push(Effect::Engine(EngineCommand::RespondQuestion {
                 session,
                 request,
@@ -852,6 +866,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             if let Some(transcript) = state.model.transcripts.get_mut(&session) {
                 transcript.answer_plan(&request, decision.clone());
             }
+            state.model.refresh_attention(session);
             if matches!(decision, PlanDecision::ApproveAutoAccept) {
                 effects.push(Effect::Engine(EngineCommand::SetSessionConfig {
                     session,
@@ -1254,6 +1269,14 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         EngineEvent::SessionRemoved(session) => {
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
+        EngineEvent::SessionStatus {
+            session,
+            status: SessionStatus::WaitingPermission,
+        } if active != Some(*session)
+            && state.model.status_of(*session) != SessionStatus::WaitingPermission =>
+        {
+            follow_ups.push(Action::Effect(Effect::Alert));
+        }
         EngineEvent::Agent { session, event } => {
             touches_active = active == Some(*session);
             match event {
@@ -1264,11 +1287,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
                     }
                     if !touches_active && *reason == StopReason::EndTurn {
+                        follow_ups.push(Action::Effect(Effect::Alert));
                         follow_ups.push(notice(
                             NoticeLevel::Success,
                             format!("{} finished", title(*session)),
                         ));
                     }
+                }
+                AgentEvent::QuestionRequest { .. } | AgentEvent::PlanProposal(_)
+                    if !touches_active =>
+                {
+                    follow_ups.push(Action::Effect(Effect::Alert));
                 }
                 AgentEvent::QuestionRequest {
                     id,
@@ -1288,10 +1317,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         proposal: proposal.clone(),
                     }));
                 }
-                AgentEvent::Error(_) if !touches_active => follow_ups.push(notice(
-                    NoticeLevel::Error,
-                    format!("{} failed", title(*session)),
-                )),
+                AgentEvent::Error(_) if !touches_active => {
+                    follow_ups.push(Action::Effect(Effect::Alert));
+                    follow_ups.push(notice(
+                        NoticeLevel::Error,
+                        format!("{} failed", title(*session)),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1353,6 +1385,8 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     }
     state.model.active = Some(session);
     state.model.unread.remove(&session);
+    state.chat_open = true;
+    state.model.acknowledge_failure(session);
     state.focus_after_permission = None;
     state.focus = Focus::Composer;
     state.focus_permission_prompt();
@@ -1448,6 +1482,17 @@ fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
         Some(arg) => arg.parse().ok(),
         None => state.model.active,
     }
+}
+
+fn next_attention(state: &AppState) -> Option<SessionId> {
+    state
+        .model
+        .sessions_in_sidebar_order()
+        .into_iter()
+        .filter(|session| Some(*session) != state.model.active)
+        .filter_map(|session| state.model.attention(session).map(|need| (need, session)))
+        .min_by_key(|(need, _)| *need)
+        .map(|(_, session)| session)
 }
 
 fn target_project(state: &AppState, command: &Command) -> Option<ProjectId> {
@@ -1928,6 +1973,10 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             })]
         }),
         "session.next" => step_session(1).map(|action| vec![action]),
+        "session.nextAttention" => Some(match next_attention(state) {
+            Some(session) => vec![Action::SelectSession(session)],
+            None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
+        }),
         "session.prev" => step_session(-1).map(|action| vec![action]),
         "session.resume" => {
             let items = sessions()
@@ -2239,6 +2288,7 @@ fn answer_permission(state: &mut AppState, kinds: &[PermissionKind]) -> Vec<Acti
     };
     let (request, option) = (prompt.id.clone(), option.id.clone());
     transcript.answer_permission(&request, &option);
+    state.model.refresh_attention(session);
     if let Some(focus) = state.focus_after_permission.take() {
         state.focus = focus;
     }
@@ -2961,7 +3011,7 @@ pub fn view(state: &AppState, frame: &mut Frame) {
 mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text};
-    use hl_core::RequestId;
+    use hl_core::{AgentQuestion, RequestId};
 
     #[test]
     fn startup_opens_a_session_ready_for_input() {
@@ -3116,6 +3166,196 @@ mod tests {
             vec![Effect::Engine(EngineCommand::CancelTurn { session })],
         );
         assert!(render(&state).contains("│ follow-up draft"));
+    }
+
+    #[test]
+    fn next_attention_prioritizes_waiting_failed_then_unread_chats() {
+        let mut state = booted(100, 30);
+        let sessions = state.model.sessions_in_sidebar_order();
+        for session in &sessions {
+            state.model.status.insert(*session, SessionStatus::Idle);
+        }
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        let waiting = sessions[1];
+        let failed = sessions[2];
+        let failed_next = sessions[3];
+        let unread = sessions[4];
+        state
+            .model
+            .status
+            .insert(waiting, SessionStatus::WaitingPermission);
+        state.model.status.insert(failed, SessionStatus::Failed);
+        state
+            .model
+            .status
+            .insert(failed_next, SessionStatus::Failed);
+        state.model.unread.insert(unread);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.nextAttention")),
+        );
+        assert_eq!(state.model.active, Some(waiting));
+        state.model.status.insert(waiting, SessionStatus::Idle);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.nextAttention")),
+        );
+        assert_eq!(state.model.active, Some(failed));
+        update(
+            &mut state,
+            Action::Command(Command::new("session.nextAttention")),
+        );
+        assert_eq!(state.model.active, Some(failed_next));
+        update(
+            &mut state,
+            Action::Command(Command::new("session.nextAttention")),
+        );
+        assert_eq!(state.model.active, Some(unread));
+        update(
+            &mut state,
+            Action::Command(Command::new("session.nextAttention")),
+        );
+        assert_eq!(state.model.attention_count(), 0);
+    }
+
+    #[test]
+    fn clearing_a_waiting_chat_removes_permission_attention() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("an active session");
+        state
+            .model
+            .status
+            .insert(session, SessionStatus::WaitingPermission);
+        assert_eq!(
+            state.model.attention(session),
+            Some(crate::model::Attention::Waiting)
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        assert_eq!(state.model.status_of(session), SessionStatus::Idle);
+        assert_eq!(state.model.attention(session), None);
+
+        state.model.unread.insert(session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        assert!(!state.model.unread.contains(&session));
+        assert_eq!(state.model.attention(session), None);
+    }
+
+    #[test]
+    fn background_attention_events_ring_and_show_a_header_count() {
+        let mut state = booted(140, 30);
+        state.model.unread.clear();
+        let background = state
+            .model
+            .sessions_in_sidebar_order()
+            .into_iter()
+            .find(|session| Some(*session) != state.model.active)
+            .expect("a background session");
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(effects.contains(&Effect::Alert));
+        let count = state.model.attention_count();
+        assert!(count > 0);
+        state.model.now += chrono::Duration::seconds(6);
+        let now = state.model.now;
+        update(&mut state, Action::Tick(now));
+        let screen = render(&state);
+        assert!(screen.contains(&format!("! {count}")), "{screen}");
+
+        state.model.unread.remove(&background);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session: background,
+                status: SessionStatus::WaitingPermission,
+            }),
+        );
+        assert!(effects.contains(&Effect::Alert));
+    }
+
+    #[test]
+    fn answering_a_background_question_clears_its_attention_need() {
+        let mut state = booted(100, 30);
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        let session = state
+            .model
+            .sessions_in_sidebar_order()
+            .into_iter()
+            .find(|session| Some(*session) != state.model.active)
+            .expect("a background session");
+        let request = RequestId::new("background-question");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: request.clone(),
+                    title: "Question".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Choice".into(),
+                        question: "Continue?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        assert!(state.model.attention(session).is_some());
+        state.model.unread.remove(&session);
+
+        update(
+            &mut state,
+            Action::AnswerQuestion {
+                session,
+                request,
+                answers: Vec::new(),
+            },
+        );
+        assert_eq!(state.model.attention(session), None);
+    }
+
+    #[test]
+    fn attention_selection_reveals_a_chat_collapsed_behind_the_terminal() {
+        let mut state = booted(140, 30);
+        update(&mut state, Action::Command(Command::new("terminal.toggle")));
+        update(&mut state, Action::Command(Command::new("chat.toggle")));
+        assert!(!state.layout.chat_shown);
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        let sessions = state.model.sessions_in_sidebar_order();
+        for session in &sessions {
+            state.model.status.insert(*session, SessionStatus::Idle);
+        }
+        let background = state
+            .model
+            .sessions_in_sidebar_order()
+            .into_iter()
+            .find(|session| Some(*session) != state.model.active)
+            .expect("a background session");
+        state.model.unread.insert(background);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.nextAttention")),
+        );
+        assert_eq!(state.model.active, Some(background));
+        assert!(state.layout.chat_shown);
+        assert!(!state.model.unread.contains(&background));
     }
 
     #[test]
