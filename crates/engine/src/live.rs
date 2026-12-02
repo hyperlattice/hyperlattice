@@ -824,7 +824,7 @@ impl Live {
                     account,
                     project,
                     title,
-                    cwd,
+                    cwd: cwd.clone(),
                     branch: None,
                     updated_at: Utc::now(),
                     archived: false,
@@ -1572,7 +1572,13 @@ impl Live {
                 {
                     self.agents.remove(&session);
                 }
-                if self
+                if self.reverting.contains_key(&session) {
+                    self.restore_revert(session);
+                    self.notice(
+                        NoticeLevel::Warning,
+                        "The provider could not rewind the chat; the original conversation was restored.",
+                    );
+                } else if self
                     .sessions
                     .get(&session)
                     .is_some_and(|entry| entry.native.is_none() && entry.fork.is_some())
@@ -2478,6 +2484,207 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let profiles = Profiles::load(data.path().to_owned(), false);
         (data, profiles)
+    }
+
+    fn test_live(
+        connector: Connector,
+    ) -> (
+        tempfile::TempDir,
+        Live,
+        mpsc::UnboundedReceiver<EngineEvent>,
+        mpsc::UnboundedReceiver<SessionNotice>,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let capabilities = profiles
+            .accounts()
+            .iter()
+            .map(|record| (record.id, capabilities(record.provider)))
+            .collect();
+        let (events, event_rx) = mpsc::unbounded_channel();
+        let (agent_notices, notice_rx) = mpsc::unbounded_channel();
+        let live = Live {
+            profiles,
+            usage: HashMap::new(),
+            capabilities,
+            sessions: HashMap::new(),
+            configs: HashMap::new(),
+            goals: HashMap::new(),
+            projects: HashMap::new(),
+            owners: BTreeMap::new(),
+            launches: HashMap::new(),
+            agents: HashMap::new(),
+            steered: HashSet::new(),
+            reverting: HashMap::new(),
+            superseded: HashMap::new(),
+            agent_notices,
+            connector,
+            ledger: std::sync::Arc::default(),
+            spend: HashMap::new(),
+            tasks: JoinSet::new(),
+            next_ticket: 0,
+            signing_in: None,
+            events,
+        };
+        (data, live, event_rx, notice_rx)
+    }
+
+    fn codex_rewind_fixture(
+        live: &mut Live,
+        dir: &Path,
+    ) -> (SessionId, PathBuf, std::sync::Arc<PathBuf>) {
+        let account = AccountSlot::CodexMain.id();
+        let cwd = dir.join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let rollout = dir.join("rollout-native-1.jsonl");
+        let user = |text: &str| {
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": text }]
+                }
+            })
+        };
+        let rows = [
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": "native-1", "cwd": cwd }
+            }),
+            serde_json::json!({
+                "type": "turn_context",
+                "payload": { "turn_id": "turn-1", "cwd": cwd }
+            }),
+            user("first"),
+            serde_json::json!({
+                "type": "turn_context",
+                "payload": { "turn_id": "turn-2", "cwd": cwd }
+            }),
+            user("second"),
+        ];
+        std::fs::write(
+            &rollout,
+            rows.iter()
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let session = SessionId::random();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "Rewind me".into(),
+                    cwd: cwd.clone(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: Some("native-1".into()),
+                source: Some(Source::Codex(rollout.clone())),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        (session, rollout, std::sync::Arc::new(cwd))
+    }
+
+    fn pending_connector() -> Connector {
+        std::sync::Arc::new(|_| {
+            Box::pin(async { std::future::pending().await }) as crate::agent::ConnectFuture
+        })
+    }
+
+    fn failing_connector() -> Connector {
+        std::sync::Arc::new(|_| {
+            Box::pin(async { Err("connect failed".to_owned()) }) as crate::agent::ConnectFuture
+        })
+    }
+
+    #[tokio::test]
+    async fn rewind_success_binds_the_fork_and_supersedes_the_original_thread() {
+        let (_data, mut live, mut events, _notices) = test_live(pending_connector());
+        let workspace = tempfile::tempdir().unwrap();
+        let (session, _, _) = codex_rewind_fixture(&mut live, workspace.path());
+
+        live.revert_session(session, 1, 2, RevertScope::ConversationOnly);
+        assert_eq!(live.sessions[&session].native, None);
+        assert!(live.sessions[&session].fork.is_some());
+        assert!(live.reverting.contains_key(&session));
+
+        live.handle_notice(SessionNotice::Bound {
+            session,
+            native_id: "fork-thread".into(),
+        });
+
+        let entry = &live.sessions[&session];
+        assert_eq!(entry.native.as_deref(), Some("fork-thread"));
+        assert!(entry.fork.is_none());
+        assert!(!live.reverting.contains_key(&session));
+        assert_eq!(
+            live.superseded.get(&(entry.account, "native-1".into())),
+            Some(&session)
+        );
+        assert!(events.try_recv().is_ok_and(|event| matches!(
+            event,
+            EngineEvent::SessionReverted { session: id, turn: 1 } if id == session
+        )));
+    }
+
+    #[tokio::test]
+    async fn rewind_connect_failure_restores_the_original_thread() {
+        let (_data, mut live, mut events, mut notices) = test_live(failing_connector());
+        let workspace = tempfile::tempdir().unwrap();
+        let (session, _, _) = codex_rewind_fixture(&mut live, workspace.path());
+
+        live.revert_session(session, 1, 2, RevertScope::ConversationOnly);
+        let notice = tokio::time::timeout(Duration::from_secs(2), notices.recv())
+            .await
+            .expect("the failed connector reports disconnect")
+            .expect("the notice channel stays open");
+        assert!(matches!(notice, SessionNotice::Disconnected { session: id } if id == session));
+        live.handle_notice(notice);
+
+        let entry = &live.sessions[&session];
+        assert_eq!(entry.native.as_deref(), Some("native-1"));
+        assert!(entry.fork.is_none());
+        assert!(entry.history_cutoff.is_none());
+        assert!(!live.reverting.contains_key(&session));
+        let mut saw_restore_notice = false;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, EngineEvent::SessionRemoved(id) if id == session));
+            if let EngineEvent::Notice(notice) = event {
+                saw_restore_notice |= notice.text.contains("original conversation was restored");
+            }
+        }
+        assert!(saw_restore_notice);
+    }
+
+    #[tokio::test]
+    async fn rewind_without_a_native_checkpoint_keeps_the_original_thread() {
+        let (_data, mut live, mut events, _notices) = test_live(pending_connector());
+        let workspace = tempfile::tempdir().unwrap();
+        let (session, _, _) = codex_rewind_fixture(&mut live, workspace.path());
+
+        live.revert_session(session, 2, 2, RevertScope::ConversationOnly);
+
+        let entry = &live.sessions[&session];
+        assert_eq!(entry.native.as_deref(), Some("native-1"));
+        assert!(entry.fork.is_none());
+        assert!(live.reverting.is_empty());
+        assert!(live.agents.is_empty());
+        assert!(events.try_recv().is_ok_and(|event| matches!(
+            event,
+            EngineEvent::Notice(notice) if notice.text.contains("does not expose a native checkpoint")
+        )));
     }
 
     #[test]
