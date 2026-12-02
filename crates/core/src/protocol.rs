@@ -144,6 +144,9 @@ pub enum EngineCommand {
     SignOut {
         account: AccountId,
     },
+    RefreshPromptCommands {
+        session: SessionId,
+    },
     LoadHistory {
         session: SessionId,
     },
