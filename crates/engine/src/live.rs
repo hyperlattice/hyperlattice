@@ -283,7 +283,7 @@ fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
                             }
                         }
                     }
-                    body = rest[end + 4..].trim_start();
+                    body = rest[end + 3..].trim_start();
                 }
             }
             let prompt = body.trim().to_owned();
@@ -2342,6 +2342,9 @@ mod tests {
         assert_eq!(found[0].name, "audit");
         assert_eq!(found[0].description, "Audit a change");
         assert_eq!(found[0].prompt, "Audit $ARGUMENTS carefully\n----");
+        std::fs::write(commands.join("plain.md"), "---\ndescription: Plain\n---").unwrap();
+        let found = prompt_commands(dir.path());
+        assert_eq!(found.len(), 1);
     }
 
     #[test]
