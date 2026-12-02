@@ -329,6 +329,7 @@ impl FileBinding {
             command: Command {
                 id: self.command,
                 arg: self.arg,
+                session: None,
             },
             when: self.when.as_deref().map(When::parse).transpose()?,
         })
@@ -352,6 +353,12 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("ctrl+n", "terminal.new", None, Some("terminalFocus")),
     ("ctrl+shift+n", "project.add", None, None),
     ("ctrl+tab", "session.next", None, None),
+    (
+        "alt+n",
+        "session.nextAttention",
+        None,
+        Some("!terminalFocus"),
+    ),
     ("ctrl+shift+tab", "session.prev", None, None),
     (
         "alt+left",
@@ -734,6 +741,7 @@ impl Keymap {
                 command: Command {
                     id: (*command).into(),
                     arg: arg.map(Into::into),
+                    session: None,
                 },
                 when: when.map(|when| When::parse(when).expect("default when parses")),
             })

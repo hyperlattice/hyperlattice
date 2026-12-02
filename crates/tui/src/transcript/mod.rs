@@ -12,8 +12,8 @@ use crate::theme::{Role, Theme};
 use crate::{paths, ui};
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
-    PlanItem, PlanProposal, ProviderError, RequestId, SessionStatus, StopReason, SubagentInfo,
-    ToolCall, ToolCallId, ToolContent,
+    PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -21,6 +21,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
@@ -39,6 +40,7 @@ pub enum Item {
     Permission(PermissionPrompt),
     Question(QuestionPrompt),
     Subagent(SubagentInfo),
+    Review(ReviewResult),
     Compacted {
         summary: String,
         before_tokens: Option<u64>,
@@ -76,6 +78,43 @@ pub struct QuestionPrompt {
 pub struct PlanProposalItem {
     pub proposal: PlanProposal,
     pub decision: Option<PlanDecision>,
+}
+
+fn review_export_text(result: &ReviewResult) -> String {
+    let mut out = String::new();
+    if !result.overall_correctness.is_empty() {
+        out.push_str(&format!("Correctness: {}\n", result.overall_correctness));
+    }
+    if !result.overall_explanation.is_empty() {
+        out.push_str(result.overall_explanation.trim());
+        out.push('\n');
+    }
+    if !out.is_empty() && !result.findings.is_empty() {
+        out.push('\n');
+    }
+    for finding in &result.findings {
+        let lines = if finding.line_start == finding.line_end {
+            finding.line_start.to_string()
+        } else {
+            format!("{}-{}", finding.line_start, finding.line_end)
+        };
+        let confidence = finding.confidence_pct.map_or_else(
+            || "confidence unknown".to_owned(),
+            |percent| format!("{percent}% confidence"),
+        );
+        out.push_str(&format!(
+            "- [P{} · {}] {} — {}:{}\n",
+            finding.priority,
+            confidence,
+            finding.title,
+            finding.path.display(),
+            lines
+        ));
+        for line in finding.body.lines() {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    out
 }
 
 impl Transcript {
@@ -155,6 +194,7 @@ impl Transcript {
                 Some(existing) => *existing = info.clone(),
                 None => self.items.push(Item::Subagent(info.clone())),
             },
+            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result.clone())),
             AgentEvent::Compacted {
                 summary,
                 before_tokens,
@@ -289,6 +329,12 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                         escape(text)
                     ));
                 }
+                Item::Review(result) => {
+                    out.push_str(&format!(
+                        "<div class=\"review\"><h2>Review</h2><pre>{}</pre></div>\n",
+                        escape(&review_export_text(result))
+                    ));
+                }
                 Item::Tool(call) => {
                     out.push_str(&format!(
                         "<p class=\"tool\">Tool: {} ({:?})</p>\n",
@@ -330,11 +376,16 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn to_jsonl(&self, title: &str) -> String {
+        self.to_jsonl_with_cwd(title, None)
+    }
+
+    pub fn to_jsonl_with_cwd(&self, title: &str, cwd: Option<&std::path::Path>) -> String {
         let mut lines = Vec::new();
         lines.push(
             serde_json::json!({
                 "type": "session",
                 "title": title,
+                "cwd": cwd.map(|path| path.to_string_lossy()),
             })
             .to_string(),
         );
@@ -343,6 +394,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
                 Item::Assistant(text) => serde_json::json!({ "role": "assistant", "text": text }),
                 Item::Thought(text) => serde_json::json!({ "role": "thought", "text": text }),
+                Item::Review(result) => {
+                    serde_json::json!({ "role": "review", "review": result })
+                }
                 Item::Shell {
                     command,
                     output,
@@ -373,8 +427,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         lines.join("\n") + "\n"
     }
 
-    pub fn from_jsonl(content: &str) -> (Option<String>, Vec<AgentEvent>) {
+    pub fn from_jsonl(content: &str) -> (Option<String>, Option<PathBuf>, Vec<AgentEvent>) {
         let mut title = None;
+        let mut cwd = None;
         let mut events = Vec::new();
         for line in content.lines() {
             let trimmed = line.trim();
@@ -387,6 +442,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             if value.get("type").and_then(|v| v.as_str()) == Some("session") {
                 if let Some(t) = value.get("title").and_then(|v| v.as_str()) {
                     title = Some(t.to_owned());
+                }
+                if let Some(path) = value.get("cwd").and_then(|v| v.as_str()) {
+                    cwd = Some(PathBuf::from(path));
                 }
                 continue;
             }
@@ -411,6 +469,15 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 (Some("assistant"), Some(t)) => events.push(AgentEvent::TextDelta(t.to_owned())),
                 (Some("thought"), Some(t)) => events.push(AgentEvent::ThoughtDelta(t.to_owned())),
                 (Some("note"), Some(t)) => events.push(AgentEvent::StatusNote(t.to_owned())),
+                (Some("review"), _) => {
+                    if let Some(result) = value
+                        .get("review")
+                        .cloned()
+                        .and_then(|review| serde_json::from_value::<ReviewResult>(review).ok())
+                    {
+                        events.push(AgentEvent::ReviewResult(result));
+                    }
+                }
                 (Some("shell"), _) => {
                     if let Some(cmd) = value.get("command").and_then(|v| v.as_str()) {
                         events.push(AgentEvent::ShellOutput {
@@ -443,7 +510,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 _ => {}
             }
         }
-        (title, events)
+        (title, cwd, events)
     }
 
     pub fn diffs(&self) -> Vec<&FileDiff> {
@@ -462,6 +529,13 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             }
         }
         out
+    }
+
+    pub fn latest_review(&self) -> Option<&ReviewResult> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Review(result) => Some(result),
+            _ => None,
+        })
     }
 
     pub fn subagents(&self) -> Vec<&SubagentInfo> {
@@ -492,6 +566,11 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     out.push_str("> Thinking: ");
                     out.push_str(text);
                     out.push_str("\n\n");
+                }
+                Item::Review(result) => {
+                    out.push_str("## Review\n\n");
+                    out.push_str(&review_export_text(result));
+                    out.push('\n');
                 }
                 Item::Tool(call) => {
                     out.push_str(&format!("- Tool: `{}` ({:?})\n", call.title, call.status));
@@ -914,7 +993,7 @@ fn all_rows(
     rows
 }
 
-const THINKING_FRAME_MS: i64 = 400;
+pub(crate) const THINKING_FRAME_MS: i64 = 400;
 
 fn top(state: &State, rows: usize, height: u16) -> usize {
     let max = rows.saturating_sub(usize::from(height));
@@ -1607,7 +1686,7 @@ mod tests {
     use super::*;
     use crate::app::update as dispatch;
     use crate::testing::{booted, press, render};
-    use hl_core::EngineEvent;
+    use hl_core::{EngineEvent, ReviewFinding, ReviewResult};
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
 
@@ -2033,12 +2112,35 @@ mod tests {
         press(&mut state, "ctrl+l");
         assert!(render(&state).contains("split the db module"));
 
-        let transcript = state.model.active_transcript().unwrap();
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::ReviewResult(ReviewResult {
+            findings: vec![ReviewFinding {
+                title: "Preserve queued input".into(),
+                body: "Cancellation drops the draft.".into(),
+                priority: 1,
+                confidence_pct: Some(87),
+                path: "/tmp/src/app.rs".into(),
+                line_start: 10,
+                line_end: 12,
+            }],
+            overall_correctness: "patch is incorrect".into(),
+            overall_explanation: "One issue remains.".into(),
+            overall_confidence_pct: Some(90),
+        }));
+        let markdown = transcript.to_markdown("Demo");
+        assert!(markdown.contains("## Review") && markdown.contains("Preserve queued input"));
         let html = transcript.to_html("Demo");
         assert!(html.contains("<!doctype html>") && html.contains("Demo"));
-        let jsonl = transcript.to_jsonl("Demo");
-        let (title, events) = Transcript::from_jsonl(&jsonl);
+        let jsonl =
+            transcript.to_jsonl_with_cwd("Demo", Some(std::path::Path::new("/tmp/reviewed")));
+        let (title, cwd, events) = Transcript::from_jsonl(&jsonl);
         assert_eq!(title.as_deref(), Some("Demo"));
+        assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/tmp/reviewed")));
         assert!(!events.is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ReviewResult(result) if result.findings[0].title == "Preserve queued input"))
+        );
     }
 }

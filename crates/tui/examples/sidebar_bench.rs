@@ -1,0 +1,51 @@
+use chrono::{Duration, Utc};
+use hl_core::{Project, ProjectId, SessionId, SessionMeta};
+use hyperlattice::testing::{booted, press, render};
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn main() {
+    let iterations = std::env::args()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let mut state = booted(120, 40);
+    press(&mut state, "ctrl+b");
+    let account = state.model.accounts[0].id;
+    let now = Utc::now();
+    state.model.projects = (0..1000)
+        .map(|i| Project {
+            id: ProjectId::from_u128(i + 1),
+            root: PathBuf::from(format!("/project-{i}")),
+            name: format!("project-{i}"),
+        })
+        .collect();
+    state.model.sessions = (0..10_000u128)
+        .map(|i| SessionMeta {
+            id: SessionId::from_u128(i + 10_000),
+            account,
+            project: ProjectId::from_u128(i % 1000 + 1),
+            title: format!("session-{i}"),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: now - Duration::minutes((i % 100000) as i64),
+            archived: false,
+            worktree: false,
+            parent: None,
+        })
+        .collect();
+    state.model.apply(hl_core::EngineEvent::SessionUpserted(
+        state.model.sessions[0].clone(),
+    ));
+    let _ = render(&state);
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let _ = render(&state);
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "sidebar_sessions=10000 projects=1000 iterations={iterations} total_ms={:.3} avg_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / (iterations as f64)
+    );
+}

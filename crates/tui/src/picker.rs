@@ -27,13 +27,16 @@ pub struct Item {
     pub value: String,
     pub label: String,
     pub detail: String,
+    lower_label: String,
 }
 
 impl Item {
     pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        let label = label.into();
         Self {
             value: value.into(),
-            label: label.into(),
+            lower_label: label.to_lowercase(),
+            label,
             detail: String::new(),
         }
     }
@@ -58,8 +61,10 @@ pub enum Purpose {
         project: ProjectId,
     },
     ResumeSession,
+    UnarchiveSession,
     RenameSession(SessionId),
     DeleteSession(SessionId),
+    FinishWorktree(SessionId),
     RewindTurn {
         session: SessionId,
     },
@@ -160,21 +165,57 @@ struct Open {
     spec: Spec,
     selected: usize,
     input: String,
+    filtered: Vec<usize>,
 }
 
 impl Open {
-    fn items(&self) -> Vec<&Item> {
+    fn new(spec: Spec) -> Self {
+        let input = match &spec.kind {
+            Kind::Input { initial } | Kind::Search { initial, .. } => initial.clone(),
+            Kind::List(_) => String::new(),
+        };
+        let mut open = Self {
+            spec,
+            selected: 0,
+            input,
+            filtered: Vec::new(),
+        };
+        open.refilter();
+        open
+    }
+
+    fn source_items(&self) -> &[Item] {
         match &self.spec.kind {
-            Kind::List(items) => items.iter().collect(),
-            Kind::Search { items, .. } => {
-                let query = self.input.to_lowercase();
-                items
-                    .iter()
-                    .filter(|item| item.label.to_lowercase().contains(&query))
-                    .collect()
-            }
-            Kind::Input { .. } => Vec::new(),
+            Kind::List(items) | Kind::Search { items, .. } => items,
+            Kind::Input { .. } => &[],
         }
+    }
+
+    fn refilter(&mut self) {
+        let query = self.input.to_lowercase();
+        self.filtered = self
+            .source_items()
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    fn len(&self) -> usize {
+        self.filtered.len()
+    }
+
+    fn item(&self, index: usize) -> Option<&Item> {
+        self.filtered
+            .get(index)
+            .and_then(|source| self.source_items().get(*source))
+    }
+
+    fn edit_input(&mut self, edit: impl FnOnce(&mut String)) {
+        edit(&mut self.input);
+        self.selected = 0;
+        self.refilter();
     }
 
     fn input_row(&self) -> bool {
@@ -218,10 +259,9 @@ fn pick(state: &mut State) -> Vec<Action> {
         return Vec::new();
     };
     let value = match &open.spec.kind {
-        Kind::List(_) | Kind::Search { .. } => open
-            .items()
-            .get(open.selected)
-            .map(|item| item.value.clone()),
+        Kind::List(_) | Kind::Search { .. } => {
+            open.item(open.selected).map(|item| item.value.clone())
+        }
         Kind::Input { .. } => Some(open.input.trim().to_owned()),
     };
     let purpose = open.spec.purpose.clone();
@@ -235,23 +275,14 @@ fn pick(state: &mut State) -> Vec<Action> {
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Open(spec) => {
-            let input = match &spec.kind {
-                Kind::Input { initial } | Kind::Search { initial, .. } => initial.clone(),
-                Kind::List(_) => String::new(),
-            };
-            state.open = Some(Open {
-                spec,
-                selected: 0,
-                input,
-            });
+            state.open = Some(Open::new(spec));
         }
         Msg::Close => state.open = None,
         Msg::Paste(text) => {
             if let Some(open) = &mut state.open
                 && open.input_row()
             {
-                open.input.extend(text.chars().filter(|c| !c.is_control()));
-                open.selected = 0;
+                open.edit_input(|input| input.extend(text.chars().filter(|c| !c.is_control())));
             }
         }
         Msg::Mouse(mouse) => {
@@ -265,7 +296,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             {
                 state.open = None;
             } else if ui::contains(list, mouse.column, mouse.row) {
-                let count = open.items().len();
+                let count = open.len();
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         let index =
@@ -290,13 +321,13 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             match (&open.spec.kind, key.code) {
                 (_, KeyCode::Esc) => state.open = None,
                 (Kind::List(_) | Kind::Search { .. }, KeyCode::Down) => {
-                    open.selected = (open.selected + 1).min(open.items().len().saturating_sub(1));
+                    open.selected = (open.selected + 1).min(open.len().saturating_sub(1));
                 }
                 (Kind::List(_) | Kind::Search { .. }, KeyCode::Up) => {
                     open.selected = open.selected.saturating_sub(1)
                 }
                 (Kind::List(_) | Kind::Search { .. }, KeyCode::PageDown) => {
-                    open.selected = (open.selected + 8).min(open.items().len().saturating_sub(1));
+                    open.selected = (open.selected + 8).min(open.len().saturating_sub(1));
                 }
                 (Kind::List(_) | Kind::Search { .. }, KeyCode::PageUp) => {
                     open.selected = open.selected.saturating_sub(8);
@@ -304,7 +335,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 (Kind::Search { .. }, KeyCode::Char('r'))
                     if key.modifiers == KeyModifiers::CONTROL =>
                 {
-                    let count = open.items().len();
+                    let count = open.len();
                     if count > 0 {
                         open.selected = (open.selected + 1) % count;
                     }
@@ -312,7 +343,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 (Kind::Search { .. }, KeyCode::Char('s'))
                     if key.modifiers == KeyModifiers::CONTROL =>
                 {
-                    let count = open.items().len();
+                    let count = open.len();
                     if count > 0 {
                         open.selected = (open.selected + count - 1) % count;
                     }
@@ -320,21 +351,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char('u'))
                     if key.modifiers == KeyModifiers::CONTROL =>
                 {
-                    open.input.clear();
-                    open.selected = 0;
+                    open.edit_input(String::clear);
                 }
                 (_, KeyCode::Enter) => return pick(state),
                 (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Backspace) => {
-                    open.input.pop();
-                    open.selected = 0;
+                    open.edit_input(|input| {
+                        input.pop();
+                    });
                 }
                 (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char(c))
                     if !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    open.input.push(c);
-                    open.selected = 0;
+                    open.edit_input(|input| input.push(c));
                 }
                 _ => {}
             }
@@ -374,8 +404,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     if list.is_empty() {
         return;
     }
-    let items = open.items();
-    if items.is_empty() {
+    if open.len() == 0 {
         buf.set_stringn(
             list.x,
             list.y,
@@ -385,7 +414,12 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         );
     }
     let first = first_visible(open.selected, list);
-    for (row, item) in (list.y..list.bottom()).zip(items.into_iter().skip(first)) {
+    for (row, item) in (list.y..list.bottom()).zip(
+        open.filtered
+            .iter()
+            .skip(first)
+            .filter_map(|index| open.source_items().get(*index)),
+    ) {
         let selected = first + usize::from(row - list.y) == open.selected;
         let style = if selected {
             cx.theme.pair(Role::SelectionFg, Role::SelectionBg)

@@ -1,0 +1,53 @@
+use chrono::{Duration, Utc};
+use hl_core::{Project, ProjectId, SessionId, SessionMeta};
+use hyperlattice::testing::{booted, press, render, type_text};
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn main() {
+    let iterations = 20;
+    let mut state = booted(120, 40);
+    let account = state.model.accounts[0].id;
+    let now = Utc::now();
+    state.model.projects = (0..100)
+        .map(|i| Project {
+            id: ProjectId::from_u128(i + 1),
+            root: PathBuf::from(format!("/project-{i}")),
+            name: format!("project-{i}"),
+        })
+        .collect();
+    state.model.sessions = (0..10_000u128)
+        .map(|i| SessionMeta {
+            id: SessionId::from_u128(i + 10_000),
+            account,
+            project: ProjectId::from_u128(i % 100 + 1),
+            title: format!("session-{i}"),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: now - Duration::minutes((i % 100000) as i64),
+            archived: false,
+            worktree: false,
+            parent: None,
+        })
+        .collect();
+    state.model.apply(hl_core::EngineEvent::SessionUpserted(
+        state.model.sessions[0].clone(),
+    ));
+    for query in ["", "zzz-no-match", "session"] {
+        state.palette = Default::default();
+        press(&mut state, "ctrl+p");
+        if !query.is_empty() {
+            type_text(&mut state, query);
+        }
+        let _ = render(&state);
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = render(&state);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "query={query:?} avg_ms={:.3}",
+            elapsed.as_secs_f64() * 1000.0 / (iterations as f64)
+        );
+    }
+}

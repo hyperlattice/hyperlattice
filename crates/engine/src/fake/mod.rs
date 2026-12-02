@@ -616,6 +616,9 @@ impl World {
             EngineCommand::ArchiveSession { session } => {
                 self.update_session(session, |meta| meta.archived = true);
             }
+            EngineCommand::UnarchiveSession { session } => {
+                self.update_session(session, |meta| meta.archived = false);
+            }
             EngineCommand::DeleteSession { session } => {
                 self.sessions.retain(|meta| meta.id != session);
                 self.turns.remove(&session);

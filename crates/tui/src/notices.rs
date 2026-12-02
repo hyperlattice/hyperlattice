@@ -32,12 +32,16 @@ pub enum Msg {
 
 pub fn commands() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new("notices.dismiss", "Notices: dismiss"),
+        CommandSpec::new("notices.dismiss", "Notices: dismiss the oldest notice"),
         CommandSpec::new(
             "notices.warnings",
-            "Warnings: inspect recent warnings & errors",
+            "Notices: show recent warnings and errors",
         ),
     ]
+}
+
+pub fn has_visible(state: &State) -> bool {
+    !state.entries.is_empty()
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -84,7 +88,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 })
                 .collect();
             return vec![Action::OpenPicker(Spec {
-                title: "Warnings & diagnostics (Enter copies)".into(),
+                title: "Recent warnings and errors (Enter copies)".into(),
                 kind: Kind::List(items),
                 purpose: Purpose::CopyChoice,
             })];
@@ -119,6 +123,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use crate::app::{Action, update};
+    use crate::commands::Command;
     use crate::testing::{empty, now, render};
     use chrono::Duration;
     use hl_core::{Notice, NoticeLevel};
@@ -136,5 +141,29 @@ mod tests {
         assert!(render(&state).contains("Background turn finished"));
         update(&mut state, Action::Tick(now() + Duration::seconds(5)));
         assert!(!render(&state).contains("Background turn finished"));
+    }
+
+    #[test]
+    fn recent_warnings_open_from_one_clearly_named_command() {
+        let mut state = empty(100, 20);
+        update(
+            &mut state,
+            Action::Command(Command::new("notices.warnings")),
+        );
+        assert!(render(&state).contains("No warnings or errors recorded"));
+        update(
+            &mut state,
+            Action::Notify(Notice {
+                level: NoticeLevel::Error,
+                text: "Agent exited".into(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Command(Command::new("notices.warnings")),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("Recent warnings and errors"), "{screen}");
+        assert!(screen.contains("Agent exited"));
     }
 }

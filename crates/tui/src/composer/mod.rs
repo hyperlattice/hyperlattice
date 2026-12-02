@@ -479,6 +479,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
                     arg: command.arg,
+                    session: command.session,
                 })];
             }
             "composer.model" => {
@@ -1010,7 +1011,6 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::TurnCancelled(session) => {
             if let Some(mut queue) = state.queues.remove(&session)
                 && !queue.is_empty()
-                && cx.active == Some(session)
             {
                 let mut texts = Vec::new();
                 let mut attachments = Vec::new();
@@ -1020,20 +1020,57 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                     attachments.extend(prompt.attachments);
                 }
-                let existing = state.input.lines().join("\n");
-                if !existing.trim().is_empty() {
-                    texts.push(existing);
+                if cx.active == Some(session) {
+                    let existing = state.input.lines().join("\n");
+                    if !existing.trim().is_empty() {
+                        texts.push(existing);
+                    }
+                    state.input = TextArea::default();
+                    state.input.insert_str(texts.join("\n\n"));
+                    state.attachments.extend(attachments);
+                    return vec![
+                        Action::Focus(Focus::Composer),
+                        Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "Restored queued message(s) to editor.".into(),
+                        }),
+                    ];
                 }
-                state.input = TextArea::default();
-                state.input.insert_str(texts.join("\n\n"));
-                state.attachments.extend(attachments);
-                return vec![
-                    Action::Focus(Focus::Composer),
-                    Action::Notify(Notice {
-                        level: NoticeLevel::Info,
-                        text: "Restored queued message(s) to editor.".into(),
-                    }),
-                ];
+                let draft = state.drafts.entry(session).or_insert_with(|| Draft {
+                    input: TextArea::default(),
+                    attachments: Vec::new(),
+                    history: None,
+                });
+                let queued = texts.join("\n\n");
+                let merged = |existing: String| {
+                    if existing.trim().is_empty() {
+                        queued.clone()
+                    } else if queued.is_empty() {
+                        existing
+                    } else {
+                        format!("{queued}\n\n{existing}")
+                    }
+                };
+                if let Some((_, original)) = &mut draft.history {
+                    let current = merged(draft.input.lines().join("\n"));
+                    let original_text = merged(original.lines().join("\n"));
+                    draft.input = TextArea::default();
+                    draft.input.insert_str(current);
+                    *original = TextArea::default();
+                    original.insert_str(original_text);
+                } else {
+                    let current = merged(draft.input.lines().join("\n"));
+                    draft.input = TextArea::default();
+                    draft.input.insert_str(current);
+                }
+                draft.attachments = attachments
+                    .into_iter()
+                    .chain(std::mem::take(&mut draft.attachments))
+                    .collect();
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Restored queued message(s) to that chat's draft.".into(),
+                })];
             }
         }
         Msg::Key(key) => {
@@ -1348,7 +1385,7 @@ fn dispatch_prompt(
         && let Some(command) = resolve_slash_command(text, cx)
     {
         let _ = state;
-        return vec![Action::Command(command)];
+        return vec![Action::Command(command.for_session(session))];
     }
     vec![submit(session, prompt)]
 }
@@ -1546,6 +1583,7 @@ const STATUSLINE_ITEMS: &[(&str, &str)] = &[
     ("mode", "Interaction mode (build/plan)"),
     ("permission", "Approvals: ask, auto, full access or bypass"),
     ("context", "Context window used"),
+    ("cost", "Estimated session cost"),
     ("tokens", "Tokens used in this chat"),
     ("five-hour-limit", "5-hour usage limit of this account"),
     ("weekly-limit", "Weekly usage limit of this account"),
@@ -1554,7 +1592,7 @@ const STATUSLINE_ITEMS: &[(&str, &str)] = &[
     ("goal", "Active task goal"),
 ];
 
-const DEFAULT_STATUSLINE: &[&str] = &["model", "effort", "speed"];
+const DEFAULT_STATUSLINE: &[&str] = &["model", "effort", "context", "speed"];
 
 fn current_statusline(state: &State) -> Vec<String> {
     state
@@ -2306,6 +2344,11 @@ fn chip_entries(
                 .flatten()
                 .map(|label| (label, "composer.permission")),
             "context" => ctx_label.clone().map(|label| (label, "inspector.context")),
+            "cost" => model
+                .token_usage
+                .get(&session.id)
+                .and_then(|usage| usage.cost_usd)
+                .map(|cost| (format!("${cost:.2}"), "inspector.context")),
             "branch" => session
                 .branch
                 .as_ref()
@@ -2331,11 +2374,29 @@ struct SlashEntry {
     command: Command,
 }
 
+fn slash_usage(name: &str) -> &'static str {
+    match name {
+        "side" | "steer" | "queue" => " <prompt>",
+        "compact" => " [instructions]",
+        "review" => " [target]",
+        "goal" => " <text>",
+        "cd" | "mention" | "add-dir" => " <path>",
+        "rename" => " [title]",
+        "export" | "import" => " [path]",
+        "find" => " <text>",
+        "commit" => " [message]",
+        "worktree" => " [branch]",
+        "statusline" => " [items]",
+        _ => "",
+    }
+}
+
 const SLASH_ALIASES: &[(&str, &str)] = &[
     ("new", "session.new"),
     ("clear", "session.clear"),
     ("resume", "session.resume"),
     ("next", "session.next"),
+    ("next-waiting", "session.nextAttention"),
     ("prev", "session.prev"),
     ("tree", "session.tree"),
     ("fork", "session.fork"),
@@ -2345,7 +2406,9 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("undo", "session.rewind"),
     ("compact", "session.compact"),
     ("recap", "session.recap"),
+    ("retry", "session.retry"),
     ("review", "session.review"),
+    ("fix-review", "session.fixReview"),
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),
     ("cwd", "session.pwd"),
@@ -2356,6 +2419,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("name", "session.name"),
     ("session", "session.info"),
     ("archive", "session.archive"),
+    ("unarchive", "session.unarchive"),
     ("delete", "session.delete"),
     ("export", "session.export"),
     ("import", "session.import"),
@@ -2368,9 +2432,11 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("diff", "review.open"),
     ("branch", "git.branch"),
     ("commit", "git.commit"),
+    ("pull", "git.pull"),
     ("push", "git.push"),
     ("pr", "git.pr"),
     ("worktree", "session.newWorktree"),
+    ("finish-worktree", "session.finishWorktree"),
     ("model", "composer.model"),
     ("scoped-models", "composer.scopedModels"),
     ("effort", "composer.effort"),
@@ -2385,6 +2451,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("queue", "composer.queue"),
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
+    ("pin", "sidebar.pin"),
     ("context", "inspector.context"),
     ("cost", "inspector.context"),
     ("mcp", "inspector.mcp"),
@@ -2573,7 +2640,12 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         buf.set_stringn(
             inner.x,
             y,
-            format!("/{}  {}", entry.name, entry.title),
+            format!(
+                "/{}{}  {}",
+                entry.name,
+                slash_usage(&entry.name),
+                entry.title
+            ),
             inner.width as usize,
             style,
         );
@@ -2775,7 +2847,7 @@ mod tests {
             .find(|line| line.contains("codex-large"))
             .unwrap();
         assert!(
-            bar.contains("codex-large · high effort · standard speed"),
+            bar.contains("codex-large · high effort · ctx 51% · standard speed"),
             "{bar}"
         );
         assert!(bar.trim_end().ends_with("Alt+Enter new line │"), "{bar}");
@@ -2793,7 +2865,7 @@ mod tests {
             &mut state,
             Action::Engine(EngineEvent::SessionConfig { session, config }),
         );
-        assert!(render(&state).contains("high effort · fast speed"));
+        assert!(render(&state).contains("ctx 51% · fast speed"));
 
         type_text(&mut state, "first");
         assert!(press(&mut state, "alt+enter").is_empty());
@@ -2843,6 +2915,9 @@ mod tests {
         press(&mut state, "alt+4");
         let entries = super::slash_entries("", &state.model, state.model.active, &state.commands);
         assert!(!entries.is_empty());
+        assert_eq!(super::slash_usage("goal"), " <text>");
+        assert_eq!(super::slash_usage("review"), " [target]");
+        assert_eq!(super::slash_usage("cd"), " <path>");
         assert!(
             entries.iter().all(|entry| !entry.name.contains('.')),
             "found dotted slash command names: {:?}",
@@ -2926,6 +3001,95 @@ mod tests {
                 attachments: vec![Attachment::File(session.cwd.join("src/auth.rs")), image],
             })],
         );
+    }
+
+    #[test]
+    fn cancelling_a_background_turn_restores_queued_text_to_its_draft() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.id != source)
+            .unwrap()
+            .id;
+        state
+            .model
+            .status
+            .insert(source, hl_core::SessionStatus::Running);
+        type_text(&mut state, "remember this");
+        assert!(press(&mut state, "tab").is_empty());
+
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Composer(Msg::TurnCancelled(source)));
+        update(&mut state, Action::SelectSession(source));
+        assert!(render(&state).contains("remember this"));
+    }
+
+    #[test]
+    fn background_cancellation_preserves_a_draft_hidden_by_history() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.id != source)
+            .unwrap()
+            .id;
+        state
+            .model
+            .status
+            .insert(source, hl_core::SessionStatus::Running);
+        type_text(&mut state, "remember this");
+        assert!(press(&mut state, "tab").is_empty());
+        type_text(&mut state, "original draft");
+        press(&mut state, "up");
+
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Composer(Msg::TurnCancelled(source)));
+        update(&mut state, Action::SelectSession(source));
+        let screen = render(&state);
+        assert!(screen.contains("remember this"));
+        assert!(screen.contains("original draft"));
+        press(&mut state, "down");
+        let screen = render(&state);
+        assert!(screen.contains("remember this"));
+        assert!(screen.contains("original draft"));
+    }
+
+    #[test]
+    fn background_cancellation_preserves_edits_to_a_recalled_prompt() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.id != source)
+            .unwrap()
+            .id;
+        state
+            .model
+            .status
+            .insert(source, hl_core::SessionStatus::Running);
+        type_text(&mut state, "remember this");
+        assert!(press(&mut state, "tab").is_empty());
+        type_text(&mut state, "original draft");
+        press(&mut state, "up");
+        type_text(&mut state, " edited");
+
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Composer(Msg::TurnCancelled(source)));
+        update(&mut state, Action::SelectSession(source));
+        let screen = render(&state);
+        assert!(screen.contains("remember this"));
+        assert!(screen.contains("edited"));
+        press(&mut state, "down");
+        let screen = render(&state);
+        assert!(screen.contains("remember this"));
+        assert!(screen.contains("original draft"));
     }
 
     #[test]
@@ -3140,7 +3304,7 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Command bar"));
         assert!(screen.contains("Preview: codex-large  high effort  standard speed"));
-        for _ in 0..11 {
+        for _ in 0..12 {
             press(&mut state, "down");
         }
         press(&mut state, "space");
@@ -3160,7 +3324,7 @@ mod tests {
         );
         assert_eq!(
             state.prefs().status_line.unwrap(),
-            ["model", "effort", "weekly-limit", "speed"]
+            ["model", "effort", "context", "weekly-limit", "speed"]
         );
     }
 

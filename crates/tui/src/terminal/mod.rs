@@ -24,6 +24,23 @@ const SCROLLBACK: usize = 2000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PaneId(u64);
 
+impl PaneId {
+    fn number(self) -> u64 {
+        self.0
+    }
+
+    fn from_number(number: u64) -> Self {
+        Self(number)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellTask {
+    pub id: u64,
+    pub label: String,
+    pub ended: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaneKind {
     Shell,
@@ -230,6 +247,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectTab", "Terminal: select a tab by number"),
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
+        ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
             "terminal.stopAll",
             "Terminal: stop all background terminals",
@@ -241,7 +259,10 @@ pub fn commands() -> Vec<CommandSpec> {
     .into_iter()
     .map(|(id, title)| {
         let spec = CommandSpec::new(id, title);
-        if matches!(id, "terminal.selectTab" | "terminal.selectPane") {
+        if matches!(
+            id,
+            "terminal.selectTab" | "terminal.selectPane" | "terminal.stopTask"
+        ) {
             spec.hidden()
         } else {
             spec
@@ -260,6 +281,23 @@ pub fn side_chat_width(state: &State) -> Option<u16> {
 
 pub fn is_dragging(state: &State) -> bool {
     state.dragging
+}
+
+pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
+    state
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.panes)
+        .filter(|pane| pane.kind == PaneKind::Shell)
+        .map(|pane| ShellTask {
+            id: pane.id.number(),
+            label: pane
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("Shell {}", pane.id.number())),
+            ended: pane.ended,
+        })
+        .collect()
 }
 
 pub fn active_pane(state: &State) -> Option<(PaneId, PaneKind)> {
@@ -744,6 +782,62 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
                 {
                     tab.active = index;
+                }
+            }
+        }
+        "terminal.stopTask" => {
+            if let Some(id) = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.trim().parse::<u64>().ok())
+            {
+                let target = PaneId::from_number(id);
+                let mut found = false;
+                for tab_index in 0..state.tabs.len() {
+                    let Some(pane_index) = state.tabs[tab_index]
+                        .panes
+                        .iter()
+                        .position(|pane| pane.id == target && pane.kind == PaneKind::Shell)
+                    else {
+                        continue;
+                    };
+                    let tab = &mut state.tabs[tab_index];
+                    let pane = tab.panes.remove(pane_index);
+                    actions.push(effect(Operation::Close(pane.id)));
+                    if tab.panes.is_empty() {
+                        state.tabs.remove(tab_index);
+                        if tab_index < state.tab {
+                            state.tab -= 1;
+                        } else {
+                            state.tab = state.tab.min(state.tabs.len().saturating_sub(1));
+                        }
+                        state.open = !state.tabs.is_empty();
+                    } else {
+                        if let Some(splits) = tab.splits.clone().without(pane.id) {
+                            tab.splits = splits;
+                        }
+                        if pane_index < tab.active {
+                            tab.active -= 1;
+                        } else {
+                            tab.active = tab.active.min(tab.panes.len() - 1);
+                        }
+                        tab.zoomed &= tab.panes.len() > 1;
+                    }
+                    actions.push(Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!(
+                            "Stopped {}.",
+                            pane.label.unwrap_or_else(|| format!("Shell {id}"))
+                        ),
+                    }));
+                    found = true;
+                    break;
+                }
+                if !found {
+                    actions.push(Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "That background terminal is no longer running.".into(),
+                    }));
                 }
             }
         }

@@ -1,6 +1,6 @@
 use super::{
     AccountRef, Builder, Found, Source, lines, modified, parallel_filter_map, scan_header,
-    tail_values, text_of, title_from,
+    tail_values, text_of, title_from, user_text,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -99,6 +99,39 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     Some((id?, cwd?, title))
 }
 
+fn has_attachment(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part["type"]
+                .as_str()
+                .is_some_and(|kind| kind != "input_text")
+        })
+    })
+}
+
+pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
+    let mut turns = Vec::new();
+    let mut user_messages = 0;
+    for entry in lines(path, &["\"turn_context\"", "\"response_item\""])? {
+        if entry["type"] == "turn_context"
+            && let Some(id) = entry["payload"]["turn_id"].as_str()
+            && !turns.iter().any(|known| known == id)
+        {
+            turns.push(id.to_owned());
+        }
+        if entry["type"] == "response_item"
+            && entry["payload"]["type"] == "message"
+            && entry["payload"]["role"] == "user"
+        {
+            let content = &entry["payload"]["content"];
+            if has_attachment(content) || user_text(&text_of(content)).is_some() {
+                user_messages += 1;
+            }
+        }
+    }
+    Ok((turns, user_messages))
+}
+
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let markers = &["\"response_item\""];
     if let Some(values) = tail_values(path, markers)? {
@@ -120,7 +153,15 @@ fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
         let call = item["call_id"].as_str().unwrap_or_default();
         match item["type"].as_str().unwrap_or_default() {
             "message" => match item["role"].as_str() {
-                Some("user") => builder.user(&text_of(&item["content"])),
+                Some("user") => {
+                    let content = &item["content"];
+                    let text = text_of(content);
+                    if user_text(&text).is_some() {
+                        builder.user(&text);
+                    } else if has_attachment(content) {
+                        builder.user("[attachment]");
+                    }
+                }
                 Some("assistant") => builder.assistant(&text_of(&item["content"])),
                 _ => {}
             },
@@ -138,11 +179,7 @@ fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
             "local_shell_call" => builder.tool(call, "shell", &item["action"]),
             "web_search_call" => builder.tool(call, "web search", &item["action"]),
             "function_call_output" | "custom_tool_call_output" => {
-                let output = match &item["output"] {
-                    Value::String(text) => text.clone(),
-                    other => text_of(other),
-                };
-                builder.output(call, &output);
+                builder.output(call, &text_of(&item["output"]));
             }
             _ => {}
         }
@@ -182,11 +219,15 @@ mod tests {
         let mut file = std::fs::File::create(&path).unwrap();
         for line in [
             r#"{"type":"session_meta","payload":{"id":"abc","cwd":"/code/api"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/code/api"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/code/api"}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"add retry to the client"}]}}"#,
             r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}","call_id":"c1"}}"#,
             r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-2","cwd":"/code/api"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"file:image.png"}]}}"#,
         ] {
             writeln!(file, "{line}").unwrap();
         }
@@ -203,6 +244,9 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Add retry");
         assert_eq!(found[0].cwd, PathBuf::from("/code/api"));
+        let (ids, users) = turn_ids(&path).unwrap();
+        assert_eq!(ids, ["turn-1", "turn-2"]);
+        assert_eq!(users, 2);
         let events = load(&path).unwrap().finish();
         assert_eq!(
             events[0],
@@ -213,5 +257,6 @@ mod tests {
         );
         assert!(matches!(events[2], AgentEvent::ToolUpdate(_)));
         assert_eq!(events[3], AgentEvent::TextDelta("Done.".into()));
+        assert_eq!(events[5], AgentEvent::UserMessage("[attachment]".into()));
     }
 }

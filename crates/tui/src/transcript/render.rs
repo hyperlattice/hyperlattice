@@ -132,6 +132,55 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                         width,
                     );
                 }
+                Item::Review(result) => {
+                    let verdict = if result.overall_correctness.is_empty() {
+                        "complete".to_owned()
+                    } else {
+                        result.overall_correctness.clone()
+                    };
+                    plain(
+                        &mut rows,
+                        &format!(
+                            "  ✓ Review {verdict}: {} finding(s)  ·  /fix-review",
+                            result.findings.len()
+                        ),
+                        theme.fg(Role::Accent),
+                        width,
+                    );
+                    for finding in &result.findings {
+                        let lines = if finding.line_start == finding.line_end {
+                            finding.line_start.to_string()
+                        } else {
+                            format!("{}-{}", finding.line_start, finding.line_end)
+                        };
+                        let confidence = finding
+                            .confidence_pct
+                            .map_or_else(|| "?".to_owned(), |percent| percent.to_string());
+                        plain(
+                            &mut rows,
+                            &format!(
+                                "  [P{} · {}%] {}  —  {}:{}",
+                                finding.priority,
+                                confidence,
+                                finding.title,
+                                finding.path.display(),
+                                lines
+                            ),
+                            theme.fg(Role::Text),
+                            width,
+                        );
+                        if let Some(body) =
+                            finding.body.lines().next().filter(|line| !line.is_empty())
+                        {
+                            plain(
+                                &mut rows,
+                                &format!("      {body}"),
+                                theme.fg(Role::TextMuted),
+                                width,
+                            );
+                        }
+                    }
+                }
                 Item::Compacted {
                     summary,
                     before_tokens,
@@ -388,6 +437,7 @@ fn work_title(item: &Item) -> String {
                 ToolKind::Execute => "$",
                 ToolKind::Think => "think",
                 ToolKind::Fetch => "fetch",
+                ToolKind::SwitchMode => "mode",
                 ToolKind::Other => "tool",
             };
             let mark = match call.status {
