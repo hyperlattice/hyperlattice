@@ -770,7 +770,15 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Inspector(msg) => inspector::update(&mut state.inspector, msg, &cx!(state)),
         Action::Palette(msg) => palette::update(&mut state.palette, msg, &cx!(state)),
         Action::Picker(msg) => picker::update(&mut state.picker, msg, &cx!(state)),
-        Action::Terminal(msg) => terminal::update(&mut state.terminal, msg, &cx!(state)),
+        Action::Terminal(msg) => {
+            let before = terminal::shell_tasks(&state.terminal);
+            let mut actions = terminal::update(&mut state.terminal, msg, &cx!(state));
+            let after = terminal::shell_tasks(&state.terminal);
+            if before != after {
+                actions.push(Action::Inspector(inspector::Msg::SyncTasks(after)));
+            }
+            actions
+        }
         Action::Settings(msg) => settings::update(&mut state.settings, msg, &cx!(state)),
         Action::Review(msg) => review::update(&mut state.review, msg, &cx!(state)),
         Action::Notices(msg) => notices::update(&mut state.notices, msg, &cx!(state)),
