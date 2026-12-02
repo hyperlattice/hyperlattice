@@ -1040,7 +1040,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     attachments: Vec::new(),
                     history: None,
                 });
-                let existing = draft.input.lines().join("\n");
+                let existing = if let Some((_, original)) = draft.history.take() {
+                    original.lines().join("\n")
+                } else {
+                    draft.input.lines().join("\n")
+                };
                 let queued = texts.join("\n\n");
                 draft.input = TextArea::default();
                 if existing.trim().is_empty() {
@@ -2974,6 +2978,38 @@ mod tests {
         update(&mut state, Action::Composer(Msg::TurnCancelled(source)));
         update(&mut state, Action::SelectSession(source));
         assert!(render(&state).contains("remember this"));
+    }
+
+    #[test]
+    fn background_cancellation_preserves_a_draft_hidden_by_history() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.id != source)
+            .unwrap()
+            .id;
+        state
+            .model
+            .status
+            .insert(source, hl_core::SessionStatus::Running);
+        type_text(&mut state, "remember this");
+        assert!(press(&mut state, "tab").is_empty());
+        type_text(&mut state, "original draft");
+        press(&mut state, "up");
+
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Composer(Msg::TurnCancelled(source)));
+        update(&mut state, Action::SelectSession(source));
+        let screen = render(&state);
+        assert!(screen.contains("remember this"));
+        assert!(screen.contains("original draft"));
+        press(&mut state, "down");
+        let screen = render(&state);
+        assert!(screen.contains("remember this"));
+        assert!(screen.contains("original draft"));
     }
 
     #[test]
