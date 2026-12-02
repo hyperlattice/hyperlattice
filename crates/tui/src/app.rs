@@ -1206,6 +1206,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .map_or_else(|| "A session".to_owned(), |meta| meta.title.clone())
     };
     let mut touches_active = false;
+    let mut completed_turn = None;
     match &event {
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -1265,6 +1266,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     if *reason == StopReason::Cancelled {
                         follow_ups.push(Action::Composer(composer::Msg::TurnCancelled(*session)));
                     } else {
+                        completed_turn = Some(*session);
                         follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
                     }
                     if !touches_active && *reason == StopReason::EndTurn {
@@ -1302,6 +1304,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         _ => {}
     }
     let is_snapshot = matches!(event, EngineEvent::Snapshot(_));
+    if let Some(session) = completed_turn {
+        state.model.status.insert(session, SessionStatus::Idle);
+    }
     state.model.apply(event);
     if is_snapshot && state.model.active.is_none() {
         match state
@@ -3201,6 +3206,43 @@ mod tests {
             Effect::Engine(EngineCommand::Prompt { session: id, text, .. })
                 if *id == session && text == BUG_CATCHER_PROMPT
         )));
+    }
+
+    #[test]
+    fn a_requeued_slash_command_runs_when_its_turn_ends() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| {
+                state
+                    .model
+                    .capabilities
+                    .get(&meta.account)
+                    .is_some_and(|caps| !caps.review)
+            })
+            .map(|meta| meta.id)
+            .expect("a session whose agent has no review");
+        update(&mut state, Action::SelectSession(session));
+        type_text(&mut state, "start turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /bug-catcher");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { session: id, text, .. })
+                if *id == session && text == BUG_CATCHER_PROMPT
+        )));
+        assert!(!render(&state).contains("1 queued"));
     }
 
     #[test]
