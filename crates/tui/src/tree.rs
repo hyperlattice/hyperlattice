@@ -14,7 +14,7 @@ use ratatui::layout::{Margin, Rect};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Filter {
+enum Filter {
     #[default]
     Default,
     NoTools,
@@ -39,6 +39,14 @@ impl Filter {
             Self::UserOnly => "user-only",
             Self::LabeledOnly => "labeled",
             Self::All => "all",
+        }
+    }
+
+    fn toggle(self, target: Self) -> Self {
+        if self == target {
+            Self::Default
+        } else {
+            target
         }
     }
 
@@ -67,7 +75,6 @@ pub struct State {
 #[derive(Clone, Debug)]
 pub enum Msg {
     Command(Command),
-    Open,
     Key(KeyEvent),
     Mouse(MouseEvent),
     Picked { tag: String, value: String },
@@ -87,11 +94,11 @@ pub fn captures_input(state: &State) -> bool {
 
 #[derive(Clone, Debug)]
 enum NodeKind {
-    User { turn: usize },
-    Assistant { turn: usize },
-    Tool { turn: usize },
-    Thought { turn: usize },
-    Compacted { turn: usize },
+    User,
+    Assistant,
+    Tool,
+    Thought,
+    Compacted,
     BranchSession { session: SessionId },
 }
 
@@ -102,7 +109,6 @@ struct Node {
     kind: NodeKind,
     preview: String,
     copy_text: String,
-    indent: usize,
     folded: bool,
 }
 
@@ -117,15 +123,13 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
         for (idx, item) in transcript.items.iter().enumerate() {
             let (kind, preview, copy_text, is_tool, is_user) = match item {
                 Item::User(text) => {
-                    let turn = if has_turn {
+                    if has_turn {
                         current_turn += 1;
-                        current_turn
                     } else {
                         has_turn = true;
-                        0
-                    };
+                    }
                     (
-                        NodeKind::User { turn },
+                        NodeKind::User,
                         first_line(text, 56),
                         text.clone(),
                         false,
@@ -133,28 +137,28 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                     )
                 }
                 Item::Assistant(text) => (
-                    NodeKind::Assistant { turn: current_turn },
+                    NodeKind::Assistant,
                     first_line(text, 56),
                     text.clone(),
                     false,
                     false,
                 ),
                 Item::Tool(call) => (
-                    NodeKind::Tool { turn: current_turn },
+                    NodeKind::Tool,
                     format!("tool: {}", call.title),
                     call.title.clone(),
                     true,
                     false,
                 ),
                 Item::Thought(text) => (
-                    NodeKind::Thought { turn: current_turn },
+                    NodeKind::Thought,
                     format!("thinking: {}", first_line(text, 48)),
                     text.clone(),
                     true,
                     false,
                 ),
                 Item::Compacted { summary, .. } => (
-                    NodeKind::Compacted { turn: current_turn },
+                    NodeKind::Compacted,
                     format!("compacted: {}", first_line(summary, 46)),
                     summary.clone(),
                     false,
@@ -181,7 +185,6 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                 kind,
                 preview,
                 copy_text,
-                indent: if is_user { 0 } else { 1 },
                 folded: is_user && state.folded_turns.contains(&current_turn),
             });
         }
@@ -210,7 +213,6 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                 },
                 preview: format!("{relation}: {}", candidate.title),
                 copy_text: candidate.title.clone(),
-                indent: 0,
                 folded: false,
             });
         }
@@ -234,12 +236,6 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.open = false;
             state.cursor = 0;
             state.folded_turns.clear();
-            Vec::new()
-        }
-        Msg::Open => {
-            state.open = true;
-            let list = nodes(state, cx.model);
-            state.cursor = list.len().saturating_sub(1);
             Vec::new()
         }
         Msg::Command(command) if command.id == "session.tree" => {
@@ -320,12 +316,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 KeyCode::End => state.cursor = limit,
                 KeyCode::Left => {
                     if let Some(node) = list.get(state.cursor) {
-                        if matches!(node.kind, NodeKind::User { .. }) {
+                        if matches!(node.kind, NodeKind::User) {
                             state.folded_turns.insert(node.turn);
-                        } else if let Some(parent_idx) =
-                            list[..state.cursor].iter().rposition(|n| {
-                                matches!(n.kind, NodeKind::User { .. }) && n.turn == node.turn
-                            })
+                        } else if let Some(parent_idx) = list[..state.cursor]
+                            .iter()
+                            .rposition(|n| matches!(n.kind, NodeKind::User) && n.turn == node.turn)
                         {
                             state.cursor = parent_idx;
                         }
@@ -336,7 +331,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if state.folded_turns.remove(&node.turn) {
                         } else if let Some(next_idx) = list[state.cursor + 1..]
                             .iter()
-                            .position(|n| matches!(n.kind, NodeKind::User { .. }))
+                            .position(|n| matches!(n.kind, NodeKind::User))
                         {
                             state.cursor = state.cursor + 1 + next_idx;
                         }
@@ -346,32 +341,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.filter = Filter::Default;
                 }
                 KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
-                    state.filter = if state.filter == Filter::NoTools {
-                        Filter::Default
-                    } else {
-                        Filter::NoTools
-                    };
+                    state.filter = state.filter.toggle(Filter::NoTools);
                 }
                 KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                    state.filter = if state.filter == Filter::UserOnly {
-                        Filter::Default
-                    } else {
-                        Filter::UserOnly
-                    };
+                    state.filter = state.filter.toggle(Filter::UserOnly);
                 }
                 KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => {
-                    state.filter = if state.filter == Filter::LabeledOnly {
-                        Filter::Default
-                    } else {
-                        Filter::LabeledOnly
-                    };
+                    state.filter = state.filter.toggle(Filter::LabeledOnly);
                 }
                 KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                    state.filter = if state.filter == Filter::All {
-                        Filter::Default
-                    } else {
-                        Filter::All
-                    };
+                    state.filter = state.filter.toggle(Filter::All);
                 }
                 KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
                     state.filter = state.filter.cycle(true);
@@ -381,33 +360,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 {
                     state.filter = state.filter.cycle(false);
                 }
-                KeyCode::Char('T') => {
+                KeyCode::Char('T') | KeyCode::Char('t')
+                    if key.code == KeyCode::Char('T') || key.modifiers == KeyModifiers::SHIFT =>
+                {
                     state.show_timestamps = !state.show_timestamps;
                 }
-                KeyCode::Char('t') if key.modifiers == KeyModifiers::SHIFT => {
-                    state.show_timestamps = !state.show_timestamps;
-                }
-                KeyCode::Char('L') => {
-                    if let Some(session) = cx.model.active
-                        && let Some(node) = list.get(state.cursor)
-                        && node.item_index != usize::MAX
-                    {
-                        let initial = state
-                            .labels
-                            .get(&(session, node.item_index))
-                            .cloned()
-                            .unwrap_or_default();
-                        return vec![Action::OpenPicker(Spec {
-                            title: "Label tree node (blank clears)".into(),
-                            kind: Kind::Input { initial },
-                            purpose: Purpose::Module {
-                                owner: "tree",
-                                tag: format!("label:{}", node.item_index),
-                            },
-                        })];
-                    }
-                }
-                KeyCode::Char('l') if key.modifiers == KeyModifiers::SHIFT => {
+                KeyCode::Char('L') | KeyCode::Char('l')
+                    if key.code == KeyCode::Char('L') || key.modifiers == KeyModifiers::SHIFT =>
+                {
                     if let Some(session) = cx.model.active
                         && let Some(node) = list.get(state.cursor)
                         && node.item_index != usize::MAX
@@ -454,40 +414,37 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 fn activate(node: Node, cx: &UpdateCx) -> Vec<Action> {
     match node.kind {
         NodeKind::BranchSession { session } => vec![Action::SelectSession(session)],
-        NodeKind::User { turn } => {
+        NodeKind::User => {
             let Some(session) = cx.model.active else {
                 return Vec::new();
             };
             vec![
                 Action::Effect(Effect::Engine(EngineCommand::ForkSession {
                     session,
-                    at_turn: Some(turn),
+                    at_turn: Some(node.turn),
                 })),
                 Action::Composer(composer::Msg::SetText(node.copy_text)),
                 Action::Notify(Notice {
                     level: NoticeLevel::Info,
                     text: format!(
                         "Branched before turn {}. Edit the prompt and press Enter.",
-                        turn + 1
+                        node.turn + 1
                     ),
                 }),
             ]
         }
-        NodeKind::Assistant { turn }
-        | NodeKind::Tool { turn }
-        | NodeKind::Thought { turn }
-        | NodeKind::Compacted { turn } => {
+        NodeKind::Assistant | NodeKind::Tool | NodeKind::Thought | NodeKind::Compacted => {
             let Some(session) = cx.model.active else {
                 return Vec::new();
             };
             vec![
                 Action::Effect(Effect::Engine(EngineCommand::ForkSession {
                     session,
-                    at_turn: Some(turn + 1),
+                    at_turn: Some(node.turn + 1),
                 })),
                 Action::Notify(Notice {
                     level: NoticeLevel::Info,
-                    text: format!("Branched after turn {}.", turn + 1),
+                    text: format!("Branched after turn {}.", node.turn + 1),
                 }),
             ]
         }
@@ -551,10 +508,10 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         for (y, (index, node)) in (body.y..body.bottom()).zip(list.iter().enumerate().skip(first)) {
             let selected = index == cursor;
             let role = match node.kind {
-                NodeKind::User { .. } => Role::Accent,
-                NodeKind::Assistant { .. } => Role::Text,
-                NodeKind::Tool { .. } | NodeKind::Thought { .. } => Role::TextMuted,
-                NodeKind::Compacted { .. } => Role::Info,
+                NodeKind::User => Role::Accent,
+                NodeKind::Assistant => Role::Text,
+                NodeKind::Tool | NodeKind::Thought => Role::TextMuted,
+                NodeKind::Compacted => Role::Info,
                 NodeKind::BranchSession { .. } => Role::Success,
             };
             let style = if selected {
@@ -564,18 +521,17 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             };
             buf.set_style(Rect::new(body.x, y, body.width, 1), style);
             let branch = match node.kind {
-                NodeKind::User { .. } if node.folded => "▸ ",
-                NodeKind::User { .. } => "▾ ",
+                NodeKind::User if node.folded => "▸ ",
+                NodeKind::User => "▾ ",
                 NodeKind::BranchSession { .. } => "⎇ ",
-                _ if node.indent > 0 => "  ├─ ",
-                _ => "  ",
+                _ => "  ├─ ",
             };
             let tag = match node.kind {
-                NodeKind::User { turn } => format!("you #{}", turn + 1),
-                NodeKind::Assistant { .. } => "assistant".into(),
-                NodeKind::Tool { .. } => "tool".into(),
-                NodeKind::Thought { .. } => "thought".into(),
-                NodeKind::Compacted { .. } => "compact".into(),
+                NodeKind::User => format!("you #{}", node.turn + 1),
+                NodeKind::Assistant => "assistant".into(),
+                NodeKind::Tool => "tool".into(),
+                NodeKind::Thought => "thought".into(),
+                NodeKind::Compacted => "compact".into(),
                 NodeKind::BranchSession { .. } => "branch".into(),
             };
             let stamp = if state.show_timestamps && node.item_index != usize::MAX {
