@@ -230,7 +230,16 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     enqueue_with(state, cx, text, false)
 }
 
-fn enqueue_with(state: &mut State, cx: &UpdateCx, text: String, literal: bool) -> Vec<Action> {
+fn enqueue_with(
+    state: &mut State,
+    cx: &UpdateCx,
+    mut text: String,
+    mut literal: bool,
+) -> Vec<Action> {
+    if !literal && let Some(prompt) = project_prompt(&text, cx) {
+        text = prompt;
+        literal = true;
+    }
     let Some(session) = cx.active else {
         return start_chat(state, text);
     };
@@ -3025,6 +3034,39 @@ mod tests {
             vec![Effect::Engine(EngineCommand::Prompt {
                 session: session.id,
                 text: "!echo prompt-text".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn queued_project_commands_expand_in_their_own_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session: session.id,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        state
+            .model
+            .status
+            .insert(session.id, SessionStatus::Running);
+
+        type_text(&mut state, "/audit this change");
+        assert!(press(&mut state, "tab").is_empty());
+        assert_eq!(
+            update(&mut state, Action::Composer(Msg::TurnEnded(session.id))),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: session.id,
+                text: "Audit this change carefully".into(),
                 attachments: Vec::new(),
             })]
         );
