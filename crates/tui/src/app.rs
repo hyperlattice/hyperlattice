@@ -2293,14 +2293,11 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             Ok(turn) => vec![Action::OpenPicker(picker::Spec {
                 title: format!("Rewind to turn {}: choose action", turn + 1),
                 kind: picker::Kind::List(vec![
-                    picker::Item::new("both", "Restore conversation and code")
-                        .detail("Rewind messages and file changes to this checkpoint"),
                     picker::Item::new("edit-fork", "Edit message & fork chat from here")
                         .detail("Load this prompt into the composer and branch from here"),
-                    picker::Item::new("conversation", "Restore conversation only")
-                        .detail("Keep current files, rewind messages"),
-                    picker::Item::new("code", "Restore code only")
-                        .detail("Keep conversation, revert file changes"),
+                    picker::Item::new("conversation", "Rewind conversation from here").detail(
+                        "Provider history restarts before this message; files stay unchanged",
+                    ),
                 ]),
                 purpose: Purpose::RewindScope { session, turn },
             })],
@@ -3209,13 +3206,14 @@ mod tests {
         press(&mut state, "enter");
         assert!(render(&state).contains("Rewind to checkpoint"));
         press(&mut state, "enter");
-        assert!(render(&state).contains("Restore conversation and code"));
+        assert!(render(&state).contains("Rewind conversation from here"));
+        press(&mut state, "down");
         assert_eq!(
             press(&mut state, "enter"),
             vec![Effect::Engine(EngineCommand::RevertSession {
                 session: session.id,
                 turn: 0,
-                scope: RevertScope::ConversationAndCode,
+                scope: RevertScope::ConversationOnly,
             })]
         );
 

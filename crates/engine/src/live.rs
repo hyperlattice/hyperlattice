@@ -10,8 +10,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, LoginMethod,
     McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch, Notice, NoticeLevel, Project,
-    ProjectId, ProviderId, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting,
-    SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
+    ProjectId, ProviderId, RevertScope, SessionConfig, SessionGoal, SessionId, SessionMeta,
+    SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -117,6 +117,11 @@ enum Job {
     Spend(Vec<(AccountId, TokenSpend)>),
 }
 
+struct PendingRevert {
+    thread_id: String,
+    turn: usize,
+}
+
 struct Live {
     profiles: Profiles,
     usage: HashMap<AccountId, AccountState>,
@@ -129,6 +134,7 @@ struct Live {
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     steered: HashSet<SessionId>,
+    reverting: HashMap<SessionId, PendingRevert>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -170,7 +176,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
     match provider {
         ProviderId::Claude => Capabilities {
             fork: true,
-            revert: true,
+            revert: false,
             steer: true,
             compact: true,
             review: true,
@@ -277,6 +283,7 @@ async fn run(
         launches: HashMap::new(),
         agents: HashMap::new(),
         steered: HashSet::new(),
+        reverting: HashMap::new(),
         agent_notices,
         connector,
         ledger: std::sync::Arc::default(),
@@ -860,16 +867,15 @@ impl Live {
                     Err(error) => self.notice(NoticeLevel::Warning, format!("{name}: {error}")),
                 }
             }
-            EngineCommand::RevertSession { session, turn, .. } => {
-                self.emit(EngineEvent::SessionReverted { session, turn });
-                self.notice(
-                    NoticeLevel::Info,
-                    format!("Rewound local view to turn {turn}. Open in CLI for provider rewind."),
-                );
-            }
+            EngineCommand::RevertSession {
+                session,
+                turn,
+                scope,
+            } => self.revert_session(session, turn, scope),
             EngineCommand::ClearSession { session } => {
                 self.close_agent(session);
                 self.steered.remove(&session);
+                self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = None;
                     entry.source = None;
@@ -905,6 +911,7 @@ impl Live {
             }
             EngineCommand::DeleteSession { session } => {
                 self.close_agent(session);
+                self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
                     self.configs.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
@@ -1020,6 +1027,104 @@ impl Live {
         }
     }
 
+    fn restore_revert(&mut self, session: SessionId) {
+        if let Some(pending) = self.reverting.remove(&session)
+            && let Some(entry) = self.sessions.get_mut(&session)
+        {
+            entry.native = Some(pending.thread_id);
+            entry.fork = None;
+            entry.history_cutoff = None;
+        }
+    }
+
+    fn revert_session(&mut self, session: SessionId, turn: usize, scope: RevertScope) {
+        if scope != RevertScope::ConversationOnly {
+            return self.notice(
+                NoticeLevel::Info,
+                "File rewind is unavailable because there is no verified code checkpoint.",
+            );
+        }
+        let Some(entry) = self.sessions.get(&session) else {
+            return;
+        };
+        let account = entry.account;
+        let cwd = entry.meta.cwd.clone();
+        let native = entry.native.clone();
+        let mut source = entry.source.clone();
+        if self.provider_of(account) != Some(ProviderId::Codex) {
+            return self.notice(
+                NoticeLevel::Info,
+                "This provider cannot rewind a chat in place yet.",
+            );
+        }
+        if self.steered.contains(&session) {
+            return self.notice(
+                NoticeLevel::Info,
+                "Checkpoint rewind is unavailable after steering this chat.",
+            );
+        }
+        let Some(native_id) = native else {
+            return self.notice(
+                NoticeLevel::Info,
+                "There are no provider checkpoints to rewind to yet.",
+            );
+        };
+        if let Some(found) = history::scan(&self.stores(Some(account)))
+            .into_iter()
+            .find(|found| found.native_id == native_id)
+            .map(|found| found.source)
+        {
+            source = Some(found);
+        }
+        let Some(source) = source else {
+            return self.notice(
+                NoticeLevel::Warning,
+                "This chat does not expose a readable native checkpoint yet.",
+            );
+        };
+        let Ok((turns, user_messages)) = history::turn_ids(&source) else {
+            return self.notice(
+                NoticeLevel::Warning,
+                "This chat does not expose readable native checkpoints yet.",
+            );
+        };
+        if turns.len() != user_messages {
+            return self.notice(
+                NoticeLevel::Info,
+                "Checkpoint rewind is unavailable after steering this chat.",
+            );
+        }
+        let Some(before_turn_id) = turns.get(turn).cloned() else {
+            return self.notice(
+                NoticeLevel::Warning,
+                "This chat does not expose a native checkpoint for that turn yet.",
+            );
+        };
+        self.close_agent(session);
+        let fork = ForkLaunch {
+            thread_id: native_id,
+            before_turn_id: Some(before_turn_id),
+        };
+        if let Some(entry) = self.sessions.get_mut(&session) {
+            entry.native = None;
+            entry.source = Some(source);
+            entry.fork = Some(fork.clone());
+            entry.history_cutoff = Some(turn);
+        }
+        self.reverting.insert(
+            session,
+            PendingRevert {
+                thread_id: fork.thread_id.clone(),
+                turn,
+            },
+        );
+        if let Some(handle) = self.spawn_agent(session, account, cwd, None, Some(fork), false) {
+            self.agents.insert(session, handle);
+        } else {
+            self.restore_revert(session);
+        }
+    }
+
     fn fork_session(&mut self, session: SessionId, at_turn: Option<usize>, kind: &str) {
         let Some(entry) = self.sessions.get(&session) else {
             return;
@@ -1042,8 +1147,7 @@ impl Live {
                 "Checkpoint forks are unavailable after steering this chat.",
             );
         }
-        if source.is_none()
-            && provider == Some(ProviderId::Codex)
+        if provider == Some(ProviderId::Codex)
             && let Some(native_id) = native.as_deref()
         {
             source = history::scan(&self.stores(Some(account)))
@@ -1333,6 +1437,16 @@ impl Live {
                         }
                     }
                 }
+                if let Some(pending) = self.reverting.remove(&session) {
+                    self.emit(EngineEvent::SessionReverted {
+                        session,
+                        turn: pending.turn,
+                    });
+                    self.notice(
+                        NoticeLevel::Success,
+                        "Rewound the conversation at the checkpoint; files are unchanged.",
+                    );
+                }
             }
             SessionNotice::Title { session, title } => {
                 if !title.trim().is_empty() {
@@ -1421,6 +1535,7 @@ impl Live {
                 {
                     self.agents.remove(&session);
                 }
+                self.restore_revert(session);
             }
             SessionNotice::Disconnected { session } => {
                 if self
