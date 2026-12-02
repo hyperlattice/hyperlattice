@@ -1448,12 +1448,10 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
 }
 
 fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
-    command
-        .arg
-        .as_deref()
-        .and_then(|arg| arg.parse().ok())
-        .or(command.target)
-        .or(state.model.active)
+    if let Some(arg) = command.arg.as_deref() {
+        return arg.parse().ok();
+    }
+    command.target.or(state.model.active)
 }
 
 fn command_session(state: &AppState, command: &Command) -> Option<SessionId> {
@@ -3209,6 +3207,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_mistyped_archive_target_does_not_archive_the_current_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.archive", "not-a-session")),
+        );
+        assert!(effects.is_empty(), "unexpected effects: {effects:?}");
+        assert!(state.model.session(session).is_some());
     }
 
     #[test]
