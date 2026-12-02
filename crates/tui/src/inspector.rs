@@ -417,6 +417,18 @@ fn on_stop_task(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     if let Some(agent) = subagents.get(subagent_index)
         && let Some(session) = cx.model.active
     {
+        let can_stop = cx
+            .model
+            .active_session()
+            .and_then(|meta| cx.model.capabilities.get(&meta.account))
+            .is_some_and(|capabilities| capabilities.stop_subagents);
+        if !can_stop {
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: "This provider cannot stop individual subagents; cancel the turn instead."
+                    .into(),
+            })];
+        }
         return vec![Action::Effect(Effect::Engine(
             EngineCommand::StopSubagent {
                 session,
@@ -1034,6 +1046,20 @@ mod tests {
         press(&mut state, "enter");
         assert!(render(&state).contains("Inspect auth"));
         press(&mut state, "down");
+        state
+            .model
+            .capabilities
+            .get_mut(&account)
+            .unwrap()
+            .stop_subagents = false;
+        assert!(press(&mut state, "x").is_empty());
+        assert!(render(&state).contains("cannot stop individual subagents"));
+        state
+            .model
+            .capabilities
+            .get_mut(&account)
+            .unwrap()
+            .stop_subagents = true;
         assert_eq!(
             press(&mut state, "x"),
             vec![Effect::Engine(EngineCommand::StopSubagent {
