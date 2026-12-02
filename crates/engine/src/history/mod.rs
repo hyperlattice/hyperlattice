@@ -190,6 +190,17 @@ fn lines(
     }))
 }
 
+fn tail_record(bytes: &[u8], markers: &'static [&'static str]) -> Option<Value> {
+    if markers
+        .iter()
+        .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
+    {
+        serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()
+    } else {
+        None
+    }
+}
+
 fn tail_values(
     path: &Path,
     markers: &'static [&'static str],
@@ -204,7 +215,7 @@ fn tail_values(
         return Ok(None);
     }
     let mut position = length;
-    let mut partial = Vec::new();
+    let mut fragments: Vec<Vec<u8>> = Vec::new();
     let mut records = Vec::new();
     let mut scanned = 0u64;
     'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records.len() < LOAD_TAIL_RECORDS {
@@ -215,35 +226,49 @@ fn tail_values(
         file.seek(SeekFrom::Start(position))
             .and_then(|_| file.read_exact(&mut chunk))
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        chunk.extend_from_slice(&partial);
-        let mut end = chunk.len();
-        while let Some(newline) = chunk[..end].iter().rposition(|byte| *byte == b'\n') {
-            if newline + 1 < end {
-                let bytes = &chunk[newline + 1..end];
-                if markers
-                    .iter()
-                    .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
-                    && let Ok(value) = serde_json::from_str(&String::from_utf8_lossy(bytes))
-                {
+        let mut cursor = chunk.len();
+        while let Some(newline) = memchr::memrchr(b'\n', &chunk[..cursor]) {
+            let suffix = &chunk[newline + 1..cursor];
+            if !suffix.is_empty() || !fragments.is_empty() {
+                let line;
+                let bytes = if fragments.is_empty() {
+                    suffix
+                } else {
+                    let mut assembled = Vec::with_capacity(
+                        suffix.len() + fragments.iter().map(Vec::len).sum::<usize>(),
+                    );
+                    assembled.extend_from_slice(suffix);
+                    for fragment in &fragments {
+                        assembled.extend_from_slice(fragment);
+                    }
+                    line = assembled;
+                    &line
+                };
+                if let Some(value) = tail_record(bytes, markers) {
                     records.push(value);
                 }
+                fragments.clear();
                 if records.len() >= LOAD_TAIL_RECORDS {
-                    partial.clear();
                     break 'chunks;
                 }
             }
-            end = newline;
+            cursor = newline;
         }
-        partial = chunk[..end].to_vec();
+        if cursor > 0 {
+            fragments.insert(0, chunk[..cursor].to_vec());
+        }
     }
-    if position == 0
-        && !partial.is_empty()
-        && markers
-            .iter()
-            .any(|marker| memchr::memmem::find(&partial, marker.as_bytes()).is_some())
-        && let Ok(value) = serde_json::from_str(&String::from_utf8_lossy(&partial))
-    {
-        records.push(value);
+    if position == 0 && !fragments.is_empty() {
+        let line = fragments.iter().fold(
+            Vec::with_capacity(fragments.iter().map(Vec::len).sum()),
+            |mut line, fragment| {
+                line.extend_from_slice(fragment);
+                line
+            },
+        );
+        if let Some(value) = tail_record(&line, markers) {
+            records.push(value);
+        }
     }
     if records.is_empty() {
         return Ok(Some(Vec::new()));
@@ -566,6 +591,20 @@ mod tests {
         let values = tail_values(&path, &["\"marker\""]).unwrap().unwrap();
         let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
         assert_eq!(indexes, (0..30).map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tail_values_crosses_a_long_record_without_losing_later_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let long_record = format!("{{\"noise\":\"{}\"}}", "x".repeat(10_000));
+        let text = format!(
+            "{{\"marker\":\"yes\",\"index\":1}}\n{long_record}\n{{\"marker\":\"yes\",\"index\":2}}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        let values = tail_values(&path, &["\"marker\""]).unwrap().unwrap();
+        let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
+        assert_eq!(indexes, [Some(1), Some(2)]);
     }
 
     #[test]
