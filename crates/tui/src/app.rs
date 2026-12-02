@@ -1273,12 +1273,26 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     } else {
                         follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
                     }
-                    if !touches_active && *reason == StopReason::EndTurn {
-                        follow_ups.push(Action::Effect(Effect::Bell));
-                        follow_ups.push(notice(
-                            NoticeLevel::Success,
-                            format!("{} finished", title(*session)),
-                        ));
+                    if !touches_active {
+                        let attention = match reason {
+                            StopReason::EndTurn => Some((
+                                NoticeLevel::Success,
+                                format!("{} finished", title(*session)),
+                            )),
+                            StopReason::MaxTokens => Some((
+                                NoticeLevel::Warning,
+                                format!("{} stopped at the token limit", title(*session)),
+                            )),
+                            StopReason::Refusal => Some((
+                                NoticeLevel::Warning,
+                                format!("{} was refused by the provider", title(*session)),
+                            )),
+                            StopReason::Cancelled => None,
+                        };
+                        if let Some((level, text)) = attention {
+                            follow_ups.push(Action::Effect(Effect::Bell));
+                            follow_ups.push(notice(level, text));
+                        }
                     }
                 }
                 AgentEvent::QuestionRequest {
@@ -3067,6 +3081,15 @@ mod tests {
             Action::Engine(EngineEvent::Agent {
                 session: background,
                 event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(effects.contains(&Effect::Bell));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::TurnEnded(StopReason::MaxTokens),
             }),
         );
         assert!(effects.contains(&Effect::Bell));
