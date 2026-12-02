@@ -9,7 +9,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 const INITIAL_SESSIONS: usize = 10;
 
@@ -23,6 +25,7 @@ pub struct State {
     menu: Option<Menu>,
     usage_offset: usize,
     by_account: bool,
+    rows: RefCell<Option<(RowsKey, Rc<Vec<Row>>)>>,
 }
 
 impl Default for State {
@@ -36,6 +39,7 @@ impl Default for State {
             menu: None,
             usage_offset: 0,
             by_account: false,
+            rows: RefCell::new(None),
         }
     }
 }
@@ -46,6 +50,17 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Reveal(SessionId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RowsKey {
+    sessions: u64,
+    session_count: usize,
+    project_count: usize,
+    collapsed: HashSet<ProjectId>,
+    expanded: HashSet<ProjectId>,
+    pinned: HashSet<SessionId>,
+    by_account: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +131,7 @@ pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId
         .collect()
 }
 
-fn rows(state: &State, model: &Model) -> Vec<Row> {
+fn build_rows(state: &State, model: &Model) -> Vec<Row> {
     let mut rows = Vec::new();
     if state.by_account {
         let mut sessions: Vec<_> = model
@@ -160,6 +175,32 @@ fn rows(state: &State, model: &Model) -> Vec<Row> {
             rows.push(Row::More(project.id));
         }
     }
+    rows
+}
+
+fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
+    if let Some((key, rows)) = &*state.rows.borrow()
+        && key.sessions == model.session_order_revision()
+        && key.session_count == model.sessions.len()
+        && key.project_count == model.projects.len()
+        && key.collapsed == state.collapsed
+        && key.expanded == state.expanded
+        && key.pinned == state.pinned
+        && key.by_account == state.by_account
+    {
+        return Rc::clone(rows);
+    }
+    let rows = Rc::new(build_rows(state, model));
+    let key = RowsKey {
+        sessions: model.session_order_revision(),
+        session_count: model.sessions.len(),
+        project_count: model.projects.len(),
+        collapsed: state.collapsed.clone(),
+        expanded: state.expanded.clone(),
+        pinned: state.pinned.clone(),
+        by_account: state.by_account,
+    };
+    *state.rows.borrow_mut() = Some((key, Rc::clone(&rows)));
     rows
 }
 
@@ -627,7 +668,9 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let selected = cursor(state, &rows);
     let first = first_visible(selected, tree.height);
     let width = usize::from(area.width);
-    for (y, (index, row)) in (tree.y..tree.bottom()).zip(rows.into_iter().enumerate().skip(first)) {
+    for (y, (index, row)) in
+        (tree.y..tree.bottom()).zip(rows.iter().copied().enumerate().skip(first))
+    {
         let focused = cx.focus == Focus::Sidebar && selected == index;
         let active = matches!(row, Row::Session(session) if cx.model.active == Some(session));
         let style = if focused || active {

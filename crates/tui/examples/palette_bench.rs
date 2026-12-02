@@ -39,15 +39,34 @@ fn main() {
         if !query.is_empty() {
             type_text(&mut state, query);
         }
+        let first_start = Instant::now();
         let _ = render(&state);
+        let first = first_start.elapsed();
         let start = Instant::now();
         for _ in 0..iterations {
             let _ = render(&state);
         }
         let elapsed = start.elapsed();
         println!(
-            "query={query:?} avg_ms={:.3}",
+            "query={query:?} first_ms={:.3} warm_avg_ms={:.3}",
+            first.as_secs_f64() * 1000.0,
             elapsed.as_secs_f64() * 1000.0 / (iterations as f64)
         );
     }
+    state.palette = Default::default();
+    press(&mut state, "ctrl+p");
+    let mut typing = 0.0;
+    let mut keystrokes = 0;
+    for c in "session".chars() {
+        type_text(&mut state, &c.to_string());
+        let start = Instant::now();
+        let _ = render(&state);
+        typing += start.elapsed().as_secs_f64();
+        keystrokes += 1;
+    }
+    println!(
+        "typing=session keystrokes={keystrokes} total_ms={:.3} avg_ms={:.3}",
+        typing * 1000.0,
+        typing * 1000.0 / keystrokes as f64
+    );
 }

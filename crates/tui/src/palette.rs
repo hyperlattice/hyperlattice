@@ -11,12 +11,33 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Margin, Rect};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
     open: bool,
     query: String,
     selected: usize,
+    entries: EntryCache,
+    matches: RefCell<Option<(MatchKey, Rc<Vec<Entry>>)>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct EntryKey {
+    commands: u64,
+    sessions: u64,
+    session_count: usize,
+    project_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MatchKey {
+    query: String,
+    commands: u64,
+    sessions: u64,
+    session_count: usize,
+    project_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -45,13 +66,16 @@ const UNLISTED: [&str; 7] = [
     "accounts.signIn",
 ];
 
+#[derive(Clone, Debug)]
 struct Entry {
     label: String,
     detail: String,
     command: Command,
 }
 
-fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
+type EntryCache = RefCell<Option<(EntryKey, Rc<Vec<Entry>>)>>;
+
+fn compute_entries(registry: &Registry, model: &Model) -> Vec<Entry> {
     let commands = registry
         .specs()
         .iter()
@@ -86,25 +110,88 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
             detail: "Settings".into(),
             command: Command::with_arg("settings.open", page.id()),
         });
-    let entries = commands.chain(projects).chain(sessions).chain(settings);
-    if state.query.trim().is_empty() {
-        return entries.collect();
-    }
-    let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
+    commands
+        .chain(projects)
+        .chain(sessions)
+        .chain(settings)
+        .collect()
+}
+
+fn filter_entries(query: &str, entries: &[Entry]) -> Vec<Entry> {
+    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
     let mut chars = Vec::new();
+    let mut combined = String::new();
     let mut matches: Vec<_> = entries
+        .iter()
         .filter_map(|entry| {
             let mut score =
                 |text: &str| pattern.score(Utf32Str::new(text, &mut chars), &mut matcher);
             let rank = score(&entry.label)
                 .or_else(|| score(&entry.command.id))
-                .or_else(|| score(&format!("{} {}", entry.detail, entry.label)))?;
-            Some((rank, entry))
+                .or_else(|| {
+                    combined.clear();
+                    combined.push_str(&entry.detail);
+                    combined.push(' ');
+                    combined.push_str(&entry.label);
+                    score(&combined)
+                })?;
+            Some((rank, entry.clone()))
         })
         .collect();
     matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
     matches.into_iter().map(|(_, entry)| entry).collect()
+}
+
+fn entries(registry: &Registry, model: &Model, cache: &EntryCache) -> Rc<Vec<Entry>> {
+    let key = EntryKey {
+        commands: registry.revision(),
+        sessions: model.session_order_revision(),
+        session_count: model.sessions.len(),
+        project_count: model.projects.len(),
+    };
+    if let Some((cached, entries)) = &*cache.borrow()
+        && *cached == key
+    {
+        return Rc::clone(entries);
+    }
+    let entries = Rc::new(compute_entries(registry, model));
+    *cache.borrow_mut() = Some((key, Rc::clone(&entries)));
+    entries
+}
+
+fn matches(state: &State, registry: &Registry, model: &Model) -> Rc<Vec<Entry>> {
+    let key = MatchKey {
+        query: state.query.clone(),
+        commands: registry.revision(),
+        sessions: model.session_order_revision(),
+        session_count: model.sessions.len(),
+        project_count: model.projects.len(),
+    };
+    if let Some((cached, entries)) = &*state.matches.borrow()
+        && *cached == key
+    {
+        return Rc::clone(entries);
+    }
+    let base = entries(registry, model, &state.entries);
+    let entries = if state.query.trim().is_empty() {
+        base
+    } else {
+        let previous = state
+            .matches
+            .borrow()
+            .as_ref()
+            .map(|(key, entries)| (key.query.clone(), Rc::clone(entries)));
+        let candidates = previous
+            .filter(|(query, _)| {
+                state.query.len() > query.len() && state.query.starts_with(query.as_str())
+            })
+            .map(|(_, entries)| entries)
+            .unwrap_or(base);
+        Rc::new(filter_entries(&state.query, &candidates))
+    };
+    *state.matches.borrow_mut() = Some((key, Rc::clone(&entries)));
+    entries
 }
 
 fn bounds(area: Rect, count: usize) -> Rect {
@@ -118,21 +205,20 @@ fn first_visible(selected: usize, count: usize, inner: Rect) -> usize {
         .saturating_sub(usize::from(inner.height.saturating_sub(1)))
 }
 
-fn choose(state: &mut State, entries: Vec<Entry>, index: usize) -> Vec<Action> {
-    let Some(entry) = entries.into_iter().nth(index) else {
+fn choose(state: &mut State, entries: Rc<Vec<Entry>>, index: usize) -> Vec<Action> {
+    let Some(entry) = entries.get(index) else {
         return Vec::new();
     };
     state.open = false;
-    vec![Action::Command(entry.command)]
+    vec![Action::Command(entry.command.clone())]
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) if command.id == "palette.open" => {
-            *state = State {
-                open: true,
-                ..State::default()
-            };
+            state.open = true;
+            state.query.clear();
+            state.selected = 0;
         }
         Msg::Command(_) => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -212,7 +298,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let first = first_visible(state.selected, found.len(), inner);
     let selected = state.selected.min(found.len().saturating_sub(1));
     for (index, (row, entry)) in (inner.y + 1..inner.bottom())
-        .zip(found.into_iter().skip(first))
+        .zip(found.iter().skip(first))
         .enumerate()
     {
         let style = if first + index == selected {
@@ -222,7 +308,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         };
         buf.set_style(Rect::new(inner.x, row, inner.width, 1), style);
         let hint = if !entry.detail.is_empty() {
-            entry.detail
+            entry.detail.clone()
         } else {
             cx.keymap
                 .key_for(&entry.command.id)
@@ -269,7 +355,7 @@ mod tests {
         let entries = matches(&State::default(), &Registry::builtin(), &state.model);
         let mut labels = HashSet::new();
         let mut commands = HashSet::new();
-        for entry in &entries {
+        for entry in entries.iter() {
             assert!(labels.insert(entry.label.clone()), "{}", entry.label);
             assert!(commands.insert(entry.command.clone()), "{}", entry.label);
         }
