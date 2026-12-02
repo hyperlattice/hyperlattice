@@ -1460,13 +1460,10 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
 }
 
 fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
-    command.session.or_else(|| {
-        command
-            .arg
-            .as_ref()
-            .and_then(|arg| arg.parse().ok())
-            .or(state.model.active)
-    })
+    match &command.arg {
+        Some(arg) => arg.parse().ok(),
+        None => command.session.or(state.model.active),
+    }
 }
 
 fn target_project(state: &AppState, command: &Command) -> Option<ProjectId> {
@@ -1869,7 +1866,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ReviewTarget { session },
             })]
         }),
-        "session.bugCatcher" => Some(match target_session(state, &command) {
+        "session.bugCatcher" => Some(match command.session.or(state.model.active) {
             Some(session) => bug_catcher(state, session, command.arg),
             None => vec![Action::Command(Command::new("inspector.doctor"))],
         }),
@@ -3080,6 +3077,44 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::LoadInspector(_)))
         );
         assert!(render(&idle).contains("Doctor"));
+    }
+
+    #[test]
+    fn session_target_arguments_stay_explicit_and_bug_focus_is_not_a_target() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .map(|meta| meta.id)
+            .find(|id| *id != session)
+            .expect("another session");
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.archive", "not-a-session")),
+        );
+        assert!(
+            !effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::ArchiveSession { .. })
+            ))
+        );
+
+        let focus = other.to_string();
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.bugCatcher", focus.clone())),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::StartReview {
+                session: target,
+                target: ReviewTarget::Custom(text),
+            }) if *target == session && text.ends_with(&format!("Focus on: {focus}"))
+        )));
     }
 
     #[test]
