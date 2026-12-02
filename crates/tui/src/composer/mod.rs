@@ -2371,6 +2371,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("push", "git.push"),
     ("pr", "git.pr"),
     ("worktree", "session.newWorktree"),
+    ("finish-worktree", "session.finishWorktree"),
     ("model", "composer.model"),
     ("scoped-models", "composer.scopedModels"),
     ("effort", "composer.effort"),

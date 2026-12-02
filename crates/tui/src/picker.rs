@@ -60,6 +60,7 @@ pub enum Purpose {
     ResumeSession,
     RenameSession(SessionId),
     DeleteSession(SessionId),
+    FinishWorktree(SessionId),
     RewindTurn {
         session: SessionId,
     },
