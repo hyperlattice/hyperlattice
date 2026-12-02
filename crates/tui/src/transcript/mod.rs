@@ -21,7 +21,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -775,6 +775,61 @@ struct RowsCache {
     rows: Rc<Vec<render::Row>>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct MarkdownEntry {
+    theme: Theme,
+    width: u16,
+    source: Rc<str>,
+    rows: Rc<Vec<render::Row>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct MarkdownCache {
+    entries: HashMap<(u64, usize), MarkdownEntry>,
+    order: VecDeque<(u64, usize)>,
+}
+
+impl MarkdownCache {
+    const LIMIT: usize = 256;
+
+    fn get(
+        &mut self,
+        key: (u64, usize),
+        theme: &Theme,
+        width: u16,
+        source: &str,
+    ) -> Option<Rc<Vec<render::Row>>> {
+        let rows = self
+            .entries
+            .get(&key)
+            .filter(|entry| {
+                entry.theme == *theme && entry.width == width && entry.source.as_ref() == source
+            })
+            .map(|entry| Rc::clone(&entry.rows))?;
+        self.touch(key);
+        Some(rows)
+    }
+
+    fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
+        self.entries.insert(key, entry);
+        self.touch(key);
+        while self.entries.len() > Self::LIMIT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+            }
+        }
+    }
+
+    fn touch(&mut self, key: (u64, usize)) {
+        if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key);
+    }
+}
+
 type MathCache = HashMap<(String, bool), Option<Rc<Vec<String>>>>;
 type MermaidCache = HashMap<(String, usize), Option<Rc<Vec<String>>>>;
 type CodeCache = HashMap<(String, String, Theme), Rc<Vec<ratatui::text::Line<'static>>>>;
@@ -784,6 +839,7 @@ type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, Rc<Vec<render::Row>>)
 pub struct State {
     top: Option<usize>,
     rows_cache: RefCell<Option<RowsCache>>,
+    pub(super) markdown_cache: RefCell<MarkdownCache>,
     markdown_block_cache: RefCell<MarkdownBlockCache>,
     pub(super) math_cache: RefCell<MathCache>,
     pub(super) mermaid_cache: RefCell<MermaidCache>,
@@ -867,6 +923,7 @@ impl Default for State {
         Self {
             top: None,
             rows_cache: RefCell::new(None),
+            markdown_cache: RefCell::new(MarkdownCache::default()),
             markdown_block_cache: RefCell::new(HashMap::new()),
             math_cache: RefCell::new(HashMap::new()),
             mermaid_cache: RefCell::new(HashMap::new()),

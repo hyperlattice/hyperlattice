@@ -116,6 +116,49 @@ fn measure_updates(markdown: &str, chunks: usize, draws: bool) {
     );
 }
 
+fn measure_long_streaming(markdown: &str, completed: usize, chunks: usize) {
+    let mut state = booted(120, 40);
+    let active = state
+        .model
+        .sessions()
+        .find(|session| session.title == "tui-plan")
+        .map(|session| session.id)
+        .expect("tui-plan exists");
+    state.model.active = Some(active);
+    let mut streaming = hyperlattice::transcript::Transcript::default();
+    for index in 0..completed {
+        streaming.apply(&AgentEvent::UserMessage(format!("prompt {index}")));
+        streaming.apply(&AgentEvent::TextDelta(markdown.to_owned()));
+    }
+    streaming.apply(&AgentEvent::UserMessage(
+        "stream after stable history".into(),
+    ));
+    state.model.transcripts.insert(active, streaming);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    let chunk_size = markdown.len().div_ceil(chunks);
+    let mut offset = 0;
+    let started = Instant::now();
+    while offset < markdown.len() {
+        let end = markdown.len().min(offset + chunk_size);
+        hyperlattice::app::update(
+            &mut state,
+            hyperlattice::app::Action::Engine(hl_core::EngineEvent::Agent {
+                session: active,
+                event: AgentEvent::TextDelta(markdown[offset..end].to_owned()),
+            }),
+        );
+        terminal
+            .draw(|frame| hyperlattice::app::view(&state, frame))
+            .unwrap();
+        offset = end;
+    }
+    println!(
+        "long_streaming completed={completed} chunks={chunks} total_ms={:.3} avg_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / chunks as f64
+    );
+}
+
 fn main() {
     let iterations = std::env::args()
         .nth(1)
@@ -140,6 +183,7 @@ fn main() {
     measure_streaming("rich_transcript", &markdown, 120);
     measure_updates(&markdown, 1200, false);
     measure_updates(&markdown, 120, false);
+    measure_long_streaming(&markdown, 12, 60);
 
     let fixture = booted(120, 40);
     measure("fixture_transcript", &fixture, iterations);

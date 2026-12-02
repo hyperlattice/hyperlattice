@@ -154,13 +154,32 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
 
 fn markdown_rows(
     state: &State,
-    _transcript: &Transcript,
-    _index: usize,
+    transcript: &Transcript,
+    index: usize,
     text: &str,
     theme: &Theme,
     width: u16,
 ) -> Rc<Vec<Row>> {
-    Rc::new(markdown_block_rows(state, text, theme, width))
+    let key = (transcript.generation, index);
+    if let Some(rows) = state
+        .markdown_cache
+        .borrow_mut()
+        .get(key, theme, width, text)
+    {
+        return rows;
+    }
+
+    let rows = Rc::new(markdown_block_rows(state, text, theme, width));
+    state.markdown_cache.borrow_mut().insert(
+        key,
+        super::MarkdownEntry {
+            theme: theme.clone(),
+            width,
+            source: Rc::from(text),
+            rows: Rc::clone(&rows),
+        },
+    );
+    rows
 }
 
 fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>> {
@@ -1099,6 +1118,17 @@ mod tests {
                 .iter()
                 .any(|copy| !Rc::ptr_eq(copy, first) && copy.as_ref() == first.as_ref())
         );
+    }
+
+    #[test]
+    fn markdown_item_cache_stays_bounded() {
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        for index in 0..300 {
+            markdown_rows(&state, &transcript, index, "plain reply", &theme, 80);
+        }
+        assert_eq!(state.markdown_cache.borrow().entries.len(), 256);
     }
 
     #[test]
