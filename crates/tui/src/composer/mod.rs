@@ -1126,7 +1126,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if let Some(entry) =
                             entries.get(selected.min(entries.len().saturating_sub(1)))
                         {
-                            let completed = format!("/{} ", entry.name);
+                            let mut completed = format!("/{}", entry.name);
+                            if entry.command.id == "settings.open"
+                                && let Some(page) = entry.command.arg.as_deref()
+                            {
+                                completed.push(' ');
+                                completed.push_str(page);
+                            }
+                            completed.push(' ');
                             reset_input(state);
                             state.input.insert_str(completed);
                         }
@@ -2520,7 +2527,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
 const SLASH_ALIASES: &[(&str, &str)] = &[
     ("undo", "session.rewind"),
     ("cwd", "session.pwd"),
-    ("name", "session.rename"),
+    ("name", "session.name"),
     ("find", "transcript.search"),
     ("reasoning", "composer.effort"),
     ("cost", "inspector.context"),
@@ -2626,10 +2633,11 @@ fn slash_entries(
         && let Some((alias, _)) = SLASH_ALIASES
             .iter()
             .find(|(name, _)| query.eq_ignore_ascii_case(name))
-        && let Some((canonical, _)) = SLASH_NAMES.iter().find(|(_, id)| *id == alias_target)
         && let Some(mut entry) = builtin_slash_entry(alias, alias_target, registry, keymap)
     {
-        entry.name = (*canonical).to_owned();
+        if let Some((canonical, _)) = SLASH_NAMES.iter().find(|(_, id)| *id == alias_target) {
+            entry.name = (*canonical).to_owned();
+        }
         entries.push(entry);
     }
     entries.sort_by_key(|entry| {
@@ -3048,6 +3056,26 @@ mod tests {
         type_text(&mut state, "/undo");
         press(&mut state, "enter");
         assert!(render(&state).contains("Rewind to checkpoint"));
+    }
+
+    #[test]
+    fn tab_completing_a_settings_alias_keeps_its_page() {
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/theme");
+        press(&mut state, "tab");
+        assert!(render(&state).contains("/settings theme"));
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Theme"));
+        assert!(render(&state).contains("dark  ·  Active"));
+    }
+
+    #[test]
+    fn the_name_alias_still_reports_the_current_title() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/name");
+        let effects = press(&mut state, "enter");
+        assert!(render(&state).contains("Session name:"), "{effects:?}");
     }
 
     #[test]
