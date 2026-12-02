@@ -307,7 +307,7 @@ fn markdown_blocks(text: &str) -> Vec<&str> {
         match event {
             Event::Start(tag) => {
                 if depth == 0 {
-                    start = range.start;
+                    start = line_start(text, range.start);
                 }
                 depth += 1;
                 match tag {
@@ -331,10 +331,10 @@ fn markdown_blocks(text: &str) -> Vec<&str> {
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    ranges.push((start, range.end));
+                    ranges.push(start);
                 }
             }
-            Event::Rule if depth == 0 => ranges.push((range.start, range.end)),
+            Event::Rule if depth == 0 => ranges.push(line_start(text, range.start)),
             _ => {}
         }
     }
@@ -343,7 +343,7 @@ fn markdown_blocks(text: &str) -> Vec<&str> {
     }
     let mut blocks = Vec::new();
     let mut start = 0;
-    for &(block_start, _) in ranges.iter().skip(1) {
+    for &block_start in ranges.iter().skip(1) {
         if block_start > start {
             blocks.push(&text[start..block_start]);
             start = block_start;
@@ -353,6 +353,10 @@ fn markdown_blocks(text: &str) -> Vec<&str> {
         blocks.push(&text[start..]);
     }
     blocks
+}
+
+fn line_start(text: &str, offset: usize) -> usize {
+    text[..offset].rfind('\n').map_or(0, |at| at + 1)
 }
 
 pub(super) fn thinking(
