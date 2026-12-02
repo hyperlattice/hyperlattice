@@ -2586,6 +2586,16 @@ fn run_slash(state: &mut State, entry: SlashEntry) -> Vec<Action> {
     vec![Action::Command(entry.command)]
 }
 
+const SLASH_MIN_LABEL_WIDTH: u16 = 8;
+
+fn slash_key_width(width: u16, key_width: u16) -> u16 {
+    if key_width > 0 && width >= key_width + SLASH_MIN_LABEL_WIDTH {
+        key_width
+    } else {
+        0
+    }
+}
+
 fn slash_bounds(layout: &Layout, count: usize) -> Rect {
     let width = layout.composer.width.min(64);
     let height = (count.clamp(1, 8) as u16 + 2).min(layout.composer.y);
@@ -2641,11 +2651,14 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             cx.theme.fg(Role::Text)
         };
         buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
-        let key_width = entry
-            .key
-            .as_deref()
-            .map(UnicodeWidthStr::width)
-            .unwrap_or(0) as u16;
+        let key_width = slash_key_width(
+            inner.width,
+            entry
+                .key
+                .as_deref()
+                .map(UnicodeWidthStr::width)
+                .unwrap_or(0) as u16,
+        );
         let reserved = if key_width == 0 { 0 } else { key_width + 1 };
         let label_width = inner.width.saturating_sub(reserved);
         buf.set_stringn(
@@ -2656,7 +2669,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             style,
         );
         if let Some(key) = entry.key
-            && key_width < inner.width
+            && key_width > 0
         {
             buf.set_stringn(inner.right() - key_width, y, key, key_width as usize, style);
         }
@@ -3019,6 +3032,8 @@ mod tests {
         let mut state = booted(100, 30);
         type_text(&mut state, "/");
         assert!(render(&state).contains("Ctrl+N"));
+        assert_eq!(super::slash_key_width(7, 6), 0);
+        assert_eq!(super::slash_key_width(14, 6), 6);
     }
 
     #[test]
