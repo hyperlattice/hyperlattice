@@ -479,6 +479,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
                     arg: command.arg,
+                    session: command.session,
                 })];
             }
             "composer.model" => {
@@ -1360,7 +1361,7 @@ fn dispatch_prompt(
         && let Some(command) = resolve_slash_command(text, cx)
     {
         let _ = state;
-        return vec![Action::Command(command)];
+        return vec![Action::Command(command.for_session(session))];
     }
     vec![submit(session, prompt)]
 }

@@ -1460,10 +1460,13 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
 }
 
 fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
-    match &command.arg {
-        Some(arg) => arg.parse().ok(),
-        None => state.model.active,
-    }
+    command.session.or_else(|| {
+        command
+            .arg
+            .as_ref()
+            .and_then(|arg| arg.parse().ok())
+            .or(state.model.active)
+    })
 }
 
 fn target_project(state: &AppState, command: &Command) -> Option<ProjectId> {
@@ -1866,7 +1869,10 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ReviewTarget { session },
             })]
         }),
-        "session.bugCatcher" => Some(bug_catcher(state, command.arg)),
+        "session.bugCatcher" => Some(match target_session(state, &command) {
+            Some(session) => bug_catcher(state, session, command.arg),
+            None => vec![Action::Command(Command::new("inspector.doctor"))],
+        }),
         "session.init" => state.model.active.map(|session| {
             vec![Action::SubmitPrompt {
                 session,
@@ -2237,9 +2243,9 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
 
 const BUG_CATCHER_PROMPT: &str = "Hunt for bugs in the current changes. Read the diff and the code it touches, then look for real defects: logic errors, off-by-one mistakes, unhandled errors and edge cases, race conditions, resource leaks, broken invariants, and security holes. Report only problems you can justify, each with the file and line, why it is wrong, how to reproduce it, and a concrete fix. Skip style nits. If you find nothing, say so.";
 
-fn bug_catcher(state: &AppState, focus: Option<String>) -> Vec<Action> {
-    let Some(meta) = state.model.active_session() else {
-        return vec![Action::Command(Command::new("inspector.doctor"))];
+fn bug_catcher(state: &AppState, session: SessionId, focus: Option<String>) -> Vec<Action> {
+    let Some(meta) = state.model.session(session) else {
+        return Vec::new();
     };
     let text = match focus.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
         Some(focus) => format!("{BUG_CATCHER_PROMPT}\n\nFocus on: {focus}"),
@@ -2497,6 +2503,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 command: Command {
                     id: command.clone(),
                     arg: arg.clone(),
+                    session: None,
                 },
                 when: parsed_when,
             });
@@ -3073,6 +3080,39 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::LoadInspector(_)))
         );
         assert!(render(&idle).contains("Doctor"));
+    }
+
+    #[test]
+    fn queued_bug_catcher_keeps_the_chat_it_was_queued_in() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let original = state.model.active.unwrap();
+        type_text(&mut state, "start turn");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /bug-catcher");
+        assert!(press(&mut state, "enter").is_empty());
+
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .map(|meta| meta.id)
+            .find(|session| *session != original)
+            .expect("another session");
+        update(&mut state, Action::SelectSession(other));
+        assert_eq!(state.model.active, Some(other));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: original,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::StartReview { session, .. }) if *session == original
+        )));
     }
 
     #[test]

@@ -329,6 +329,7 @@ impl FileBinding {
             command: Command {
                 id: self.command,
                 arg: self.arg,
+                session: None,
             },
             when: self.when.as_deref().map(When::parse).transpose()?,
         })
@@ -734,6 +735,7 @@ impl Keymap {
                 command: Command {
                     id: (*command).into(),
                     arg: arg.map(Into::into),
+                    session: None,
                 },
                 when: when.map(|when| When::parse(when).expect("default when parses")),
             })
