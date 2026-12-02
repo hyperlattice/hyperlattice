@@ -590,6 +590,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.rename", "Session: rename"),
         ("session.name", "Session: view or set session display name"),
         ("session.archive", "Session: archive"),
+        ("session.unarchive", "Session: restore an archived chat"),
         ("session.delete", "Session: delete"),
         ("session.copyPath", "Session: copy the working directory"),
         (
@@ -2059,6 +2060,69 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         },
         "session.archive" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
+        "session.unarchive" => match &command.arg {
+            Some(arg) => arg.parse::<SessionId>().ok().and_then(|session| {
+                state
+                    .model
+                    .session(session)
+                    .filter(|meta| meta.archived)
+                    .map(|_| vec![engine(EngineCommand::UnarchiveSession { session })])
+            }),
+            None => {
+                let archived: Vec<_> = state
+                    .model
+                    .sessions
+                    .iter()
+                    .filter(|meta| meta.archived)
+                    .collect();
+                let mut counts = std::collections::HashMap::new();
+                for meta in &archived {
+                    *counts.entry((&meta.title, meta.project)).or_insert(0) += 1;
+                }
+                let items: Vec<_> = archived
+                    .iter()
+                    .map(|meta| {
+                        let item = picker::Item::new(meta.id.to_string(), &meta.title);
+                        let duplicate = counts
+                            .get(&(&meta.title, meta.project))
+                            .copied()
+                            .unwrap_or(0)
+                            > 1;
+                        let project = state
+                            .model
+                            .project(meta.project)
+                            .map(|project| project.name.as_str())
+                            .unwrap_or_default();
+                        if duplicate {
+                            let id = meta.id.to_string();
+                            let id = id.chars().take(8).collect::<String>();
+                            item.detail(if project.is_empty() {
+                                id
+                            } else {
+                                format!("{project} · {id}")
+                            })
+                        } else {
+                            item.detail(project)
+                        }
+                    })
+                    .collect();
+                if items.is_empty() {
+                    Some(vec![notice(
+                        NoticeLevel::Info,
+                        "No archived sessions.".to_owned(),
+                    )])
+                } else {
+                    Some(vec![Action::OpenPicker(picker::Spec {
+                        title: "Restore an archived session".into(),
+                        kind: picker::Kind::Search {
+                            items,
+                            initial: String::new(),
+                        },
+                        purpose: Purpose::UnarchiveSession,
+                    })])
+                }
+            }
+        },
         "session.delete" => target_session(state, &command).map(|session| {
             let title = state
                 .model
@@ -2571,6 +2635,11 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             }))]
         }
         Purpose::ResumeSession => vec![Action::Command(Command::with_arg("session.select", value))],
+        Purpose::UnarchiveSession => value
+            .parse::<SessionId>()
+            .ok()
+            .map(|session| engine(EngineCommand::UnarchiveSession { session }))
+            .unwrap_or_default(),
         Purpose::RenameSession(session) if !value.is_empty() => {
             engine(EngineCommand::RenameSession {
                 session,
@@ -3341,6 +3410,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unarchive_restores_a_hidden_session() {
+        let mut state = booted(120, 30);
+        let target = state.model.sessions.first().unwrap().id;
+        let project = state.model.sessions.first().unwrap().project;
+        for meta in state.model.sessions.iter_mut().take(2) {
+            meta.project = project;
+            meta.title = "same title".into();
+            meta.archived = true;
+        }
+
+        type_text(&mut state, "/unarchive");
+        assert!(press(&mut state, "enter").is_empty());
+        let screen = render(&state);
+        assert!(screen.contains("Restore an archived session"));
+        assert!(screen.contains(&target.to_string()[..8]));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::UnarchiveSession {
+                session: target
+            })]
+        );
     }
 
     #[test]

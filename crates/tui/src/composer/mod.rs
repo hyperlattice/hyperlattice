@@ -2381,6 +2381,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("name", "session.name"),
     ("session", "session.info"),
     ("archive", "session.archive"),
+    ("unarchive", "session.unarchive"),
     ("delete", "session.delete"),
     ("export", "session.export"),
     ("import", "session.import"),
