@@ -1346,11 +1346,10 @@ fn dispatch_prompt(
         }
     }
     if prompt.attachments.is_empty()
-        && let Some(mut command) = resolve_slash_command(text, cx)
+        && let Some(command) = resolve_slash_command(text, cx)
     {
-        command.session = Some(session);
         let _ = state;
-        return vec![Action::Command(command)];
+        return vec![Action::Command(command.for_session(session))];
     }
     vec![submit(session, prompt)]
 }

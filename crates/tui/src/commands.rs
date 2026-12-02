@@ -2,12 +2,13 @@ use crate::{
     app, composer, dialog, help, inspector, notices, palette, review, settings, sidebar, terminal,
     transcript, tree,
 };
+use hl_core::SessionId;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Command {
     pub id: String,
     pub arg: Option<String>,
-    pub session: Option<hl_core::SessionId>,
+    pub session: Option<SessionId>,
 }
 
 impl Command {
@@ -25,6 +26,11 @@ impl Command {
             arg: Some(arg.into()),
             session: None,
         }
+    }
+
+    pub fn for_session(mut self, session: SessionId) -> Self {
+        self.session = Some(session);
+        self
     }
 
     pub fn namespace(&self) -> &str {
