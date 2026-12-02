@@ -73,6 +73,7 @@ pub enum ToolKind {
     Execute,
     Think,
     Fetch,
+    SwitchMode,
     Other,
 }
 

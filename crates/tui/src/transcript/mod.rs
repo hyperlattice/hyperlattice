@@ -993,7 +993,7 @@ fn all_rows(
     rows
 }
 
-const THINKING_FRAME_MS: i64 = 400;
+pub(crate) const THINKING_FRAME_MS: i64 = 400;
 
 fn top(state: &State, rows: usize, height: u16) -> usize {
     let max = rows.saturating_sub(usize::from(height));

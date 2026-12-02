@@ -479,6 +479,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
                     arg: command.arg,
+                    session: command.session,
                 })];
             }
             "composer.model" => {
@@ -1384,7 +1385,7 @@ fn dispatch_prompt(
         && let Some(command) = resolve_slash_command(text, cx)
     {
         let _ = state;
-        return vec![Action::Command(command)];
+        return vec![Action::Command(command.for_session(session))];
     }
     vec![submit(session, prompt)]
 }
@@ -1582,6 +1583,7 @@ const STATUSLINE_ITEMS: &[(&str, &str)] = &[
     ("mode", "Interaction mode (build/plan)"),
     ("permission", "Approvals: ask, auto, full access or bypass"),
     ("context", "Context window used"),
+    ("cost", "Estimated session cost"),
     ("tokens", "Tokens used in this chat"),
     ("five-hour-limit", "5-hour usage limit of this account"),
     ("weekly-limit", "Weekly usage limit of this account"),
@@ -1590,7 +1592,7 @@ const STATUSLINE_ITEMS: &[(&str, &str)] = &[
     ("goal", "Active task goal"),
 ];
 
-const DEFAULT_STATUSLINE: &[&str] = &["model", "effort", "speed"];
+const DEFAULT_STATUSLINE: &[&str] = &["model", "effort", "context", "speed"];
 
 fn current_statusline(state: &State) -> Vec<String> {
     state
@@ -2342,6 +2344,11 @@ fn chip_entries(
                 .flatten()
                 .map(|label| (label, "composer.permission")),
             "context" => ctx_label.clone().map(|label| (label, "inspector.context")),
+            "cost" => model
+                .token_usage
+                .get(&session.id)
+                .and_then(|usage| usage.cost_usd)
+                .map(|cost| (format!("${cost:.2}"), "inspector.context")),
             "branch" => session
                 .branch
                 .as_ref()
@@ -2367,6 +2374,23 @@ struct SlashEntry {
     command: Command,
 }
 
+fn slash_usage(name: &str) -> &'static str {
+    match name {
+        "side" | "steer" | "queue" => " <prompt>",
+        "compact" => " [instructions]",
+        "review" => " [target]",
+        "goal" => " <text>",
+        "cd" | "mention" | "add-dir" => " <path>",
+        "rename" => " [title]",
+        "export" | "import" => " [path]",
+        "find" => " <text>",
+        "commit" => " [message]",
+        "worktree" => " [branch]",
+        "statusline" => " [items]",
+        _ => "",
+    }
+}
+
 const SLASH_ALIASES: &[(&str, &str)] = &[
     ("new", "session.new"),
     ("clear", "session.clear"),
@@ -2382,6 +2406,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("undo", "session.rewind"),
     ("compact", "session.compact"),
     ("recap", "session.recap"),
+    ("retry", "session.retry"),
     ("review", "session.review"),
     ("fix-review", "session.fixReview"),
     ("goal", "session.goal"),
@@ -2394,6 +2419,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("name", "session.name"),
     ("session", "session.info"),
     ("archive", "session.archive"),
+    ("unarchive", "session.unarchive"),
     ("delete", "session.delete"),
     ("export", "session.export"),
     ("import", "session.import"),
@@ -2406,6 +2432,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("diff", "review.open"),
     ("branch", "git.branch"),
     ("commit", "git.commit"),
+    ("pull", "git.pull"),
     ("push", "git.push"),
     ("pr", "git.pr"),
     ("worktree", "session.newWorktree"),
@@ -2424,6 +2451,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("queue", "composer.queue"),
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
+    ("pin", "sidebar.pin"),
     ("context", "inspector.context"),
     ("cost", "inspector.context"),
     ("mcp", "inspector.mcp"),
@@ -2612,7 +2640,12 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         buf.set_stringn(
             inner.x,
             y,
-            format!("/{}  {}", entry.name, entry.title),
+            format!(
+                "/{}{}  {}",
+                entry.name,
+                slash_usage(&entry.name),
+                entry.title
+            ),
             inner.width as usize,
             style,
         );
@@ -2814,7 +2847,7 @@ mod tests {
             .find(|line| line.contains("codex-large"))
             .unwrap();
         assert!(
-            bar.contains("codex-large · high effort · standard speed"),
+            bar.contains("codex-large · high effort · ctx 51% · standard speed"),
             "{bar}"
         );
         assert!(bar.trim_end().ends_with("Alt+Enter new line │"), "{bar}");
@@ -2832,7 +2865,7 @@ mod tests {
             &mut state,
             Action::Engine(EngineEvent::SessionConfig { session, config }),
         );
-        assert!(render(&state).contains("high effort · fast speed"));
+        assert!(render(&state).contains("ctx 51% · fast speed"));
 
         type_text(&mut state, "first");
         assert!(press(&mut state, "alt+enter").is_empty());
@@ -2882,6 +2915,9 @@ mod tests {
         press(&mut state, "alt+4");
         let entries = super::slash_entries("", &state.model, state.model.active, &state.commands);
         assert!(!entries.is_empty());
+        assert_eq!(super::slash_usage("goal"), " <text>");
+        assert_eq!(super::slash_usage("review"), " [target]");
+        assert_eq!(super::slash_usage("cd"), " <path>");
         assert!(
             entries.iter().all(|entry| !entry.name.contains('.')),
             "found dotted slash command names: {:?}",
@@ -3268,7 +3304,7 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Command bar"));
         assert!(screen.contains("Preview: codex-large  high effort  standard speed"));
-        for _ in 0..11 {
+        for _ in 0..12 {
             press(&mut state, "down");
         }
         press(&mut state, "space");
@@ -3288,7 +3324,7 @@ mod tests {
         );
         assert_eq!(
             state.prefs().status_line.unwrap(),
-            ["model", "effort", "weekly-limit", "speed"]
+            ["model", "effort", "context", "weekly-limit", "speed"]
         );
     }
 

@@ -74,6 +74,9 @@ pub enum EngineCommand {
     ArchiveSession {
         session: SessionId,
     },
+    UnarchiveSession {
+        session: SessionId,
+    },
     DeleteSession {
         session: SessionId,
     },

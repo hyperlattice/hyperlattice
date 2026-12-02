@@ -40,6 +40,10 @@ pub fn commands() -> Vec<CommandSpec> {
     ]
 }
 
+pub fn has_visible(state: &State) -> bool {
+    !state.entries.is_empty()
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Push(notice) => {

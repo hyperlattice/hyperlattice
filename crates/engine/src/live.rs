@@ -903,6 +903,9 @@ impl Live {
             EngineCommand::ArchiveSession { session } => {
                 self.update(session, |meta| meta.archived = true);
             }
+            EngineCommand::UnarchiveSession { session } => {
+                self.update(session, |meta| meta.archived = false);
+            }
             EngineCommand::DeleteSession { session } => {
                 self.close_agent(session);
                 if let Some(entry) = self.sessions.remove(&session) {
@@ -1014,9 +1017,14 @@ impl Live {
                     SessionControl::RespondQuestion { request, answers },
                 );
             }
-            EngineCommand::RespondPlan { .. }
-            | EngineCommand::StopSubagent { .. }
-            | EngineCommand::Shutdown => {}
+            EngineCommand::RespondPlan {
+                session,
+                request,
+                decision,
+            } => {
+                self.forward(session, SessionControl::RespondPlan { request, decision });
+            }
+            EngineCommand::StopSubagent { .. } | EngineCommand::Shutdown => {}
         }
     }
 

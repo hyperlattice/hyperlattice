@@ -5,7 +5,7 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::theme::{ColorDepth, Theme};
-use crate::{composer, inspector, review, settings, terminal as shell};
+use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
 use chrono::Utc;
 use color_eyre::Result;
 use futures::StreamExt;
@@ -25,16 +25,18 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Read, Stdout, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
 const MAX_BATCH: usize = 512;
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -193,6 +195,36 @@ struct Channels<'a> {
     input: &'a mpsc::UnboundedSender<InputControl>,
 }
 
+fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
+    if notices::has_visible(&state.notices) {
+        return true;
+    }
+    if now.timestamp() / 60 != state.model.now.timestamp() / 60 {
+        return true;
+    }
+    let frame = |at: chrono::DateTime<Utc>| {
+        at.timestamp_millis()
+            .div_euclid(transcript::THINKING_FRAME_MS)
+    };
+    state
+        .model
+        .status
+        .values()
+        .any(|status| *status == hl_core::SessionStatus::Running)
+        && frame(now) != frame(state.model.now)
+}
+
+fn input_driven(action: &Action) -> bool {
+    matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
+}
+
+fn needs_redraw(state: &AppState, action: &Action) -> bool {
+    match action {
+        Action::Tick(now) => tick_needs_redraw(state, *now),
+        _ => true,
+    }
+}
+
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut AppState,
@@ -207,22 +239,63 @@ async fn event_loop(
         input,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    let mut redraw = true;
+    let mut last_draw = None::<Instant>;
+    let mut pending = VecDeque::new();
+    let mut immediate_redraw = false;
     loop {
         let size = terminal.size()?;
-        let mut effects = if (size.width, size.height) != state.size {
+        let resized = (size.width, size.height) != state.size;
+        let mut effects = if resized {
+            redraw = true;
+            immediate_redraw = true;
             app::update(state, Action::Resize(size.width, size.height))
         } else {
             Vec::new()
         };
-        terminal.draw(|frame| app::view(state, frame))?;
+        let mut draw_now = redraw;
+        if redraw
+            && !immediate_redraw
+            && let Some(wait) = last_draw.and_then(|at| FRAME_INTERVAL.checked_sub(at.elapsed()))
+        {
+            if pending.is_empty() {
+                match timeout(wait, inbox.recv()).await {
+                    Ok(Some(action)) => pending.push_back(action),
+                    Ok(None) => return Ok(()),
+                    Err(_) => {}
+                }
+            }
+            if !pending.is_empty() {
+                draw_now = false;
+            }
+        }
+        immediate_redraw = false;
+        if draw_now {
+            last_draw = Some(Instant::now());
+            terminal.draw(|frame| app::view(state, frame))?;
+            redraw = false;
+        }
 
-        let Some(action) = inbox.recv().await else {
-            return Ok(());
+        let action = if let Some(action) = pending.pop_front() {
+            action
+        } else {
+            let Some(action) = inbox.recv().await else {
+                return Ok(());
+            };
+            action
         };
+        let needed = needs_redraw(state, &action);
+        redraw |= needed;
+        immediate_redraw |= needed && input_driven(&action);
         effects.extend(app::update(state, action));
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
-                Ok(action) => effects.extend(app::update(state, action)),
+                Ok(action) => {
+                    let needed = needs_redraw(state, &action);
+                    redraw |= needed;
+                    immediate_redraw |= needed && input_driven(&action);
+                    effects.extend(app::update(state, action));
+                }
                 Err(_) => break,
             }
         }
@@ -1186,6 +1259,23 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 Err(err) => notify(NoticeLevel::Error, format!("Could not commit: {err}")),
             }
         }
+        GitAction::Pull { cwd } => match git_command(&cwd)
+            .args(["pull", "--ff-only", "--no-rebase"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let text = if stdout.contains("Already up to date") {
+                    "Already up to date.".into()
+                } else {
+                    "Pulled latest changes.".into()
+                };
+                notify(NoticeLevel::Success, text);
+            }
+            Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
+            Err(err) => notify(NoticeLevel::Error, format!("Could not pull: {err}")),
+        },
         GitAction::Push { cwd } => match git_command(&cwd).args(["push"]).output() {
             Ok(out) if out.status.success() => {
                 notify(NoticeLevel::Success, "Pushed branch to remote.".into());
@@ -1713,6 +1803,47 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing;
+    use chrono::Duration;
+
+    #[test]
+    fn idle_ticks_within_the_same_minute_do_not_redraw() {
+        let mut state = testing::booted(80, 24);
+        for status in state.model.status.values_mut() {
+            *status = hl_core::SessionStatus::Idle;
+        }
+        let now = testing::now();
+        state.model.now = now;
+        assert!(!needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(200))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::minutes(1))
+        ));
+    }
+
+    #[test]
+    fn running_ticks_redraw_only_when_the_thinking_frame_changes() {
+        let mut state = testing::booted(80, 24);
+        let now = chrono::DateTime::from_timestamp_millis(800).unwrap();
+        state.model.now = now;
+        let session = state.model.active.unwrap();
+        state
+            .model
+            .status
+            .insert(session, hl_core::SessionStatus::Running);
+        assert!(!needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(200))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(400))
+        ));
+    }
+
     use hl_core::SessionId;
 
     fn git_ok(cwd: &Path, args: &[&str]) {

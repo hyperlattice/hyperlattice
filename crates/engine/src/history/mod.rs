@@ -243,7 +243,7 @@ fn clip(text: &str, limit: usize) -> String {
     }
 }
 
-pub(crate) fn user_text(text: &str) -> Option<String> {
+fn user_text(text: &str) -> Option<String> {
     if let Some(start) = text.find("<user_request>") {
         let inner = &text[start + "<user_request>".len()..];
         let inner = inner
@@ -488,6 +488,7 @@ mod tests {
 
     #[test]
     fn ids_are_stable_and_scoped_to_the_account() {
+        use hl_core::AccountSlot;
         assert_eq!(
             session_id(AccountSlot::CodexMain.slug(), "abc"),
             session_id(AccountSlot::CodexMain.slug(), "abc")
