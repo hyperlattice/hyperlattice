@@ -97,6 +97,9 @@ pub enum Action {
         session: SessionId,
         branch: String,
     },
+    WorktreeFinished {
+        session: SessionId,
+    },
     OpenPicker(picker::Spec),
     Picked {
         purpose: Purpose,
@@ -144,6 +147,12 @@ pub enum GitAction {
     CreatePr {
         cwd: PathBuf,
         title: String,
+    },
+    FinishWorktree {
+        session: SessionId,
+        cwd: PathBuf,
+        root: PathBuf,
+        branch: String,
     },
 }
 
@@ -542,6 +551,10 @@ pub fn commands() -> Vec<CommandSpec> {
         (
             "session.newWorktree",
             "Session: new session in an isolated Git worktree",
+        ),
+        (
+            "session.finishWorktree",
+            "Session: remove a clean merged worktree",
         ),
         ("session.clear", "Session: clear conversation history"),
         ("session.fork", "Session: fork into a new branch session"),
@@ -942,6 +955,11 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 NoticeLevel::Success,
                 format!("Switched to branch {branch}."),
             )]
+        }
+        Action::WorktreeFinished { session } => {
+            vec![Action::Effect(Effect::Engine(
+                EngineCommand::DeleteSession { session },
+            ))]
         }
         Action::OpenPicker(spec) => {
             picker::update(&mut state.picker, picker::Msg::Open(spec), &cx!(state))
@@ -1617,6 +1635,38 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 _ => vec![Action::Command(Command::new("session.new"))],
             })
         }
+        "session.finishWorktree" => target_session(state, &command).and_then(|session| {
+            let meta = state.model.session(session)?;
+            if !meta.worktree {
+                return Some(vec![notice(
+                    NoticeLevel::Info,
+                    "The active session is not a worktree session.".to_owned(),
+                )]);
+            }
+            if state.model.turn_running(session) {
+                return Some(vec![notice(
+                    NoticeLevel::Warning,
+                    "Wait for the worktree session to finish before removing it.".to_owned(),
+                )]);
+            }
+            if state
+                .model
+                .sessions
+                .iter()
+                .any(|other| other.id != session && other.cwd == meta.cwd)
+            {
+                return Some(vec![notice(
+                    NoticeLevel::Warning,
+                    "Close the other chats using this worktree before removing it.".to_owned(),
+                )]);
+            }
+            Some(vec![confirm(
+                format!("Finish worktree \"{}\"?", meta.title),
+                "finish",
+                "Remove the clean merged worktree",
+                Purpose::FinishWorktree(session),
+            )])
+        }),
         "session.newWorktree" => target_project(state, &command).map(|project| {
             let preferred = settings::default_account(&state.settings);
             let mut accounts: Vec<_> = state.model.session_accounts().collect();
@@ -2563,6 +2613,33 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         }
         Purpose::DeleteSession(session) if value == "delete" => {
             engine(EngineCommand::DeleteSession { session })
+        }
+        Purpose::FinishWorktree(session) => {
+            if value != "finish" {
+                return Vec::new();
+            }
+            let Some(meta) = state.model.session(session) else {
+                return Vec::new();
+            };
+            let Some(root) = state
+                .model
+                .project(meta.project)
+                .map(|project| project.root.clone())
+            else {
+                return Vec::new();
+            };
+            let Some(branch) = meta.branch.clone() else {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "That worktree session does not record its branch".to_owned(),
+                )];
+            };
+            vec![Action::Effect(Effect::Git(GitAction::FinishWorktree {
+                session,
+                cwd: meta.cwd.clone(),
+                root,
+                branch,
+            }))]
         }
         Purpose::AddProject if !value.is_empty() => engine(EngineCommand::AddProject {
             root: PathBuf::from(value),
