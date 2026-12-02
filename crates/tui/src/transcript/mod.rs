@@ -12,19 +12,28 @@ use crate::theme::{Role, Theme};
 use crate::{paths, ui};
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
-    PlanItem, PlanProposal, ProviderError, RequestId, SessionStatus, StopReason, SubagentInfo,
-    ToolCall, ToolCallId, ToolContent,
+    PlanItem, PlanProposal, ProviderError, RequestId, SessionId, SessionStatus, StopReason,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    revision: u64,
+}
+
+impl PartialEq for Transcript {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,10 +188,16 @@ impl Transcript {
             AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
             AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
         }
+        self.revision += 1;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn push_user(&mut self, text: &str) {
         self.items.push(Item::User(text.to_owned()));
+        self.revision += 1;
     }
 
     pub(crate) fn user_messages(&self) -> impl Iterator<Item = &str> {
@@ -216,6 +231,7 @@ impl Transcript {
             }
         }
         self.items.truncate(end);
+        self.revision += 1;
     }
 
     pub fn last_assistant_message(&self) -> Option<&str> {
@@ -546,6 +562,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 prompt.answer = Some(option.to_owned());
             }
         }
+        self.revision += 1;
     }
 
     pub fn pending_question(&self) -> Option<&QuestionPrompt> {
@@ -569,6 +586,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 prompt.answers = Some(answers.clone());
             }
         }
+        self.revision += 1;
     }
 
     pub fn pending_plan(&self) -> Option<&PlanProposalItem> {
@@ -594,6 +612,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 proposal.decision = Some(decision.clone());
             }
         }
+        self.revision += 1;
     }
 
     fn tool_mut(&mut self, id: &ToolCallId) -> Option<&mut ToolCall> {
@@ -649,6 +668,23 @@ struct SearchState {
 }
 
 #[derive(Clone, Debug)]
+struct RowCache {
+    session: Option<SessionId>,
+    transcript_revision: Option<u64>,
+    width: u16,
+    theme: Theme,
+    expanded: HashSet<Fold>,
+    verbose: bool,
+    show_thinking: bool,
+    raw_output: bool,
+    cleared_from: usize,
+    banner: render::Banner,
+    running: bool,
+    thinking_frame: i64,
+    rows: Rc<Vec<render::Row>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct State {
     top: Option<usize>,
     expanded: HashSet<Fold>,
@@ -659,6 +695,7 @@ pub struct State {
     cleared_from: usize,
     search: Option<SearchState>,
     selection: Option<Selection>,
+    row_cache: RefCell<Vec<RowCache>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -737,6 +774,7 @@ impl Default for State {
             cleared_from: 0,
             search: None,
             selection: None,
+            row_cache: RefCell::new(Vec::new()),
         }
     }
 }
@@ -895,21 +933,79 @@ fn all_rows(
     keymap: &Keymap,
     theme: &Theme,
     width: u16,
-) -> Vec<render::Row> {
+) -> Rc<Vec<render::Row>> {
+    let banner = banner(model, active, keymap);
+    let transcript = active.and_then(|id| model.transcripts.get(&id));
+    let running = active.is_some_and(|id| model.status_of(id) == SessionStatus::Running);
+    let thinking_frame = if running {
+        model.now.timestamp_millis().div_euclid(THINKING_FRAME_MS)
+    } else {
+        -1
+    };
+    let transcript_revision = transcript.map(Transcript::revision);
+    if let Some(rows) = state
+        .row_cache
+        .borrow()
+        .iter()
+        .find(|cache| {
+            cache.session == active
+                && cache.transcript_revision == transcript_revision
+                && cache.width == width
+                && cache.theme == *theme
+                && cache.expanded == state.expanded
+                && cache.verbose == state.verbose
+                && cache.show_thinking == state.show_thinking
+                && cache.raw_output == state.raw_output
+                && cache.cleared_from == state.cleared_from
+                && cache.banner == banner
+                && cache.running == running
+                && cache.thinking_frame == thinking_frame
+        })
+        .map(|cache| Rc::clone(&cache.rows))
+    {
+        return rows;
+    }
+
     let mut rows = if state.cleared_from > 0 {
         Vec::new()
     } else {
-        render::banner(&banner(model, active, keymap), theme, width)
+        render::banner(&banner, theme, width)
     };
-    if let Some(id) = active {
-        let transcript = model.transcripts.get(&id);
+    if active.is_some() {
         if let Some(transcript) = transcript {
             rows.extend(render::rows(state, transcript, theme, width));
         }
-        if model.status_of(id) == SessionStatus::Running {
-            let frame = model.now.timestamp_millis().div_euclid(THINKING_FRAME_MS);
-            rows.extend(render::thinking(state, transcript, frame, theme, width));
+        if running {
+            rows.extend(render::thinking(
+                state,
+                transcript,
+                thinking_frame,
+                theme,
+                width,
+            ));
         }
+    }
+    let rows = Rc::new(rows);
+    let mut caches = state.row_cache.borrow_mut();
+    caches.retain(|cache| cache.session != active || cache.width != width || cache.theme.ne(theme));
+    caches.push(RowCache {
+        session: active,
+        transcript_revision,
+        width,
+        theme: theme.clone(),
+        expanded: state.expanded.clone(),
+        verbose: state.verbose,
+        show_thinking: state.show_thinking,
+        raw_output: state.raw_output,
+        cleared_from: state.cleared_from,
+        banner,
+        running,
+        thinking_frame,
+        rows: Rc::clone(&rows),
+    });
+    let excess = caches.len().saturating_sub(8);
+    if excess > 0 {
+        caches.drain(0..excess);
     }
     rows
 }
@@ -1573,7 +1669,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         .as_ref()
         .and_then(|s| matches.get(s.current).copied());
     for (offset, (y, row)) in (area.y..area.bottom())
-        .zip(rows.into_iter().skip(first))
+        .zip(rows.iter().skip(first))
         .enumerate()
     {
         let row_index = first + offset;
@@ -1581,8 +1677,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected);
         let selected = state
             .selection
-            .and_then(|selection| selection.columns(&row, row_index));
-        let mut line = row.line;
+            .and_then(|selection| selection.columns(row, row_index));
+        let mut line = row.line.clone();
         if highlighted {
             line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
         }

@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[derive(Clone, Debug)]
 pub(super) struct Row {
     pub line: Line<'static>,
     pub fold: Option<Fold>,
@@ -242,6 +243,7 @@ pub(super) fn thinking(
     rows
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Banner {
     pub facts: Vec<(&'static str, String)>,
     pub tips: Vec<String>,
