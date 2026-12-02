@@ -219,7 +219,7 @@ async fn connect(
         && !supports_checkpoint_forks(&initialize)
     {
         return Err(format!(
-            "{label} checkpoint forks require Codex 0.145.0 or newer."
+            "{label} checkpoint forks require Codex 0.143.0 or newer."
         ));
     }
     client.send(&json!({ "method": "initialized" })).await?;
@@ -1280,7 +1280,7 @@ fn supports_checkpoint_forks(initialize: &Value) -> bool {
         .split('.');
     let major = parts.next().and_then(|part| part.parse::<u64>().ok());
     let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
-    matches!((major, minor), (Some(0), Some(minor)) if minor >= 145)
+    matches!((major, minor), (Some(0), Some(minor)) if minor >= 143)
         || matches!(major, Some(major) if major > 0)
 }
 
@@ -1409,7 +1409,10 @@ mod tests {
             "serverInfo": { "version": "0.142.0" }
         })));
         assert!(supports_checkpoint_forks(&json!({
-            "serverInfo": { "version": "0.145.0" }
+            "serverInfo": { "version": "0.143.0" }
+        })));
+        assert!(supports_checkpoint_forks(&json!({
+            "serverInfo": { "version": "0.144.0" }
         })));
         assert!(supports_checkpoint_forks(&json!({
             "userAgent": "codex/0.145.0"
@@ -1431,7 +1434,7 @@ mod tests {
                 let init = peer.expect("initialize").await;
                 peer.reply(
                     &init,
-                    json!({ "serverInfo": { "name": "codex", "version": "0.145.0" } }),
+                    json!({ "serverInfo": { "name": "codex", "version": "0.143.0" } }),
                 )
                 .await;
                 peer.expect("initialized").await;
