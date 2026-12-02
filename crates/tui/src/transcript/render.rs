@@ -154,30 +154,13 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
 
 fn markdown_rows(
     state: &State,
-    transcript: &Transcript,
-    index: usize,
+    _transcript: &Transcript,
+    _index: usize,
     text: &str,
     theme: &Theme,
     width: u16,
 ) -> Rc<Vec<Row>> {
-    let key = (transcript.generation, index);
-    if let Some(entry) = state.markdown_cache.borrow().get(&key).filter(|entry| {
-        entry.theme == *theme && entry.width == width && entry.source.as_ref() == text
-    }) {
-        return Rc::clone(&entry.rows);
-    }
-
-    let rows = Rc::new(markdown_block_rows(state, text, theme, width));
-    state.markdown_cache.borrow_mut().insert(
-        key,
-        super::MarkdownEntry {
-            theme: theme.clone(),
-            width,
-            source: Rc::from(text),
-            rows: Rc::clone(&rows),
-        },
-    );
-    rows
+    Rc::new(markdown_block_rows(state, text, theme, width))
 }
 
 fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>> {
