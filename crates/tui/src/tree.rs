@@ -187,7 +187,7 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
         }
     }
     let root_parent = session.parent.unwrap_or(session.id);
-    for candidate in &model.sessions {
+    for candidate in model.sessions() {
         if candidate.id == session.id || candidate.archived {
             continue;
         }
