@@ -3232,6 +3232,14 @@ mod tests {
         );
         assert_eq!(state.model.status_of(session), SessionStatus::Idle);
         assert_eq!(state.model.attention(session), None);
+
+        state.model.unread.insert(session);
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        assert!(!state.model.unread.contains(&session));
+        assert_eq!(state.model.attention(session), None);
     }
 
     #[test]
