@@ -6,8 +6,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
 use std::rc::Rc;
-use std::sync::LazyLock;
-use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug)]
@@ -999,8 +997,220 @@ fn markdown(
     lines
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeToken {
+    Base,
+    Comment,
+    String,
+    Keyword,
+    Constant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexerState {
+    Normal,
+    BlockComment,
+}
+
+struct CodeLexer {
+    line_comments: &'static [&'static str],
+    block_comment: Option<(&'static str, &'static str)>,
+    state: LexerState,
+}
+
+impl CodeLexer {
+    fn new(language: &str) -> Self {
+        let normalized = language.trim_start_matches('.').to_ascii_lowercase();
+        let (line_comments, block_comment) = match normalized.as_str() {
+            "py" | "python" | "rb" | "ruby" | "sh" | "bash" | "zsh" | "shell" | "yaml" | "yml"
+            | "toml" | "nix" | "r" | "make" | "makefile" | "dockerfile" => (&["#"][..], None),
+            "sql" | "lua" | "haskell" | "hs" => (&["--"][..], Some(("/*", "*/"))),
+            "html" | "xml" | "vue" | "svelte" | "markdown" | "md" => {
+                (&[][..], Some(("<!--", "-->")))
+            }
+            _ => (&["//"][..], Some(("/*", "*/"))),
+        };
+        Self {
+            line_comments,
+            block_comment,
+            state: LexerState::Normal,
+        }
+    }
+
+    fn line<'a>(&mut self, text: &'a str) -> Vec<(CodeToken, &'a str)> {
+        let bytes = text.as_bytes();
+        let mut tokens = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            if self.state == LexerState::BlockComment
+                && let Some((_, close)) = self.block_comment
+            {
+                let end = find_bytes(bytes, index, close.as_bytes()).unwrap_or(bytes.len());
+                tokens.push((CodeToken::Comment, &text[index..end]));
+                index = end;
+                if index < bytes.len() {
+                    index = (index + close.len()).min(bytes.len());
+                    self.state = LexerState::Normal;
+                }
+                continue;
+            }
+            if let Some((open, close)) = self.block_comment
+                && bytes[index..].starts_with(open.as_bytes())
+            {
+                let end =
+                    find_bytes(bytes, index + open.len(), close.as_bytes()).unwrap_or(bytes.len());
+                let token_end = if end < bytes.len() {
+                    end + close.len()
+                } else {
+                    end
+                };
+                tokens.push((CodeToken::Comment, &text[index..token_end]));
+                if end == bytes.len() {
+                    self.state = LexerState::BlockComment;
+                }
+                index = token_end;
+                continue;
+            }
+            if self
+                .line_comments
+                .iter()
+                .any(|prefix| bytes[index..].starts_with(prefix.as_bytes()))
+            {
+                tokens.push((CodeToken::Comment, &text[index..]));
+                break;
+            }
+            if matches!(bytes[index], b'"' | b'\'') {
+                let quote = bytes[index];
+                let end = string_end(bytes, index + 1, quote);
+                let token_end = if end < bytes.len() { end + 1 } else { end };
+                tokens.push((CodeToken::String, &text[index..token_end]));
+                index = token_end;
+                continue;
+            }
+            if bytes[index].is_ascii_digit() {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'.' | b'_'))
+                {
+                    index += 1;
+                }
+                tokens.push((CodeToken::Constant, &text[start..index]));
+                continue;
+            }
+            if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                let word = &text[start..index];
+                let token = if is_keyword(word) {
+                    CodeToken::Keyword
+                } else if matches!(
+                    word,
+                    "true" | "false" | "null" | "None" | "nil" | "undefined"
+                ) {
+                    CodeToken::Constant
+                } else {
+                    CodeToken::Base
+                };
+                tokens.push((token, word));
+                continue;
+            }
+
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && !bytes[index].is_ascii_alphanumeric()
+                && !matches!(bytes[index], b'_' | b'"' | b'\'')
+                && !self
+                    .line_comments
+                    .iter()
+                    .any(|prefix| bytes[index..].starts_with(prefix.as_bytes()))
+                && !self
+                    .block_comment
+                    .is_some_and(|(open, _)| bytes[index..].starts_with(open.as_bytes()))
+            {
+                index += 1;
+            }
+            tokens.push((CodeToken::Base, &text[start..index]));
+        }
+        tokens
+    }
+}
+
+fn find_bytes(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    haystack
+        .get(start..)?
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|position| start + position)
+}
+
+fn string_end(bytes: &[u8], mut index: usize, quote: u8) -> usize {
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+        } else if bytes[index] == quote {
+            return index;
+        } else {
+            index += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "def"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "fn"
+            | "for"
+            | "func"
+            | "function"
+            | "if"
+            | "impl"
+            | "import"
+            | "in"
+            | "interface"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "mut"
+            | "new"
+            | "package"
+            | "pub"
+            | "return"
+            | "static"
+            | "struct"
+            | "switch"
+            | "trait"
+            | "try"
+            | "type"
+            | "use"
+            | "var"
+            | "where"
+            | "while"
+            | "yield"
+    )
+}
+
 fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>> {
-    static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
     let base = theme.pair(Role::MarkdownCode, Role::MarkdownCodeBg);
     if language.is_empty() {
         return content
@@ -1008,59 +1218,27 @@ fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>
             .map(|line| Line::styled(line.replace('\t', "    "), base))
             .collect();
     }
-    let Some(syntax) = SYNTAXES.find_syntax_by_token(language) else {
-        return content
-            .lines()
-            .map(|line| Line::styled(line.replace('\t', "    "), base))
-            .collect();
-    };
-    let mut parser = ParseState::new(syntax);
-    let mut stack = ScopeStack::new();
+    let mut lexer = CodeLexer::new(language);
     content
-        .split_inclusive('\n')
+        .lines()
         .map(|line| {
-            let Ok(ops) = parser.parse_line(line, &SYNTAXES) else {
-                return Line::styled(line.trim_end_matches('\n').replace('\t', "    "), base);
-            };
-            let text = line.trim_end_matches('\n');
             let mut segments = Vec::new();
-            let mut start = 0;
-            for (position, op) in ops {
-                let end = position.min(text.len());
-                if end > start {
-                    segments.push(code_span(&text[start..end], &stack, theme));
-                    start = end;
-                }
-                let _ = stack.apply(&op);
-            }
-            if start < text.len() {
-                segments.push(code_span(&text[start..], &stack, theme));
+            for (token, text) in lexer.line(line) {
+                let role = match token {
+                    CodeToken::Base => Role::MarkdownCode,
+                    CodeToken::Comment => Role::TextMuted,
+                    CodeToken::String => Role::Success,
+                    CodeToken::Keyword => Role::Accent,
+                    CodeToken::Constant => Role::Warning,
+                };
+                segments.push(Span::styled(
+                    text.replace('\t', "    "),
+                    theme.pair(role, Role::MarkdownCodeBg),
+                ));
             }
             Line::from(segments).style(base)
         })
         .collect()
-}
-
-fn code_span(text: &str, stack: &ScopeStack, theme: &Theme) -> Span<'static> {
-    let role = stack
-        .as_slice()
-        .iter()
-        .rev()
-        .find_map(|scope| {
-            let name = scope.to_string();
-            match name.split('.').next().unwrap_or_default() {
-                "comment" => Some(Role::TextMuted),
-                "string" => Some(Role::Success),
-                "keyword" | "storage" => Some(Role::Accent),
-                "constant" => Some(Role::Warning),
-                _ => None,
-            }
-        })
-        .unwrap_or(Role::MarkdownCode);
-    Span::styled(
-        text.replace('\t', "    "),
-        theme.pair(role, Role::MarkdownCodeBg),
-    )
 }
 
 #[cfg(test)]
@@ -1118,6 +1296,32 @@ mod tests {
                 .iter()
                 .any(|copy| !Rc::ptr_eq(copy, first) && copy.as_ref() == first.as_ref())
         );
+    }
+
+    #[test]
+    fn lightweight_code_highlighting_marks_common_tokens() {
+        let theme = Theme::dark();
+        let lines = code_lines(
+            "fn main() {\n    // compute\n    let text = \"value\";\n    let count = 42;\n}",
+            "rust",
+            &theme,
+        );
+        assert_eq!(
+            lines[0].spans[0].style,
+            theme.pair(Role::Accent, Role::MarkdownCodeBg)
+        );
+        assert!(lines[1].spans.iter().any(|span| {
+            span.style == theme.pair(Role::TextMuted, Role::MarkdownCodeBg)
+                && span.content.contains("// compute")
+        }));
+        assert!(lines[2].spans.iter().any(|span| {
+            span.style == theme.pair(Role::Success, Role::MarkdownCodeBg)
+                && span.content.contains("\"value\"")
+        }));
+        assert!(lines[3].spans.iter().any(|span| {
+            span.style == theme.pair(Role::Warning, Role::MarkdownCodeBg)
+                && span.content.contains("42")
+        }));
     }
 
     #[test]
