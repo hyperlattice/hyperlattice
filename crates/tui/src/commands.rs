@@ -9,6 +9,7 @@ pub struct Command {
     pub id: String,
     pub arg: Option<String>,
     pub session: Option<SessionId>,
+    pub after_turn: bool,
 }
 
 impl Command {
@@ -17,6 +18,7 @@ impl Command {
             id: id.into(),
             arg: None,
             session: None,
+            after_turn: false,
         }
     }
 
@@ -25,11 +27,17 @@ impl Command {
             id: id.into(),
             arg: Some(arg.into()),
             session: None,
+            after_turn: false,
         }
     }
 
     pub fn for_session(mut self, session: SessionId) -> Self {
         self.session = Some(session);
+        self
+    }
+
+    pub fn after_turn(mut self) -> Self {
+        self.after_turn = true;
         self
     }
 

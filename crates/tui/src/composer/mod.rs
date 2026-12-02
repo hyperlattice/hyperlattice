@@ -246,7 +246,7 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
         state.queues.entry(session).or_default().push_back(prompt);
         Vec::new()
     } else {
-        dispatch_prompt(state, session, prompt, cx)
+        dispatch_prompt(state, session, prompt, cx, false)
     }
 }
 
@@ -485,6 +485,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     id: "accounts.switch".into(),
                     arg: command.arg,
                     session: command.session,
+                    after_turn: command.after_turn,
                 })];
             }
             "composer.model" => {
@@ -1036,7 +1037,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.queues.remove(&session);
                 }
                 return prompt
-                    .map(|prompt| dispatch_prompt(state, session, prompt, cx))
+                    .map(|prompt| dispatch_prompt(state, session, prompt, cx, true))
                     .unwrap_or_default();
             }
         }
@@ -1357,6 +1358,7 @@ fn dispatch_prompt(
     session: SessionId,
     prompt: Prompt,
     cx: &UpdateCx,
+    after_turn: bool,
 ) -> Vec<Action> {
     let text = prompt.text.trim();
     if prompt.attachments.is_empty()
@@ -1381,7 +1383,11 @@ fn dispatch_prompt(
         && let Some(command) = resolve_slash_command(text, cx)
     {
         let _ = state;
-        return vec![Action::Command(command.for_session(session))];
+        let mut command = command.for_session(session);
+        if after_turn {
+            command = command.after_turn();
+        }
+        return vec![Action::Command(command)];
     }
     vec![submit(session, prompt)]
 }
@@ -1555,6 +1561,7 @@ fn apply_preset(state: &mut State, preset: Preset, cx: &UpdateCx) -> Vec<Action>
                 attachments: Vec::new(),
             },
             cx,
+            false,
         );
         actions.extend(dispatched);
     } else {

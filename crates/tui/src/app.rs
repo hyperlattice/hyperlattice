@@ -1206,7 +1206,6 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .map_or_else(|| "A session".to_owned(), |meta| meta.title.clone())
     };
     let mut touches_active = false;
-    let mut completed_turn = None;
     match &event {
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -1266,7 +1265,6 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     if *reason == StopReason::Cancelled {
                         follow_ups.push(Action::Composer(composer::Msg::TurnCancelled(*session)));
                     } else {
-                        completed_turn = Some(*session);
                         follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
                     }
                     if !touches_active && *reason == StopReason::EndTurn {
@@ -1304,9 +1302,6 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         _ => {}
     }
     let is_snapshot = matches!(event, EngineEvent::Snapshot(_));
-    if let Some(session) = completed_turn {
-        state.model.status.insert(session, SessionStatus::Idle);
-    }
     state.model.apply(event);
     if is_snapshot && state.model.active.is_none() {
         match state
@@ -1872,7 +1867,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             })]
         }),
         "session.bugCatcher" => Some(match command.session.or(state.model.active) {
-            Some(session) => bug_catcher(state, session, command.arg),
+            Some(session) => bug_catcher(state, session, command.arg, command.after_turn),
             None => vec![Action::Command(Command::new("inspector.doctor"))],
         }),
         "session.init" => state.model.active.map(|session| {
@@ -2245,7 +2240,12 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
 
 const BUG_CATCHER_PROMPT: &str = "Hunt for bugs in the current changes. Read the diff and the code it touches, then look for real defects: logic errors, off-by-one mistakes, unhandled errors and edge cases, race conditions, resource leaks, broken invariants, and security holes. Report only problems you can justify, each with the file and line, why it is wrong, how to reproduce it, and a concrete fix. Skip style nits. If you find nothing, say so.";
 
-fn bug_catcher(state: &AppState, session: SessionId, focus: Option<String>) -> Vec<Action> {
+fn bug_catcher(
+    state: &AppState,
+    session: SessionId,
+    focus: Option<String>,
+    after_turn: bool,
+) -> Vec<Action> {
     let Some(meta) = state.model.session(session) else {
         return Vec::new();
     };
@@ -2264,11 +2264,19 @@ fn bug_catcher(state: &AppState, session: SessionId, focus: Option<String>) -> V
             target: ReviewTarget::Custom(text),
         }))]
     } else {
-        vec![Action::Composer(composer::Msg::QueuePrompt {
-            session: meta.id,
-            text,
-            attachments: Vec::new(),
-        })]
+        if after_turn {
+            vec![Action::SubmitPrompt {
+                session: meta.id,
+                text,
+                attachments: Vec::new(),
+            }]
+        } else {
+            vec![Action::Composer(composer::Msg::QueuePrompt {
+                session: meta.id,
+                text,
+                attachments: Vec::new(),
+            })]
+        }
     }
 }
 
@@ -2506,6 +2514,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                     id: command.clone(),
                     arg: arg.clone(),
                     session: None,
+                    after_turn: false,
                 },
                 when: parsed_when,
             });
