@@ -208,7 +208,7 @@ fn tail_values(
     let mut records = Vec::new();
     let mut scanned = 0u64;
     'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records.len() < LOAD_TAIL_RECORDS {
-        let size = TAIL_CHUNK.min(position as usize);
+        let size = position.min(TAIL_CHUNK as u64) as usize;
         position -= size as u64;
         scanned += size as u64;
         let mut chunk = vec![0; size];
