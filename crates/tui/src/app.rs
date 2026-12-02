@@ -557,6 +557,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.review", "Session: run AI code review"),
         (
+            "session.bugCatcher",
+            "Session: hunt for concrete correctness bugs",
+        ),
+        (
             "session.goal",
             "Session: set, view, pause, or clear a task goal",
         ),
@@ -1444,10 +1448,14 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
 }
 
 fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
-    match &command.arg {
-        Some(arg) => arg.parse().ok(),
-        None => state.model.active,
+    if let Some(arg) = command.arg.as_deref() {
+        return arg.parse().ok();
     }
+    command.target.or(state.model.active)
+}
+
+fn command_session(state: &AppState, command: &Command) -> Option<SessionId> {
+    command.target.or(state.model.active)
 }
 
 fn target_project(state: &AppState, command: &Command) -> Option<ProjectId> {
@@ -1821,14 +1829,24 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::RewindTurn { session },
             })]
         }),
-        "session.compact" => state.model.active.map(|session| {
+        "session.compact" => command_session(state, &command).map(|session| {
             let instructions = command.arg.filter(|arg| !arg.trim().is_empty());
             vec![engine(EngineCommand::CompactSession {
                 session,
                 instructions,
             })]
         }),
-        "session.review" => state.model.active.map(|session| {
+        "session.bugCatcher" => command_session(state, &command).map(|session| {
+            let mut instructions = "Hunt for concrete correctness bugs in the current changes. Prioritize runtime failures, data loss, races, security issues, and edge cases. Report only actionable findings with severity and file/line references; omit style nits. If there are no concrete bugs, say so.".to_owned();
+            if let Some(focus) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                instructions.push_str(&format!(" Focus especially on: {focus}."));
+            }
+            vec![engine(EngineCommand::StartReview {
+                session,
+                target: ReviewTarget::Custom(instructions),
+            })]
+        }),
+        "session.review" => command_session(state, &command).map(|session| {
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![engine(EngineCommand::StartReview {
                     session,
@@ -1850,7 +1868,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ReviewTarget { session },
             })]
         }),
-        "session.init" => state.model.active.map(|session| {
+        "session.init" => command_session(state, &command).map(|session| {
             vec![Action::SubmitPrompt {
                 session,
                 text: "Analyze this codebase and create or update AGENTS.md / CLAUDE.md with build commands, architecture, test commands, and key conventions.".into(),
@@ -2451,6 +2469,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 command: Command {
                     id: command.clone(),
                     arg: arg.clone(),
+                    target: None,
                 },
                 when: parsed_when,
             });
@@ -3191,6 +3210,19 @@ mod tests {
     }
 
     #[test]
+    fn a_mistyped_archive_target_does_not_archive_the_current_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.archive", "not-a-session")),
+        );
+        assert!(effects.is_empty(), "unexpected effects: {effects:?}");
+        assert!(state.model.session(session).is_some());
+    }
+
+    #[test]
     fn fork_rewind_clear_review_worktree_git_and_session_diffs_work() {
         let mut state = booted(120, 30);
         press(&mut state, "alt+4");
@@ -3228,6 +3260,21 @@ mod tests {
                 session: session.id,
                 target: ReviewTarget::Uncommitted,
             })]
+        );
+
+        type_text(&mut state, "/bug-catcher composer state");
+        let effects = press(&mut state, "enter");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::StartReview {
+                    session: id,
+                    target: ReviewTarget::Custom(instructions),
+                })] if *id == session.id
+                    && instructions.contains("concrete correctness bugs")
+                    && instructions.contains("Focus especially on: composer state")
+            ),
+            "unexpected /bug-catcher effects: {effects:?}"
         );
 
         type_text(&mut state, "/clear");
