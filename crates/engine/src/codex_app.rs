@@ -1246,6 +1246,20 @@ fn parse_review_result(text: &str) -> Option<ReviewResult> {
     parse_json_review_result(text).or_else(|| parse_formatted_review_result(text))
 }
 
+fn parse_review_entry_location(entry: &str) -> Option<(String, PathBuf, u32, u32)> {
+    entry.match_indices(" — ").find_map(|(index, delimiter)| {
+        let location = &entry[index + delimiter.len()..];
+        let (path, range) = location.rsplit_once(':')?;
+        let (start, end) = range.split_once('-')?;
+        Some((
+            entry[..index].to_owned(),
+            PathBuf::from(path),
+            start.parse().ok()?,
+            end.parse().ok()?,
+        ))
+    })
+}
+
 fn parse_formatted_review_result(text: &str) -> Option<ReviewResult> {
     let normalized = text.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();
@@ -1268,14 +1282,12 @@ fn parse_formatted_review_result(text: &str) -> Option<ReviewResult> {
             .strip_prefix("[x] ")
             .or_else(|| entry.strip_prefix("[ ] "))
             .unwrap_or(entry);
-        let (title, location) = entry.rsplit_once(" — ")?;
-        let (path, range) = location.rsplit_once(':')?;
-        let (start, end) = range.split_once('-')?;
+        let (title, path, line_start, line_end) = parse_review_entry_location(entry)?;
         let mut body = Vec::new();
         index += 1;
         while index < lines.len() {
             let body_line = lines[index];
-            if body_line.trim_start().starts_with("- ") {
+            if body_line.starts_with("- ") {
                 break;
             }
             if let Some(text) = body_line.strip_prefix("  ") {
@@ -1295,9 +1307,9 @@ fn parse_formatted_review_result(text: &str) -> Option<ReviewResult> {
                 .and_then(|digit| u8::try_from(digit).ok())
                 .unwrap_or(2),
             confidence_pct: None,
-            path: PathBuf::from(path),
-            line_start: start.parse().ok()?,
-            line_end: end.parse().ok()?,
+            path,
+            line_start,
+            line_end,
         });
     }
     Some(ReviewResult {
@@ -1566,7 +1578,7 @@ mod tests {
 
     #[test]
     fn parses_codex_formatted_review_output() {
-        let text = "One issue remains.\n\nFull review comments:\n\n- [P1] Preserve queued input — /tmp/src/app.rs:10-12\n  Cancellation drops the draft.\n  Restore it before cancelling.";
+        let text = "One issue remains.\n\nFull review comments:\n\n- [P1] Preserve queued input — /tmp/src/app — draft.rs:10-12\n  Cancellation drops the draft.\n  - Restore it before cancelling.";
 
         let result = parse_review_result(text).unwrap();
 
@@ -1574,12 +1586,15 @@ mod tests {
         assert_eq!(result.findings.len(), 1);
         assert_eq!(result.findings[0].title, "[P1] Preserve queued input");
         assert_eq!(result.findings[0].priority, 1);
-        assert_eq!(result.findings[0].path, Path::new("/tmp/src/app.rs"));
+        assert_eq!(
+            result.findings[0].path,
+            Path::new("/tmp/src/app — draft.rs")
+        );
         assert_eq!(result.findings[0].line_start, 10);
         assert_eq!(result.findings[0].line_end, 12);
         assert_eq!(
             result.findings[0].body,
-            "Cancellation drops the draft.\nRestore it before cancelling."
+            "Cancellation drops the draft.\n- Restore it before cancelling."
         );
     }
 
