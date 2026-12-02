@@ -178,10 +178,8 @@ pub(crate) fn user_text(text: &str) -> Option<String> {
         })
     {
         let close = format!("</{tag}>");
-        match rest.find(&close) {
-            Some(end) => rest = rest[end + close.len()..].trim_start(),
-            None => return None,
-        }
+        let end = rest.find(&close)?;
+        rest = rest[end + close.len()..].trim_start();
     }
     let rest = rest.trim();
     if rest.is_empty() || rest.starts_with("# AGENTS.md instructions") {
