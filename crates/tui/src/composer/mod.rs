@@ -1010,7 +1010,6 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::TurnCancelled(session) => {
             if let Some(mut queue) = state.queues.remove(&session)
                 && !queue.is_empty()
-                && cx.active == Some(session)
             {
                 let mut texts = Vec::new();
                 let mut attachments = Vec::new();
@@ -1020,20 +1019,45 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                     attachments.extend(prompt.attachments);
                 }
-                let existing = state.input.lines().join("\n");
-                if !existing.trim().is_empty() {
-                    texts.push(existing);
+                if cx.active == Some(session) {
+                    let existing = state.input.lines().join("\n");
+                    if !existing.trim().is_empty() {
+                        texts.push(existing);
+                    }
+                    state.input = TextArea::default();
+                    state.input.insert_str(texts.join("\n\n"));
+                    state.attachments.extend(attachments);
+                    return vec![
+                        Action::Focus(Focus::Composer),
+                        Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "Restored queued message(s) to editor.".into(),
+                        }),
+                    ];
                 }
-                state.input = TextArea::default();
-                state.input.insert_str(texts.join("\n\n"));
-                state.attachments.extend(attachments);
-                return vec![
-                    Action::Focus(Focus::Composer),
-                    Action::Notify(Notice {
-                        level: NoticeLevel::Info,
-                        text: "Restored queued message(s) to editor.".into(),
-                    }),
-                ];
+                let draft = state.drafts.entry(session).or_insert_with(|| Draft {
+                    input: TextArea::default(),
+                    attachments: Vec::new(),
+                    history: None,
+                });
+                let existing = draft.input.lines().join("\n");
+                let queued = texts.join("\n\n");
+                draft.input = TextArea::default();
+                if existing.trim().is_empty() {
+                    draft.input.insert_str(&queued);
+                } else if queued.is_empty() {
+                    draft.input.insert_str(&existing);
+                } else {
+                    draft.input.insert_str(format!("{queued}\n\n{existing}"));
+                }
+                draft.attachments = attachments
+                    .into_iter()
+                    .chain(std::mem::take(&mut draft.attachments))
+                    .collect();
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Restored queued message(s) to that chat's draft.".into(),
+                })];
             }
         }
         Msg::Key(key) => {
@@ -2926,6 +2950,30 @@ mod tests {
                 attachments: vec![Attachment::File(session.cwd.join("src/auth.rs")), image],
             })],
         );
+    }
+
+    #[test]
+    fn cancelling_a_background_turn_restores_queued_text_to_its_draft() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.id != source)
+            .unwrap()
+            .id;
+        state
+            .model
+            .status
+            .insert(source, hl_core::SessionStatus::Running);
+        type_text(&mut state, "remember this");
+        assert!(press(&mut state, "tab").is_empty());
+
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Composer(Msg::TurnCancelled(source)));
+        update(&mut state, Action::SelectSession(source));
+        assert!(render(&state).contains("remember this"));
     }
 
     #[test]
