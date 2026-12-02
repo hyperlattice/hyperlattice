@@ -1456,6 +1456,10 @@ fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
         .or(state.model.active)
 }
 
+fn command_session(state: &AppState, command: &Command) -> Option<SessionId> {
+    command.target.or(state.model.active)
+}
+
 fn target_project(state: &AppState, command: &Command) -> Option<ProjectId> {
     match &command.arg {
         Some(arg) => arg.parse().ok(),
@@ -1827,14 +1831,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::RewindTurn { session },
             })]
         }),
-        "session.compact" => target_session(state, &command).map(|session| {
+        "session.compact" => command_session(state, &command).map(|session| {
             let instructions = command.arg.filter(|arg| !arg.trim().is_empty());
             vec![engine(EngineCommand::CompactSession {
                 session,
                 instructions,
             })]
         }),
-        "session.bugCatcher" => target_session(state, &command).map(|session| {
+        "session.bugCatcher" => command_session(state, &command).map(|session| {
             let mut instructions = "Hunt for concrete correctness bugs in the current changes. Prioritize runtime failures, data loss, races, security issues, and edge cases. Report only actionable findings with severity and file/line references; omit style nits. If there are no concrete bugs, say so.".to_owned();
             if let Some(focus) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 instructions.push_str(&format!(" Focus especially on: {focus}."));
@@ -1844,7 +1848,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 target: ReviewTarget::Custom(instructions),
             })]
         }),
-        "session.review" => target_session(state, &command).map(|session| {
+        "session.review" => command_session(state, &command).map(|session| {
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![engine(EngineCommand::StartReview {
                     session,
@@ -1866,7 +1870,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ReviewTarget { session },
             })]
         }),
-        "session.init" => target_session(state, &command).map(|session| {
+        "session.init" => command_session(state, &command).map(|session| {
             vec![Action::SubmitPrompt {
                 session,
                 text: "Analyze this codebase and create or update AGENTS.md / CLAUDE.md with build commands, architecture, test commands, and key conventions.".into(),
