@@ -806,13 +806,21 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     actions.push(effect(Operation::Close(pane.id)));
                     if tab.panes.is_empty() {
                         state.tabs.remove(tab_index);
-                        state.tab = state.tab.min(state.tabs.len().saturating_sub(1));
+                        if tab_index < state.tab {
+                            state.tab -= 1;
+                        } else {
+                            state.tab = state.tab.min(state.tabs.len().saturating_sub(1));
+                        }
                         state.open = !state.tabs.is_empty();
                     } else {
                         if let Some(splits) = tab.splits.clone().without(pane.id) {
                             tab.splits = splits;
                         }
-                        tab.active = tab.active.min(tab.panes.len() - 1);
+                        if pane_index < tab.active {
+                            tab.active -= 1;
+                        } else {
+                            tab.active = tab.active.min(tab.panes.len() - 1);
+                        }
                         tab.zoomed &= tab.panes.len() > 1;
                     }
                     actions.push(Action::Notify(Notice {
