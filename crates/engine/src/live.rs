@@ -257,21 +257,34 @@ fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
             {
                 return None;
             }
-            let text = std::fs::read_to_string(path).ok()?;
+            let metadata = std::fs::symlink_metadata(&path).ok()?;
+            if !metadata.file_type().is_file() {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?.replace("\r\n", "\n");
             let mut description = "Project prompt".to_owned();
             let mut body = text.as_str();
-            if let Some(rest) = text.strip_prefix("---\n")
-                && let Some(end) = rest.find("\n---")
-            {
-                for line in rest[..end].lines() {
-                    if let Some(value) = line.strip_prefix("description:") {
-                        let value = value.trim().trim_matches('"').trim_matches('\'');
-                        if !value.is_empty() {
-                            description = value.to_owned();
+            if let Some(rest) = text.strip_prefix("---\n") {
+                let mut end = None;
+                let mut offset = 0;
+                for line in rest.lines() {
+                    if line == "---" {
+                        end = Some(offset);
+                        break;
+                    }
+                    offset += line.len() + 1;
+                }
+                if let Some(end) = end {
+                    for line in rest[..end].lines() {
+                        if let Some(value) = line.strip_prefix("description:") {
+                            let value = value.trim().trim_matches('"').trim_matches('\'');
+                            if !value.is_empty() {
+                                description = value.to_owned();
+                            }
                         }
                     }
+                    body = rest[end + 4..].trim_start();
                 }
-                body = rest[end + 4..].trim_start();
             }
             let prompt = body.trim().to_owned();
             (!prompt.is_empty()).then_some(PromptCommand {
@@ -2321,14 +2334,14 @@ mod tests {
         std::fs::create_dir_all(&commands).unwrap();
         std::fs::write(
             commands.join("audit.md"),
-            "---\ndescription: Audit a change\n---\nAudit $ARGUMENTS carefully\n",
+            "---\r\ndescription: Audit a change\r\n---\r\nAudit $ARGUMENTS carefully\n----\n",
         )
         .unwrap();
         let found = prompt_commands(dir.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "audit");
         assert_eq!(found[0].description, "Audit a change");
-        assert_eq!(found[0].prompt, "Audit $ARGUMENTS carefully");
+        assert_eq!(found[0].prompt, "Audit $ARGUMENTS carefully\n----");
     }
 
     #[test]
