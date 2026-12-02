@@ -1294,7 +1294,7 @@ fn parse_formatted_review_result(text: &str) -> Option<ReviewResult> {
                 .and_then(|digit| digit.to_digit(10))
                 .and_then(|digit| u8::try_from(digit).ok())
                 .unwrap_or(2),
-            confidence_pct: 0,
+            confidence_pct: None,
             path: PathBuf::from(path),
             line_start: start.parse().ok()?,
             line_end: end.parse().ok()?,
@@ -1340,7 +1340,7 @@ fn parse_json_review_result(text: &str) -> Option<ReviewResult> {
                     .and_then(Value::as_u64)
                     .unwrap_or(2)
                     .min(3) as u8,
-                confidence_pct: confidence_pct(finding.get("confidence_score")).unwrap_or(0),
+                confidence_pct: confidence_pct(finding.get("confidence_score")),
                 path: PathBuf::from(location.get("absolute_file_path")?.as_str()?),
                 line_start: u32::try_from(range.get("start")?.as_u64()?).ok()?,
                 line_end: u32::try_from(range.get("end")?.as_u64()?).ok()?,
@@ -1603,7 +1603,7 @@ mod tests {
         let result = parse_review_result(payload).unwrap();
         assert_eq!(result.findings.len(), 1);
         assert_eq!(result.findings[0].title, "Preserve queued input");
-        assert_eq!(result.findings[0].confidence_pct, 87);
+        assert_eq!(result.findings[0].confidence_pct, Some(87));
         assert_eq!(result.findings[0].path, Path::new("/tmp/src/app.rs"));
         assert_eq!(result.findings[0].line_start, 10);
         assert_eq!(result.overall_confidence_pct, Some(75));

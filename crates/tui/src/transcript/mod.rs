@@ -97,11 +97,10 @@ fn review_export_text(result: &ReviewResult) -> String {
         } else {
             format!("{}-{}", finding.line_start, finding.line_end)
         };
-        let confidence = if finding.confidence_pct == 0 {
-            "confidence unknown".to_owned()
-        } else {
-            format!("{}% confidence", finding.confidence_pct)
-        };
+        let confidence = finding.confidence_pct.map_or_else(
+            || "confidence unknown".to_owned(),
+            |percent| format!("{percent}% confidence"),
+        );
         out.push_str(&format!(
             "- [P{} · {}] {} — {}:{}\n",
             finding.priority,
@@ -2109,7 +2108,7 @@ mod tests {
                 title: "Preserve queued input".into(),
                 body: "Cancellation drops the draft.".into(),
                 priority: 1,
-                confidence_pct: 87,
+                confidence_pct: Some(87),
                 path: "/tmp/src/app.rs".into(),
                 line_start: 10,
                 line_end: 12,

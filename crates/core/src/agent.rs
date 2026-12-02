@@ -235,7 +235,7 @@ pub struct ReviewFinding {
     pub title: String,
     pub body: String,
     pub priority: u8,
-    pub confidence_pct: u8,
+    pub confidence_pct: Option<u8>,
     pub path: PathBuf,
     pub line_start: u32,
     pub line_end: u32,

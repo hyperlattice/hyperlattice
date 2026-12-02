@@ -3252,7 +3252,7 @@ mod tests {
                         title: "Preserve queued input".into(),
                         body: "Cancellation drops the draft.".into(),
                         priority: 1,
-                        confidence_pct: 90,
+                        confidence_pct: Some(90),
                         path: PathBuf::from("src/app.rs"),
                         line_start: 10,
                         line_end: 12,

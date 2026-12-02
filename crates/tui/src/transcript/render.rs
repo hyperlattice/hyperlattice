@@ -153,12 +153,15 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                         } else {
                             format!("{}-{}", finding.line_start, finding.line_end)
                         };
+                        let confidence = finding
+                            .confidence_pct
+                            .map_or_else(|| "?".to_owned(), |percent| percent.to_string());
                         plain(
                             &mut rows,
                             &format!(
                                 "  [P{} · {}%] {}  —  {}:{}",
                                 finding.priority,
-                                finding.confidence_pct,
+                                confidence,
                                 finding.title,
                                 finding.path.display(),
                                 lines
