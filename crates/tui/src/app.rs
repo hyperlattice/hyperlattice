@@ -2884,7 +2884,10 @@ fn export_content(
         .as_deref()
     {
         Some("html" | "htm") => transcript.to_html(title),
-        Some("jsonl" | "ndjson") => transcript.to_jsonl(title),
+        Some("jsonl" | "ndjson") => transcript.to_jsonl_with_cwd(
+            title,
+            state.model.session(session).map(|meta| meta.cwd.as_path()),
+        ),
         _ => transcript.to_markdown(title),
     }
 }

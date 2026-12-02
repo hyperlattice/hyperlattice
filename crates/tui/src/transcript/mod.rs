@@ -21,6 +21,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
@@ -375,11 +376,16 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn to_jsonl(&self, title: &str) -> String {
+        self.to_jsonl_with_cwd(title, None)
+    }
+
+    pub fn to_jsonl_with_cwd(&self, title: &str, cwd: Option<&std::path::Path>) -> String {
         let mut lines = Vec::new();
         lines.push(
             serde_json::json!({
                 "type": "session",
                 "title": title,
+                "cwd": cwd.map(|path| path.to_string_lossy()),
             })
             .to_string(),
         );
@@ -421,8 +427,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         lines.join("\n") + "\n"
     }
 
-    pub fn from_jsonl(content: &str) -> (Option<String>, Vec<AgentEvent>) {
+    pub fn from_jsonl(content: &str) -> (Option<String>, Option<PathBuf>, Vec<AgentEvent>) {
         let mut title = None;
+        let mut cwd = None;
         let mut events = Vec::new();
         for line in content.lines() {
             let trimmed = line.trim();
@@ -435,6 +442,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             if value.get("type").and_then(|v| v.as_str()) == Some("session") {
                 if let Some(t) = value.get("title").and_then(|v| v.as_str()) {
                     title = Some(t.to_owned());
+                }
+                if let Some(path) = value.get("cwd").and_then(|v| v.as_str()) {
+                    cwd = Some(PathBuf::from(path));
                 }
                 continue;
             }
@@ -500,7 +510,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 _ => {}
             }
         }
-        (title, events)
+        (title, cwd, events)
     }
 
     pub fn diffs(&self) -> Vec<&FileDiff> {
@@ -2121,9 +2131,11 @@ mod tests {
         assert!(markdown.contains("## Review") && markdown.contains("Preserve queued input"));
         let html = transcript.to_html("Demo");
         assert!(html.contains("<!doctype html>") && html.contains("Demo"));
-        let jsonl = transcript.to_jsonl("Demo");
-        let (title, events) = Transcript::from_jsonl(&jsonl);
+        let jsonl =
+            transcript.to_jsonl_with_cwd("Demo", Some(std::path::Path::new("/tmp/reviewed")));
+        let (title, cwd, events) = Transcript::from_jsonl(&jsonl);
         assert_eq!(title.as_deref(), Some("Demo"));
+        assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/tmp/reviewed")));
         assert!(!events.is_empty());
         assert!(
             events
