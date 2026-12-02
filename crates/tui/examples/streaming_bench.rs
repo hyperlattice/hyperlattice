@@ -2,6 +2,16 @@ use hl_core::{AgentEvent, EngineEvent, StopReason};
 use hyperlattice::testing::{booted, render};
 use std::time::Instant;
 
+fn varied_markdown(markdown: &str, index: usize) -> String {
+    markdown.replace("fn summarize", &format!("fn summarize_{index}"))
+}
+
+fn repeated_markdown(markdown: &str, count: usize, base: usize) -> String {
+    (0..count)
+        .map(|index| varied_markdown(markdown, base + index))
+        .collect()
+}
+
 fn make_state(markdown: &str, repeats: usize) -> hyperlattice::app::AppState {
     let mut state = booted(120, 40);
     let session = state
@@ -20,7 +30,7 @@ fn make_state(markdown: &str, repeats: usize) -> hyperlattice::app::AppState {
         events.push(AgentEvent::TextDelta(format!(
             "# benchmark turn {}\n\n{}",
             events.len(),
-            markdown.repeat(12)
+            repeated_markdown(markdown, 12, events.len() * 12)
         )));
         events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
     }
@@ -36,7 +46,7 @@ fn main() {
     let markdown = include_str!("transcript_bench_fixture.md");
     let mut state = make_state(markdown, 3);
     let session = state.model.active.expect("active session");
-    let text = markdown.repeat(12);
+    let text = repeated_markdown(markdown, 12, 9900);
     let chunk_len = text.len().div_ceil(chunks);
     let start = Instant::now();
     let mut frames = 0;

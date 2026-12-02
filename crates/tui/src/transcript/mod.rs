@@ -25,8 +25,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+type SharedRows = Rc<Vec<Rc<render::Row>>>;
+
 #[derive(Clone, Debug, Default)]
-struct RowCache(RefCell<Vec<(RowsKey, Rc<Vec<render::Row>>)>>);
+struct RowCache(RefCell<Vec<(RowsKey, SharedRows)>>);
 
 impl PartialEq for RowCache {
     fn eq(&self, _: &Self) -> bool {
@@ -35,7 +37,7 @@ impl PartialEq for RowCache {
 }
 
 #[derive(Clone, Debug, Default)]
-struct AssistantRowCache(RefCell<Vec<(AssistantRowsKey, Rc<Vec<render::Row>>)>>);
+struct AssistantRowCache(RefCell<Vec<(AssistantRowsKey, SharedRows)>>);
 
 impl PartialEq for AssistantRowCache {
     fn eq(&self, _: &Self) -> bool {
@@ -177,13 +179,7 @@ impl Transcript {
         self.render_cache.0.borrow_mut().clear();
     }
 
-    fn assistant_rows(
-        &self,
-        text: &str,
-        finalized: bool,
-        theme: &Theme,
-        width: u16,
-    ) -> Rc<Vec<render::Row>> {
+    fn assistant_rows(&self, text: &str, finalized: bool, theme: &Theme, width: u16) -> SharedRows {
         if finalized
             && let Some((_, rows)) = self
                 .assistant_cache
@@ -210,7 +206,7 @@ impl Transcript {
         rows
     }
 
-    fn find_rows(&self, query: RowsQuery<'_>) -> Option<Rc<Vec<render::Row>>> {
+    fn find_rows(&self, query: RowsQuery<'_>) -> Option<SharedRows> {
         self.render_cache
             .0
             .borrow()
@@ -233,7 +229,7 @@ impl Transcript {
             .map(|(_, rows)| Rc::clone(rows))
     }
 
-    fn store_rows(&self, key: RowsKey, rows: Rc<Vec<render::Row>>) {
+    fn store_rows(&self, key: RowsKey, rows: SharedRows) {
         let mut cache = self.render_cache.0.borrow_mut();
         if cache.len() >= 4 {
             cache.remove(0);
@@ -899,7 +895,7 @@ impl Selection {
     }
 }
 
-fn selected_text(rows: &[render::Row], selection: Selection) -> String {
+fn selected_text(rows: &[Rc<render::Row>], selection: Selection) -> String {
     let (start, end) = selection.span();
     let mut parts: Vec<String> = Vec::new();
     let mut last: Option<&std::rc::Rc<str>> = None;
@@ -1103,7 +1099,7 @@ fn build_rows(
     thinking_frame: Option<i64>,
     theme: &Theme,
     width: u16,
-) -> Vec<render::Row> {
+) -> Vec<Rc<render::Row>> {
     let mut rows = if state.cleared_from > 0 {
         Vec::new()
     } else {
@@ -1125,7 +1121,7 @@ fn all_rows(
     keymap: &Keymap,
     theme: &Theme,
     width: u16,
-) -> Rc<Vec<render::Row>> {
+) -> SharedRows {
     let banner = banner(model, active, keymap);
     let transcript = active.and_then(|id| model.transcripts.get(&id));
     let thinking_frame = active
@@ -1193,7 +1189,7 @@ fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
     state.top = (first < limit).then_some(first);
 }
 
-fn work_rows(rows: &[render::Row]) -> Vec<(usize, Fold)> {
+fn work_rows(rows: &[Rc<render::Row>]) -> Vec<(usize, Fold)> {
     let mut targets = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if let Some(fold) = row.fold
@@ -1205,7 +1201,7 @@ fn work_rows(rows: &[render::Row]) -> Vec<(usize, Fold)> {
     targets
 }
 
-fn search_matches(rows: &[render::Row], query: &str) -> Vec<usize> {
+fn search_matches(rows: &[Rc<render::Row>], query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
@@ -1217,7 +1213,7 @@ fn search_matches(rows: &[render::Row], query: &str) -> Vec<usize> {
         .collect()
 }
 
-fn jump_to_match(state: &mut State, rows: &[render::Row], height: u16) {
+fn jump_to_match(state: &mut State, rows: &[Rc<render::Row>], height: u16) {
     let Some(search) = &mut state.search else {
         return;
     };
