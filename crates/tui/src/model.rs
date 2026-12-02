@@ -270,22 +270,44 @@ impl Model {
     }
 
     pub fn projects_newest_first(&self) -> Vec<&Project> {
-        let newest = |project: &Project| {
-            self.sessions
-                .iter()
-                .filter(|session| session.project == project.id && !session.archived)
-                .map(|session| session.updated_at)
-                .max()
-        };
+        let mut newest = HashMap::new();
+        for session in self.sessions.iter().filter(|session| !session.archived) {
+            newest
+                .entry(session.project)
+                .and_modify(|at: &mut DateTime<Utc>| *at = (*at).max(session.updated_at))
+                .or_insert(session.updated_at);
+        }
         let mut projects: Vec<&Project> = self.projects.iter().collect();
-        projects.sort_by(|a, b| newest(b).cmp(&newest(a)).then(a.name.cmp(&b.name)));
+        projects.sort_by(|a, b| {
+            newest
+                .get(&b.id)
+                .cmp(&newest.get(&a.id))
+                .then(a.name.cmp(&b.name))
+        });
         projects
     }
 
-    pub fn sessions_in_sidebar_order(&self) -> Vec<SessionId> {
+    pub fn sessions_by_project_newest_first(&self) -> Vec<(&Project, Vec<&SessionMeta>)> {
+        let mut grouped: HashMap<ProjectId, Vec<&SessionMeta>> = HashMap::new();
+        for session in self.sessions.iter().filter(|session| !session.archived) {
+            grouped.entry(session.project).or_default().push(session);
+        }
+        for sessions in grouped.values_mut() {
+            sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.title.cmp(&b.title)));
+        }
         self.projects_newest_first()
             .into_iter()
-            .flat_map(|project| self.sessions_of(project.id))
+            .map(|project| {
+                let sessions = grouped.remove(&project.id).unwrap_or_default();
+                (project, sessions)
+            })
+            .collect()
+    }
+
+    pub fn sessions_in_sidebar_order(&self) -> Vec<SessionId> {
+        self.sessions_by_project_newest_first()
+            .into_iter()
+            .flat_map(|(_, sessions)| sessions)
             .map(|session| session.id)
             .collect()
     }
