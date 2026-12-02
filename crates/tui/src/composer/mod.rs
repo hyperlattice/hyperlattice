@@ -1040,19 +1040,27 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     attachments: Vec::new(),
                     history: None,
                 });
-                let existing = if let Some((_, original)) = draft.history.take() {
-                    original.lines().join("\n")
-                } else {
-                    draft.input.lines().join("\n")
-                };
                 let queued = texts.join("\n\n");
-                draft.input = TextArea::default();
-                if existing.trim().is_empty() {
-                    draft.input.insert_str(&queued);
-                } else if queued.is_empty() {
-                    draft.input.insert_str(&existing);
+                let merged = |existing: String| {
+                    if existing.trim().is_empty() {
+                        queued.clone()
+                    } else if queued.is_empty() {
+                        existing
+                    } else {
+                        format!("{queued}\n\n{existing}")
+                    }
+                };
+                if let Some((_, original)) = &mut draft.history {
+                    let current = merged(draft.input.lines().join("\n"));
+                    let original_text = merged(original.lines().join("\n"));
+                    draft.input = TextArea::default();
+                    draft.input.insert_str(current);
+                    *original = TextArea::default();
+                    original.insert_str(original_text);
                 } else {
-                    draft.input.insert_str(format!("{queued}\n\n{existing}"));
+                    let current = merged(draft.input.lines().join("\n"));
+                    draft.input = TextArea::default();
+                    draft.input.insert_str(current);
                 }
                 draft.attachments = attachments
                     .into_iter()
@@ -3006,6 +3014,39 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("remember this"));
         assert!(screen.contains("original draft"));
+        press(&mut state, "down");
+        let screen = render(&state);
+        assert!(screen.contains("remember this"));
+        assert!(screen.contains("original draft"));
+    }
+
+    #[test]
+    fn background_cancellation_preserves_edits_to_a_recalled_prompt() {
+        let mut state = booted(100, 30);
+        let source = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.id != source)
+            .unwrap()
+            .id;
+        state
+            .model
+            .status
+            .insert(source, hl_core::SessionStatus::Running);
+        type_text(&mut state, "remember this");
+        assert!(press(&mut state, "tab").is_empty());
+        type_text(&mut state, "original draft");
+        press(&mut state, "up");
+        type_text(&mut state, " edited");
+
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Composer(Msg::TurnCancelled(source)));
+        update(&mut state, Action::SelectSession(source));
+        let screen = render(&state);
+        assert!(screen.contains("remember this"));
+        assert!(screen.contains("edited"));
         press(&mut state, "down");
         let screen = render(&state);
         assert!(screen.contains("remember this"));
