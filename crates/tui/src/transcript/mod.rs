@@ -787,12 +787,14 @@ type MarkdownCache = HashMap<(u64, usize), MarkdownEntry>;
 type MathCache = HashMap<(String, bool), Option<Rc<Vec<String>>>>;
 type MermaidCache = HashMap<(String, usize), Option<Rc<Vec<String>>>>;
 type CodeCache = HashMap<(String, String, Theme), Rc<Vec<ratatui::text::Line<'static>>>>;
+type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, Rc<Vec<render::Row>>)>>;
 
 #[derive(Clone, Debug)]
 pub struct State {
     top: Option<usize>,
     rows_cache: RefCell<Option<RowsCache>>,
     pub(super) markdown_cache: RefCell<MarkdownCache>,
+    markdown_block_cache: RefCell<MarkdownBlockCache>,
     pub(super) math_cache: RefCell<MathCache>,
     pub(super) mermaid_cache: RefCell<MermaidCache>,
     pub(super) code_cache: RefCell<CodeCache>,
@@ -876,6 +878,7 @@ impl Default for State {
             top: None,
             rows_cache: RefCell::new(None),
             markdown_cache: RefCell::new(HashMap::new()),
+            markdown_block_cache: RefCell::new(HashMap::new()),
             math_cache: RefCell::new(HashMap::new()),
             mermaid_cache: RefCell::new(HashMap::new()),
             code_cache: RefCell::new(HashMap::new()),
@@ -1803,7 +1806,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let selected = state
             .selection
             .and_then(|selection| selection.columns(row, row_index));
-        let mut line = row.line.clone();
+        let mut line = row.line.as_ref().clone();
         if highlighted {
             line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
         }

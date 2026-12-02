@@ -12,7 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug)]
 pub(super) struct Row {
-    pub line: Line<'static>,
+    pub line: Rc<Line<'static>>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
     pub copy: Option<Rc<str>>,
@@ -26,6 +26,101 @@ fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> V
         for row in &mut rows[start..] {
             row.copy.clone_from(&copy);
         }
+    }
+    rows
+}
+
+fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    let mut fence = None::<u8>;
+    let mut display_math = false;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let trimmed = content.trim_start();
+        let end = offset + line.len();
+        if fence.is_none() && !content.trim().is_empty() {
+            if content.starts_with("    ")
+                || trimmed.starts_with('>')
+                || trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.starts_with("+ ")
+                || trimmed
+                    .split_once(['.', ')'])
+                    .is_some_and(|(number, rest)| {
+                        !number.is_empty()
+                            && number.bytes().all(|digit| digit.is_ascii_digit())
+                            && rest.starts_with(' ')
+                    })
+            {
+                return None;
+            }
+            if trimmed.starts_with("$$") && trimmed != "$$" && !trimmed.ends_with("$$") {
+                return None;
+            }
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = trimmed.as_bytes()[0];
+            if fence.is_none() {
+                fence = Some(marker);
+            } else if fence == Some(marker) {
+                fence = None;
+            }
+        } else if fence.is_none() && trimmed == "$$" {
+            display_math = !display_math;
+        }
+        offset = end;
+        if fence.is_none() && !display_math && content.trim().is_empty() {
+            blocks.push(&text[start..end]);
+            start = end;
+        }
+    }
+    if start < text.len() {
+        blocks.push(&text[start..]);
+    }
+    Some(blocks)
+}
+
+fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -> Rc<Vec<Row>> {
+    if let Some(cached) = state
+        .markdown_block_cache
+        .borrow()
+        .get(text)
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find(|(cached_theme, cached_width, _)| {
+                    cached_theme == theme && *cached_width == width
+                })
+                .map(|(_, _, rows)| Rc::clone(rows))
+        })
+    {
+        return cached;
+    }
+    let rows = Rc::new(markdown_item_rows(state, text, theme, width));
+    let mut cache = state.markdown_block_cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache
+        .entry(text.to_owned())
+        .or_default()
+        .push((theme.clone(), width, Rc::clone(&rows)));
+    rows
+}
+
+fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+    let Some(blocks) = safe_markdown_blocks(text) else {
+        return markdown_item_rows(state, text, theme, width);
+    };
+    let mut rows = Vec::new();
+    for block in blocks {
+        rows.extend(
+            cached_markdown_block(state, block, theme, width)
+                .iter()
+                .cloned(),
+        );
     }
     rows
 }
@@ -45,7 +140,7 @@ fn markdown_rows(
         return Rc::clone(&entry.rows);
     }
 
-    let rows = Rc::new(markdown_item_rows(state, text, theme, width));
+    let rows = Rc::new(markdown_block_rows(state, text, theme, width));
     state.markdown_cache.borrow_mut().insert(
         key,
         super::MarkdownEntry {
@@ -439,7 +534,7 @@ pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
 
 fn blank() -> Row {
     Row {
-        line: Line::default(),
+        line: Rc::new(Line::default()),
         fold: None,
         user_marker: false,
         copy: None,
@@ -456,7 +551,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
     let width = usize::from(width.max(1));
     if line.width() <= width {
         rows.push(Row {
-            line,
+            line: Rc::new(line),
             fold,
             user_marker: false,
             copy: None,
@@ -497,7 +592,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
             }
         }
         rows.push(Row {
-            line: Line::from(spans).style(line.style),
+            line: Rc::new(Line::from(spans).style(line.style)),
             fold,
             user_marker: false,
             copy: None,
@@ -948,6 +1043,21 @@ mod tests {
             .iter()
             .map(|(line, _)| line.to_string().trim_end().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn cached_blocks_match_full_markdown_rendering() {
+        let text = "## Heading\n\nInline math: $e^{x}$.\n\n$$\\frac{a}{b}$$\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nfinal paragraph";
+        let state = State::default();
+        let theme = Theme::dark();
+        let direct = markdown_item_rows(&state, text, &theme, 80);
+        let blocked = markdown_block_rows(&state, text, &theme, 80);
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&blocked), rows(&direct));
     }
 
     #[test]

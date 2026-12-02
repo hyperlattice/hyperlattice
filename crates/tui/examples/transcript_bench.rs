@@ -89,6 +89,33 @@ fn measure_streaming(label: &str, markdown: &str, chunks: usize) {
     );
 }
 
+fn measure_updates(markdown: &str, chunks: usize, draws: bool) {
+    let mut state = booted(120, 40);
+    let active = state.model.active.expect("fixture has an active session");
+    let chunk_size = markdown.len().div_ceil(chunks);
+    let mut offset = 0;
+    let started = Instant::now();
+    while offset < markdown.len() {
+        let end = markdown.len().min(offset + chunk_size);
+        hyperlattice::app::update(
+            &mut state,
+            hyperlattice::app::Action::Engine(hl_core::EngineEvent::Agent {
+                session: active,
+                event: AgentEvent::TextDelta(markdown[offset..end].to_owned()),
+            }),
+        );
+        if draws {
+            let _ = render(&state);
+        }
+        offset = end;
+    }
+    println!(
+        "updates chunks={chunks} draws={draws} total_ms={:.3} avg_us={:.1}",
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1_000_000.0 / chunks as f64
+    );
+}
+
 fn main() {
     let iterations = std::env::args()
         .nth(1)
@@ -111,6 +138,8 @@ fn main() {
     measure("rich_transcript", &state, iterations);
     measure_persistent("rich_transcript", &state, iterations);
     measure_streaming("rich_transcript", &markdown, 120);
+    measure_updates(&markdown, 1200, false);
+    measure_updates(&markdown, 120, false);
 
     let fixture = booted(120, 40);
     measure("fixture_transcript", &fixture, iterations);
