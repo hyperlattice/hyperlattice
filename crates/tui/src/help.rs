@@ -133,7 +133,6 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         bound("review.open", "Alt+G", "Review Git changes"),
         bound("git.branch", "Alt+B", "Switch or create a branch"),
         bound("inspector.context", "Alt+I", "Context and token use"),
-        bound("usage.open", "Ctrl+U", "Accounts & usage"),
         bound("settings.open", "Ctrl+,", "Settings"),
         literal("?", "This list"),
         bound("app.quit", "Ctrl+Q", "Quit"),
