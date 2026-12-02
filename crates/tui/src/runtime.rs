@@ -1180,7 +1180,11 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 Err(err) => notify(NoticeLevel::Error, format!("Could not commit: {err}")),
             }
         }
-        GitAction::Pull { cwd } => match git_command(&cwd).args(["pull", "--ff-only"]).output() {
+        GitAction::Pull { cwd } => match git_command(&cwd)
+            .args(["pull", "--ff-only", "--no-rebase"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+        {
             Ok(out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let text = if stdout.contains("Already up to date") {
