@@ -275,6 +275,7 @@ pub struct AppState {
     pending_side_prompt: Option<String>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
+    last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
 }
 
 macro_rules! cx {
@@ -344,6 +345,7 @@ impl AppState {
             pending_side_prompt: None,
             pending_carry_draft: None,
             focus_after_permission: None,
+            last_prompts: std::collections::HashMap::new(),
         };
         state.relayout();
         state
@@ -570,6 +572,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "session.export",
             "Session: export transcript (md / html / jsonl)",
         ),
+        ("session.retry", "Session: retry the last prompt"),
         ("session.import", "Session: import a JSONL session"),
         (
             "session.info",
@@ -790,6 +793,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
         } => {
             state
+                .last_prompts
+                .insert(session, (text.clone(), attachments.clone()));
+            state
                 .model
                 .transcripts
                 .entry(session)
@@ -812,6 +818,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            state
+                .last_prompts
+                .insert(session, (text.clone(), attachments.clone()));
             state
                 .model
                 .transcripts
@@ -1857,6 +1866,33 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 attachments: Vec::new(),
             }]
         }),
+        "session.retry" => command.session.or(state.model.active).map(|session| {
+            if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0 {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "Wait for the current turn and queued prompts before retrying.",
+                )];
+            }
+            let Some(latest) = state
+                .model
+                .transcripts
+                .get(&session)
+                .and_then(|transcript| transcript.user_messages().next())
+            else {
+                return vec![notice(NoticeLevel::Info, "No earlier prompt to retry.")];
+            };
+            let (text, attachments) = state
+                .last_prompts
+                .get(&session)
+                .filter(|(text, _)| text == latest)
+                .cloned()
+                .unwrap_or_else(|| (latest.to_owned(), Vec::new()));
+            vec![Action::SubmitPrompt {
+                session,
+                text,
+                attachments,
+            }]
+        }),
         "session.export" => state.model.active_session().map(|meta| {
             let session = meta.id;
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
@@ -2451,6 +2487,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 command: Command {
                     id: command.clone(),
                     arg: arg.clone(),
+                    session: None,
                 },
                 when: parsed_when,
             });
@@ -2991,6 +3028,93 @@ mod tests {
     }
 
     #[test]
+    fn retry_preserves_attachments_from_the_last_submission() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let attachment = Attachment::Image {
+            mime: "image/png".into(),
+            data: vec![1, 2, 3],
+        };
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: "inspect this image".into(),
+                attachments: vec![attachment.clone()],
+            },
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "inspect this image".into(),
+                attachments: vec![attachment],
+            })]
+        );
+    }
+
+    #[test]
+    fn a_queued_retry_still_targets_the_chat_it_was_written_in() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let expected = state
+            .model
+            .transcripts
+            .get(&session)
+            .and_then(|transcript| transcript.user_messages().next())
+            .expect("the fixture has a prompt")
+            .to_owned();
+        state.model.status.insert(session, SessionStatus::Running);
+        type_text(&mut state, "/retry");
+        press(&mut state, "esc");
+        press(&mut state, "tab");
+        assert_eq!(composer::queued(&state.composer, session), 1);
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        update(&mut state, Action::SelectSession(other));
+        assert_eq!(state.model.active, Some(other));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session,
+                status: SessionStatus::Idle,
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: expected,
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
     fn enter_steers_running_turn_and_tab_or_alt_enter_queues_follow_up() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
@@ -3334,6 +3458,22 @@ mod tests {
 
         type_text(&mut state, "/reload");
         assert_eq!(press(&mut state, "enter"), vec![Effect::ReloadConfig]);
+
+        let retry_text = state
+            .model
+            .active_transcript()
+            .and_then(|transcript| transcript.user_messages().next())
+            .expect("the fixture has a prompt")
+            .to_owned();
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: session.id,
+                text: retry_text,
+                attachments: Vec::new(),
+            })]
+        );
 
         type_text(&mut state, "/export out.jsonl");
         let effects = press(&mut state, "enter");

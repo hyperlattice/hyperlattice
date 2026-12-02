@@ -479,6 +479,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
                     arg: command.arg,
+                    session: command.session,
                 })];
             }
             "composer.model" => {
@@ -1348,7 +1349,7 @@ fn dispatch_prompt(
         && let Some(command) = resolve_slash_command(text, cx)
     {
         let _ = state;
-        return vec![Action::Command(command)];
+        return vec![Action::Command(command.for_session(session))];
     }
     vec![submit(session, prompt)]
 }
@@ -2345,6 +2346,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("undo", "session.rewind"),
     ("compact", "session.compact"),
     ("recap", "session.recap"),
+    ("retry", "session.retry"),
     ("review", "session.review"),
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),
