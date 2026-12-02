@@ -6,7 +6,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
@@ -223,15 +223,19 @@ fn assistant(text: &str, theme: &Theme, width: u16) -> Rc<[Row]> {
 }
 
 fn rendered_weight(text: &str, rows: &[Row]) -> usize {
+    let mut copies = HashSet::new();
     let rendered: usize = rows
         .iter()
         .map(|row| {
+            let copy = row.copy.as_ref().map_or(0, |copy| {
+                usize::from(copies.insert(copy.as_bytes().as_ptr())) * copy.len()
+            });
             row.line
                 .spans
                 .iter()
                 .map(|span| span.content.len())
                 .sum::<usize>()
-                + row.copy.as_ref().map_or(0, |copy| copy.len())
+                + copy
         })
         .sum();
     text.len() + rendered
