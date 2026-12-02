@@ -9,8 +9,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, LoginMethod,
     McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch, Notice, NoticeLevel, Project,
-    ProjectId, ProviderId, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting,
-    SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
+    ProjectId, PromptCommand, ProviderId, SessionConfig, SessionGoal, SessionId, SessionMeta,
+    SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -233,6 +233,54 @@ fn project_name(root: &Path) -> String {
 
 fn same_dir(a: &Path, b: &Path) -> bool {
     history::project_id(a) == history::project_id(b)
+}
+
+fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(cwd.join(".hyperlattice/commands"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_str()?.to_owned();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?;
+            let mut description = "Project prompt".to_owned();
+            let mut body = text.as_str();
+            if let Some(rest) = text.strip_prefix("---\n")
+                && let Some(end) = rest.find("\n---")
+            {
+                for line in rest[..end].lines() {
+                    if let Some(value) = line.strip_prefix("description:") {
+                        let value = value.trim().trim_matches('"').trim_matches('\'');
+                        if !value.is_empty() {
+                            description = value.to_owned();
+                        }
+                    }
+                }
+                body = rest[end + 4..].trim_start();
+            }
+            let prompt = body.trim().to_owned();
+            (!prompt.is_empty()).then_some(PromptCommand {
+                name,
+                description,
+                prompt,
+            })
+        })
+        .collect()
 }
 
 fn first_line_title(text: &str) -> Option<String> {
@@ -584,6 +632,7 @@ impl Live {
                 );
                 let id = meta.id;
                 self.emit(EngineEvent::SessionUpserted(meta));
+                self.emit_prompt_commands(id);
                 self.start_agent(id, true);
             }
             EngineCommand::CreateWorktreeSession {
@@ -633,6 +682,7 @@ impl Live {
                         );
                         let id = meta.id;
                         self.emit(EngineEvent::SessionUpserted(meta));
+                        self.emit_prompt_commands(id);
                         self.start_agent(id, true);
                     }
                     Ok(output) => {
@@ -725,7 +775,9 @@ impl Live {
                         source: None,
                     },
                 );
+                let id = side.id;
                 self.emit(EngineEvent::SessionUpserted(side));
+                self.emit_prompt_commands(id);
             }
             EngineCommand::ChangeDirectory { session, cwd } => {
                 if !cwd.is_dir() {
@@ -736,6 +788,7 @@ impl Live {
                 }
                 self.close_agent(session);
                 self.update(session, |meta| meta.cwd = cwd.clone());
+                self.emit_prompt_commands(session);
                 self.notice(
                     NoticeLevel::Info,
                     format!("Working directory changed to {}.", cwd.display()),
@@ -796,6 +849,7 @@ impl Live {
                     );
                     self.configs.insert(id, default_cfg.clone());
                     self.emit(EngineEvent::SessionUpserted(meta));
+                    self.emit_prompt_commands(id);
                     self.emit(EngineEvent::SessionConfig {
                         session: id,
                         config: default_cfg,
@@ -858,6 +912,7 @@ impl Live {
                     },
                 );
                 self.emit(EngineEvent::SessionUpserted(meta));
+                self.emit_prompt_commands(id);
                 self.emit(EngineEvent::History {
                     session: id,
                     events,
@@ -1048,7 +1103,17 @@ impl Live {
         }
     }
 
+    fn emit_prompt_commands(&mut self, session: SessionId) {
+        if let Some(entry) = self.sessions.get(&session) {
+            self.emit(EngineEvent::PromptCommands {
+                session,
+                commands: prompt_commands(&entry.meta.cwd),
+            });
+        }
+    }
+
     fn load_history(&mut self, session: SessionId) {
+        self.emit_prompt_commands(session);
         match self
             .sessions
             .get(&session)
@@ -2250,6 +2315,23 @@ mod tests {
     }
 
     #[test]
+    fn project_prompt_commands_read_markdown_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join(".hyperlattice/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(
+            commands.join("audit.md"),
+            "---\ndescription: Audit a change\n---\nAudit $ARGUMENTS carefully\n",
+        )
+        .unwrap();
+        let found = prompt_commands(dir.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "audit");
+        assert_eq!(found[0].description, "Audit a change");
+        assert_eq!(found[0].prompt, "Audit $ARGUMENTS carefully");
+    }
+
+    #[test]
     fn an_abandoned_devin_swap_still_restores_the_old_login() {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("credentials.toml");
@@ -2323,6 +2405,9 @@ mod tests {
         let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
             panic!("expected snapshot");
         };
+        let commands_dir = workspace.path().join(".hyperlattice/commands");
+        std::fs::create_dir_all(&commands_dir).unwrap();
+        std::fs::write(commands_dir.join("audit.md"), "Audit $ARGUMENTS").unwrap();
         engine
             .commands
             .send(EngineCommand::CreateSession {
@@ -2339,6 +2424,10 @@ mod tests {
                         event: AgentEvent::Error(error),
                         ..
                     }) => return Some(error.message),
+                    Some(EngineEvent::PromptCommands { commands, .. }) => {
+                        assert_eq!(commands.len(), 1);
+                        assert_eq!(commands[0].name, "audit");
+                    }
                     Some(EngineEvent::SessionStatus { status, .. })
                         if status != SessionStatus::Idle =>
                     {
