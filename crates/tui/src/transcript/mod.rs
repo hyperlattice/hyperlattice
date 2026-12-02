@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod bench;
 mod math;
 mod mermaid;
 mod render;

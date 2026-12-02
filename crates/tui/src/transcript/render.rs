@@ -5,11 +5,14 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[derive(Clone)]
 pub(super) struct Row {
     pub line: Line<'static>,
     pub fold: Option<Fold>,
@@ -70,13 +73,7 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                     }
                 }
                 Item::Assistant(text) => {
-                    for (line, copy) in markdown(text, theme, width) {
-                        let start = rows.len();
-                        push(&mut rows, line, None, width);
-                        for row in &mut rows[start..] {
-                            row.copy.clone_from(&copy);
-                        }
-                    }
+                    rows.extend(assistant(text, theme, width).iter().cloned());
                 }
                 Item::Thought(text) => {
                     if !state.show_thinking && !state.verbose {
@@ -173,6 +170,63 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
             }
         }
         rows.push(blank());
+    }
+    rows
+}
+
+type Rendered = HashMap<u16, HashMap<String, Rc<[Row]>>>;
+
+#[derive(Default)]
+struct Memo {
+    theme: Option<Theme>,
+    bytes: usize,
+    current: Rendered,
+    previous: Rendered,
+}
+
+const MEMO_BYTES: usize = 4 << 20;
+
+thread_local! {
+    static ASSISTANT: RefCell<Memo> = RefCell::default();
+}
+
+fn assistant(text: &str, theme: &Theme, width: u16) -> Rc<[Row]> {
+    ASSISTANT.with_borrow_mut(|memo| {
+        if memo.theme.as_ref() != Some(theme) {
+            *memo = Memo {
+                theme: Some(theme.clone()),
+                ..Memo::default()
+            };
+        }
+        if let Some(rows) = memo.current.get(&width).and_then(|rows| rows.get(text)) {
+            return Rc::clone(rows);
+        }
+        let rows = memo
+            .previous
+            .get_mut(&width)
+            .and_then(|rows| rows.remove(text))
+            .unwrap_or_else(|| assistant_rows(text, theme, width).into());
+        if memo.bytes + text.len() > MEMO_BYTES {
+            memo.previous = std::mem::take(&mut memo.current);
+            memo.bytes = 0;
+        }
+        memo.bytes += text.len();
+        memo.current
+            .entry(width)
+            .or_default()
+            .insert(text.to_owned(), Rc::clone(&rows));
+        rows
+    })
+}
+
+fn assistant_rows(text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (line, copy) in markdown(text, theme, width) {
+        let start = rows.len();
+        push(&mut rows, line, None, width);
+        for row in &mut rows[start..] {
+            row.copy.clone_from(&copy);
+        }
     }
     rows
 }
@@ -804,6 +858,33 @@ mod tests {
             .iter()
             .map(|(line, _)| line.to_string().trim_end().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn cached_assistant_rows_match_a_fresh_render() {
+        let reply = "## Plan\n\nSee $e^{x}$ and **bold** words that wrap at narrow widths.\n\n```rust\nfn main() {}\n```\n\n```mermaid\nflowchart LR\nA --> B\n```";
+        let snapshot = |rows: &[Row]| -> Vec<(Line<'static>, Option<String>)> {
+            rows.iter()
+                .map(|row| (row.line.clone(), row.copy.as_deref().map(str::to_owned)))
+                .collect()
+        };
+        let light = Theme::load(std::path::Path::new(""), Some("light")).0;
+        for theme in [Theme::dark(), light, Theme::dark()] {
+            for width in [24, 80, 24] {
+                for text in [reply, "plain words", reply] {
+                    let fresh = assistant_rows(text, &theme, width);
+                    assert_eq!(snapshot(&assistant(text, &theme, width)), snapshot(&fresh));
+                }
+            }
+        }
+        let first = assistant(reply, &Theme::dark(), 80);
+        let again = assistant(reply, &Theme::dark(), 80);
+        assert!(Rc::ptr_eq(&first, &again));
+        let streamed = format!("{reply} more");
+        assert_eq!(
+            snapshot(&assistant(&streamed, &Theme::dark(), 80)),
+            snapshot(&assistant_rows(&streamed, &Theme::dark(), 80))
+        );
     }
 
     #[test]
