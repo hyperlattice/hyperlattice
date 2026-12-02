@@ -924,18 +924,31 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             })]
         }
         Action::GitBranchChanged { session, branch } => {
-            if let Some(meta) = state.model.sessions.iter_mut().find(|s| s.id == session) {
-                meta.branch = Some(branch.clone());
-            }
-            vec![
-                Action::Effect(Effect::Engine(EngineCommand::RefreshPromptCommands {
-                    session,
-                })),
-                notice(
-                    NoticeLevel::Success,
-                    format!("Switched to branch {branch}."),
-                ),
-            ]
+            let cwd = state
+                .model
+                .sessions
+                .iter_mut()
+                .find(|s| s.id == session)
+                .map(|meta| {
+                    meta.branch = Some(branch.clone());
+                    meta.cwd.clone()
+                });
+            let mut actions: Vec<Action> = state
+                .model
+                .sessions
+                .iter()
+                .filter(|meta| Some(&meta.cwd) == cwd.as_ref())
+                .map(|meta| {
+                    Action::Effect(Effect::Engine(EngineCommand::RefreshPromptCommands {
+                        session: meta.id,
+                    }))
+                })
+                .collect();
+            actions.push(notice(
+                NoticeLevel::Success,
+                format!("Switched to branch {branch}."),
+            ));
+            actions
         }
         Action::OpenPicker(spec) => {
             picker::update(&mut state.picker, picker::Msg::Open(spec), &cx!(state))
@@ -3076,6 +3089,22 @@ mod tests {
     fn changing_a_branch_refreshes_project_prompt_commands() {
         let mut state = booted(100, 30);
         let session = state.model.active.unwrap();
+        let cwd = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .cwd
+            .clone();
+        let other = state
+            .model
+            .sessions
+            .iter_mut()
+            .find(|meta| meta.id != session)
+            .unwrap();
+        other.cwd = cwd;
+        let other = other.id;
         let effects = update(
             &mut state,
             Action::GitBranchChanged {
@@ -3083,11 +3112,13 @@ mod tests {
                 branch: "feature".into(),
             },
         );
-        assert!(
-            effects.contains(&Effect::Engine(EngineCommand::RefreshPromptCommands {
-                session
-            }))
-        );
+        for session in [session, other] {
+            assert!(
+                effects.contains(&Effect::Engine(EngineCommand::RefreshPromptCommands {
+                    session
+                }))
+            );
+        }
     }
 
     #[test]
