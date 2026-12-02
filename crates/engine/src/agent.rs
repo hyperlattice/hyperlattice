@@ -110,6 +110,9 @@ pub(crate) enum SessionNotice {
         session: SessionId,
         account: AccountId,
     },
+    StartupCancelled {
+        session: SessionId,
+    },
     Disconnected {
         session: SessionId,
     },
@@ -223,7 +226,7 @@ pub(crate) fn cancel_startup(
         session,
         status: SessionStatus::Idle,
     });
-    let _ = notices.send(SessionNotice::Disconnected { session });
+    let _ = notices.send(SessionNotice::StartupCancelled { session });
 }
 
 pub(crate) fn startup_failed(

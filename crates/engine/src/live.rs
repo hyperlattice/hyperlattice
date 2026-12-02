@@ -1407,6 +1407,15 @@ impl Live {
                 self.rescan(account, None);
                 self.refresh(account);
             }
+            SessionNotice::StartupCancelled { session } => {
+                if self
+                    .agents
+                    .get(&session)
+                    .is_some_and(|handle| handle.is_closed())
+                {
+                    self.agents.remove(&session);
+                }
+            }
             SessionNotice::Disconnected { session } => {
                 if self
                     .agents

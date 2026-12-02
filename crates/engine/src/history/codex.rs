@@ -93,6 +93,16 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     Some((id?, cwd?, title))
 }
 
+fn has_attachment(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part["type"]
+                .as_str()
+                .is_some_and(|kind| kind != "input_text")
+        })
+    })
+}
+
 pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
     let mut turns = Vec::new();
     let mut user_messages = 0;
@@ -108,14 +118,7 @@ pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
             && entry["payload"]["role"] == "user"
         {
             let content = &entry["payload"]["content"];
-            let has_attachment = content.as_array().is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part["type"]
-                        .as_str()
-                        .is_some_and(|kind| kind != "input_text")
-                })
-            });
-            if has_attachment || user_text(&text_of(content)).is_some() {
+            if has_attachment(content) || user_text(&text_of(content)).is_some() {
                 user_messages += 1;
             }
         }
@@ -133,7 +136,15 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
         let call = item["call_id"].as_str().unwrap_or_default();
         match item["type"].as_str().unwrap_or_default() {
             "message" => match item["role"].as_str() {
-                Some("user") => builder.user(&text_of(&item["content"])),
+                Some("user") => {
+                    let content = &item["content"];
+                    let text = text_of(content);
+                    if user_text(&text).is_some() {
+                        builder.user(&text);
+                    } else if has_attachment(content) {
+                        builder.user("[attachment]");
+                    }
+                }
                 Some("assistant") => builder.assistant(&text_of(&item["content"])),
                 _ => {}
             },
@@ -216,5 +227,6 @@ mod tests {
         );
         assert!(matches!(events[2], AgentEvent::ToolUpdate(_)));
         assert_eq!(events[3], AgentEvent::TextDelta("Done.".into()));
+        assert_eq!(events[5], AgentEvent::UserMessage("[attachment]".into()));
     }
 }
