@@ -873,6 +873,8 @@ impl Live {
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = None;
                     entry.source = None;
+                    entry.fork = None;
+                    entry.history_cutoff = None;
                     entry.meta.title = DRAFT_TITLE.into();
                     let meta = entry.meta.clone();
                     self.emit(EngineEvent::SessionUpserted(meta));
@@ -1025,6 +1027,7 @@ impl Live {
         let account = entry.account;
         let meta = entry.meta.clone();
         let native = entry.native.clone();
+        let pending_fork = entry.fork.clone();
         let mut source = entry.source.clone();
         let provider = self.provider_of(account);
         if provider == Some(ProviderId::Devin) {
@@ -1097,10 +1100,13 @@ impl Live {
         };
         let id = forked.id;
         let cwd = forked.cwd.clone();
-        let fork = native.clone().map(|thread_id| ForkLaunch {
-            thread_id,
-            before_turn_id,
-        });
+        let fork = native
+            .clone()
+            .map(|thread_id| ForkLaunch {
+                thread_id,
+                before_turn_id,
+            })
+            .or(pending_fork);
         self.sessions.insert(
             id,
             Entry {
@@ -1456,6 +1462,12 @@ impl Live {
             return;
         };
         let prompt = prompt.filter(|text| !text.trim().is_empty());
+        if entry.native.is_none() && entry.fork.is_some() {
+            return self.notice(
+                NoticeLevel::Info,
+                "The forked chat has not connected to its provider yet.",
+            );
+        }
         let Some(mut launch) = native_session(
             &self.profiles,
             entry.account,
