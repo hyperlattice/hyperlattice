@@ -21,7 +21,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -776,9 +776,26 @@ struct RowsCache {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct MarkdownEntry {
+    theme: Theme,
+    width: u16,
+    source: Rc<str>,
+    rows: Rc<Vec<render::Row>>,
+}
+
+type MarkdownCache = HashMap<(u64, usize), MarkdownEntry>;
+type MathCache = HashMap<(String, bool), Option<Rc<Vec<String>>>>;
+type MermaidCache = HashMap<(String, usize), Option<Rc<Vec<String>>>>;
+type CodeCache = HashMap<(String, String, Theme), Rc<Vec<ratatui::text::Line<'static>>>>;
+
+#[derive(Clone, Debug)]
 pub struct State {
     top: Option<usize>,
     rows_cache: RefCell<Option<RowsCache>>,
+    pub(super) markdown_cache: RefCell<MarkdownCache>,
+    pub(super) math_cache: RefCell<MathCache>,
+    pub(super) mermaid_cache: RefCell<MermaidCache>,
+    pub(super) code_cache: RefCell<CodeCache>,
     expanded: HashSet<Fold>,
     selected: Option<Fold>,
     verbose: bool,
@@ -858,6 +875,10 @@ impl Default for State {
         Self {
             top: None,
             rows_cache: RefCell::new(None),
+            markdown_cache: RefCell::new(HashMap::new()),
+            math_cache: RefCell::new(HashMap::new()),
+            mermaid_cache: RefCell::new(HashMap::new()),
+            code_cache: RefCell::new(HashMap::new()),
             expanded: HashSet::new(),
             selected: None,
             verbose: false,

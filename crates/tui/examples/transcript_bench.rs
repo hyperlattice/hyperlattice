@@ -50,18 +50,57 @@ fn measure_persistent(label: &str, state: &hyperlattice::app::AppState, iteratio
     );
 }
 
+fn measure_streaming(label: &str, markdown: &str, chunks: usize) {
+    let mut state = booted(120, 40);
+    let active = state
+        .model
+        .sessions()
+        .find(|session| session.title == "tui-plan")
+        .map(|session| session.id)
+        .expect("tui-plan exists");
+    state.model.active = Some(active);
+    let mut streaming = hyperlattice::transcript::Transcript::default();
+    streaming.apply(&AgentEvent::UserMessage("stream a rich transcript".into()));
+    state.model.transcripts.insert(active, streaming);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    let chunk_size = markdown.len().div_ceil(chunks);
+    let mut offset = 0;
+    let started = Instant::now();
+    while offset < markdown.len() {
+        let end = markdown.len().min(offset + chunk_size);
+        let delta = markdown[offset..end].to_owned();
+        hyperlattice::app::update(
+            &mut state,
+            hyperlattice::app::Action::Engine(hl_core::EngineEvent::Agent {
+                session: active,
+                event: AgentEvent::TextDelta(delta),
+            }),
+        );
+        terminal
+            .draw(|frame| hyperlattice::app::view(&state, frame))
+            .unwrap();
+        offset = end;
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "{label}_streaming chunks={chunks} total_ms={:.3} avg_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / chunks as f64
+    );
+}
+
 fn main() {
     let iterations = std::env::args()
         .nth(1)
         .and_then(|value| value.parse().ok())
         .unwrap_or(20);
     let mut state = booted(120, 40);
-    state.model.active = state
+    let tui_plan = state
         .model
-        .sessions
-        .iter()
+        .sessions()
         .find(|session| session.title == "tui-plan")
         .map(|session| session.id);
+    state.model.active = tui_plan;
     let active = state.model.active.expect("tui-plan exists");
     let mut transcript = Transcript::default();
     let markdown = rich_markdown();
@@ -71,6 +110,8 @@ fn main() {
     println!("rich_transcript_bytes={}", markdown.len());
     measure("rich_transcript", &state, iterations);
     measure_persistent("rich_transcript", &state, iterations);
+    measure_streaming("rich_transcript", &markdown, 120);
+
     let fixture = booted(120, 40);
     measure("fixture_transcript", &fixture, iterations);
     measure_persistent("fixture_transcript", &fixture, iterations);

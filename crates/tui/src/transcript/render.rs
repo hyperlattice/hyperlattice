@@ -18,6 +18,95 @@ pub(super) struct Row {
     pub copy: Option<Rc<str>>,
 }
 
+fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (line, copy) in markdown(state, text, theme, width) {
+        let start = rows.len();
+        push(&mut rows, line, None, width);
+        for row in &mut rows[start..] {
+            row.copy.clone_from(&copy);
+        }
+    }
+    rows
+}
+
+fn markdown_rows(
+    state: &State,
+    transcript: &Transcript,
+    index: usize,
+    text: &str,
+    theme: &Theme,
+    width: u16,
+) -> Rc<Vec<Row>> {
+    let key = (transcript.generation, index);
+    if let Some(entry) = state.markdown_cache.borrow().get(&key).filter(|entry| {
+        entry.theme == *theme && entry.width == width && entry.source.as_ref() == text
+    }) {
+        return Rc::clone(&entry.rows);
+    }
+
+    let rows = Rc::new(markdown_item_rows(state, text, theme, width));
+    state.markdown_cache.borrow_mut().insert(
+        key,
+        super::MarkdownEntry {
+            theme: theme.clone(),
+            width,
+            source: Rc::from(text),
+            rows: Rc::clone(&rows),
+        },
+    );
+    rows
+}
+
+fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>> {
+    let key = (source.to_owned(), display);
+    if let Some(cached) = state.math_cache.borrow().get(&key) {
+        return cached.as_ref().map(|rows| rows.as_ref().clone());
+    }
+    let rendered = math::render(source, display).map(Rc::new);
+    let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
+    let mut cache = state.math_cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, rendered);
+    result
+}
+
+fn cached_mermaid(state: &State, source: &str, width: usize) -> Option<Vec<String>> {
+    let key = (source.to_owned(), width);
+    if let Some(cached) = state.mermaid_cache.borrow().get(&key) {
+        return cached.as_ref().map(|rows| rows.as_ref().clone());
+    }
+    let rendered = super::mermaid::flowchart(source, width).map(Rc::new);
+    let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
+    let mut cache = state.mermaid_cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, rendered);
+    result
+}
+
+fn cached_code(
+    state: &State,
+    content: &str,
+    language: &str,
+    theme: &Theme,
+) -> Rc<Vec<Line<'static>>> {
+    let key = (content.to_owned(), language.to_owned(), theme.clone());
+    if let Some(cached) = state.code_cache.borrow().get(&key) {
+        return Rc::clone(cached);
+    }
+    let rendered = Rc::new(code_lines(content, language, theme));
+    let mut cache = state.code_cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, Rc::clone(&rendered));
+    rendered
+}
+
 pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width: u16) -> Vec<Row> {
     let mut rows = Vec::new();
     let skip = state.cleared_from.min(transcript.items.len());
@@ -71,13 +160,11 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                     }
                 }
                 Item::Assistant(text) => {
-                    for (line, copy) in markdown(text, theme, width) {
-                        let start = rows.len();
-                        push(&mut rows, line, None, width);
-                        for row in &mut rows[start..] {
-                            row.copy.clone_from(&copy);
-                        }
-                    }
+                    rows.extend(
+                        markdown_rows(state, transcript, index, text, theme, width)
+                            .iter()
+                            .cloned(),
+                    );
                 }
                 Item::Thought(text) => {
                     if !state.show_thinking && !state.verbose {
@@ -588,7 +675,12 @@ fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option<Rc<str>>)> {
+fn markdown(
+    state: &State,
+    text: &str,
+    theme: &Theme,
+    width: u16,
+) -> Vec<(Line<'static>, Option<Rc<str>>)> {
     let (text, explicit) = math::delimit(text);
     let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
@@ -626,7 +718,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
             match event {
                 Event::End(TagEnd::CodeBlock) => {
                     if language.eq_ignore_ascii_case("mermaid")
-                        && let Some(diagram) = super::mermaid::flowchart(content, width.into())
+                        && let Some(diagram) = cached_mermaid(state, content, width.into())
                     {
                         lines.extend(block(
                             diagram,
@@ -635,8 +727,9 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                         ));
                     } else {
                         lines.extend(
-                            code_lines(content, language, theme)
-                                .into_iter()
+                            cached_code(state, content, language, theme)
+                                .iter()
+                                .cloned()
                                 .map(|line| (line, None)),
                         );
                     }
@@ -724,7 +817,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                 let source_text = &text[range.clone()];
                 let rendered = (explicit.contains(&range.start)
                     || math::looks_like_math(&source, text[range.end..].chars().next()))
-                .then(|| math::render(&source, false))
+                .then(|| cached_math(state, &source, false))
                 .flatten();
                 match rendered {
                     Some(rows) => {
@@ -747,9 +840,9 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                 }
                 let fits =
                     |rows: &Vec<String>| rows.iter().all(|row| row.width() + 2 <= width.into());
-                match math::render(&source, true)
+                match cached_math(state, &source, true)
                     .filter(fits)
-                    .or_else(|| math::render(&source, false))
+                    .or_else(|| cached_math(state, &source, false))
                 {
                     Some(rows) => lines.extend(block(
                         rows.into_iter().map(|row| format!("  {row}")).collect(),
@@ -851,7 +944,7 @@ mod tests {
     use super::*;
 
     fn rendered(text: &str, width: u16) -> Vec<String> {
-        markdown(text, &Theme::dark(), width)
+        markdown(&State::default(), text, &Theme::dark(), width)
             .iter()
             .map(|(line, _)| line.to_string().trim_end().to_owned())
             .collect()
@@ -861,7 +954,7 @@ mod tests {
     fn rendered_math_and_diagrams_copy_as_their_source() {
         let reply =
             "See $e^{x}$ here.\n\n$$\\frac{a}{b}$$\n\n```mermaid\nflowchart LR\nA --> B\n```";
-        let copies: Vec<Option<String>> = markdown(reply, &Theme::dark(), 80)
+        let copies: Vec<Option<String>> = markdown(&State::default(), reply, &Theme::dark(), 80)
             .into_iter()
             .map(|(_, copy)| copy.map(|copy| copy.to_string()))
             .collect();
@@ -873,7 +966,11 @@ mod tests {
             copies[4].as_deref(),
             Some("```mermaid\nflowchart LR\nA --> B\n```")
         );
-        assert!(markdown("plain words", &Theme::dark(), 80)[0].1.is_none());
+        assert!(
+            markdown(&State::default(), "plain words", &Theme::dark(), 80)[0]
+                .1
+                .is_none()
+        );
     }
 
     #[test]

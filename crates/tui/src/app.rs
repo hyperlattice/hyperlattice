@@ -1726,8 +1726,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }
             if state
                 .model
-                .sessions
-                .iter()
+                .sessions()
                 .any(|other| other.id != session && other.cwd == meta.cwd)
             {
                 return Some(vec![notice(
@@ -2256,8 +2255,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             None => {
                 let archived: Vec<_> = state
                     .model
-                    .sessions
-                    .iter()
+                    .sessions()
                     .filter(|meta| meta.archived)
                     .collect();
                 let mut counts = std::collections::HashMap::new();
@@ -3434,8 +3432,7 @@ mod tests {
         assert_eq!(composer::queued(&state.composer, session), 1);
         let other = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|meta| meta.id != session)
             .unwrap()
             .id;
@@ -3521,8 +3518,7 @@ mod tests {
         let active = state.model.active.unwrap();
         let background = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|meta| meta.id != active)
             .unwrap()
             .id;
@@ -3926,9 +3922,9 @@ mod tests {
     #[test]
     fn unarchive_restores_a_hidden_session() {
         let mut state = booted(120, 30);
-        let target = state.model.sessions.first().unwrap().id;
-        let project = state.model.sessions.first().unwrap().project;
-        for meta in state.model.sessions.iter_mut().take(2) {
+        let target = state.model.sessions().next().unwrap().id;
+        let project = state.model.sessions().next().unwrap().project;
+        for meta in state.model.sessions_mut().take(2) {
             meta.project = project;
             meta.title = "same title".into();
             meta.archived = true;

@@ -134,14 +134,12 @@ impl Model {
         let lookup = Rc::new(Lookup {
             revision: self.session_order_revision,
             sessions: self
-                .sessions
-                .iter()
+                .sessions()
                 .enumerate()
                 .map(|(index, session)| (session.id, index))
                 .collect(),
             projects: self
-                .projects
-                .iter()
+                .projects()
                 .enumerate()
                 .map(|(index, project)| (project.id, index))
                 .collect(),
@@ -379,6 +377,12 @@ impl Model {
         self.sessions.iter()
     }
 
+    #[cfg(test)]
+    pub(crate) fn sessions_mut(&mut self) -> impl Iterator<Item = &mut SessionMeta> {
+        self.session_order_revision += 1;
+        self.sessions.iter_mut()
+    }
+
     pub(crate) fn set_session_branch(&mut self, id: SessionId, branch: Option<String>) {
         if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
             session.branch = branch;
@@ -446,8 +450,7 @@ impl Model {
     }
 
     pub fn attention_count(&self) -> usize {
-        self.sessions
-            .iter()
+        self.sessions()
             .filter(|session| !session.archived)
             .filter(|session| Some(session.id) != self.active)
             .filter(|session| self.attention(session.id).is_some())
@@ -475,8 +478,7 @@ impl Model {
 
     pub fn sessions_of(&self, project: ProjectId) -> Vec<&SessionMeta> {
         let mut sessions: Vec<&SessionMeta> = self
-            .sessions
-            .iter()
+            .sessions()
             .filter(|session| session.project == project && !session.archived)
             .collect();
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.title.cmp(&b.title)));

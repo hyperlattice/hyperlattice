@@ -418,6 +418,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     if !state.pinned.remove(&session) {
                         state.pinned.insert(session);
                     }
+                    state.shape_revision += 1;
                     state.cursor =
                         if crate::sidebar::rows(state, cx.model).contains(&Row::Session(session)) {
                             Some(Row::Session(session))

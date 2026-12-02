@@ -3009,8 +3009,7 @@ mod tests {
         let source = state.model.active.unwrap();
         let other = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.id != source)
             .unwrap()
             .id;
@@ -3033,8 +3032,7 @@ mod tests {
         let source = state.model.active.unwrap();
         let other = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.id != source)
             .unwrap()
             .id;
@@ -3065,8 +3063,7 @@ mod tests {
         let source = state.model.active.unwrap();
         let other = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.id != source)
             .unwrap()
             .id;
