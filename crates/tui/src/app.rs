@@ -557,6 +557,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.review", "Session: run AI code review"),
         (
+            "session.fixReview",
+            "Session: fix the latest review findings",
+        ),
+        (
             "session.goal",
             "Session: set, view, pause, or clear a task goal",
         ),
@@ -1849,6 +1853,51 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 ]),
                 purpose: Purpose::ReviewTarget { session },
             })]
+        }),
+        "session.fixReview" => state.model.active.map(|session| {
+            let Some(result) = state
+                .model
+                .transcripts
+                .get(&session)
+                .and_then(|transcript| transcript.latest_review())
+                .cloned()
+            else {
+                return vec![notice(
+                    NoticeLevel::Info,
+                    "Run /review before fixing review findings.".to_owned(),
+                )];
+            };
+            if result.findings.is_empty() {
+                return vec![notice(
+                    NoticeLevel::Info,
+                    "The latest review has no findings.".to_owned(),
+                )];
+            }
+            let findings = result
+                .findings
+                .iter()
+                .enumerate()
+                .map(|(index, finding)| {
+                    format!(
+                        "{}. [P{}] {}:{}-{} — {}\n   {}",
+                        index + 1,
+                        finding.priority,
+                        finding.path.display(),
+                        finding.line_start,
+                        finding.line_end,
+                        finding.title,
+                        finding.body
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            vec![Action::SubmitPrompt {
+                session,
+                text: format!(
+                    "Fix these review findings in the current workspace. Address each finding, then run relevant validation.\n\n{findings}"
+                ),
+                attachments: Vec::new(),
+            }]
         }),
         "session.init" => state.model.active.map(|session| {
             vec![Action::SubmitPrompt {
@@ -3188,6 +3237,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn structured_reviews_render_and_can_be_fixed() {
+        let mut state = booted(120, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::ReviewResult(hl_core::ReviewResult {
+                    findings: vec![hl_core::ReviewFinding {
+                        title: "Preserve queued input".into(),
+                        body: "Cancellation drops the draft.".into(),
+                        priority: 1,
+                        confidence_pct: 90,
+                        path: PathBuf::from("src/app.rs"),
+                        line_start: 10,
+                        line_end: 12,
+                    }],
+                    overall_correctness: "patch is incorrect".into(),
+                    overall_explanation: "One issue remains.".into(),
+                    overall_confidence_pct: Some(80),
+                }),
+            }),
+        );
+        assert!(render(&state).contains("[P1 · 90%] Preserve queued input"));
+
+        type_text(&mut state, "/fix-review");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { session: id, text, .. })
+                if *id == session
+                    && text.contains("Preserve queued input")
+                    && text.contains("src/app.rs:10-12")
+        )));
     }
 
     #[test]

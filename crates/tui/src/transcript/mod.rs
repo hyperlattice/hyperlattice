@@ -12,8 +12,8 @@ use crate::theme::{Role, Theme};
 use crate::{paths, ui};
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
-    PlanItem, PlanProposal, ProviderError, RequestId, SessionStatus, StopReason, SubagentInfo,
-    ToolCall, ToolCallId, ToolContent,
+    PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -39,6 +39,7 @@ pub enum Item {
     Permission(PermissionPrompt),
     Question(QuestionPrompt),
     Subagent(SubagentInfo),
+    Review(ReviewResult),
     Compacted {
         summary: String,
         before_tokens: Option<u64>,
@@ -155,6 +156,7 @@ impl Transcript {
                 Some(existing) => *existing = info.clone(),
                 None => self.items.push(Item::Subagent(info.clone())),
             },
+            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result.clone())),
             AgentEvent::Compacted {
                 summary,
                 before_tokens,
@@ -462,6 +464,13 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             }
         }
         out
+    }
+
+    pub fn latest_review(&self) -> Option<&ReviewResult> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Review(result) => Some(result),
+            _ => None,
+        })
     }
 
     pub fn subagents(&self) -> Vec<&SubagentInfo> {
