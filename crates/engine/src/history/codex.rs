@@ -37,7 +37,11 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() && depth < 4 {
+        let is_dir = entry.file_type().map_or_else(
+            |_| path.is_dir(),
+            |kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()),
+        );
+        if is_dir && depth < 4 {
             collect(&path, depth + 1, files);
         } else if path
             .file_name()
@@ -94,7 +98,7 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let mut builder = Builder::default();
-    for entry in lines(path)? {
+    for entry in lines(path, &["\"response_item\""])? {
         if entry["type"] != "response_item" {
             continue;
         }

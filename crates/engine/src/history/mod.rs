@@ -127,12 +127,46 @@ fn modified(path: &Path) -> Option<DateTime<Utc>> {
         .map(DateTime::<Utc>::from)
 }
 
-fn lines(path: &Path) -> Result<impl Iterator<Item = Value>, String> {
+fn lines(
+    path: &Path,
+    markers: &'static [&'static str],
+) -> Result<impl Iterator<Item = Value>, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok()))
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    Ok(std::iter::from_fn(move || {
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(count) if count > 0 => {}
+                _ => return None,
+            }
+            if markers.iter().any(|marker| line.contains(marker))
+                && let Ok(entry) = serde_json::from_str(&line)
+            {
+                return Some(entry);
+            }
+        }
+    }))
+}
+
+fn header_text(path: &Path) -> String {
+    let mut bytes = Vec::new();
+    let _ =
+        std::fs::File::open(path).and_then(|file| file.take(HEADER_BYTES).read_to_end(&mut bytes));
+    let valid = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) => line_end(&bytes[..error.valid_up_to()]),
+    };
+    bytes.truncate(valid);
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+fn line_end(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |at| at + 1)
 }
 
 fn header_lines(path: &Path) -> impl Iterator<Item = String> {
@@ -387,6 +421,31 @@ mod tests {
                 project_id(Path::new("c:/code/api"))
             );
         }
+    }
+
+    #[test]
+    fn the_header_stops_before_a_line_that_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        std::fs::write(&path, b"first\r\nsecond\n\xffbad\nafter\n").unwrap();
+        assert_eq!(
+            header_text(&path).lines().collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(header_lines(&path).collect::<Vec<_>>(), ["first", "second"]);
+    }
+
+    #[test]
+    fn the_header_keeps_a_valid_record_that_reaches_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let prefix = "{\"cwd\":\"";
+        let suffix = "\"}";
+        let padding = "x".repeat(HEADER_BYTES as usize - prefix.len() - suffix.len());
+        let record = format!("{prefix}{padding}{suffix}");
+        assert_eq!(record.len(), HEADER_BYTES as usize);
+        std::fs::write(&path, record).unwrap();
+        assert_eq!(header_text(&path).len(), HEADER_BYTES as usize);
     }
 
     #[test]
