@@ -2326,9 +2326,16 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 "code" => RevertScope::CodeOnly,
                 _ => RevertScope::ConversationAndCode,
             };
+            let visible_turns = state
+                .model
+                .transcripts
+                .get(&session)
+                .map(|transcript| transcript.checkpoints().len())
+                .unwrap_or(0);
             engine(EngineCommand::RevertSession {
                 session,
                 turn,
+                visible_turns,
                 scope,
             })
         }
@@ -3213,6 +3220,7 @@ mod tests {
             vec![Effect::Engine(EngineCommand::RevertSession {
                 session: session.id,
                 turn: 0,
+                visible_turns: 1,
                 scope: RevertScope::ConversationOnly,
             })]
         );

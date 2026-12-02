@@ -58,6 +58,7 @@ pub enum EngineCommand {
     RevertSession {
         session: SessionId,
         turn: usize,
+        visible_turns: usize,
         scope: RevertScope,
     },
     ClearSession {

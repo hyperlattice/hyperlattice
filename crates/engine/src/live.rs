@@ -135,6 +135,7 @@ struct Live {
     agents: HashMap<SessionId, AgentHandle>,
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
+    superseded: HashMap<(AccountId, String), SessionId>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -284,6 +285,7 @@ async fn run(
         agents: HashMap::new(),
         steered: HashSet::new(),
         reverting: HashMap::new(),
+        superseded: HashMap::new(),
         agent_notices,
         connector,
         ledger: std::sync::Arc::default(),
@@ -475,6 +477,13 @@ impl Live {
                 provider: owner.provider,
                 slug: owner.slug.clone(),
             };
+        }
+        if let Some(replacement) = self
+            .superseded
+            .get(&(found.account.id, found.native_id.clone()))
+            && let Some(entry) = self.sessions.get(replacement)
+        {
+            return (entry.meta.clone(), false, false);
         }
         let id = self
             .sessions
@@ -870,8 +879,9 @@ impl Live {
             EngineCommand::RevertSession {
                 session,
                 turn,
+                visible_turns,
                 scope,
-            } => self.revert_session(session, turn, scope),
+            } => self.revert_session(session, turn, visible_turns, scope),
             EngineCommand::ClearSession { session } => {
                 self.close_agent(session);
                 self.steered.remove(&session);
@@ -1037,7 +1047,13 @@ impl Live {
         }
     }
 
-    fn revert_session(&mut self, session: SessionId, turn: usize, scope: RevertScope) {
+    fn revert_session(
+        &mut self,
+        session: SessionId,
+        turn: usize,
+        visible_turns: usize,
+        scope: RevertScope,
+    ) {
         if scope != RevertScope::ConversationOnly {
             return self.notice(
                 NoticeLevel::Info,
@@ -1092,6 +1108,12 @@ impl Live {
             return self.notice(
                 NoticeLevel::Info,
                 "Checkpoint rewind is unavailable after steering this chat.",
+            );
+        }
+        if user_messages != visible_turns {
+            return self.notice(
+                NoticeLevel::Info,
+                "Checkpoint rewind is unavailable because this long chat is shown truncated.",
             );
         }
         let Some(before_turn_id) = turns.get(turn).cloned() else {
@@ -1438,6 +1460,10 @@ impl Live {
                     }
                 }
                 if let Some(pending) = self.reverting.remove(&session) {
+                    if let Some(entry) = self.sessions.get(&session) {
+                        self.superseded
+                            .insert((entry.account, pending.thread_id), session);
+                    }
                     self.emit(EngineEvent::SessionReverted {
                         session,
                         turn: pending.turn,
