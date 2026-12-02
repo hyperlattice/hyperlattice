@@ -1554,10 +1554,12 @@ impl Live {
         let ledger = std::sync::Arc::clone(&self.ledger);
         self.tasks.spawn(async move {
             let spend = tokio::task::spawn_blocking(move || {
-                ledger
-                    .lock()
-                    .map(|mut ledger| ledger.tally(&stores, Utc::now()))
-                    .unwrap_or_default()
+                let mut ledger = ledger.lock().unwrap_or_else(|poisoned| {
+                    let mut ledger = poisoned.into_inner();
+                    *ledger = spend::Ledger::default();
+                    ledger
+                });
+                ledger.tally(&stores, Utc::now())
             })
             .await
             .unwrap_or_default();

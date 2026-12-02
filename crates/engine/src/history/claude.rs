@@ -1,5 +1,6 @@
 use super::{
-    AccountRef, Builder, Found, Source, header_text, lines, modified, text_of, title_from,
+    AccountRef, Builder, Found, Source, header_text, lines, modified, parallel_filter_map, text_of,
+    title_from,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -28,20 +29,17 @@ pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found
             .collect();
     files.sort_by_key(|file| std::cmp::Reverse(file.0));
     files.truncate(limit);
-    files
-        .into_iter()
-        .filter_map(|(updated_at, path)| {
-            let (cwd, title) = header(&path)?;
-            Some(Found {
-                account: account.clone(),
-                native_id: path.file_stem()?.to_string_lossy().into_owned(),
-                title: title?,
-                cwd,
-                updated_at,
-                source: Source::Claude(path),
-            })
+    parallel_filter_map(&files, |(updated_at, path)| {
+        let (cwd, title) = header(path)?;
+        Some(Found {
+            account: account.clone(),
+            native_id: path.file_stem()?.to_string_lossy().into_owned(),
+            title: title?,
+            cwd,
+            updated_at: *updated_at,
+            source: Source::Claude(path.clone()),
         })
-        .collect()
+    })
 }
 
 fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {

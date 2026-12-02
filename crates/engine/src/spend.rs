@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::thread;
 
 const RECENT_SECONDS: i64 = 5 * 3600;
 const WEEK_SECONDS: i64 = 7 * 24 * 3600;
@@ -152,13 +153,17 @@ impl Ledger {
         for (account, root, format) in codex.chain(claude) {
             let mut files = Vec::new();
             collect(&root, 0, since, &mut files);
-            let mut spend = TokenSpend::default();
+            let mut work = Vec::new();
             for (path, listed) in files {
-                let tally = match self.files.get_mut(&path) {
-                    Some(tally) => tally,
-                    None => self.files.entry(path.clone()).or_default(),
-                };
-                tally.read(&path, listed, format);
+                let tally = self.files.remove(&path).unwrap_or_default();
+                work.push((path, listed, tally));
+            }
+            parallel_each(&mut work, |(path, listed, tally)| {
+                tally.read(path, *listed, format);
+            });
+            let mut spend = TokenSpend::default();
+            for (path, _, tally) in work {
+                let mut tally = tally;
                 tally.spent.retain(|(at, _)| *at >= since);
                 for &(at, tokens) in &tally.spent {
                     spend.week += tokens;
@@ -166,11 +171,43 @@ impl Ledger {
                         spend.five_hours += tokens;
                     }
                 }
+                self.files.insert(path, tally);
             }
             out.push((account, spend));
         }
         out
     }
+}
+
+fn parallel_each<T>(items: &mut [T], apply: impl Fn(&mut T) + Sync)
+where
+    T: Send,
+{
+    if items.len() < 8 {
+        items.iter_mut().for_each(apply);
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(items.len());
+    if threads == 1 {
+        items.iter_mut().for_each(apply);
+        return;
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    thread::scope(|scope| {
+        let jobs: Vec<_> = items
+            .chunks_mut(chunk_size)
+            .map(|chunk| {
+                let apply = &apply;
+                scope.spawn(move || chunk.iter_mut().for_each(apply))
+            })
+            .collect();
+        for job in jobs {
+            job.join().unwrap();
+        }
+    });
 }
 
 fn collect(dir: &Path, depth: usize, since: i64, files: &mut Vec<(PathBuf, Option<u64>)>) {
@@ -302,5 +339,30 @@ mod tests {
                 week: 1_800
             }
         );
+    }
+
+    #[test]
+    fn parallel_file_scans_count_every_file_once() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let now = Utc::now();
+        for file in 0..12 {
+            std::fs::write(
+                day.join(format!("rollout-{file}.jsonl")),
+                codex_line(now, 100 + file),
+            )
+            .unwrap();
+        }
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let mut ledger = Ledger::default();
+        let spend: HashMap<_, _> = ledger.tally(&stores, now).into_iter().collect();
+        assert_eq!(spend[&AccountSlot::CodexMain.id()].week, 12 * 100 + 66);
+        assert_eq!(ledger.files.len(), 12);
     }
 }
