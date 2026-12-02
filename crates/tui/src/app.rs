@@ -557,6 +557,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.review", "Session: run AI code review"),
         (
+            "session.bugCatcher",
+            "Session: hunt for concrete correctness bugs",
+        ),
+        (
             "session.goal",
             "Session: set, view, pause, or clear a task goal",
         ),
@@ -1826,6 +1830,16 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             vec![engine(EngineCommand::CompactSession {
                 session,
                 instructions,
+            })]
+        }),
+        "session.bugCatcher" => state.model.active.map(|session| {
+            let mut instructions = "Hunt for concrete correctness bugs in the current changes. Prioritize runtime failures, data loss, races, security issues, and edge cases. Report only actionable findings with severity and file/line references; omit style nits. If there are no concrete bugs, say so.".to_owned();
+            if let Some(focus) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                instructions.push_str(&format!(" Focus especially on: {focus}."));
+            }
+            vec![engine(EngineCommand::StartReview {
+                session,
+                target: ReviewTarget::Custom(instructions),
             })]
         }),
         "session.review" => state.model.active.map(|session| {
@@ -3228,6 +3242,21 @@ mod tests {
                 session: session.id,
                 target: ReviewTarget::Uncommitted,
             })]
+        );
+
+        type_text(&mut state, "/bug-catcher composer state");
+        let effects = press(&mut state, "enter");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::StartReview {
+                    session: id,
+                    target: ReviewTarget::Custom(instructions),
+                })] if *id == session.id
+                    && instructions.contains("concrete correctness bugs")
+                    && instructions.contains("Focus especially on: composer state")
+            ),
+            "unexpected /bug-catcher effects: {effects:?}"
         );
 
         type_text(&mut state, "/clear");

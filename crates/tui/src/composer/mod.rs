@@ -2346,6 +2346,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("compact", "session.compact"),
     ("recap", "session.recap"),
     ("review", "session.review"),
+    ("bug-catcher", "session.bugCatcher"),
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),
     ("cwd", "session.pwd"),
