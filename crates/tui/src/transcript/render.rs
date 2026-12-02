@@ -295,7 +295,7 @@ fn markdown_rows(text: &str, theme: &Theme, width: u16) -> Vec<Row> {
 }
 
 fn markdown_blocks(text: &str) -> Vec<&str> {
-    if text.contains("\\[") || multiline_math(text) {
+    if multiline_math(text) {
         return vec![text];
     }
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
@@ -360,18 +360,40 @@ fn line_start(text: &str, offset: usize) -> usize {
 }
 
 fn multiline_math(text: &str) -> bool {
-    for (open, close) in [("$$", "$$"), ("\\(", "\\)")] {
-        let mut rest = text;
-        while let Some(start) = rest.find(open) {
-            let after = &rest[start + open.len()..];
-            let Some(end) = after.find(close) else {
-                break;
-            };
-            if after[..end].contains('\n') {
-                return true;
+    if !text.contains("\\[") && !text.contains("\\(") && !text.contains("$$") {
+        return false;
+    }
+    let code: Vec<_> = Parser::new(text)
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))))
+        .map(|(_, range)| range)
+        .collect();
+    let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
+    let mut at = 0;
+    while let Some(next) = text[at..].chars().next() {
+        let rest = &text[at..];
+        let pair = [
+            ("\\[", "\\]", true),
+            ("$$", "$$", true),
+            ("\\(", "\\)", false),
+        ]
+        .into_iter()
+        .find(|(open, _, _)| rest.starts_with(open));
+        if let Some((open, close, _)) = pair
+            && !in_code(at)
+            && let Some(length) = rest[open.len()..].find(close)
+        {
+            let inner = &rest[open.len()..open.len() + length];
+            let blank = inner.lines().skip(1).any(|line| line.trim().is_empty());
+            if !blank && !inner.trim().is_empty() && !in_code(at + open.len() + length) {
+                if inner.contains('\n') {
+                    return true;
+                }
+                at += open.len() + length + close.len();
+                continue;
             }
-            rest = &after[end + close.len()..];
         }
+        at += next.len_utf8();
     }
     false
 }
@@ -1092,6 +1114,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shell_code_does_not_disable_markdown_blocks() {
+        let text = "before\n\n```sh\nfind . \\( \\\n  -name one \\) -o \\( -name two \\)\necho $$ $$\n```\n\nafter";
+        assert!(markdown_blocks(text).len() > 1);
+        let theme = Theme::dark();
+        let snapshot = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.clone(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            snapshot(&assistant_rows(text, &theme, 80, true)),
+            snapshot(&markdown_rows(text, &theme, 80))
+        );
     }
 
     #[test]
