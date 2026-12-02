@@ -307,7 +307,7 @@ async fn run(
         .as_deref()
         .map(|dir| live.project_for(dir));
     for item in found {
-        live.insert(item);
+        live.insert(item, true);
     }
     let mut sessions: Vec<SessionMeta> = live
         .sessions
@@ -465,7 +465,7 @@ impl Live {
         id
     }
 
-    fn insert(&mut self, mut found: Found) -> (SessionMeta, bool, bool) {
+    fn insert(&mut self, mut found: Found, honor_superseded: bool) -> (SessionMeta, bool, bool) {
         if let Some(owner) = self
             .owners
             .get(&found.native_id)
@@ -478,9 +478,10 @@ impl Live {
                 slug: owner.slug.clone(),
             };
         }
-        if let Some(replacement) = self
-            .superseded
-            .get(&(found.account.id, found.native_id.clone()))
+        if honor_superseded
+            && let Some(replacement) = self
+                .superseded
+                .get(&(found.account.id, found.native_id.clone()))
             && let Some(entry) = self.sessions.get(replacement)
         {
             return (entry.meta.clone(), false, false);
@@ -528,7 +529,7 @@ impl Live {
     }
 
     fn upsert(&mut self, found: Found) {
-        let (meta, new_project, changed) = self.insert(found);
+        let (meta, new_project, changed) = self.insert(found, true);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
@@ -1746,7 +1747,7 @@ impl Live {
             }
             item.account = target_ref;
         }
-        let (meta, new_project, _) = self.insert(item);
+        let (meta, new_project, _) = self.insert(item, false);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
