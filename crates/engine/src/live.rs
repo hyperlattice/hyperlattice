@@ -1020,6 +1020,14 @@ impl Live {
                 self.launch(session, None);
             }
             EngineCommand::LoadHistory { session } => self.load_history(session),
+            EngineCommand::RefreshPromptCommands { session } => {
+                if let Some(entry) = self.sessions.get(&session) {
+                    self.emit(EngineEvent::PromptCommands {
+                        session,
+                        commands: prompt_commands(&entry.meta.cwd),
+                    });
+                }
+            }
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
                 let ids: Vec<AccountId> = self

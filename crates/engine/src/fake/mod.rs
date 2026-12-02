@@ -859,6 +859,7 @@ impl World {
                 }));
             }
             EngineCommand::LoadHistory { .. }
+            | EngineCommand::RefreshPromptCommands { .. }
             | EngineCommand::OpenInCli { .. }
             | EngineCommand::LaunchEnded { .. }
             | EngineCommand::Shutdown => {}

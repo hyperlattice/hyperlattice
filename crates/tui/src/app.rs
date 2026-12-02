@@ -1368,6 +1368,10 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
         actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
             session,
         })));
+    } else {
+        actions.push(Action::Effect(Effect::Engine(
+            EngineCommand::RefreshPromptCommands { session },
+        )));
     }
     actions
 }

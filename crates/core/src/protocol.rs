@@ -154,6 +154,9 @@ pub enum EngineCommand {
     LoadHistory {
         session: SessionId,
     },
+    RefreshPromptCommands {
+        session: SessionId,
+    },
     OpenInCli {
         session: SessionId,
     },
