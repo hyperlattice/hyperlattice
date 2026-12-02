@@ -106,9 +106,18 @@ pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
         if entry["type"] == "response_item"
             && entry["payload"]["type"] == "message"
             && entry["payload"]["role"] == "user"
-            && user_text(&text_of(&entry["payload"]["content"])).is_some()
         {
-            user_messages += 1;
+            let content = &entry["payload"]["content"];
+            let has_attachment = content.as_array().is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part["type"]
+                        .as_str()
+                        .is_some_and(|kind| kind != "input_text")
+                })
+            });
+            if has_attachment || user_text(&text_of(content)).is_some() {
+                user_messages += 1;
+            }
         }
     }
     Ok((turns, user_messages))
@@ -176,6 +185,8 @@ mod tests {
             r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}","call_id":"c1"}}"#,
             r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-2","cwd":"/code/api"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"file:image.png"}]}}"#,
         ] {
             writeln!(file, "{line}").unwrap();
         }
@@ -192,7 +203,9 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Add retry");
         assert_eq!(found[0].cwd, PathBuf::from("/code/api"));
-        assert_eq!(turn_ids(&path).unwrap().0, ["turn-1"]);
+        let (ids, users) = turn_ids(&path).unwrap();
+        assert_eq!(ids, ["turn-1", "turn-2"]);
+        assert_eq!(users, 2);
         let events = load(&path).unwrap().finish();
         assert_eq!(
             events[0],

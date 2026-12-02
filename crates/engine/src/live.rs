@@ -869,6 +869,7 @@ impl Live {
             }
             EngineCommand::ClearSession { session } => {
                 self.close_agent(session);
+                self.steered.remove(&session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = None;
                     entry.source = None;
@@ -1413,6 +1414,21 @@ impl Live {
                     .is_some_and(|handle| handle.is_closed())
                 {
                     self.agents.remove(&session);
+                }
+                if self
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|entry| entry.native.is_none() && entry.fork.is_some())
+                {
+                    self.sessions.remove(&session);
+                    self.configs.remove(&session);
+                    self.goals.remove(&session);
+                    self.steered.remove(&session);
+                    self.emit(EngineEvent::SessionRemoved(session));
+                    self.notice(
+                        NoticeLevel::Warning,
+                        "The provider could not create the forked chat.",
+                    );
                 }
             }
             SessionNotice::EffortChanged { session, effort } => {
