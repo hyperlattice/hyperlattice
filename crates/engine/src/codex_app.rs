@@ -135,7 +135,8 @@ async fn run_session(
                     }
                     Some(
                         SessionControl::RespondPermission { .. }
-                        | SessionControl::RespondQuestion { .. },
+                        | SessionControl::RespondQuestion { .. }
+                        | SessionControl::RespondPlan { .. },
                     ) => {}
                 }
             }
@@ -512,6 +513,7 @@ impl Client {
                             self.resume_running();
                         }
                     }
+                    Some(SessionControl::RespondPlan { .. }) => {}
                     Some(SessionControl::SetSetting(setting)) => {
                         self.apply(setting);
                         self.approve_allowed().await?;

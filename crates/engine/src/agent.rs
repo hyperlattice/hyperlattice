@@ -1,7 +1,7 @@
 use hl_core::{
     AccountId, AgentEvent, Attachment, EngineEvent, ModeInfo, ModelInfo, PermissionKind,
-    PermissionOption, ProviderError, RequestId, ReviewTarget, SessionConfig, SessionId,
-    SessionSetting, SessionStatus, SlashCommand, StopReason, ToolKind,
+    PermissionOption, PlanDecision, ProviderError, RequestId, ReviewTarget, SessionConfig,
+    SessionId, SessionSetting, SessionStatus, SlashCommand, StopReason, ToolKind,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -66,6 +66,10 @@ pub(crate) enum SessionControl {
     RespondQuestion {
         request: RequestId,
         answers: Vec<(String, String)>,
+    },
+    RespondPlan {
+        request: RequestId,
+        decision: PlanDecision,
     },
     SetSetting(SessionSetting),
     Close,

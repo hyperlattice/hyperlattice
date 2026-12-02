@@ -6,9 +6,9 @@ use crate::agent::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
     AccountId, AgentEvent, Attachment, EngineEvent, FileDiff, ModeInfo, ModelInfo, PermissionKind,
-    PermissionOption, PlanItem, PlanStatus, ProviderError, RequestId, SessionId, SessionSetting,
-    SessionStatus, SlashCommand, StopReason, TokenUsage, ToolCall, ToolCallId, ToolContent,
-    ToolKind, ToolStatus, ToolUpdate,
+    PermissionOption, PlanDecision, PlanItem, PlanProposal, PlanStatus, ProviderError, RequestId,
+    SessionId, SessionSetting, SessionStatus, SlashCommand, StopReason, TokenUsage, ToolCall,
+    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -99,6 +99,7 @@ async fn run_session(
                     Some(
                         SessionControl::RespondPermission { .. }
                         | SessionControl::RespondQuestion { .. }
+                        | SessionControl::RespondPlan { .. }
                         | SessionControl::Steer { .. }
                         | SessionControl::Compact { .. }
                         | SessionControl::Review(_),
@@ -371,6 +372,11 @@ async fn run_connected(
                 Some(SessionControl::RespondPermission { request, option }) => {
                     client.respond_permission(&request, &option).await?;
                 }
+                Some(SessionControl::RespondPlan { request, decision }) => {
+                    if let Some(feedback) = client.respond_plan(&request, &decision).await? {
+                        queued_prompts.push_back((feedback, Vec::new()));
+                    }
+                }
                 Some(
                     SessionControl::RespondQuestion { .. }
                     | SessionControl::Steer { .. }
@@ -605,6 +611,37 @@ impl AcpClient {
         Ok(())
     }
 
+    async fn respond_plan(
+        &mut self,
+        request: &RequestId,
+        decision: &PlanDecision,
+    ) -> Result<Option<String>, String> {
+        let Some(pending) = self.pending_permissions.get(request) else {
+            return Ok(None);
+        };
+        let wanted = match decision {
+            PlanDecision::Approve => [PermissionKind::AllowOnce, PermissionKind::AllowAlways],
+            PlanDecision::ApproveAutoAccept => {
+                [PermissionKind::AllowAlways, PermissionKind::AllowOnce]
+            }
+            PlanDecision::Revise(_) => [PermissionKind::RejectOnce, PermissionKind::RejectAlways],
+        };
+        let Some(option) = wanted
+            .iter()
+            .find_map(|kind| pending.options.iter().find(|option| option.kind == *kind))
+        else {
+            return Ok(None);
+        };
+        let option = option.id.clone();
+        self.respond_permission(request, &option).await?;
+        Ok(match decision {
+            PlanDecision::Revise(feedback) => Some(format!(
+                "Revise the plan rather than starting implementation. Feedback: {feedback}"
+            )),
+            _ => None,
+        })
+    }
+
     async fn select_option(&mut self, rpc_id: Value, option: &str) -> Result<(), String> {
         self.send_json(&json!({
             "jsonrpc": "2.0",
@@ -797,17 +834,18 @@ impl AcpClient {
             .unwrap_or("Permission required")
             .to_owned();
 
+        let content = parse_tool_content(tool_call);
         if let Some(id) = &tool_call_id
-            && !self.seen_tools.contains(&id.0)
+            && self.seen_tools.insert(id.0.clone())
+            && kind != ToolKind::SwitchMode
         {
-            self.seen_tools.insert(id.0.clone());
             self.emit_agent(AgentEvent::ToolCall(ToolCall {
                 id: id.clone(),
                 kind,
                 title: title.clone(),
                 status: parse_tool_status(tool_call.get("status").and_then(Value::as_str))
                     .unwrap_or(ToolStatus::Pending),
-                content: parse_tool_content(tool_call),
+                content: content.clone(),
             }));
         }
 
@@ -862,6 +900,16 @@ impl AcpClient {
             },
         );
         self.emit_status(SessionStatus::WaitingPermission);
+        if kind == ToolKind::SwitchMode {
+            let (summary, steps) = plan_parts(&content);
+            self.emit_agent(AgentEvent::PlanProposal(PlanProposal {
+                id: request_id,
+                title,
+                summary,
+                steps,
+            }));
+            return Ok(());
+        }
         self.emit_agent(AgentEvent::PermissionRequest {
             id: request_id,
             tool_call: tool_call_id,
@@ -1251,6 +1299,7 @@ fn parse_tool_kind(kind: Option<&str>) -> ToolKind {
         Some("execute") => ToolKind::Execute,
         Some("think") => ToolKind::Think,
         Some("fetch") => ToolKind::Fetch,
+        Some("switch_mode") => ToolKind::SwitchMode,
         _ => ToolKind::Other,
     }
 }
@@ -1401,6 +1450,52 @@ fn parse_tool_content(update: &Value) -> Vec<ToolContent> {
         }
     }
     out
+}
+
+fn plan_parts(content: &[ToolContent]) -> (String, Vec<PlanItem>) {
+    let text = content
+        .iter()
+        .filter_map(|item| match item {
+            ToolContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut notes = Vec::new();
+    let mut steps = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(step) = plan_step(line) {
+            steps.push(PlanItem {
+                content: step,
+                status: PlanStatus::Pending,
+            });
+        } else {
+            notes.push(line.trim_start_matches('#').trim().to_owned());
+        }
+    }
+    if steps.is_empty() && !text.trim().is_empty() {
+        steps.push(PlanItem {
+            content: text.trim().to_owned(),
+            status: PlanStatus::Pending,
+        });
+    }
+    (notes.join("\n"), steps)
+}
+
+fn plan_step(line: &str) -> Option<String> {
+    let rest = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| {
+            let (number, rest) = line.split_once(". ")?;
+            (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(rest)
+        })?;
+    let rest = rest
+        .strip_prefix("[ ] ")
+        .or_else(|| rest.strip_prefix("[x] "))
+        .unwrap_or(rest)
+        .trim();
+    (!rest.is_empty()).then(|| rest.to_owned())
 }
 
 fn parse_usage_update(update: &Value) -> Option<TokenUsage> {
@@ -2013,6 +2108,114 @@ mod tests {
             }
         }
         assert_eq!(bound.as_deref(), Some("fresh-2"));
+    }
+
+    #[tokio::test]
+    async fn switch_mode_permissions_become_plan_proposals() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = test_spec(dir.path().to_owned(), None);
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
+            let init = peer.read().await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1, "agentCapabilities": {} }
+            }))
+            .await;
+            let created = peer.read().await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": created["id"],
+                "result": { "sessionId": "devin-sess-1" }
+            }))
+            .await;
+            let prompt = peer.read().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "devin-sess-1",
+                    "toolCall": {
+                        "toolCallId": "plan-1",
+                        "title": "Ready for implementation",
+                        "kind": "switch_mode",
+                        "status": "pending",
+                        "content": [
+                            {
+                                "type": "content",
+                                "content": {
+                                    "type": "text",
+                                    "text": "Implement the feature safely.\n- Inspect the existing flow\n- Implement the change\n- Run focused tests"
+                                }
+                            }
+                        ]
+                    },
+                    "options": [
+                        { "optionId": "code", "name": "Yes, auto-accept", "kind": "allow_always" },
+                        { "optionId": "ask", "name": "Yes, manually accept", "kind": "allow_once" },
+                        { "optionId": "reject", "name": "No", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await;
+            let reply = peer.read().await;
+            assert_eq!(reply["id"], 77);
+            assert_eq!(reply["result"]["outcome"]["optionId"], "code");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn" }
+            }))
+            .await;
+        });
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
+        let handle = spawn_session(spec, connector, events_tx, notices_tx);
+        handle
+            .send(SessionControl::Prompt {
+                text: "plan it".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        let mut saw_proposal = false;
+        let mut saw_tool_call = false;
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                EngineEvent::Agent {
+                    event: AgentEvent::PlanProposal(proposal),
+                    ..
+                } => {
+                    assert_eq!(proposal.title, "Ready for implementation");
+                    assert_eq!(proposal.summary, "Implement the feature safely.");
+                    assert_eq!(proposal.steps.len(), 3);
+                    assert_eq!(proposal.steps[0].content, "Inspect the existing flow");
+                    handle
+                        .send(SessionControl::RespondPlan {
+                            request: proposal.id,
+                            decision: PlanDecision::ApproveAutoAccept,
+                        })
+                        .unwrap();
+                    saw_proposal = true;
+                }
+                EngineEvent::Agent {
+                    event: AgentEvent::ToolCall(call),
+                    ..
+                } if call.kind == ToolKind::SwitchMode => {
+                    saw_tool_call = true;
+                }
+                EngineEvent::Agent {
+                    event: AgentEvent::TurnEnded(StopReason::EndTurn),
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert!(saw_proposal);
+        assert!(!saw_tool_call);
     }
 
     #[tokio::test]
