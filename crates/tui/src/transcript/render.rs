@@ -34,7 +34,7 @@ fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
     let mut blocks = Vec::new();
     let mut start = 0;
     let mut offset = 0;
-    let mut fence = None::<u8>;
+    let mut fence = None::<(u8, usize)>;
     let mut display_math = false;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
@@ -53,6 +53,7 @@ fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
                             && number.bytes().all(|digit| digit.is_ascii_digit())
                             && rest.starts_with(' ')
                     })
+                || (trimmed.starts_with('[') && trimmed.contains("]:"))
             {
                 return None;
             }
@@ -60,11 +61,24 @@ fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
                 return None;
             }
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let marker = trimmed.as_bytes()[0];
+        let fence_marker = trimmed
+            .as_bytes()
+            .first()
+            .filter(|marker| **marker == b'`' || **marker == b'~')
+            .map(|marker| {
+                (
+                    *marker,
+                    trimmed.bytes().take_while(|byte| byte == marker).count(),
+                )
+            })
+            .filter(|(_, count)| *count >= 3);
+        if let Some((marker, count)) = fence_marker {
             if fence.is_none() {
-                fence = Some(marker);
-            } else if fence == Some(marker) {
+                fence = Some((marker, count));
+            } else if fence.is_some_and(|(open_marker, open_count)| {
+                marker == open_marker && count >= open_count
+            }) && trimmed[count..].trim().is_empty()
+            {
                 fence = None;
             }
         } else if fence.is_none() && trimmed == "$$" {
@@ -116,11 +130,24 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
     };
     let mut rows = Vec::new();
     for block in blocks {
-        rows.extend(
-            cached_markdown_block(state, block, theme, width)
-                .iter()
-                .cloned(),
-        );
+        let mut identities: Vec<(*const u8, Rc<str>)> = Vec::new();
+        for cached in cached_markdown_block(state, block, theme, width).iter() {
+            let mut row = cached.clone();
+            if let Some(copy) = row.copy.clone() {
+                let pointer = copy.as_ptr();
+                let identity = identities
+                    .iter()
+                    .find(|(cached_pointer, _)| *cached_pointer == pointer)
+                    .map(|(_, identity)| Rc::clone(identity))
+                    .unwrap_or_else(|| {
+                        let identity = Rc::from(copy.as_ref());
+                        identities.push((pointer, Rc::clone(&identity)));
+                        identity
+                    });
+                row.copy = Some(identity);
+            }
+            rows.push(row);
+        }
     }
     rows
 }
@@ -1058,6 +1085,37 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(rows(&blocked), rows(&direct));
+    }
+
+    #[test]
+    fn reference_links_disable_block_splitting() {
+        assert_eq!(
+            safe_markdown_blocks("[site][docs]\n\n[docs]: https://example.com\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn shorter_fence_does_not_close_a_longer_fence() {
+        let text = "````text\nbefore\n\n```\nstill code\n````";
+        assert_eq!(
+            safe_markdown_blocks(text).map(|blocks| blocks.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn repeated_cached_blocks_have_distinct_copy_identities() {
+        let block = "```mermaid\nflowchart LR\nA --> B\n```";
+        let text = format!("{block}\n\n{block}");
+        let rows = markdown_block_rows(&State::default(), &text, &Theme::dark(), 80);
+        let copies: Vec<Rc<str>> = rows.iter().filter_map(|row| row.copy.clone()).collect();
+        let first = copies.first().expect("mermaid rows copy their source");
+        assert!(
+            copies
+                .iter()
+                .any(|copy| !Rc::ptr_eq(copy, first) && copy.as_ref() == first.as_ref())
+        );
     }
 
     #[test]
