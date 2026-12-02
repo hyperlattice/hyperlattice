@@ -1604,6 +1604,17 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     "Wait for the worktree session to finish before removing it.".to_owned(),
                 )]);
             }
+            if state
+                .model
+                .sessions
+                .iter()
+                .any(|other| other.id != session && other.cwd == meta.cwd)
+            {
+                return Some(vec![notice(
+                    NoticeLevel::Warning,
+                    "Close the other chats using this worktree before removing it.".to_owned(),
+                )]);
+            }
             Some(vec![confirm(
                 format!("Finish worktree \"{}\"?", meta.title),
                 "finish",
