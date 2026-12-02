@@ -1386,8 +1386,8 @@ fn starts_turn(actions: &[Action]) -> bool {
     actions.iter().any(|action| match action {
         Action::SubmitPrompt { .. } | Action::SteerTurn { .. } => true,
         Action::Command(command) => match command.id.as_str() {
-            "composer.slash" | "session.start" | "session.compact" | "session.recap"
-            | "session.bugCatcher" | "session.init" => true,
+            "composer.slash" | "composer.steer" | "session.start" | "session.compact"
+            | "session.recap" | "session.bugCatcher" | "session.init" => true,
             "session.review" => command
                 .arg
                 .as_deref()
@@ -1601,7 +1601,7 @@ fn apply_preset(state: &mut State, preset: Preset, cx: &UpdateCx) -> Vec<Action>
         let steer = text
             .split_once(char::is_whitespace)
             .map_or(text, |(name, _)| name)
-            == "/steer";
+            .eq_ignore_ascii_case("/steer");
         if cx.model.turn_running(session) && !steer {
             state.queues.entry(session).or_default().push_back(prompt);
         } else {
@@ -3130,6 +3130,80 @@ mod tests {
             "{effects:?}"
         );
         assert!(render(&state).contains("Code review"));
+    }
+
+    #[test]
+    fn a_queued_steer_keeps_later_follow_ups_in_the_composer_queue() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /steer narrow the scope");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue behind the steer");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "narrow the scope".into(),
+                attachments: Vec::new(),
+            })),
+            "{effects:?}"
+        );
+        assert!(
+            !effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "behind the steer".into(),
+                attachments: Vec::new(),
+            })),
+            "{effects:?}"
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::Cancelled),
+            }),
+        );
+        assert!(render(&state).contains("behind the steer"));
+    }
+
+    #[test]
+    fn a_mixed_case_steer_preset_reaches_the_running_turn_immediately() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        state.composer.presets.push(crate::prefs::Preset {
+            name: "steer".into(),
+            prompt: Some("/Steer narrow the scope".into()),
+            model: None,
+            effort: None,
+            mode: None,
+            permission: None,
+            fast: false,
+        });
+        type_text(&mut state, "/presets");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "narrow the scope".into(),
+                attachments: Vec::new(),
+            })]
+        );
     }
 
     #[test]
