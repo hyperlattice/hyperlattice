@@ -89,6 +89,11 @@ pub enum Msg {
     TurnEnded(SessionId),
     TurnCancelled(SessionId),
     Attach(Attachment),
+    QueuePrompt {
+        session: SessionId,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     Picked {
         tag: String,
         value: String,
@@ -1008,6 +1013,21 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 .input
                 .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             state.slash = None;
+        }
+        Msg::QueuePrompt {
+            session,
+            text,
+            attachments,
+        } => {
+            if text.trim().is_empty() && attachments.is_empty() {
+                return Vec::new();
+            }
+            let prompt = Prompt { text, attachments };
+            if cx.model.turn_running(session) {
+                state.queues.entry(session).or_default().push_back(prompt);
+                return Vec::new();
+            }
+            return vec![submit(session, prompt)];
         }
         Msg::TurnEnded(session) => {
             if let Some(queue) = state.queues.get_mut(&session) {

@@ -2262,11 +2262,11 @@ fn bug_catcher(state: &AppState, session: SessionId, focus: Option<String>) -> V
             target: ReviewTarget::Custom(text),
         }))]
     } else {
-        vec![Action::SubmitPrompt {
+        vec![Action::Composer(composer::Msg::QueuePrompt {
             session: meta.id,
             text,
             attachments: Vec::new(),
-        }]
+        })]
     }
 }
 
@@ -3112,6 +3112,59 @@ mod tests {
         assert!(effects.iter().any(|effect| matches!(
             effect,
             Effect::Engine(EngineCommand::StartReview { session, .. }) if *session == original
+        )));
+    }
+
+    #[test]
+    fn bug_catcher_waits_for_a_running_plain_chat_before_prompting() {
+        let mut state = booted(100, 30);
+        let session = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| {
+                state
+                    .model
+                    .capabilities
+                    .get(&meta.account)
+                    .is_some_and(|caps| !caps.review)
+            })
+            .map(|meta| meta.id)
+            .expect("a session whose agent has no review");
+        update(&mut state, Action::SelectSession(session));
+        state.model.status.insert(session, SessionStatus::Running);
+
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.bugCatcher")),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Engine(EngineCommand::Prompt { .. })))
+        );
+        assert!(render(&state).contains("1 queued"));
+        assert!(
+            !state
+                .model
+                .transcripts
+                .get(&session)
+                .is_some_and(|transcript| transcript
+                    .user_messages()
+                    .any(|text| text == BUG_CATCHER_PROMPT))
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { session: id, text, .. })
+                if *id == session && text == BUG_CATCHER_PROMPT
         )));
     }
 
