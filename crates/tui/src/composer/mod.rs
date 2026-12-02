@@ -479,6 +479,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Command(Command {
                     id: "accounts.switch".into(),
                     arg: command.arg,
+                    target: None,
                 })];
             }
             "composer.model" => {
@@ -1292,7 +1293,7 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
         })];
     }
     if state.attachments.is_empty()
-        && let Some(command) = resolve_slash_command(text, cx)
+        && let Some(command) = resolve_slash_command(text, cx, cx.active)
     {
         reset_input(state);
         return vec![Action::Command(command)];
@@ -1300,13 +1301,13 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     send(state, cx, text.to_owned())
 }
 
-fn resolve_slash_command(text: &str, cx: &UpdateCx) -> Option<Command> {
+fn resolve_slash_command(text: &str, cx: &UpdateCx, target: Option<SessionId>) -> Option<Command> {
     let rest = text.strip_prefix('/')?;
     let (name, arg) = match rest.split_once(char::is_whitespace) {
         Some((name, arg)) => (name, Some(arg.trim()).filter(|s| !s.is_empty())),
         None => (rest, None),
     };
-    let mut entry = slash_entries(name, cx.model, cx.active, cx.commands)
+    let mut entry = slash_entries(name, cx.model, target, cx.commands)
         .into_iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
     if let Some(arg) = arg {
@@ -1316,6 +1317,7 @@ fn resolve_slash_command(text: &str, cx: &UpdateCx) -> Option<Command> {
             entry.command.arg = Some(arg.to_owned());
         }
     }
+    entry.command.target = target;
     Some(entry.command)
 }
 
@@ -1345,7 +1347,7 @@ fn dispatch_prompt(
         }
     }
     if prompt.attachments.is_empty()
-        && let Some(command) = resolve_slash_command(text, cx)
+        && let Some(command) = resolve_slash_command(text, cx, Some(session))
     {
         let _ = state;
         return vec![Action::Command(command)];
@@ -2725,7 +2727,10 @@ mod tests {
     use crate::app::{Action, Effect, update};
     use crate::clipboard::Clip;
     use crate::testing::{booted, press, render, type_text};
-    use hl_core::{AgentEvent, Attachment, EngineCommand, EngineEvent, SessionSetting, StopReason};
+    use hl_core::{
+        AgentEvent, Attachment, EngineCommand, EngineEvent, ReviewTarget, SessionSetting,
+        StopReason,
+    };
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
     #[test]
@@ -2926,6 +2931,43 @@ mod tests {
                 text: "See @src/auth.rs".into(),
                 attachments: vec![Attachment::File(session.cwd.join("src/auth.rs")), image],
             })],
+        );
+    }
+
+    #[test]
+    fn a_queued_bug_catcher_stays_with_the_originating_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session.id)
+            .unwrap()
+            .id;
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/bug-catcher parser state");
+        press(&mut state, "tab");
+        state.model.active = Some(other);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: session.id,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::StartReview {
+                    session: id,
+                    target: ReviewTarget::Custom(instructions),
+                })] if *id == session.id && instructions.contains("parser state")
+            ),
+            "unexpected effects: {effects:?}"
         );
     }
 
