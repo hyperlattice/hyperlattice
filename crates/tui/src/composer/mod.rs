@@ -2437,7 +2437,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
 const SLASH_ALIASES: &[(&str, &str)] = &[
     ("undo", "session.rewind"),
     ("cwd", "session.pwd"),
-    ("name", "session.rename"),
+    ("name", "session.name"),
     ("find", "transcript.search"),
     ("reasoning", "composer.effort"),
     ("cost", "inspector.context"),
@@ -2553,6 +2553,16 @@ fn slash_entries(
             None => format!("/{canonical} "),
         };
         entry.name = (*canonical).to_owned();
+        entries.push(entry);
+    }
+    if let Some(alias_target) = exact_alias
+        && !entries.iter().any(|entry| entry.command.id == alias_target)
+        && !SLASH_NAMES.iter().any(|(_, id)| *id == alias_target)
+        && let Some((alias, _)) = SLASH_ALIASES
+            .iter()
+            .find(|(name, _)| query.eq_ignore_ascii_case(name))
+        && let Some(entry) = builtin_slash_entry(alias, alias_target, registry, keymap)
+    {
         entries.push(entry);
     }
     entries.sort_by_key(|entry| {
@@ -2969,6 +2979,17 @@ mod tests {
         assert_eq!(
             themed.first().map(|entry| entry.completion.as_str()),
             Some("/settings theme ")
+        );
+        let named = super::slash_entries(
+            "name",
+            &state.model,
+            state.model.active,
+            &state.commands,
+            &state.keymap,
+        );
+        assert_eq!(
+            named.first().map(|entry| entry.command.id.as_str()),
+            Some("session.name")
         );
 
         press(&mut state, "alt+4");
