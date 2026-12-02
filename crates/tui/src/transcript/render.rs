@@ -5,6 +5,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
+use std::rc::Rc;
 use std::sync::LazyLock;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -13,6 +14,7 @@ pub(super) struct Row {
     pub line: Line<'static>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
+    pub copy: Option<Rc<str>>,
 }
 
 pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width: u16) -> Vec<Row> {
@@ -68,8 +70,12 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                     }
                 }
                 Item::Assistant(text) => {
-                    for line in markdown(text, theme, width) {
+                    for (line, copy) in markdown(text, theme, width) {
+                        let start = rows.len();
                         push(&mut rows, line, None, width);
+                        for row in &mut rows[start..] {
+                            row.copy.clone_from(&copy);
+                        }
                     }
                 }
                 Item::Thought(text) => {
@@ -299,6 +305,7 @@ fn blank() -> Row {
         line: Line::default(),
         fold: None,
         user_marker: false,
+        copy: None,
     }
 }
 
@@ -315,6 +322,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
             line,
             fold,
             user_marker: false,
+            copy: None,
         });
         return;
     }
@@ -355,6 +363,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
             line: Line::from(spans).style(line.style),
             fold,
             user_marker: false,
+            copy: None,
         });
         start = end;
     }
@@ -528,17 +537,37 @@ fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option<Rc<str>>)> {
     let (text, explicit) = math::delimit(text);
     let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
     let mut styles = vec![base];
     let mut lines = Vec::new();
-    let mut line = Vec::new();
+    let mut line: Vec<Span<'static>> = Vec::new();
+    let mut raw: Vec<(usize, String)> = Vec::new();
     let mut code: Option<(String, String)> = None;
     let mut lists = Vec::new();
-    let finish_line = |lines: &mut Vec<_>, line: &mut Vec<_>| {
-        lines.push(Line::from(std::mem::take(line)));
+    let finish_line =
+        |lines: &mut Vec<_>, line: &mut Vec<Span<'static>>, raw: &mut Vec<(usize, String)>| {
+            let copy = (!raw.is_empty()).then(|| {
+                let text: String = line
+                    .iter()
+                    .enumerate()
+                    .map(|(index, span)| {
+                        raw.iter()
+                            .find(|(at, _)| *at == index)
+                            .map_or(span.content.as_ref(), |(_, source)| source.as_str())
+                    })
+                    .collect();
+                Rc::from(text)
+            });
+            raw.clear();
+            lines.push((Line::from(std::mem::take(line)), copy));
+        };
+    let block = |rows: Vec<String>, style: Style, source: String| {
+        let source: Rc<str> = Rc::from(source);
+        rows.into_iter()
+            .map(move |row| (Line::styled(row, style), Some(Rc::clone(&source))))
     };
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
@@ -548,13 +577,17 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
                     if language.eq_ignore_ascii_case("mermaid")
                         && let Some(diagram) = super::mermaid::flowchart(content, width.into())
                     {
-                        lines.extend(
-                            diagram
-                                .into_iter()
-                                .map(|row| Line::styled(row, theme.fg(Role::MarkdownCode))),
-                        );
+                        lines.extend(block(
+                            diagram,
+                            theme.fg(Role::MarkdownCode),
+                            format!("```mermaid\n{}```", content),
+                        ));
                     } else {
-                        lines.extend(code_lines(content, language, theme));
+                        lines.extend(
+                            code_lines(content, language, theme)
+                                .into_iter()
+                                .map(|line| (line, None)),
+                        );
                     }
                     code = None;
                 }
@@ -587,7 +620,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
             }
             Event::End(TagEnd::Heading(_)) => {
                 styles.pop();
-                finish_line(&mut lines, &mut line);
+                finish_line(&mut lines, &mut line, &mut raw);
             }
             Event::End(
                 TagEnd::Strong
@@ -600,7 +633,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 if !line.is_empty() {
-                    finish_line(&mut lines, &mut line);
+                    finish_line(&mut lines, &mut line, &mut raw);
                 }
                 let language = match kind {
                     CodeBlockKind::Fenced(info) => {
@@ -626,50 +659,66 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
                 lists.pop();
             }
             Event::End(TagEnd::Paragraph | TagEnd::Item) if !line.is_empty() => {
-                finish_line(&mut lines, &mut line);
+                finish_line(&mut lines, &mut line, &mut raw);
             }
             Event::Text(text) | Event::InlineHtml(text) | Event::Html(text) => {
                 for (index, part) in text.split('\n').enumerate() {
                     if index > 0 {
-                        finish_line(&mut lines, &mut line);
+                        finish_line(&mut lines, &mut line, &mut raw);
                     }
                     line.push(Span::styled(part.to_owned(), current));
                 }
             }
             Event::InlineMath(source) => {
-                let raw = &text[range.clone()];
-                let formula = (explicit.contains(&range.start)
+                let source_text = &text[range.clone()];
+                let rendered = (explicit.contains(&range.start)
                     || math::looks_like_math(&source, text[range.end..].chars().next()))
                 .then(|| math::render(&source, false))
-                .flatten()
-                .map_or_else(|| raw.to_owned(), |lines| lines.join(" "));
-                for (index, part) in formula.split('\n').enumerate() {
-                    if index > 0 {
-                        finish_line(&mut lines, &mut line);
+                .flatten();
+                match rendered {
+                    Some(rows) => {
+                        raw.push((line.len(), source_text.to_owned()));
+                        line.push(Span::styled(rows.join(" "), current));
                     }
-                    line.push(Span::styled(part.to_owned(), current));
+                    None => {
+                        for (index, part) in source_text.split('\n').enumerate() {
+                            if index > 0 {
+                                finish_line(&mut lines, &mut line, &mut raw);
+                            }
+                            line.push(Span::styled(part.to_owned(), current));
+                        }
+                    }
                 }
             }
             Event::DisplayMath(source) => {
                 if !line.is_empty() {
-                    finish_line(&mut lines, &mut line);
+                    finish_line(&mut lines, &mut line, &mut raw);
                 }
                 let fits =
                     |rows: &Vec<String>| rows.iter().all(|row| row.width() + 2 <= width.into());
-                let formula = math::render(&source, true)
+                match math::render(&source, true)
                     .filter(fits)
                     .or_else(|| math::render(&source, false))
-                    .map(|rows| rows.into_iter().map(|row| format!("  {row}")).collect())
-                    .unwrap_or_else(|| text[range].lines().map(str::to_owned).collect::<Vec<_>>());
-                lines.extend(formula.into_iter().map(|row| Line::styled(row, current)));
+                {
+                    Some(rows) => lines.extend(block(
+                        rows.into_iter().map(|row| format!("  {row}")).collect(),
+                        current,
+                        text[range].to_owned(),
+                    )),
+                    None => lines.extend(
+                        text[range]
+                            .lines()
+                            .map(|row| (Line::styled(row.to_owned(), current), None)),
+                    ),
+                }
             }
             Event::Code(text) => line.push(Span::styled(
                 text.into_string(),
                 current.patch(theme.pair(Role::MarkdownCode, Role::MarkdownCodeBg)),
             )),
             Event::SoftBreak => line.push(Span::styled(" ", current)),
-            Event::HardBreak => finish_line(&mut lines, &mut line),
-            Event::Rule => lines.push(Line::styled("────────", theme.fg(Role::Border))),
+            Event::HardBreak => finish_line(&mut lines, &mut line, &mut raw),
+            Event::Rule => lines.push((Line::styled("────────", theme.fg(Role::Border)), None)),
             Event::TaskListMarker(done) => {
                 line.push(Span::styled(if done { "☑ " } else { "☐ " }, current))
             }
@@ -677,7 +726,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
         }
     }
     if !line.is_empty() {
-        finish_line(&mut lines, &mut line);
+        finish_line(&mut lines, &mut line, &mut raw);
     }
     lines
 }
@@ -753,8 +802,27 @@ mod tests {
     fn rendered(text: &str, width: u16) -> Vec<String> {
         markdown(text, &Theme::dark(), width)
             .iter()
-            .map(|line| line.to_string().trim_end().to_owned())
+            .map(|(line, _)| line.to_string().trim_end().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn rendered_math_and_diagrams_copy_as_their_source() {
+        let reply =
+            "See $e^{x}$ here.\n\n$$\\frac{a}{b}$$\n\n```mermaid\nflowchart LR\nA --> B\n```";
+        let copies: Vec<Option<String>> = markdown(reply, &Theme::dark(), 80)
+            .into_iter()
+            .map(|(_, copy)| copy.map(|copy| copy.to_string()))
+            .collect();
+        assert_eq!(copies[0].as_deref(), Some("See $e^{x}$ here."));
+        assert_eq!(copies[1].as_deref(), Some("$$\\frac{a}{b}$$"));
+        assert_eq!(copies[2], copies[1]);
+        assert_eq!(copies[3], copies[1]);
+        assert_eq!(
+            copies[4].as_deref(),
+            Some("```mermaid\nflowchart LR\nA --> B\n```")
+        );
+        assert!(markdown("plain words", &Theme::dark(), 80)[0].1.is_none());
     }
 
     #[test]

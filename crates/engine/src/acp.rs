@@ -1,6 +1,6 @@
 use crate::agent::{
     AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, SessionControl, SessionNotice,
-    auto_approval, compact_prompt, fail_session, last_stderr, review_prompt,
+    auto_approval, cancel_startup, compact_prompt, fail_session, last_stderr, review_prompt,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
@@ -30,12 +30,8 @@ pub(crate) fn spawn_session(
     notices: mpsc::UnboundedSender<SessionNotice>,
 ) -> AgentHandle {
     let (control_tx, control_rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        run_session(spec, connector, control_rx, events, notices).await;
-    });
-    AgentHandle {
-        control: control_tx,
-    }
+    tokio::spawn(run_session(spec, connector, control_rx, events, notices));
+    control_tx
 }
 
 fn as_prompt(control: SessionControl) -> SessionControl {
@@ -94,15 +90,7 @@ async fn run_session(
                         queued_settings.push(setting);
                     }
                     Some(SessionControl::Cancel) => {
-                        let _ = events.send(EngineEvent::Agent {
-                            session,
-                            event: AgentEvent::TurnEnded(StopReason::Cancelled),
-                        });
-                        let _ = events.send(EngineEvent::SessionStatus {
-                            session,
-                            status: SessionStatus::Idle,
-                        });
-                        let _ = notices.send(SessionNotice::Disconnected { session });
+                        cancel_startup(&events, &notices, session);
                         return;
                     }
                     Some(SessionControl::Close) | None => {
@@ -999,7 +987,8 @@ impl AcpClient {
                 }
             }
             "config_option_update" => {
-                self.ingest_config_options(update.get("configOptions"));
+                let (models, modes) = self.parse_config_options(update.get("configOptions"));
+                self.publish_options(models, modes);
             }
             _ => {}
         }
@@ -1070,24 +1059,10 @@ impl AcpClient {
             modes = cfg_modes;
         }
 
-        for mode in &modes {
-            self.advertised_modes.insert(mode.id.clone());
-        }
-        for model in &models {
-            self.advertised_models.insert(model.id.clone());
-        }
-        if !models.is_empty() || !modes.is_empty() {
-            let _ = self.notices.send(SessionNotice::Capabilities {
-                account: self.account,
-                models: (!models.is_empty()).then_some(models),
-                modes: (!modes.is_empty()).then_some(modes),
-                slash_commands: None,
-            });
-        }
+        self.publish_options(models, modes);
     }
 
-    fn ingest_config_options(&mut self, options: Option<&Value>) {
-        let (models, modes) = self.parse_config_options(options);
+    fn publish_options(&mut self, models: Vec<ModelInfo>, modes: Vec<ModeInfo>) {
         for mode in &modes {
             self.advertised_modes.insert(mode.id.clone());
         }
@@ -1415,65 +1390,7 @@ fn clip_text(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::Transport;
-    use std::future::Future;
-    use std::path::PathBuf;
-    use tokio::io::{DuplexStream, duplex};
-
-    type DuplexLines = Lines<BufReader<tokio::io::ReadHalf<DuplexStream>>>;
-
-    struct MockPeer {
-        lines: DuplexLines,
-        writer: tokio::io::WriteHalf<DuplexStream>,
-    }
-
-    impl MockPeer {
-        async fn read(&mut self) -> Value {
-            let line = self
-                .lines
-                .next_line()
-                .await
-                .unwrap()
-                .expect("expected JSON-RPC frame from client");
-            serde_json::from_str(&line).unwrap()
-        }
-
-        async fn send(&mut self, value: Value) {
-            let mut bytes = serde_json::to_vec(&value).unwrap();
-            bytes.push(b'\n');
-            self.writer.write_all(&bytes).await.unwrap();
-            self.writer.flush().await.unwrap();
-        }
-    }
-
-    fn duplex_connector<F, Fut>(stderr_seed: Vec<String>, server: F) -> Connector
-    where
-        F: Fn(MockPeer) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        let server = Arc::new(server);
-        Arc::new(move |_| {
-            let server = Arc::clone(&server);
-            let stderr_seed = stderr_seed.clone();
-            Box::pin(async move {
-                let (client_io, server_io) = duplex(65536);
-                let (client_read, client_write) = tokio::io::split(client_io);
-                let (server_read, server_write) = tokio::io::split(server_io);
-                let peer = MockPeer {
-                    lines: BufReader::new(server_read).lines(),
-                    writer: server_write,
-                };
-                tokio::spawn(server(peer));
-                let stderr = Arc::new(Mutex::new(VecDeque::from(stderr_seed)));
-                Ok(Transport {
-                    reader: Box::pin(client_read),
-                    writer: Box::pin(client_write),
-                    stderr,
-                    _child: None,
-                })
-            })
-        })
-    }
+    use crate::agent::testing::mock_connector;
 
     fn test_spec(cwd: PathBuf, native_id: Option<String>) -> LaunchSpec {
         LaunchSpec {
@@ -1493,7 +1410,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let spec = test_spec(dir.path().to_owned(), None);
         let session = spec.session;
-        let connector = duplex_connector(Vec::new(), |mut peer| async move {
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
             let init = peer.read().await;
             assert_eq!(init["method"], "initialize");
             assert_eq!(init["params"]["protocolVersion"], 1);
@@ -1677,7 +1594,6 @@ mod tests {
         let (notices_tx, mut notices_rx) = mpsc::unbounded_channel();
         let handle = spawn_session(spec, connector, events_tx, notices_tx);
         handle
-            .control
             .send(SessionControl::Prompt {
                 text: "update main".into(),
                 attachments: vec![
@@ -1729,7 +1645,6 @@ mod tests {
                 } => {
                     assert_eq!(options.len(), 2);
                     handle
-                        .control
                         .send(SessionControl::RespondPermission {
                             request: id,
                             option: "allow-once".into(),
@@ -1804,7 +1719,7 @@ mod tests {
     async fn loads_existing_session_ignoring_replay_and_falls_back_when_load_fails() {
         let dir = tempfile::tempdir().unwrap();
         let spec = test_spec(dir.path().to_owned(), Some("existing-1".into()));
-        let connector = duplex_connector(Vec::new(), |mut peer| async move {
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
             let init = peer.read().await;
             peer.send(json!({
                 "jsonrpc": "2.0",
@@ -1864,7 +1779,6 @@ mod tests {
         let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
         let handle = spawn_session(spec, connector, events_tx, notices_tx);
         handle
-            .control
             .send(SessionControl::Prompt {
                 text: "continue".into(),
                 attachments: Vec::new(),
@@ -1888,7 +1802,7 @@ mod tests {
         assert_eq!(texts, vec!["fresh reply"]);
 
         let fallback_spec = test_spec(dir.path().to_owned(), Some("missing-1".into()));
-        let fallback_connector = duplex_connector(Vec::new(), |mut peer| async move {
+        let fallback_connector = mock_connector(Vec::new(), |_, mut peer| async move {
             let init = peer.read().await;
             peer.send(json!({
                 "jsonrpc": "2.0",
@@ -1928,7 +1842,6 @@ mod tests {
         let (notices_tx, mut notices_rx) = mpsc::unbounded_channel();
         let handle = spawn_session(fallback_spec, fallback_connector, events_tx, notices_tx);
         handle
-            .control
             .send(SessionControl::Prompt {
                 text: "retry".into(),
                 attachments: Vec::new(),
@@ -1958,7 +1871,7 @@ mod tests {
     async fn cancels_in_flight_turn_and_pending_permission() {
         let dir = tempfile::tempdir().unwrap();
         let spec = test_spec(dir.path().to_owned(), None);
-        let connector = duplex_connector(Vec::new(), |mut peer| async move {
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
             let init = peer.read().await;
             peer.send(json!({
                 "jsonrpc": "2.0",
@@ -2004,7 +1917,6 @@ mod tests {
         let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
         let handle = spawn_session(spec, connector, events_tx, notices_tx);
         handle
-            .control
             .send(SessionControl::Prompt {
                 text: "run tests".into(),
                 attachments: Vec::new(),
@@ -2018,7 +1930,7 @@ mod tests {
                     event: AgentEvent::PermissionRequest { .. },
                     ..
                 } => {
-                    handle.control.send(SessionControl::Cancel).unwrap();
+                    handle.send(SessionControl::Cancel).unwrap();
                 }
                 EngineEvent::Agent {
                     event: AgentEvent::TurnEnded(StopReason::Cancelled),
@@ -2040,7 +1952,7 @@ mod tests {
     async fn switching_to_bypass_answers_the_waiting_request_and_skips_later_ones() {
         let dir = tempfile::tempdir().unwrap();
         let spec = test_spec(dir.path().to_owned(), None);
-        let connector = duplex_connector(Vec::new(), |mut peer| async move {
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
             let init = peer.read().await;
             peer.send(
                 json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
@@ -2082,7 +1994,6 @@ mod tests {
         let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
         let handle = spawn_session(spec, connector, events_tx, notices_tx);
         handle
-            .control
             .send(SessionControl::Prompt {
                 text: "run tests".into(),
                 attachments: Vec::new(),
@@ -2098,7 +2009,6 @@ mod tests {
                 } => {
                     asked.push(id);
                     handle
-                        .control
                         .send(SessionControl::SetSetting(SessionSetting::Permission(
                             "bypass".into(),
                         )))
@@ -2128,8 +2038,9 @@ mod tests {
     async fn emits_error_and_failed_status_when_transport_closes_mid_turn() {
         let dir = tempfile::tempdir().unwrap();
         let spec = test_spec(dir.path().to_owned(), None);
-        let connector =
-            duplex_connector(vec!["auth token expired".into()], |mut peer| async move {
+        let connector = mock_connector(
+            vec!["auth token expired".into()],
+            |_, mut peer| async move {
                 let init = peer.read().await;
                 peer.send(json!({
                     "jsonrpc": "2.0",
@@ -2146,13 +2057,13 @@ mod tests {
                 .await;
                 let _prompt = peer.read().await;
                 drop(peer);
-            });
+            },
+        );
 
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let (notices_tx, mut notices_rx) = mpsc::unbounded_channel();
         let handle = spawn_session(spec, connector, events_tx, notices_tx);
         handle
-            .control
             .send(SessionControl::Prompt {
                 text: "hello".into(),
                 attachments: Vec::new(),

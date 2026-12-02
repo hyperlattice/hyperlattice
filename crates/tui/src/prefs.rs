@@ -3,10 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
@@ -23,7 +19,6 @@ pub struct Preset {
 #[serde(default)]
 pub struct Prefs {
     pub sidebar_open: bool,
-    #[serde(default = "default_true")]
     pub chat_open: bool,
     pub side_chat_width: Option<u16>,
     pub collapsed_projects: Vec<ProjectId>,
@@ -32,7 +27,6 @@ pub struct Prefs {
     pub theme: Option<String>,
     pub default_account: Option<AccountId>,
     pub vim_mode: bool,
-    #[serde(default = "default_true")]
     pub show_thinking: bool,
     pub verbose_transcript: bool,
     pub raw_output: bool,

@@ -22,7 +22,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
 use std::collections::HashMap;
@@ -49,6 +49,7 @@ fn enter_modes() -> io::Result<()> {
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
     execute!(
         stdout(),
+        SetTitle("Hyperlattice"),
         EnterAlternateScreen,
         EnableMouseCapture,
         EnableBracketedPaste
@@ -646,7 +647,7 @@ fn executable(name: &str) -> PathBuf {
 async fn version(provider: ProviderId) -> String {
     let name = provider.name().to_ascii_lowercase();
     let binary = executable(&name);
-    let mut command = tokio::process::Command::new(&binary);
+    let mut command = hl_engine::process::command(&binary);
     command.arg("--version").kill_on_drop(true);
     match tokio::time::timeout(Duration::from_secs(4), command.output()).await {
         Ok(Ok(output)) if output.status.success() => {
@@ -1474,7 +1475,9 @@ fn run_doctor(config_dir: &Path, data_dir: &Path) -> Vec<inspector::DoctorCheck>
     let mut checks = Vec::new();
     for tool in ["claude", "codex", "devin", "git", "gh"] {
         let bin = executable(tool);
-        let out = std::process::Command::new(&bin).arg("--version").output();
+        let out = hl_engine::process::blocking_command(&bin)
+            .arg("--version")
+            .output();
         match out {
             Ok(output) if output.status.success() => {
                 let ver = String::from_utf8_lossy(&output.stdout)

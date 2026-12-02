@@ -1,7 +1,7 @@
 use hl_core::{
     AccountId, AgentEvent, Attachment, EngineEvent, ModeInfo, ModelInfo, PermissionKind,
     PermissionOption, ProviderError, RequestId, ReviewTarget, SessionConfig, SessionId,
-    SessionSetting, SessionStatus, SlashCommand, ToolKind,
+    SessionSetting, SessionStatus, SlashCommand, StopReason, ToolKind,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::mpsc;
 
 const STDERR_LINES: usize = 20;
@@ -105,9 +105,7 @@ pub(crate) enum SessionNotice {
 pub(crate) type ConnectFuture = Pin<Box<dyn Future<Output = Result<Transport, String>> + Send>>;
 pub(crate) type Connector = Arc<dyn Fn(&LaunchSpec) -> ConnectFuture + Send + Sync>;
 
-pub(crate) struct AgentHandle {
-    pub control: mpsc::UnboundedSender<SessionControl>,
-}
+pub(crate) type AgentHandle = mpsc::UnboundedSender<SessionControl>;
 
 pub(crate) fn process_connector() -> Connector {
     Arc::new(|spec| {
@@ -120,7 +118,7 @@ pub(crate) fn process_connector() -> Connector {
 
 fn spawn_process(command: &AgentCommand, cwd: &Path, label: &str) -> Result<Transport, String> {
     let spawn = |program: &str, args: &[String]| {
-        let mut process = Command::new(program);
+        let mut process = crate::process::command(program);
         process
             .args(args)
             .stdin(Stdio::piped())
@@ -199,6 +197,22 @@ pub(crate) fn last_stderr(stderr: &Mutex<VecDeque<String>>, fallback: &str) -> S
     }
 }
 
+pub(crate) fn cancel_startup(
+    events: &mpsc::UnboundedSender<EngineEvent>,
+    notices: &mpsc::UnboundedSender<SessionNotice>,
+    session: SessionId,
+) {
+    let _ = events.send(EngineEvent::Agent {
+        session,
+        event: AgentEvent::TurnEnded(StopReason::Cancelled),
+    });
+    let _ = events.send(EngineEvent::SessionStatus {
+        session,
+        status: SessionStatus::Idle,
+    });
+    let _ = notices.send(SessionNotice::Disconnected { session });
+}
+
 pub(crate) fn fail_session(
     events: &mpsc::UnboundedSender<EngineEvent>,
     notices: &mpsc::UnboundedSender<SessionNotice>,
@@ -263,6 +277,66 @@ pub(crate) fn auto_approval(
         .iter()
         .find_map(|wanted| options.iter().find(|option| option.kind == *wanted))
         .map(|option| option.id.clone())
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use serde_json::Value;
+    use tokio::io::{AsyncWriteExt, DuplexStream, Lines, ReadHalf, WriteHalf, duplex};
+
+    pub(crate) struct Peer {
+        pub(crate) lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
+        writer: WriteHalf<DuplexStream>,
+    }
+
+    impl Peer {
+        pub(crate) async fn read(&mut self) -> Value {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("a client frame");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        pub(crate) async fn send(&mut self, value: Value) {
+            let mut bytes = serde_json::to_vec(&value).unwrap();
+            bytes.push(b'\n');
+            self.writer.write_all(&bytes).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+    }
+
+    pub(crate) fn mock_connector<F, Fut>(stderr: Vec<String>, server: F) -> Connector
+    where
+        F: Fn(&LaunchSpec, Peer) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Arc::new(move |spec| {
+            let (client, remote) = duplex(65536);
+            let (reader, writer) = tokio::io::split(client);
+            let (remote_reader, remote_writer) = tokio::io::split(remote);
+            let serve = server(
+                spec,
+                Peer {
+                    lines: BufReader::new(remote_reader).lines(),
+                    writer: remote_writer,
+                },
+            );
+            let stderr = Arc::new(Mutex::new(VecDeque::from(stderr.clone())));
+            Box::pin(async move {
+                tokio::spawn(serve);
+                Ok(Transport {
+                    reader: Box::pin(reader),
+                    writer: Box::pin(writer),
+                    stderr,
+                    _child: None,
+                })
+            })
+        })
+    }
 }
 
 #[cfg(test)]

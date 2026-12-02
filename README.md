@@ -79,7 +79,7 @@ source. To see an example, open the `tui-plan` chat in the fake engine.
 | `F6` and `Shift+F6` | Move focus between the chats list, the main chat and each split pane |
 | `Esc` in the chats list or history | Go back to the prompt |
 | `?` on an empty prompt | Show every shortcut |
-| Mouse | Click a pane to focus it, click a chat to open it, click the usage meter, or scroll |
+| Mouse | Click a pane to focus it, click a chat to open it, click the usage meter, or scroll. Drag across the conversation to select text and copy it. A selected equation or diagram copies as its LaTeX or Mermaid source |
 
 The pill at the bottom left names the focused pane, and the hints next to it list that pane's keys. The focused pane also has a highlighted edge.
 

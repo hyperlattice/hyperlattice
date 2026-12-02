@@ -280,20 +280,6 @@ pub struct WhenContext {
 }
 
 impl WhenContext {
-    pub const KEYS: [&'static str; 11] = [
-        "terminalFocus",
-        "paneFocus",
-        "terminalOpen",
-        "composerFocus",
-        "sidebarFocus",
-        "transcriptFocus",
-        "turnRunning",
-        "permissionPending",
-        "composerEmpty",
-        "overlayOpen",
-        "vimInsert",
-    ];
-
     pub fn set(&mut self, key: &'static str, on: bool) {
         if on {
             self.on.insert(key);

@@ -5,7 +5,6 @@ use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::Command;
 
 const API_KEY_FILE: &str = "api-key.toml";
 
@@ -19,7 +18,7 @@ fn spawn_claude_status(
     home: Option<&Path>,
     api_key: Option<&str>,
 ) -> std::io::Result<tokio::process::Child> {
-    let mut command = Command::new(program);
+    let mut command = crate::process::command(program);
     command
         .args(["auth", "status", "--json"])
         .stdin(Stdio::null())

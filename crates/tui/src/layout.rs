@@ -32,13 +32,6 @@ pub struct LayoutInput {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FooterLabels {
-    pub reasoning: bool,
-    pub model: bool,
-    pub mode: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     pub area: Rect,
     pub sidebar: Option<Rect>,
@@ -55,7 +48,6 @@ pub struct Layout {
     pub controls: Rect,
     pub footer: Rect,
     pub terminal: Option<Rect>,
-    pub footer_labels: FooterLabels,
 }
 
 pub(crate) fn workspace_width(width: u16, sidebar_open: bool) -> u16 {
@@ -124,26 +116,22 @@ pub fn compute(input: &LayoutInput) -> Layout {
     let body_y = header_height;
     let body_h = height - header_height;
 
+    let workspace = Layout {
+        area: Rect::new(0, 0, width, height),
+        sidebar: sidebar_shown.then(|| Rect::new(0, 0, SIDEBAR_WIDTH, height)),
+        sidebar_can_open,
+        header_sidebar_toggle: sidebar_can_open
+            && (!sidebar_shown || chat_with_sidebar < TOGGLE_CHAT_WIDTH),
+        show_project_badge: width >= PROJECT_BADGE_MIN_WIDTH,
+        header: Rect::new(workspace_x, 0, workspace_w, header_height),
+        ..Layout::default()
+    };
     if !input.chat_open && input.terminal_open {
         return Layout {
-            area: Rect::new(0, 0, width, height),
-            sidebar: sidebar_shown.then(|| Rect::new(0, 0, SIDEBAR_WIDTH, height)),
-            sidebar_can_open,
-            header_sidebar_toggle: sidebar_can_open
-                && (!sidebar_shown || chat_with_sidebar < TOGGLE_CHAT_WIDTH),
-            show_project_badge: width >= PROJECT_BADGE_MIN_WIDTH,
-            chat_shown: false,
             terminal_dock: TerminalDock::Right,
-            header: Rect::new(workspace_x, 0, workspace_w, header_height),
-            transcript: Rect::default(),
-            composer: Rect::default(),
-            composer_framed: false,
-            input: Rect::default(),
-            controls: Rect::default(),
-            footer: Rect::default(),
             terminal: (body_h > 0 && workspace_w > 0)
                 .then(|| Rect::new(workspace_x, body_y, workspace_w, body_h)),
-            footer_labels: FooterLabels::default(),
+            ..workspace
         };
     }
 
@@ -190,19 +178,12 @@ pub fn compute(input: &LayoutInput) -> Layout {
     };
 
     Layout {
-        area: Rect::new(0, 0, width, height),
-        sidebar: sidebar_shown.then(|| Rect::new(0, 0, SIDEBAR_WIDTH, height)),
-        sidebar_can_open,
-        header_sidebar_toggle: sidebar_can_open
-            && (!sidebar_shown || chat_with_sidebar < TOGGLE_CHAT_WIDTH),
-        show_project_badge: width >= PROJECT_BADGE_MIN_WIDTH,
         chat_shown: true,
         terminal_dock: if side_by_side {
             TerminalDock::Right
         } else {
             TerminalDock::Bottom
         },
-        header: Rect::new(workspace_x, 0, workspace_w, header_height),
         transcript: chat_row(transcript_y, transcript_height),
         composer,
         composer_framed,
@@ -210,7 +191,7 @@ pub fn compute(input: &LayoutInput) -> Layout {
         controls,
         footer: chat_row(footer_y, footer_height),
         terminal,
-        footer_labels: footer_labels(chat_w),
+        ..workspace
     }
 }
 
@@ -237,14 +218,6 @@ fn composer_parts(composer: Rect, framed: bool, lines: u16) -> (Rect, Rect) {
     }
 }
 
-fn footer_labels(width: u16) -> FooterLabels {
-    FooterLabels {
-        reasoning: width >= 72,
-        model: width >= 60,
-        mode: width >= 50,
-    }
-}
-
 pub fn surface(base: &Layout, pane: Rect, composer_lines: u16) -> Layout {
     let lines = composer_lines.clamp(1, MAX_COMPOSER_LINES);
     let (composer_framed, composer_height) = composer_size(pane.width, pane.height, lines);
@@ -264,7 +237,6 @@ pub fn surface(base: &Layout, pane: Rect, composer_lines: u16) -> Layout {
         controls,
         footer: Rect::default(),
         terminal: None,
-        footer_labels: footer_labels(pane.width),
         ..*base
     }
 }

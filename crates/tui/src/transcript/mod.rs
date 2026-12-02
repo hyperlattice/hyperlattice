@@ -658,6 +658,71 @@ pub struct State {
     raw_output: bool,
     cleared_from: usize,
     search: Option<SearchState>,
+    selection: Option<Selection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Selection {
+    anchor: (usize, u16),
+    head: (usize, u16),
+    dragging: bool,
+}
+
+impl Selection {
+    fn span(self) -> ((usize, u16), (usize, u16)) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    fn columns(self, row: &render::Row, index: usize) -> Option<(u16, u16)> {
+        let (start, end) = self.span();
+        if index < start.0 || index > end.0 {
+            return None;
+        }
+        if row.copy.is_some() {
+            return Some((0, u16::MAX));
+        }
+        let from = if index == start.0 { start.1 } else { 0 };
+        let to = if index == end.0 {
+            end.1.saturating_add(1)
+        } else {
+            u16::MAX
+        };
+        Some((from, to))
+    }
+}
+
+fn selected_text(rows: &[render::Row], selection: Selection) -> String {
+    let (start, end) = selection.span();
+    let mut parts: Vec<String> = Vec::new();
+    let mut last: Option<&std::rc::Rc<str>> = None;
+    for (index, row) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
+        if let Some(copy) = &row.copy {
+            if !last.is_some_and(|last| std::rc::Rc::ptr_eq(last, copy)) {
+                parts.push(copy.to_string());
+            }
+            last = Some(copy);
+            continue;
+        }
+        last = None;
+        let Some((from, to)) = selection.columns(row, index) else {
+            continue;
+        };
+        let mut column = 0u16;
+        let mut text = String::new();
+        for c in row.line.to_string().chars() {
+            if (from..to).contains(&column) {
+                text.push(c);
+            }
+            column = column
+                .saturating_add(unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16);
+        }
+        parts.push(text.trim_end().to_owned());
+    }
+    parts.join("\n")
+}
+
+pub fn is_selecting(state: &State) -> bool {
+    state.selection.is_some_and(|selection| selection.dragging)
 }
 
 impl Default for State {
@@ -671,6 +736,7 @@ impl Default for State {
             raw_output: false,
             cleared_from: 0,
             search: None,
+            selection: None,
         }
     }
 }
@@ -689,18 +755,6 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
 
 pub fn captures_input(state: &State) -> bool {
     state.search.as_ref().is_some_and(|search| search.editing)
-}
-
-pub fn is_verbose(state: &State) -> bool {
-    state.verbose
-}
-
-pub fn shows_thinking(state: &State) -> bool {
-    state.show_thinking
-}
-
-pub fn is_raw(state: &State) -> bool {
-    state.raw_output
 }
 
 #[derive(Clone, Debug)]
@@ -923,12 +977,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.selected = None;
             state.cleared_from = 0;
             state.search = None;
+            state.selection = None;
         }
         Msg::Follow => {
             state.top = None;
             state.selected = None;
         }
         Msg::Key(key) => {
+            state.selection = None;
             if let Some(search) = &mut state.search
                 && search.editing
             {
@@ -1056,18 +1112,70 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             MouseEventKind::ScrollDown => return command("transcript.scrollDown"),
             MouseEventKind::Down(MouseButton::Left) => {
                 let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+                state.selection = None;
                 if crate::ui::contains(area, mouse.column, mouse.row) {
                     let rows =
                         all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
-                    let first = top(state, rows.len(), area.height);
-                    let index = first + usize::from(mouse.row - area.y);
-                    if let Some(fold) = rows.get(index).and_then(|row| row.fold) {
+                    let point = (
+                        top(state, rows.len(), area.height) + usize::from(mouse.row - area.y),
+                        mouse.column - area.x,
+                    );
+                    state.selection = Some(Selection {
+                        anchor: point,
+                        head: point,
+                        dragging: true,
+                    });
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if is_selecting(state) => {
+                let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+                let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                if mouse.row < area.y {
+                    scroll(state, rows.len(), area, -1);
+                } else if mouse.row >= area.bottom() {
+                    scroll(state, rows.len(), area, 1);
+                }
+                let row = mouse.row.clamp(area.y, area.bottom().saturating_sub(1)) - area.y;
+                let index = (top(state, rows.len(), area.height) + usize::from(row))
+                    .min(rows.len().saturating_sub(1));
+                let column = mouse
+                    .column
+                    .saturating_sub(area.x)
+                    .min(area.width.saturating_sub(1));
+                if let Some(selection) = &mut state.selection {
+                    selection.head = (index, column);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if is_selecting(state) => {
+                let Some(mut selection) = state.selection else {
+                    return Vec::new();
+                };
+                selection.dragging = false;
+                let area = body(cx.layout.transcript, cx.focus, state.raw_output);
+                let rows = all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
+                if selection.anchor == selection.head {
+                    state.selection = None;
+                    if let Some(fold) = rows.get(selection.anchor.0).and_then(|row| row.fold) {
                         return vec![Action::Command(Command::with_arg(
                             "transcript.toggle",
                             fold.encode(),
                         ))];
                     }
+                    return Vec::new();
                 }
+                state.selection = Some(selection);
+                let text = selected_text(&rows, selection);
+                if text.trim().is_empty() {
+                    return Vec::new();
+                }
+                let count = text.chars().count();
+                return vec![
+                    Action::Effect(Effect::CopyText(text)),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Success,
+                        text: format!("Copied {count} characters"),
+                    }),
+                ];
             }
             _ => {}
         },
@@ -1471,6 +1579,9 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let row_index = first + offset;
         let highlighted = active_match == Some(row_index)
             || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected);
+        let selected = state
+            .selection
+            .and_then(|selection| selection.columns(&row, row_index));
         let mut line = row.line;
         if highlighted {
             line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
@@ -1479,6 +1590,16 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
         }
         buf.set_line(area.x, y, &line, area.width);
+        if let Some((from, to)) = selected {
+            let from = from.min(area.width);
+            let to = to.min(area.width);
+            if to > from {
+                buf.set_style(
+                    Rect::new(area.x + from, y, to - from, 1),
+                    cx.theme.bg(Role::SelectionBg),
+                );
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -1633,6 +1754,72 @@ mod tests {
     }
 
     #[test]
+    fn dragging_over_the_transcript_selects_and_copies_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        dispatch(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta(
+                    "Plain line one\n\n$$\\frac{a}{b}$$\n\nTail words".into(),
+                ),
+            }),
+        );
+        let find = |state: &crate::app::AppState, needle: &str| {
+            let screen = render(state);
+            screen
+                .lines()
+                .enumerate()
+                .find_map(|(row, line)| {
+                    line.find(needle).map(|at| {
+                        (
+                            unicode_width::UnicodeWidthStr::width(&line[..at]) as u16,
+                            row as u16,
+                        )
+                    })
+                })
+                .unwrap()
+        };
+        let mouse = |kind, (column, row): (u16, u16)| {
+            Action::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let copied = |effects: &[Effect]| {
+            effects.iter().find_map(|effect| match effect {
+                Effect::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let left = MouseButton::Left;
+        let (x, y) = find(&state, "Plain line one");
+        dispatch(&mut state, mouse(MouseEventKind::Down(left), (x, y)));
+        dispatch(&mut state, mouse(MouseEventKind::Drag(left), (x + 4, y)));
+        let effects = dispatch(&mut state, mouse(MouseEventKind::Up(left), (x + 4, y)));
+        assert_eq!(copied(&effects).as_deref(), Some("Plain"));
+
+        let (x, y) = find(&state, "line one");
+        let (_, bar) = find(&state, "─");
+        dispatch(&mut state, mouse(MouseEventKind::Down(left), (x, y)));
+        dispatch(&mut state, mouse(MouseEventKind::Drag(left), (x + 1, bar)));
+        let effects = dispatch(&mut state, mouse(MouseEventKind::Up(left), (x + 1, bar)));
+        assert_eq!(
+            copied(&effects).as_deref(),
+            Some("line one\n$$\\frac{a}{b}$$")
+        );
+
+        let (x, y) = find(&state, "Tail words");
+        dispatch(&mut state, mouse(MouseEventKind::Down(left), (x, y)));
+        let effects = dispatch(&mut state, mouse(MouseEventKind::Up(left), (x, y)));
+        assert_eq!(copied(&effects), None);
+    }
+
+    #[test]
     fn streamed_latex_renders_in_the_transcript() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+1");
@@ -1737,15 +1924,20 @@ mod tests {
             .unwrap();
         let column = screen.lines().nth(row).unwrap().find('▸').unwrap();
         let column = screen.lines().nth(row).unwrap()[..column].chars().count();
-        dispatch(
-            &mut state,
-            Action::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: column as u16,
-                row: row as u16,
-                modifiers: KeyModifiers::NONE,
-            }),
-        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            dispatch(
+                &mut state,
+                Action::Mouse(MouseEvent {
+                    kind,
+                    column: column as u16,
+                    row: row as u16,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+        }
         let screen = render(&state);
         assert!(screen.contains("▾ thinking"));
         assert!(screen.contains("      ● $ cargo test -p probe"));

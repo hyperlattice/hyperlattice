@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 
 struct Server {
     _child: Child,
@@ -17,7 +17,7 @@ struct Server {
 impl Server {
     async fn start(home: Option<PathBuf>) -> Result<Self, &'static str> {
         let command = |name: &str| {
-            let mut command = Command::new(name);
+            let mut command = crate::process::command(name);
             command
                 .args(["app-server", "--listen", "stdio://"])
                 .env_remove("CODEX_API_KEY")
@@ -197,7 +197,7 @@ pub(super) async fn save_api_key(home: PathBuf, key: &str) -> Result<(), &'stati
         return Err("Paste the OpenAI API key on one line");
     }
     let spawn = |name: &str| {
-        let mut command = Command::new(name);
+        let mut command = crate::process::command(name);
         command
             .args([
                 "-c",

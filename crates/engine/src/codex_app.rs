@@ -1,6 +1,6 @@
 use crate::agent::{
     AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, SessionControl, SessionNotice,
-    auto_approval, clip_tail, fail_session, last_stderr,
+    auto_approval, cancel_startup, clip_tail, fail_session, last_stderr,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
@@ -31,9 +31,7 @@ pub(crate) fn spawn_session(
 ) -> AgentHandle {
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     tokio::spawn(run_session(spec, connector, control_rx, events, notices));
-    AgentHandle {
-        control: control_tx,
-    }
+    control_tx
 }
 
 enum Work {
@@ -122,15 +120,7 @@ async fn run_session(
                     Some(SessionControl::Review(target)) => queue.push_back(Work::Review(target)),
                     Some(SessionControl::SetSetting(setting)) => settings.push(setting),
                     Some(SessionControl::Cancel) => {
-                        let _ = events.send(EngineEvent::Agent {
-                            session,
-                            event: AgentEvent::TurnEnded(StopReason::Cancelled),
-                        });
-                        let _ = events.send(EngineEvent::SessionStatus {
-                            session,
-                            status: SessionStatus::Idle,
-                        });
-                        let _ = notices.send(SessionNotice::Disconnected { session });
+                        cancel_startup(&events, &notices, session);
                         return;
                     }
                     Some(SessionControl::Close) | None => {
@@ -1194,37 +1184,14 @@ fn rpc_error(prefix: &str, error: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{AgentCommand, Transport};
-    use std::future::Future;
-    use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex};
-
-    struct Peer {
-        lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
-        writer: WriteHalf<DuplexStream>,
-    }
+    use crate::agent::AgentCommand;
+    use crate::agent::testing::{Peer, mock_connector};
 
     impl Peer {
-        async fn read(&mut self) -> Value {
-            let line = self
-                .lines
-                .next_line()
-                .await
-                .unwrap()
-                .expect("a client frame");
-            serde_json::from_str(&line).unwrap()
-        }
-
         async fn expect(&mut self, method: &str) -> Value {
             let message = self.read().await;
             assert_eq!(message["method"], method, "{message}");
             message
-        }
-
-        async fn send(&mut self, value: Value) {
-            let mut bytes = serde_json::to_vec(&value).unwrap();
-            bytes.push(b'\n');
-            self.writer.write_all(&bytes).await.unwrap();
-            self.writer.flush().await.unwrap();
         }
 
         async fn reply(&mut self, request: &Value, result: Value) {
@@ -1259,32 +1226,6 @@ mod tests {
             .await;
             start
         }
-    }
-
-    fn connector<F, Fut>(server: F) -> Connector
-    where
-        F: Fn(Peer) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        let server = Arc::new(server);
-        Arc::new(move |_| {
-            let server = Arc::clone(&server);
-            Box::pin(async move {
-                let (client, remote) = duplex(1 << 16);
-                let (client_read, client_write) = tokio::io::split(client);
-                let (remote_read, remote_write) = tokio::io::split(remote);
-                tokio::spawn(server(Peer {
-                    lines: BufReader::new(remote_read).lines(),
-                    writer: remote_write,
-                }));
-                Ok(Transport {
-                    reader: Box::pin(client_read),
-                    writer: Box::pin(client_write),
-                    stderr: Arc::new(Mutex::new(VecDeque::new())),
-                    _child: None,
-                })
-            })
-        })
     }
 
     fn spec(cwd: PathBuf, native_id: Option<&str>, config: SessionConfig) -> LaunchSpec {
@@ -1355,7 +1296,7 @@ mod tests {
         let cwd = dir.path().to_string_lossy().into_owned();
         let (handle, mut watch) = start(
             spec,
-            connector(move |mut peer| {
+            mock_connector(Vec::new(), move |_, mut peer| {
                 let cwd = cwd.clone();
                 async move {
                     let start = peer.handshake("thr-1").await;
@@ -1457,7 +1398,7 @@ mod tests {
                 }
             }),
         );
-        handle.control.send(prompt("make hello.txt")).unwrap();
+        handle.send(prompt("make hello.txt")).unwrap();
 
         let (mut bound, mut models, mut model) = (None, None, None);
         while bound.is_none() || models.is_none() || model.is_none() {
@@ -1504,7 +1445,6 @@ mod tests {
         let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
         assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
         handle
-            .control
             .send(SessionControl::RespondPermission {
                 request: id,
                 option: "acceptForSession".into(),
@@ -1564,7 +1504,7 @@ mod tests {
             AgentEvent::TurnEnded(StopReason::EndTurn)
         );
         watch.status(SessionStatus::Idle).await;
-        handle.control.send(SessionControl::Close).unwrap();
+        handle.send(SessionControl::Close).unwrap();
     }
 
     #[tokio::test]
@@ -1577,7 +1517,7 @@ mod tests {
         let spec = spec(dir.path().to_owned(), None, config);
         let (handle, mut watch) = start(
             spec,
-            connector(|mut peer| async move {
+            mock_connector(Vec::new(), |_, mut peer| async move {
                 peer.handshake("thr-a").await;
                 let turn = peer.expect("turn/start").await;
                 peer.reply(&turn, json!({ "turn": { "id": "turn-a" } }))
@@ -1611,14 +1551,13 @@ mod tests {
                 let _ = peer.lines.next_line().await;
             }),
         );
-        handle.control.send(prompt("clean")).unwrap();
+        handle.send(prompt("clean")).unwrap();
         let id = loop {
             if let AgentEvent::PermissionRequest { id, .. } = watch.agent().await {
                 break id;
             }
         };
         handle
-            .control
             .send(SessionControl::SetSetting(SessionSetting::Permission(
                 "full-access".into(),
             )))
@@ -1649,7 +1588,7 @@ mod tests {
                 option: "accept".into()
             }]
         );
-        handle.control.send(SessionControl::Close).unwrap();
+        handle.send(SessionControl::Close).unwrap();
     }
 
     #[tokio::test]
@@ -1662,7 +1601,7 @@ mod tests {
         );
         let (handle, mut watch) = start(
             spec,
-            connector(|mut peer| async move {
+            mock_connector(Vec::new(), |_, mut peer| async move {
                 let resume = peer.handshake("thr-old").await;
                 assert_eq!(resume["method"], "thread/resume");
                 assert_eq!(resume["params"]["threadId"], "thr-old");
@@ -1684,18 +1623,17 @@ mod tests {
                 let _ = peer.lines.next_line().await;
             }),
         );
-        handle.control.send(prompt("go on")).unwrap();
+        handle.send(prompt("go on")).unwrap();
         watch.status(SessionStatus::Running).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         handle
-            .control
             .send(SessionControl::Steer {
                 text: "also add tests".into(),
                 attachments: Vec::new(),
             })
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        handle.control.send(SessionControl::Cancel).unwrap();
+        handle.send(SessionControl::Cancel).unwrap();
         assert_eq!(
             watch.agent().await,
             AgentEvent::TurnEnded(StopReason::Cancelled)
@@ -1708,7 +1646,7 @@ mod tests {
                 "a resumed thread keeps its id"
             );
         }
-        handle.control.send(SessionControl::Close).unwrap();
+        handle.send(SessionControl::Close).unwrap();
     }
 
     #[tokio::test]
@@ -1717,7 +1655,7 @@ mod tests {
         let spec = spec(dir.path().to_owned(), None, SessionConfig::default());
         let (handle, mut watch) = start(
             spec,
-            connector(|mut peer| async move {
+            mock_connector(Vec::new(), |_, mut peer| async move {
                 peer.handshake("thr-2").await;
                 let review = peer.expect("review/start").await;
                 assert_eq!(review["params"]["target"]["type"], "baseBranch");
@@ -1750,7 +1688,6 @@ mod tests {
             }),
         );
         handle
-            .control
             .send(SessionControl::Review(ReviewTarget::BaseBranch(
                 "main".into(),
             )))
@@ -1763,12 +1700,12 @@ mod tests {
             watch.agent().await,
             AgentEvent::TurnEnded(StopReason::EndTurn)
         );
-        handle.control.send(prompt("next")).unwrap();
+        handle.send(prompt("next")).unwrap();
         let AgentEvent::Error(error) = watch.agent().await else {
             panic!("expected the turn error");
         };
         assert_eq!(error.message, "usage limit reached");
         watch.status(SessionStatus::Failed).await;
-        handle.control.send(SessionControl::Close).unwrap();
+        handle.send(SessionControl::Close).unwrap();
     }
 }

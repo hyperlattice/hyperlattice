@@ -45,13 +45,7 @@ impl ProviderId {
 
     pub fn login_methods(self) -> &'static [LoginMethod] {
         match self {
-            ProviderId::Codex => &[
-                LoginMethod::Browser,
-                LoginMethod::Token,
-                LoginMethod::Terminal,
-                LoginMethod::Folder,
-            ],
-            ProviderId::Claude => &[
+            ProviderId::Codex | ProviderId::Claude => &[
                 LoginMethod::Browser,
                 LoginMethod::Token,
                 LoginMethod::Terminal,

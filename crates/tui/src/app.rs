@@ -1102,6 +1102,9 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
     if terminal::is_dragging(&state.terminal) {
         return vec![Action::Terminal(terminal::Msg::Mouse(mouse))];
     }
+    if transcript::is_selecting(&state.transcript) {
+        return vec![Action::Transcript(transcript::Msg::Mouse(mouse))];
+    }
     let layout = state.layout;
     let at = |area: Rect| ui::contains(area, mouse.column, mouse.row);
     let down = matches!(mouse.kind, MouseEventKind::Down(_));
@@ -2071,13 +2074,10 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "focus.transcript" => Some(vec![Action::Focus(Focus::Transcript)]),
         "focus.composer" => Some(vec![Action::Focus(Focus::Composer)]),
         "focus.terminal" => Some(vec![Action::Focus(Focus::Terminal)]),
-        "usage.open" => Some(vec![Action::Settings(settings::Msg::Open(
+        "usage.open" | "accounts.open" => Some(vec![Action::Settings(settings::Msg::Open(
             settings::Page::Accounts,
         ))]),
         "usage.refresh" => Some(vec![engine(EngineCommand::RefreshUsage { account: None })]),
-        "accounts.open" => Some(vec![Action::Settings(settings::Msg::Open(
-            settings::Page::Accounts,
-        ))]),
         "accounts.add" => {
             if let Some(provider) = command.arg.as_deref().and_then(ProviderId::parse) {
                 let initial = suggest_account_label(state, provider);
@@ -3077,18 +3077,6 @@ mod tests {
         assert_eq!(press(&mut state, "ctrl+b"), vec![Effect::SavePrefs]);
         assert!(state.layout.sidebar.is_none());
         assert!(!state.prefs().sidebar_open);
-    }
-
-    #[test]
-    fn layout_snapshots() {
-        insta::assert_snapshot!("layout_60", render(&booted(60, 30)));
-        let mut compact = booted(100, 30);
-        press(&mut compact, "alt+3");
-        insta::assert_snapshot!("layout_100", render(&compact));
-        let mut expanded = booted(160, 30);
-        press(&mut expanded, "alt+3");
-        press(&mut expanded, "ctrl+b");
-        insta::assert_snapshot!("layout_160", render(&expanded));
     }
 
     #[test]

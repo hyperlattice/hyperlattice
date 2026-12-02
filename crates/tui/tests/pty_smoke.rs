@@ -13,6 +13,7 @@ struct Screen {
     output: Receiver<Vec<u8>>,
     input: Box<dyn Write + Send>,
     parser: vt100::Parser,
+    raw: Vec<u8>,
 }
 
 impl Screen {
@@ -45,6 +46,7 @@ impl Screen {
                     self.input.write_all(b"\x1b[1;1R").unwrap();
                 }
                 self.parser.process(&bytes);
+                self.raw.extend_from_slice(&bytes);
             }
         }
     }
@@ -136,11 +138,23 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
         output,
         input: pty.master.take_writer().unwrap(),
         parser: vt100::Parser::new(ROWS, COLS, 0),
+        raw: Vec::new(),
     };
 
     let checks = (|| {
         screen.wait_for("≡  Workspace")?;
         screen.wait_for("Ask Codex work anything")?;
+        if ![&b"\x1b]0;Hyperlattice"[..], b"\x1b]2;Hyperlattice"]
+            .iter()
+            .any(|title| {
+                screen
+                    .raw
+                    .windows(title.len())
+                    .any(|window| window == *title)
+            })
+        {
+            return Err("the window title was not set to Hyperlattice".into());
+        }
         #[cfg(not(windows))]
         if screen.parser.screen().cell(0, 5).unwrap().fgcolor()
             != vt100::Color::Rgb(0x12, 0x3a, 0xbc)
@@ -312,6 +326,7 @@ fn starting_in_a_system_folder_opens_the_home_folder_instead() {
         output,
         input: pty.master.take_writer().unwrap(),
         parser: vt100::Parser::new(ROWS, COLS, 0),
+        raw: Vec::new(),
     };
     let checks = (|| {
         screen.wait_for("a system folder")?;
@@ -449,6 +464,7 @@ fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
         output,
         input: pty.master.take_writer().unwrap(),
         parser: vt100::Parser::new(ROWS, COLS, 0),
+        raw: Vec::new(),
     };
     let checks = (|| {
         screen.wait_for("Ask Codex Main anything")?;

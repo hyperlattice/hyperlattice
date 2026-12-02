@@ -1,6 +1,6 @@
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec, Registry};
-use crate::layout::{FooterLabels, Layout};
+use crate::layout::Layout;
 use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
 use crate::prefs::{Prefs, Preset};
@@ -904,19 +904,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             else {
                 return Vec::new();
             };
-            return bar(
-                state,
-                cx.model,
-                cx.active,
-                cx.layout.footer_labels,
-                cx.focus,
-                area,
-            )
-            .into_iter()
-            .find(|chip| chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column))
-            .map(|chip| Action::Command(Command::new(chip.command)))
-            .into_iter()
-            .collect();
+            return bar(state, cx.model, cx.active, cx.focus, area)
+                .into_iter()
+                .find(|chip| {
+                    chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column)
+                })
+                .map(|chip| Action::Command(Command::new(chip.command)))
+                .into_iter()
+                .collect();
         }
         Msg::Picked { tag, value }
             if tag == "mention"
@@ -2056,14 +2051,7 @@ fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     }
     let theme = cx.theme;
-    let chips = bar(
-        state,
-        cx.model,
-        cx.active,
-        cx.layout.footer_labels,
-        cx.focus,
-        area,
-    );
+    let chips = bar(state, cx.model, cx.active, cx.focus, area);
     for pair in chips.windows(2) {
         if pair[0].left && pair[1].left {
             buf.set_stringn(
@@ -2170,7 +2158,6 @@ fn bar(
     state: &State,
     model: &Model,
     active: Option<SessionId>,
-    labels: FooterLabels,
     focus: Focus,
     area: Rect,
 ) -> Vec<Chip> {
@@ -2184,7 +2171,7 @@ fn bar(
             width,
         }
     };
-    let mut present: Vec<Chip> = chip_entries(state, model, active, labels)
+    let mut present: Vec<Chip> = chip_entries(state, model, active)
         .into_iter()
         .map(|(label, command)| entry(label, command, true))
         .collect();
@@ -2237,7 +2224,6 @@ fn chip_entries(
     state: &State,
     model: &Model,
     active: Option<SessionId>,
-    labels: FooterLabels,
 ) -> Vec<(String, &'static str)> {
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return Vec::new();
@@ -2255,7 +2241,6 @@ fn chip_entries(
     let fast_label = config
         .is_some_and(|cfg| cfg.fast)
         .then(|| "⚡fast".to_owned());
-    let custom = state.status_line.is_some();
     let order = current_statusline(state);
     let mut out = Vec::new();
     for item in order {
@@ -2312,7 +2297,7 @@ fn chip_entries(
                 "composer.fast",
             )),
             "fast" => fast_label.clone().map(|label| (label, "composer.fast")),
-            "mode" => ((custom || labels.mode) && has(|caps| !caps.modes.is_empty()))
+            "mode" => has(|caps| !caps.modes.is_empty())
                 .then(|| value(|cfg| cfg.mode.as_ref()))
                 .flatten()
                 .map(|label| (label, "composer.mode")),
@@ -2597,12 +2582,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 fn view_modal(state: &State, modal: Modal, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let preview = matches!(modal, Modal::StatusLine { .. }).then(|| {
-        let labels = FooterLabels {
-            reasoning: true,
-            model: true,
-            mode: true,
-        };
-        let chips: Vec<String> = chip_entries(state, cx.model, cx.active, labels)
+        let chips: Vec<String> = chip_entries(state, cx.model, cx.active)
             .into_iter()
             .map(|(label, _)| label)
             .collect();

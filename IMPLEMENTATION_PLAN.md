@@ -54,8 +54,8 @@ Status: plan only. No code exists yet. Items marked "unverified" must be settled
 | Clipboard | `arboard` | Text copy, and image paste into the composer |
 | Git | `git` command line through `tokio::process` | Branch and worktree data without linking libgit2 |
 | Fuzzy matching | `nucleo-matcher` | Command palette, slash menu, file mentions |
-| Support | `clap`, `tracing` to a log file, `color-eyre`, `thiserror` | |
-| Tests | `insta` with ratatui's `TestBackend`, plus a fake ACP agent binary | |
+| Support | `clap`, `tracing` to a log file, `color-eyre` | |
+| Tests | ratatui's `TestBackend`, plus a fake ACP agent binary | |
 
 ## Base skeleton
 
@@ -480,7 +480,7 @@ Build everything in the base skeleton section against a fake engine. The fake en
 7. Terminal drawer with real shells.
 8. Settings screens, notices, clipboard.
 
-Done when: every part in the base skeleton table works against the fake engine, each pure module has unit tests, and snapshot tests cover the layout at 60, 100 and 160 columns.
+Done when: every part in the base skeleton table works against the fake engine, each pure module has unit tests, and layout tests cover narrow and wide terminals.
 
 ### Phase 2: accounts
 

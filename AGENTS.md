@@ -39,7 +39,7 @@ While the target chat's status is `SessionStatus::Running`, the transcript ends 
 
 Only `EngineCommand::OpenInCli` and terminal sign-in emit `EngineEvent::Launch`. `runtime.rs` pauses its input reader, leaves the alternate screen, runs the CLI with inherited stdio, then restores the screen and sends `EngineCommand::LaunchEnded`.
 
-Review a changed snapshot with `cargo insta review`, or accept all of them with `INSTA_UPDATE=always cargo test`.
+Hyperlattice captures the mouse, so the terminal cannot select text itself. Dragging in the transcript selects rows and copies them on release; `app.rs` routes every mouse event to the transcript while `transcript::is_selecting` is true. A `render::Row` whose `copy` is set copies that text instead of what it shows, so rendered math copies as LaTeX and a drawn flowchart as its Mermaid fence. `enter_modes` in `runtime.rs` sets the window title to Hyperlattice. Start background CLIs with `hl_engine::process::command` or `blocking_command`: on Windows they get their own hidden console, so a CLI that renames its console (Claude Code sets "claude") cannot rename the Hyperlattice window. Only the inherited-stdio launch in `runtime.rs` shares the console.
 
 ## Workspace
 
@@ -70,7 +70,7 @@ The UI depends on `hl-core` and `hl-engine` only. It sends `EngineCommand` value
 | --- | --- |
 | `sidebar` | `State: Default`, `Msg::{Command, Key, Mouse, Reveal}`, `commands`, `update`, `view`, `view_overlay`, `captures_input`, `is_open`, `apply_prefs`, `write_prefs` |
 | `header` | `Msg::Mouse`, `update`, `view` |
-| `transcript` | `Transcript::{apply, push_user, pending_permission, answer_permission}`, `State: Default`, `Msg::{Command, Key, Mouse, SessionChanged, Follow}`, `commands`, `update`, `view` |
+| `transcript` | `Transcript::{apply, push_user, pending_permission, answer_permission}`, `State: Default`, `Msg::{Command, Key, Mouse, SessionChanged, Follow}`, `commands`, `update`, `view`, `is_selecting` |
 | `composer` | `State: Default`, `Msg::{Command, Key, Mouse, Paste, TurnEnded, Attach, Picked}`, `commands`, `update`, `view`, `view_footer`, `view_overlay`, `captures_input`, `is_empty`, `height`, `queued` |
 | `palette` | `State: Default`, `Msg::{Command, Key, Mouse, Paste}`, `commands`, `update`, `view_overlay`, `captures_input` |
 | `picker` | `Spec`, `Kind`, `Item`, `Purpose`, `SettingKind`, `State: Default`, `Msg::{Open, Close, Key, Mouse, Paste}`, `update`, `view_overlay`, `captures_input` |
@@ -82,7 +82,7 @@ The UI depends on `hl-core` and `hl-engine` only. It sends `EngineCommand` value
 | `clipboard` | `Clip`, `read`, `read_text`, `copy_text` |
 | `keymap` | `KeyCombo` and `When` with `parse` and `Display`, `WhenContext`, `Binding`, `Keymap::{defaults, load, resolve, key_for, bindings}` |
 | `commands` | `Command`, `CommandSpec`, `Registry::{builtin, specs, get, register}` |
-| `layout` | `LayoutInput`, `Layout`, `FooterLabels`, `compute` |
+| `layout` | `LayoutInput`, `Layout`, `compute` |
 | `prefs` | `Prefs::{load, save}` |
 | `paths` | `Paths`, `Launch`, `launch_dir`, `is_system_dir`, `display` |
 
@@ -119,4 +119,4 @@ Shared helpers:
 
 - Test behavior through `app::update`, a module's `update`, or the rendered text. Do not assert on private fields.
 - Each pure module has unit tests in its own file.
-- Snapshot tests use `insta` with ratatui's `TestBackend`.
+- Rendered UI tests use ratatui's `TestBackend`.

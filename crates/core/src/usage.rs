@@ -32,11 +32,4 @@ impl UsageState {
             UsageState::Unavailable(_) | UsageState::SignedOut => &[],
         }
     }
-
-    pub fn peak_pct(&self) -> Option<f32> {
-        self.windows()
-            .iter()
-            .map(|window| window.used_pct)
-            .reduce(f32::max)
-    }
 }

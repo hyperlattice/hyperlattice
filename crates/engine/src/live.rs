@@ -1043,19 +1043,19 @@ impl Live {
 
     fn forward(&self, session: SessionId, control: SessionControl) {
         if let Some(handle) = self.agents.get(&session) {
-            let _ = handle.control.send(control);
+            let _ = handle.send(control);
         }
     }
 
     fn close_agent(&mut self, session: SessionId) {
         if let Some(handle) = self.agents.remove(&session) {
-            let _ = handle.control.send(SessionControl::Close);
+            let _ = handle.send(SessionControl::Close);
         }
     }
 
     fn close_all_agents(&mut self) {
         for (_, handle) in self.agents.drain() {
-            let _ = handle.control.send(SessionControl::Close);
+            let _ = handle.send(SessionControl::Close);
         }
     }
 
@@ -1089,7 +1089,7 @@ impl Live {
             status: SessionStatus::Running,
         });
         let control = match self.agents.remove(&session) {
-            Some(handle) => match handle.control.send(control) {
+            Some(handle) => match handle.send(control) {
                 Ok(()) => {
                     self.agents.insert(session, handle);
                     return;
@@ -1124,7 +1124,7 @@ impl Live {
                 acp::spawn_session(spec, connector, events, notices)
             }
         };
-        let _ = handle.control.send(control);
+        let _ = handle.send(control);
         self.agents.insert(session, handle);
     }
 
@@ -2087,6 +2087,7 @@ fn finish_swap(swap: &Swap) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::testing::mock_connector;
 
     fn profiles() -> (tempfile::TempDir, Profiles) {
         let data = tempfile::tempdir().unwrap();
@@ -2310,145 +2311,75 @@ mod tests {
         assert_eq!(command.programs[1].1, ["-y", CLAUDE_ACP]);
     }
 
-    type MockLines =
-        tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
-    type MockWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
-
-    fn mock_devin_connector<F, Fut>(server: F) -> Connector
-    where
-        F: Fn(Option<String>, bool, MockLines, MockWriter) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let server = std::sync::Arc::new(server);
-        std::sync::Arc::new(move |spec| {
-            let server = std::sync::Arc::clone(&server);
-            let api_key = spec.command.as_ref().ok().and_then(|command| {
-                command
-                    .env
-                    .iter()
-                    .find(|(key, _)| key == "WINDSURF_API_KEY")
-                    .map(|(_, value)| value.clone())
-            });
-            let adopted = api_key.is_none();
-            Box::pin(async move {
-                use tokio::io::AsyncBufReadExt;
-                let (client_io, server_io) = tokio::io::duplex(65536);
-                let (client_read, client_write) = tokio::io::split(client_io);
-                let (server_read, server_write) = tokio::io::split(server_io);
-                let lines = tokio::io::BufReader::new(server_read).lines();
-                tokio::spawn(server(api_key, adopted, lines, server_write));
-                Ok(agent::Transport {
-                    reader: Box::pin(client_read),
-                    writer: Box::pin(client_write),
-                    stderr: std::sync::Arc::new(std::sync::Mutex::new(
-                        std::collections::VecDeque::new(),
-                    )),
-                    _child: None,
-                })
-            })
-        })
-    }
-
-    async fn read_rpc(lines: &mut MockLines) -> serde_json::Value {
-        let line = lines.next_line().await.unwrap().unwrap();
-        serde_json::from_str(&line).unwrap()
-    }
-
-    async fn send_rpc(writer: &mut MockWriter, value: serde_json::Value) {
-        use tokio::io::AsyncWriteExt;
-        let mut bytes = serde_json::to_vec(&value).unwrap();
-        bytes.push(b'\n');
-        writer.write_all(&bytes).await.unwrap();
-        writer.flush().await.unwrap();
-    }
-
     #[tokio::test]
     async fn devin_prompt_runs_in_app_with_streaming_tools_and_permissions_without_launch() {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let connector = mock_devin_connector(|_, _, mut lines, mut writer| async move {
-            let init = read_rpc(&mut lines).await;
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": init["id"],
-                    "result": { "protocolVersion": 1 }
-                }),
-            )
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
+            let init = peer.read().await;
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
             .await;
-            let created = read_rpc(&mut lines).await;
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": created["id"],
-                    "result": { "sessionId": "devin-native-42" }
-                }),
-            )
+            let created = peer.read().await;
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": created["id"],
+                "result": { "sessionId": "devin-native-42" }
+            }))
             .await;
-            let prompt = read_rpc(&mut lines).await;
+            let prompt = peer.read().await;
             assert_eq!(prompt["method"], "session/prompt");
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": {
-                        "sessionId": "devin-native-42",
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": "tc-1",
-                            "title": "Run cargo test",
-                            "kind": "execute",
-                            "status": "pending"
-                        }
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "devin-native-42",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-1",
+                        "title": "Run cargo test",
+                        "kind": "execute",
+                        "status": "pending"
                     }
-                }),
-            )
+                }
+            }))
             .await;
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 55,
-                    "method": "session/request_permission",
-                    "params": {
-                        "sessionId": "devin-native-42",
-                        "toolCall": { "toolCallId": "tc-1", "title": "Run cargo test?" },
-                        "options": [
-                            { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" }
-                        ]
-                    }
-                }),
-            )
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 55,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "devin-native-42",
+                    "toolCall": { "toolCallId": "tc-1", "title": "Run cargo test?" },
+                    "options": [
+                        { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" }
+                    ]
+                }
+            }))
             .await;
-            let perm = read_rpc(&mut lines).await;
+            let perm = peer.read().await;
             assert_eq!(perm["id"], 55);
             assert_eq!(perm["result"]["outcome"]["optionId"], "allow-once");
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": {
-                        "sessionId": "devin-native-42",
-                        "update": {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": "All green in-app." }
-                        }
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "devin-native-42",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "All green in-app." }
                     }
-                }),
-            )
+                }
+            }))
             .await;
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": prompt["id"],
-                    "result": { "stopReason": "end_turn" }
-                }),
-            )
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn" }
+            }))
             .await;
         });
 
@@ -2567,53 +2498,41 @@ mod tests {
     async fn devin_cancel_turn_cancels_active_in_app_turn() {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let connector = mock_devin_connector(|_, _, mut lines, mut writer| async move {
-            let init = read_rpc(&mut lines).await;
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": init["id"],
-                    "result": { "protocolVersion": 1 }
-                }),
-            )
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
+            let init = peer.read().await;
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
             .await;
-            let created = read_rpc(&mut lines).await;
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": created["id"],
-                    "result": { "sessionId": "devin-cancel-live" }
-                }),
-            )
+            let created = peer.read().await;
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": created["id"],
+                "result": { "sessionId": "devin-cancel-live" }
+            }))
             .await;
-            let prompt = read_rpc(&mut lines).await;
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": {
-                        "sessionId": "devin-cancel-live",
-                        "update": {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": "working..." }
-                        }
+            let prompt = peer.read().await;
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "devin-cancel-live",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "working..." }
                     }
-                }),
-            )
+                }
+            }))
             .await;
-            let cancel = read_rpc(&mut lines).await;
+            let cancel = peer.read().await;
             assert_eq!(cancel["method"], "session/cancel");
-            send_rpc(
-                &mut writer,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": prompt["id"],
-                    "result": { "stopReason": "cancelled" }
-                }),
-            )
+            peer.send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "cancelled" }
+            }))
             .await;
         });
 
@@ -2690,57 +2609,44 @@ mod tests {
         )
         .unwrap();
 
-        let seen_key = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let seen_key_clone = std::sync::Arc::clone(&seen_key);
-        let connector = mock_devin_connector(move |api_key, adopted, mut lines, mut writer| {
-            let seen_key = std::sync::Arc::clone(&seen_key_clone);
+        let (sent_key, mut keys) = mpsc::unbounded_channel();
+        let connector = mock_connector(Vec::new(), move |spec, mut peer| {
+            let env = &spec.command.as_ref().unwrap().env;
+            let key = env.iter().find(|(key, _)| key == "WINDSURF_API_KEY");
+            sent_key.send(key.map(|(_, value)| value.clone())).unwrap();
             async move {
-                assert!(!adopted);
-                *seen_key.lock().unwrap() = api_key;
-                let init = read_rpc(&mut lines).await;
-                send_rpc(
-                    &mut writer,
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": init["id"],
-                        "result": { "protocolVersion": 1 }
-                    }),
-                )
+                let init = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
                 .await;
-                let created = read_rpc(&mut lines).await;
-                send_rpc(
-                    &mut writer,
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": created["id"],
-                        "result": { "sessionId": "devin-alt-9" }
-                    }),
-                )
+                let created = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": { "sessionId": "devin-alt-9" }
+                }))
                 .await;
-                let prompt = read_rpc(&mut lines).await;
-                send_rpc(
-                    &mut writer,
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": "devin-alt-9",
-                            "update": {
-                                "sessionUpdate": "agent_message_chunk",
-                                "content": { "type": "text", "text": "hello from alt" }
-                            }
+                let prompt = peer.read().await;
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "devin-alt-9",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "hello from alt" }
                         }
-                    }),
-                )
+                    }
+                }))
                 .await;
-                send_rpc(
-                    &mut writer,
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": prompt["id"],
-                        "result": { "stopReason": "end_turn" }
-                    }),
-                )
+                peer.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn" }
+                }))
                 .await;
             }
         });
@@ -2806,7 +2712,7 @@ mod tests {
             }
         }
         assert_eq!(reply, "hello from alt");
-        assert_eq!(seen_key.lock().unwrap().as_deref(), Some("alt-secret-key"));
+        assert_eq!(keys.try_recv().unwrap().as_deref(), Some("alt-secret-key"));
     }
 
     #[tokio::test]

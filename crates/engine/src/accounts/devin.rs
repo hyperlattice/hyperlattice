@@ -11,7 +11,6 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -57,7 +56,7 @@ async fn request_status(credentials: &Credentials) -> Result<Reading, Failure> {
     if credentials.windsurf_api_key.trim().is_empty() {
         return Err(Failure::SignedOut);
     }
-    let output = Command::new("devin")
+    let output = crate::process::command("devin")
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -129,7 +128,7 @@ fn parse_status(response: &Value) -> Option<Reading> {
 }
 
 async fn post(url: &str, body: Value) -> Result<(u16, Value), &'static str> {
-    let mut process = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" })
+    let mut process = crate::process::command(if cfg!(windows) { "curl.exe" } else { "curl" })
         .args([
             "--disable",
             "--silent",
@@ -419,7 +418,7 @@ pub(super) async fn acp_login(target: Option<PathBuf>) -> Result<(), &'static st
         None => None,
     };
     let spawn = |program: &str| {
-        let mut command = Command::new(program);
+        let mut command = crate::process::command(program);
         command
             .args(["acp", "--process-model", "in-process"])
             .env_remove("WINDSURF_API_KEY")
