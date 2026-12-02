@@ -4,13 +4,14 @@ mod devin;
 
 use chrono::{DateTime, Utc};
 use hl_core::{
-    AccountId, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall, ToolCallId,
-    ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
+    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::thread;
 
 const PER_STORE: usize = 200;
 const MAX_EVENTS: usize = 1200;
@@ -24,9 +25,8 @@ pub struct AccountRef {
     pub slug: String,
 }
 
-#[cfg(test)]
 impl AccountRef {
-    pub(super) fn from_slot(slot: hl_core::AccountSlot) -> Self {
+    pub fn from_slot(slot: AccountSlot) -> Self {
         Self {
             id: slot.id(),
             provider: slot.provider(),
@@ -98,6 +98,36 @@ fn hash(text: &str) -> u128 {
     u128::from_be_bytes(bytes)
 }
 
+fn parallel_filter_map<T, U>(items: &[T], filter: impl Fn(&T) -> Option<U> + Sync) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+{
+    if items.len() < 8 {
+        return items.iter().filter_map(filter).collect();
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(items.len());
+    if threads == 1 {
+        return items.iter().filter_map(filter).collect();
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    thread::scope(|scope| {
+        let jobs: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let filter = &filter;
+                scope.spawn(move || chunk.iter().filter_map(filter).collect::<Vec<_>>())
+            })
+            .collect();
+        jobs.into_iter()
+            .flat_map(|job| job.join().unwrap())
+            .collect()
+    })
+}
+
 pub fn scan(stores: &Stores) -> Vec<Found> {
     let mut found = Vec::new();
     for (account, home) in &stores.codex {
@@ -121,6 +151,28 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     Ok(builder.finish())
 }
 
+pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
+    match source {
+        Source::Codex(path) => codex::turn_ids(path),
+        Source::Claude(_) | Source::Devin { .. } => Ok((Vec::new(), 0)),
+    }
+}
+
+pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
+    let mut seen = 0;
+    let mut end = events.len();
+    for (index, event) in events.iter().enumerate() {
+        if matches!(event, AgentEvent::UserMessage(_)) {
+            if seen == turn {
+                end = index;
+                break;
+            }
+            seen += 1;
+        }
+    }
+    events[..end].to_vec()
+}
+
 fn modified(path: &Path) -> Option<DateTime<Utc>> {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -128,12 +180,46 @@ fn modified(path: &Path) -> Option<DateTime<Utc>> {
         .map(DateTime::<Utc>::from)
 }
 
-fn lines(path: &Path) -> Result<impl Iterator<Item = Value>, String> {
+fn lines(
+    path: &Path,
+    markers: &'static [&'static str],
+) -> Result<impl Iterator<Item = Value>, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok()))
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    Ok(std::iter::from_fn(move || {
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(count) if count > 0 => {}
+                _ => return None,
+            }
+            if markers.iter().any(|marker| line.contains(marker))
+                && let Ok(entry) = serde_json::from_str(&line)
+            {
+                return Some(entry);
+            }
+        }
+    }))
+}
+
+fn header_text(path: &Path) -> String {
+    let mut bytes = Vec::new();
+    let _ =
+        std::fs::File::open(path).and_then(|file| file.take(HEADER_BYTES).read_to_end(&mut bytes));
+    let valid = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) => line_end(&bytes[..error.valid_up_to()]),
+    };
+    bytes.truncate(valid);
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+fn line_end(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |at| at + 1)
 }
 
 fn header_lines(path: &Path) -> impl Iterator<Item = String> {
@@ -373,6 +459,34 @@ mod tests {
     }
 
     #[test]
+    fn parallel_scans_preserve_the_recency_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        for index in 0..12 {
+            std::fs::write(
+                day.join(format!("rollout-2026-01-01T00-00-{index:02}.jsonl")),
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"s{index}\",\"cwd\":\"/code/api\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":\"question {index}\"}}}}"
+                ),
+            )
+            .unwrap();
+        }
+        let stores = Stores {
+            codex: vec![(
+                AccountRef::from_slot(AccountSlot::CodexMain),
+                dir.path().to_path_buf(),
+            )],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let found = scan(&stores);
+        assert_eq!(found.len(), 12);
+        assert_eq!(found[0].native_id, "s11");
+        assert_eq!(found[11].native_id, "s0");
+    }
+
+    #[test]
     fn ids_are_stable_and_scoped_to_the_account() {
         use hl_core::AccountSlot;
         assert_eq!(
@@ -389,6 +503,31 @@ mod tests {
                 project_id(Path::new("c:/code/api"))
             );
         }
+    }
+
+    #[test]
+    fn the_header_stops_before_a_line_that_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        std::fs::write(&path, b"first\r\nsecond\n\xffbad\nafter\n").unwrap();
+        assert_eq!(
+            header_text(&path).lines().collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(header_lines(&path).collect::<Vec<_>>(), ["first", "second"]);
+    }
+
+    #[test]
+    fn the_header_keeps_a_valid_record_that_reaches_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let prefix = "{\"cwd\":\"";
+        let suffix = "\"}";
+        let padding = "x".repeat(HEADER_BYTES as usize - prefix.len() - suffix.len());
+        let record = format!("{prefix}{padding}{suffix}");
+        assert_eq!(record.len(), HEADER_BYTES as usize);
+        std::fs::write(&path, record).unwrap();
+        assert_eq!(header_text(&path).len(), HEADER_BYTES as usize);
     }
 
     #[test]

@@ -137,12 +137,12 @@ fn rows(state: &State, model: &Model) -> Vec<Row> {
         }
         return rows;
     }
-    for project in model.projects_newest_first() {
+    for (project, sessions) in model.sessions_by_project_newest_first() {
         rows.push(Row::Project(project.id));
         if state.collapsed.contains(&project.id) {
             continue;
         }
-        let sessions = pinned_first(state, model.sessions_of(project.id));
+        let sessions = pinned_first(state, sessions);
         let pinned = sessions
             .iter()
             .take_while(|session| state.pinned.contains(&session.id))

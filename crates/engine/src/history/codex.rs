@@ -1,5 +1,6 @@
 use super::{
-    AccountRef, Builder, Found, Source, header_lines, lines, modified, text_of, title_from,
+    AccountRef, Builder, Found, Source, header_lines, lines, modified, parallel_filter_map,
+    text_of, title_from, user_text,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -11,24 +12,21 @@ pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found
     collect(&home.join("sessions"), 0, &mut files);
     files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     files.truncate(limit);
-    files
-        .into_iter()
-        .filter_map(|path| {
-            let (id, cwd, first) = header(&path)?;
-            Some(Found {
-                account: account.clone(),
-                title: names
-                    .get(&id)
-                    .cloned()
-                    .or(first)
-                    .unwrap_or_else(|| "Codex session".into()),
-                native_id: id,
-                cwd,
-                updated_at: modified(&path)?,
-                source: Source::Codex(path),
-            })
+    parallel_filter_map(&files, |path| {
+        let (id, cwd, first) = header(path)?;
+        Some(Found {
+            account: account.clone(),
+            title: names
+                .get(&id)
+                .cloned()
+                .or(first)
+                .unwrap_or_else(|| "Codex session".into()),
+            native_id: id,
+            cwd,
+            updated_at: modified(path)?,
+            source: Source::Codex(path.clone()),
         })
-        .collect()
+    })
 }
 
 fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
@@ -37,7 +35,11 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() && depth < 4 {
+        let is_dir = entry.file_type().map_or_else(
+            |_| path.is_dir(),
+            |kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()),
+        );
+        if is_dir && depth < 4 {
             collect(&path, depth + 1, files);
         } else if path
             .file_name()
@@ -92,9 +94,42 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     Some((id?, cwd?, title))
 }
 
+fn has_attachment(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part["type"]
+                .as_str()
+                .is_some_and(|kind| kind != "input_text")
+        })
+    })
+}
+
+pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
+    let mut turns = Vec::new();
+    let mut user_messages = 0;
+    for entry in lines(path, &["\"turn_context\"", "\"response_item\""])? {
+        if entry["type"] == "turn_context"
+            && let Some(id) = entry["payload"]["turn_id"].as_str()
+            && !turns.iter().any(|known| known == id)
+        {
+            turns.push(id.to_owned());
+        }
+        if entry["type"] == "response_item"
+            && entry["payload"]["type"] == "message"
+            && entry["payload"]["role"] == "user"
+        {
+            let content = &entry["payload"]["content"];
+            if has_attachment(content) || user_text(&text_of(content)).is_some() {
+                user_messages += 1;
+            }
+        }
+    }
+    Ok((turns, user_messages))
+}
+
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let mut builder = Builder::default();
-    for entry in lines(path)? {
+    for entry in lines(path, &["\"response_item\""])? {
         if entry["type"] != "response_item" {
             continue;
         }
@@ -102,7 +137,15 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
         let call = item["call_id"].as_str().unwrap_or_default();
         match item["type"].as_str().unwrap_or_default() {
             "message" => match item["role"].as_str() {
-                Some("user") => builder.user(&text_of(&item["content"])),
+                Some("user") => {
+                    let content = &item["content"];
+                    let text = text_of(content);
+                    if user_text(&text).is_some() {
+                        builder.user(&text);
+                    } else if has_attachment(content) {
+                        builder.user("[attachment]");
+                    }
+                }
                 Some("assistant") => builder.assistant(&text_of(&item["content"])),
                 _ => {}
             },
@@ -143,11 +186,15 @@ mod tests {
         let mut file = std::fs::File::create(&path).unwrap();
         for line in [
             r#"{"type":"session_meta","payload":{"id":"abc","cwd":"/code/api"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/code/api"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/code/api"}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"add retry to the client"}]}}"#,
             r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}","call_id":"c1"}}"#,
             r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-2","cwd":"/code/api"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"file:image.png"}]}}"#,
         ] {
             writeln!(file, "{line}").unwrap();
         }
@@ -164,6 +211,9 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Add retry");
         assert_eq!(found[0].cwd, PathBuf::from("/code/api"));
+        let (ids, users) = turn_ids(&path).unwrap();
+        assert_eq!(ids, ["turn-1", "turn-2"]);
+        assert_eq!(users, 2);
         let events = load(&path).unwrap().finish();
         assert_eq!(
             events[0],
@@ -174,5 +224,6 @@ mod tests {
         );
         assert!(matches!(events[2], AgentEvent::ToolUpdate(_)));
         assert_eq!(events[3], AgentEvent::TextDelta("Done.".into()));
+        assert_eq!(events[5], AgentEvent::UserMessage("[attachment]".into()));
     }
 }

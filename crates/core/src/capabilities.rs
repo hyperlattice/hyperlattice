@@ -11,6 +11,7 @@ pub struct Capabilities {
     pub images: bool,
     pub mentions: bool,
     pub subagents: bool,
+    pub stop_subagents: bool,
     pub models: Vec<ModelInfo>,
     pub modes: Vec<ModeInfo>,
     pub permission_modes: Vec<ModeInfo>,

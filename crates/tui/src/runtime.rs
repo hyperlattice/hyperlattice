@@ -301,6 +301,10 @@ async fn event_loop(
         }
         for effect in effects {
             let failure = match effect {
+                Effect::Alert => write!(io::stdout(), "\x07")
+                    .and_then(|()| io::stdout().flush())
+                    .err()
+                    .map(|error| error.to_string()),
                 Effect::Quit => {
                     let _ = engine.send(EngineCommand::Shutdown);
                     return Ok(());
@@ -308,10 +312,6 @@ async fn event_loop(
                 Effect::Engine(command) => {
                     let _ = engine.send(command);
                     None
-                }
-                Effect::Bell => {
-                    print!("\x07");
-                    io::stdout().flush().err().map(|error| error.to_string())
                 }
                 Effect::Launch(launch) => {
                     let result = hand_off(terminal, input, &launch).await;
@@ -387,7 +387,8 @@ async fn event_loop(
                 }
                 Effect::ImportSessionFile(path) => match std::fs::read_to_string(&path) {
                     Ok(content) => {
-                        let (title, events) = crate::transcript::Transcript::from_jsonl(&content);
+                        let (title, exported_cwd, events) =
+                            crate::transcript::Transcript::from_jsonl(&content);
                         if events.is_empty() {
                             Some(format!("No session messages found in {}.", path.display()))
                         } else {
@@ -396,10 +397,11 @@ async fn event_loop(
                                     .map(|s| s.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| "Imported session".into())
                             });
-                            let cwd = path
-                                .parent()
+                            let cwd = exported_cwd
                                 .filter(|p| p.is_dir())
-                                .map(Path::to_path_buf)
+                                .or_else(|| {
+                                    path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+                                })
                                 .or_else(|| std::env::current_dir().ok())
                                 .unwrap_or_else(|| PathBuf::from("."));
                             let _ = actions.send(Action::SessionImported { title, cwd, events });
@@ -1281,6 +1283,120 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
             Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
             Err(err) => notify(NoticeLevel::Error, format!("Could not push: {err}")),
         },
+        GitAction::FinishWorktree {
+            session,
+            cwd,
+            root,
+            branch,
+        } => {
+            let status = git_command(&cwd).args(["status", "--porcelain"]).output();
+            match status {
+                Ok(out) if out.status.success() && out.stdout.is_empty() => {}
+                Ok(out) if out.status.success() => {
+                    notify(
+                        NoticeLevel::Warning,
+                        "Worktree has uncommitted or untracked files; commit, stash, or remove them first.".into(),
+                    );
+                    return;
+                }
+                Ok(out) => {
+                    notify(NoticeLevel::Warning, git_error(&out));
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not inspect the worktree: {err}"),
+                    );
+                    return;
+                }
+            }
+            let attached = git_command(&cwd)
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .output();
+            match attached {
+                Ok(out) if out.status.success() => {}
+                Ok(_) => {
+                    notify(
+                        NoticeLevel::Warning,
+                        "Worktree HEAD is detached; attach it to a branch before cleanup.".into(),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not inspect the worktree HEAD: {err}"),
+                    );
+                    return;
+                }
+            }
+            let merged = git_command(&root)
+                .args(["merge-base", "--is-ancestor", &branch, "HEAD"])
+                .output();
+            match merged {
+                Ok(out) if out.status.success() => {}
+                Ok(out) if out.status.code() == Some(1) => {
+                    notify(
+                        NoticeLevel::Warning,
+                        format!(
+                            "Branch {branch} is not merged into the main checkout; merge it or create a PR first."
+                        ),
+                    );
+                    return;
+                }
+                Ok(out) => {
+                    notify(NoticeLevel::Warning, git_error(&out));
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not inspect the worktree branch: {err}"),
+                    );
+                    return;
+                }
+            }
+            let removed = git_command(&root)
+                .args(["worktree", "remove"])
+                .arg(&cwd)
+                .output();
+            match removed {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    notify(NoticeLevel::Warning, git_error(&out));
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not remove the worktree: {err}"),
+                    );
+                    return;
+                }
+            }
+            let branch_removed = git_command(&root).args(["branch", "-d", &branch]).output();
+            match branch_removed {
+                Ok(out) if out.status.success() => {
+                    notify(
+                        NoticeLevel::Success,
+                        "Finished worktree and deleted its branch.".into(),
+                    );
+                }
+                Ok(out) => notify(
+                    NoticeLevel::Warning,
+                    format!(
+                        "Worktree removed, but the branch remains: {}",
+                        git_error(&out)
+                    ),
+                ),
+                Err(err) => notify(
+                    NoticeLevel::Warning,
+                    format!("Worktree removed, but the branch could not be deleted: {err}"),
+                ),
+            }
+            let _ = actions.send(Action::WorktreeFinished { session });
+        }
         GitAction::CreatePr { cwd, title } => {
             let gh = executable("gh");
             let output = std::process::Command::new(&gh)
@@ -1726,5 +1842,149 @@ mod tests {
             &state,
             &Action::Tick(now + Duration::milliseconds(400))
         ));
+    }
+
+    use hl_core::SessionId;
+
+    fn git_ok(cwd: &Path, args: &[&str]) {
+        let output = git_command(cwd).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("README.md"), "test\n").unwrap();
+        git_ok(&root, &["add", "README.md"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        (dir, root)
+    }
+
+    #[test]
+    fn finish_worktree_removes_only_clean_merged_worktrees() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("feature");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "feature", wt.to_str().unwrap()],
+        );
+        let session = SessionId::random();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session,
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "feature".into(),
+            },
+            &actions,
+        );
+        assert!(!wt.exists());
+        let branches = git_command(&root)
+            .args(["branch", "--list", "feature"])
+            .output()
+            .unwrap();
+        assert!(branches.stdout.is_empty());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { session: id } if id == session);
+        }
+        assert!(finished);
+    }
+
+    #[test]
+    fn finish_worktree_refuses_dirty_worktrees() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("dirty");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "dirty", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("new.txt"), "dirty").unwrap();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "dirty".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { .. });
+        }
+        assert!(!finished);
+    }
+
+    #[test]
+    fn finish_worktree_refuses_detached_heads() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("detached");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "detached", wt.to_str().unwrap()],
+        );
+        git_ok(&wt, &["switch", "--detach"]);
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "detached".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { .. });
+        }
+        assert!(!finished);
+    }
+
+    #[test]
+    fn finish_worktree_refuses_unmerged_branches() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("unmerged");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "unmerged", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("change.txt"), "unmerged").unwrap();
+        git_ok(&wt, &["add", "change.txt"]);
+        git_ok(&wt, &["commit", "-m", "unmerged"]);
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "unmerged".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let branches = git_command(&root)
+            .args(["branch", "--list", "unmerged"])
+            .output()
+            .unwrap();
+        assert!(!branches.stdout.is_empty());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { .. });
+        }
+        assert!(!finished);
     }
 }

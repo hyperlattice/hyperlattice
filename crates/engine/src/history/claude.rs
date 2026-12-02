@@ -1,5 +1,6 @@
 use super::{
-    AccountRef, Builder, Found, Source, header_lines, lines, modified, text_of, title_from,
+    AccountRef, Builder, Found, Source, header_text, lines, modified, parallel_filter_map, text_of,
+    title_from,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -28,20 +29,17 @@ pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found
             .collect();
     files.sort_by_key(|file| std::cmp::Reverse(file.0));
     files.truncate(limit);
-    files
-        .into_iter()
-        .filter_map(|(updated_at, path)| {
-            let (cwd, title) = header(&path)?;
-            Some(Found {
-                account: account.clone(),
-                native_id: path.file_stem()?.to_string_lossy().into_owned(),
-                title: title?,
-                cwd,
-                updated_at,
-                source: Source::Claude(path),
-            })
+    parallel_filter_map(&files, |(updated_at, path)| {
+        let (cwd, title) = header(path)?;
+        Some(Found {
+            account: account.clone(),
+            native_id: path.file_stem()?.to_string_lossy().into_owned(),
+            title: title?,
+            cwd,
+            updated_at: *updated_at,
+            source: Source::Claude(path.clone()),
         })
-        .collect()
+    })
 }
 
 fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
@@ -49,7 +47,7 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut custom = None;
     let mut generated = None;
     let mut first = None;
-    for line in header_lines(path) {
+    for line in header_text(path).lines() {
         let wanted = cwd.is_none()
             || line.contains("\"custom-title\"")
             || line.contains("\"ai-title\"")
@@ -57,7 +55,7 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
         if !wanted {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if cwd.is_none() {
@@ -91,7 +89,7 @@ fn user_blocks(content: &Value) -> String {
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let mut builder = Builder::default();
-    for entry in lines(path)? {
+    for entry in lines(path, &["\"user\"", "\"assistant\""])? {
         if entry["isSidechain"] == true || entry["isMeta"] == true {
             continue;
         }
