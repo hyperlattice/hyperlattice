@@ -30,6 +30,9 @@ fn main() {
             parent: None,
         })
         .collect();
+    state.model.apply(hl_core::EngineEvent::SessionUpserted(
+        state.model.sessions[0].clone(),
+    ));
     for query in ["", "zzz-no-match", "session"] {
         state.palette = Default::default();
         press(&mut state, "ctrl+p");

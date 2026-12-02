@@ -34,6 +34,9 @@ fn main() {
             parent: None,
         })
         .collect();
+    state.model.apply(hl_core::EngineEvent::SessionUpserted(
+        state.model.sessions[0].clone(),
+    ));
     let _ = render(&state);
     let start = Instant::now();
     for _ in 0..iterations {
