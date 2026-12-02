@@ -417,6 +417,12 @@ fn on_stop_task(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     if let Some(agent) = subagents.get(subagent_index)
         && let Some(session) = cx.model.active
     {
+        if matches!(agent.status, ToolStatus::Completed | ToolStatus::Failed) {
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: "Only running subagents can be stopped.".into(),
+            })];
+        }
         let can_stop = cx
             .model
             .active_session()
@@ -1060,6 +1066,34 @@ mod tests {
             .get_mut(&account)
             .unwrap()
             .stop_subagents = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::SubagentUpdate(SubagentInfo {
+                    id: "sub-1".into(),
+                    title: "Inspect auth".into(),
+                    kind: "explore".into(),
+                    status: ToolStatus::Completed,
+                    summary: "Done".into(),
+                }),
+            }),
+        );
+        assert!(press(&mut state, "x").is_empty());
+        assert!(render(&state).contains("Only running subagents can be stopped"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::SubagentUpdate(SubagentInfo {
+                    id: "sub-1".into(),
+                    title: "Inspect auth".into(),
+                    kind: "explore".into(),
+                    status: ToolStatus::InProgress,
+                    summary: "Reading files".into(),
+                }),
+            }),
+        );
         assert_eq!(
             press(&mut state, "x"),
             vec![Effect::Engine(EngineCommand::StopSubagent {
