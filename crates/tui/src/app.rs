@@ -151,6 +151,7 @@ pub enum GitAction {
 pub enum Effect {
     Engine(EngineCommand),
     Quit,
+    Bell,
     CopyText(String),
     ReadClipboard,
     SavePrefs,
@@ -1202,6 +1203,15 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .map_or_else(|| "A session".to_owned(), |meta| meta.title.clone())
     };
     let mut touches_active = false;
+    if let EngineEvent::SessionStatus { session, status } = &event {
+        let was = state.model.status.get(session);
+        if *status == SessionStatus::WaitingPermission
+            && was != Some(&SessionStatus::WaitingPermission)
+            && active != Some(*session)
+        {
+            follow_ups.push(Action::Effect(Effect::Bell));
+        }
+    }
     match &event {
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -1264,6 +1274,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         follow_ups.push(Action::Composer(composer::Msg::TurnEnded(*session)));
                     }
                     if !touches_active && *reason == StopReason::EndTurn {
+                        follow_ups.push(Action::Effect(Effect::Bell));
                         follow_ups.push(notice(
                             NoticeLevel::Success,
                             format!("{} finished", title(*session)),
@@ -1288,10 +1299,13 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                         proposal: proposal.clone(),
                     }));
                 }
-                AgentEvent::Error(_) if !touches_active => follow_ups.push(notice(
-                    NoticeLevel::Error,
-                    format!("{} failed", title(*session)),
-                )),
+                AgentEvent::Error(_) if !touches_active => {
+                    follow_ups.push(Action::Effect(Effect::Bell));
+                    follow_ups.push(notice(
+                        NoticeLevel::Error,
+                        format!("{} failed", title(*session)),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -3034,6 +3048,61 @@ mod tests {
                 attachments: Vec::new(),
             })]
         );
+    }
+
+    #[test]
+    fn background_completion_failure_and_permission_ring_the_bell() {
+        let mut state = booted(100, 30);
+        let active = state.model.active.unwrap();
+        let background = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != active)
+            .unwrap()
+            .id;
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(effects.contains(&Effect::Bell));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: background,
+                event: AgentEvent::Error(hl_core::ProviderError {
+                    message: "failed".into(),
+                    retryable: false,
+                }),
+            }),
+        );
+        assert!(effects.contains(&Effect::Bell));
+
+        state.model.status.insert(background, SessionStatus::Idle);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session: background,
+                status: SessionStatus::WaitingPermission,
+            }),
+        );
+        assert!(effects.contains(&Effect::Bell));
+
+        state.model.active = Some(background);
+        state.model.status.insert(background, SessionStatus::Idle);
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionStatus {
+                session: background,
+                status: SessionStatus::WaitingPermission,
+            }),
+        );
+        assert!(!effects.contains(&Effect::Bell));
     }
 
     #[test]

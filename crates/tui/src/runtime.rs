@@ -236,6 +236,10 @@ async fn event_loop(
                     let _ = engine.send(command);
                     None
                 }
+                Effect::Bell => {
+                    print!("\x07");
+                    io::stdout().flush().err().map(|error| error.to_string())
+                }
                 Effect::Launch(launch) => {
                     let result = hand_off(terminal, input, &launch).await;
                     let _ = engine.send(EngineCommand::LaunchEnded {
