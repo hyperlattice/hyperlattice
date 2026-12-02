@@ -3441,6 +3441,54 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_copy_last_copies_the_originating_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        for (chat, text) in [(session, "source reply"), (other, "other reply")] {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session: chat,
+                    event: AgentEvent::TextDelta(text.into()),
+                }),
+            );
+        }
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /copy-last");
+        press(&mut state, "enter");
+        update(&mut state, Action::SelectSession(other));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CopyText(text) if text.contains("source reply"))),
+            "{effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::CopyText(text) if text.contains("other reply"))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn a_queued_name_command_renames_the_originating_chat() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
