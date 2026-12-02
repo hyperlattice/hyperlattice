@@ -1046,10 +1046,14 @@ impl CodeLexer {
                 && let Some((_, close)) = self.block_comment
             {
                 let end = find_bytes(bytes, index, close.as_bytes()).unwrap_or(bytes.len());
-                tokens.push((CodeToken::Comment, &text[index..end]));
-                index = end;
-                if index < bytes.len() {
-                    index = (index + close.len()).min(bytes.len());
+                let token_end = if end < bytes.len() {
+                    end + close.len()
+                } else {
+                    end
+                };
+                tokens.push((CodeToken::Comment, &text[index..token_end]));
+                index = token_end;
+                if end < bytes.len() {
                     self.state = LexerState::Normal;
                 }
                 continue;
@@ -1322,6 +1326,21 @@ mod tests {
             span.style == theme.pair(Role::Warning, Role::MarkdownCodeBg)
                 && span.content.contains("42")
         }));
+    }
+
+    #[test]
+    fn multiline_comments_preserve_their_closing_delimiter() {
+        let lines = code_lines("/* start\nmiddle\nend */ after", "rust", &Theme::dark());
+        let rendered = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rendered, ["/* start", "middle", "end */ after"]);
     }
 
     #[test]
