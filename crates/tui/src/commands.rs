@@ -7,6 +7,7 @@ use crate::{
 pub struct Command {
     pub id: String,
     pub arg: Option<String>,
+    pub session: Option<hl_core::SessionId>,
 }
 
 impl Command {
@@ -14,6 +15,7 @@ impl Command {
         Self {
             id: id.into(),
             arg: None,
+            session: None,
         }
     }
 
@@ -21,6 +23,7 @@ impl Command {
         Self {
             id: id.into(),
             arg: Some(arg.into()),
+            session: None,
         }
     }
 
