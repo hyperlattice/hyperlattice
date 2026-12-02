@@ -206,17 +206,35 @@ fn assistant(text: &str, theme: &Theme, width: u16) -> Rc<[Row]> {
             .get_mut(&width)
             .and_then(|rows| rows.remove(text))
             .unwrap_or_else(|| assistant_rows(text, theme, width).into());
-        if memo.bytes + text.len() > MEMO_BYTES {
-            memo.previous = std::mem::take(&mut memo.current);
-            memo.bytes = 0;
+        let weight = rendered_weight(text, &rows);
+        if weight <= MEMO_BYTES / 2 {
+            if memo.bytes + weight > MEMO_BYTES {
+                memo.previous = std::mem::take(&mut memo.current);
+                memo.bytes = 0;
+            }
+            memo.bytes += weight;
+            memo.current
+                .entry(width)
+                .or_default()
+                .insert(text.to_owned(), Rc::clone(&rows));
         }
-        memo.bytes += text.len();
-        memo.current
-            .entry(width)
-            .or_default()
-            .insert(text.to_owned(), Rc::clone(&rows));
         rows
     })
+}
+
+fn rendered_weight(text: &str, rows: &[Row]) -> usize {
+    let rendered: usize = rows
+        .iter()
+        .map(|row| {
+            row.line
+                .spans
+                .iter()
+                .map(|span| span.content.len())
+                .sum::<usize>()
+                + row.copy.as_ref().map_or(0, |copy| copy.len())
+        })
+        .sum();
+    text.len() + rendered
 }
 
 fn assistant_rows(text: &str, theme: &Theme, width: u16) -> Vec<Row> {
