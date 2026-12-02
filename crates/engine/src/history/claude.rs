@@ -1,6 +1,6 @@
 use super::{
-    AccountRef, Builder, Found, Source, header_text, lines, modified, parallel_filter_map, text_of,
-    title_from,
+    AccountRef, Builder, Found, Source, lines, modified, parallel_filter_map, scan_header,
+    tail_values, text_of, title_from,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -47,31 +47,30 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut custom = None;
     let mut generated = None;
     let mut first = None;
-    for line in header_text(path).lines() {
+    scan_header(path, |line| {
         let wanted = cwd.is_none()
             || line.contains("\"custom-title\"")
             || line.contains("\"ai-title\"")
             || (first.is_none() && line.contains("\"user\""));
-        if !wanted {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if cwd.is_none() {
-            cwd = entry["cwd"].as_str().map(PathBuf::from);
-        }
-        match entry["type"].as_str() {
-            Some("custom-title") => custom = entry["customTitle"].as_str().map(str::to_owned),
-            Some("ai-title") => generated = entry["aiTitle"].as_str().map(str::to_owned),
-            Some("user")
-                if first.is_none() && entry["isSidechain"] != true && entry["isMeta"] != true =>
-            {
-                first = title_from(&user_blocks(&entry["message"]["content"]));
+        if wanted && let Ok(entry) = serde_json::from_str::<Value>(line) {
+            if cwd.is_none() {
+                cwd = entry["cwd"].as_str().map(PathBuf::from);
             }
-            _ => {}
+            match entry["type"].as_str() {
+                Some("custom-title") => custom = entry["customTitle"].as_str().map(str::to_owned),
+                Some("ai-title") => generated = entry["aiTitle"].as_str().map(str::to_owned),
+                Some("user")
+                    if first.is_none()
+                        && entry["isSidechain"] != true
+                        && entry["isMeta"] != true =>
+                {
+                    first = title_from(&user_blocks(&entry["message"]["content"]));
+                }
+                _ => {}
+            }
         }
-    }
+        true
+    });
     Some((cwd?, custom.or(generated).or(first)))
 }
 
@@ -88,8 +87,19 @@ fn user_blocks(content: &Value) -> String {
 }
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
+    let markers = &["\"user\"", "\"assistant\""];
+    if let Some(values) = tail_values(path, markers)? {
+        let builder = build(values);
+        if builder.enough() {
+            return Ok(builder);
+        }
+    }
+    Ok(build(lines(path, markers)?))
+}
+
+fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
     let mut builder = Builder::default();
-    for entry in lines(path, &["\"user\"", "\"assistant\""])? {
+    for entry in entries {
         if entry["isSidechain"] == true || entry["isMeta"] == true {
             continue;
         }
@@ -130,7 +140,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
             _ => {}
         }
     }
-    Ok(builder)
+    builder
 }
 
 #[cfg(test)]

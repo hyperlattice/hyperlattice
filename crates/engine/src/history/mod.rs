@@ -9,7 +9,7 @@ use hl_core::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -17,6 +17,15 @@ const PER_STORE: usize = 200;
 const MAX_EVENTS: usize = 1200;
 const MAX_OUTPUT: usize = 4000;
 const HEADER_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(not(test))]
+const LOAD_TAIL_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(test)]
+const LOAD_TAIL_BYTES: u64 = 512 * 1024;
+const LOAD_TAIL_RECORDS: usize = MAX_EVENTS + MAX_EVENTS / 2;
+#[cfg(not(test))]
+const TAIL_CHUNK: usize = 256 * 1024;
+#[cfg(test)]
+const TAIL_CHUNK: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountRef {
@@ -203,31 +212,107 @@ fn lines(
     }))
 }
 
-fn header_text(path: &Path) -> String {
-    let mut bytes = Vec::new();
-    let _ =
-        std::fs::File::open(path).and_then(|file| file.take(HEADER_BYTES).read_to_end(&mut bytes));
-    let valid = match std::str::from_utf8(&bytes) {
-        Ok(_) => bytes.len(),
-        Err(error) => line_end(&bytes[..error.valid_up_to()]),
-    };
-    bytes.truncate(valid);
-    String::from_utf8(bytes).unwrap_or_default()
-}
-
-fn line_end(bytes: &[u8]) -> usize {
-    bytes
+fn tail_record(bytes: &[u8], markers: &'static [&'static str]) -> Option<Value> {
+    if markers
         .iter()
-        .rposition(|&byte| byte == b'\n')
-        .map_or(0, |at| at + 1)
+        .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
+    {
+        serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()
+    } else {
+        None
+    }
 }
 
-fn header_lines(path: &Path) -> impl Iterator<Item = String> {
-    std::fs::File::open(path).ok().into_iter().flat_map(|file| {
-        BufReader::new(file.take(HEADER_BYTES))
-            .lines()
-            .map_while(Result::ok)
-    })
+fn tail_values(
+    path: &Path,
+    markers: &'static [&'static str],
+) -> Result<Option<Vec<Value>>, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let length = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .len();
+    if length <= TAIL_CHUNK as u64 {
+        return Ok(None);
+    }
+    let mut position = length;
+    let mut fragments: Vec<Vec<u8>> = Vec::new();
+    let mut records = Vec::new();
+    let mut scanned = 0u64;
+    'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records.len() < LOAD_TAIL_RECORDS {
+        let size = position.min(TAIL_CHUNK as u64) as usize;
+        position -= size as u64;
+        scanned += size as u64;
+        let mut chunk = vec![0; size];
+        file.seek(SeekFrom::Start(position))
+            .and_then(|_| file.read_exact(&mut chunk))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut cursor = chunk.len();
+        while let Some(newline) = memchr::memrchr(b'\n', &chunk[..cursor]) {
+            let suffix = &chunk[newline + 1..cursor];
+            if !suffix.is_empty() || !fragments.is_empty() {
+                let line;
+                let bytes = if fragments.is_empty() {
+                    suffix
+                } else {
+                    let mut assembled = Vec::with_capacity(
+                        suffix.len() + fragments.iter().map(Vec::len).sum::<usize>(),
+                    );
+                    assembled.extend_from_slice(suffix);
+                    for fragment in &fragments {
+                        assembled.extend_from_slice(fragment);
+                    }
+                    line = assembled;
+                    &line
+                };
+                if let Some(value) = tail_record(bytes, markers) {
+                    records.push(value);
+                }
+                fragments.clear();
+                if records.len() >= LOAD_TAIL_RECORDS {
+                    break 'chunks;
+                }
+            }
+            cursor = newline;
+        }
+        if cursor > 0 {
+            fragments.insert(0, chunk[..cursor].to_vec());
+        }
+    }
+    if position == 0 && !fragments.is_empty() {
+        let line = fragments.iter().fold(
+            Vec::with_capacity(fragments.iter().map(Vec::len).sum()),
+            |mut line, fragment| {
+                line.extend_from_slice(fragment);
+                line
+            },
+        );
+        if let Some(value) = tail_record(&line, markers) {
+            records.push(value);
+        }
+    }
+    if records.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    records.reverse();
+    Ok(Some(records))
+}
+
+fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let mut reader = BufReader::new(file.take(HEADER_BYTES));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if inspect(&line) => {}
+            Ok(_) => break,
+        }
+    }
 }
 
 fn title_from(text: &str) -> Option<String> {
@@ -356,6 +441,14 @@ struct Builder {
 }
 
 impl Builder {
+    fn enough(&self) -> bool {
+        self.events.len() > MAX_EVENTS
+            && self
+                .events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::UserMessage(_)))
+    }
+
     fn user(&mut self, text: &str) {
         let Some(text) = user_text(text) else {
             return;
@@ -433,6 +526,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tail_without_a_turn_start_is_not_enough() {
+        let mut builder = Builder::default();
+        for _ in 0..=MAX_EVENTS {
+            builder.assistant("answer");
+        }
+        assert!(!builder.enough());
+        builder.user("question");
+        assert!(builder.enough());
+    }
+
+    #[test]
     fn injected_context_is_not_a_user_message() {
         assert_eq!(
             user_text("<environment_context>\n  <cwd>x</cwd>\n</environment_context>"),
@@ -487,6 +591,34 @@ mod tests {
     }
 
     #[test]
+    fn tail_values_reads_complete_records_backwards_in_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let mut lines = Vec::new();
+        for index in 0..30 {
+            lines.push(format!("{{\"marker\":\"yes\",\"index\":{index}}}"));
+        }
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let values = tail_values(&path, &["\"marker\""]).unwrap().unwrap();
+        let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
+        assert_eq!(indexes, (0..30).map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tail_values_crosses_a_long_record_without_losing_later_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let long_record = format!("{{\"noise\":\"{}\"}}", "x".repeat(10_000));
+        let text = format!(
+            "{{\"marker\":\"yes\",\"index\":1}}\n{long_record}\n{{\"marker\":\"yes\",\"index\":2}}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        let values = tail_values(&path, &["\"marker\""]).unwrap().unwrap();
+        let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
+        assert_eq!(indexes, [Some(1), Some(2)]);
+    }
+
+    #[test]
     fn ids_are_stable_and_scoped_to_the_account() {
         use hl_core::AccountSlot;
         assert_eq!(
@@ -510,11 +642,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chat.jsonl");
         std::fs::write(&path, b"first\r\nsecond\n\xffbad\nafter\n").unwrap();
-        assert_eq!(
-            header_text(&path).lines().collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-        assert_eq!(header_lines(&path).collect::<Vec<_>>(), ["first", "second"]);
+        let mut seen = Vec::new();
+        scan_header(&path, |line| {
+            seen.push(line.trim_end().to_owned());
+            true
+        });
+        assert_eq!(seen, ["first", "second"]);
     }
 
     #[test]
@@ -527,7 +660,12 @@ mod tests {
         let record = format!("{prefix}{padding}{suffix}");
         assert_eq!(record.len(), HEADER_BYTES as usize);
         std::fs::write(&path, record).unwrap();
-        assert_eq!(header_text(&path).len(), HEADER_BYTES as usize);
+        let mut length = 0;
+        scan_header(&path, |line| {
+            length += line.len();
+            true
+        });
+        assert_eq!(length, HEADER_BYTES as usize);
     }
 
     #[test]

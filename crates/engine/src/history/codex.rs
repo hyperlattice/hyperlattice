@@ -1,6 +1,6 @@
 use super::{
-    AccountRef, Builder, Found, Source, header_lines, lines, modified, parallel_filter_map,
-    text_of, title_from, user_text,
+    AccountRef, Builder, Found, Source, lines, modified, parallel_filter_map, scan_header,
+    tail_values, text_of, title_from, user_text,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -52,45 +52,50 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
 }
 
 fn thread_names(home: &Path) -> HashMap<String, String> {
-    header_lines(&home.join("session_index.jsonl"))
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-        .filter_map(|entry| {
-            let name = entry["thread_name"].as_str()?.trim();
-            let id = entry["id"].as_str()?;
-            (!name.is_empty()).then(|| (id.to_owned(), name.to_owned()))
-        })
-        .collect()
+    let mut names = HashMap::new();
+    scan_header(&home.join("session_index.jsonl"), |line| {
+        if let Ok(entry) = serde_json::from_str::<Value>(line)
+            && let Some(name) = entry["thread_name"].as_str().map(str::trim)
+            && let Some(id) = entry["id"].as_str()
+            && !name.is_empty()
+        {
+            names.insert(id.to_owned(), name.to_owned());
+        }
+        true
+    });
+    names
 }
 
 fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     let mut id = None;
     let mut cwd = None;
     let mut title = None;
-    for line in header_lines(path).take(400) {
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let payload = &entry["payload"];
-        match entry["type"].as_str() {
-            Some("session_meta") => {
-                id = payload["id"].as_str().map(str::to_owned);
-                cwd = payload["cwd"].as_str().map(PathBuf::from);
+    let mut read = 0;
+    scan_header(path, |line| {
+        read += 1;
+        if let Ok(entry) = serde_json::from_str::<Value>(line) {
+            let payload = &entry["payload"];
+            match entry["type"].as_str() {
+                Some("session_meta") => {
+                    id = payload["id"].as_str().map(str::to_owned);
+                    cwd = payload["cwd"].as_str().map(PathBuf::from);
+                }
+                None if id.is_none() => id = entry["id"].as_str().map(str::to_owned),
+                Some("turn_context") if cwd.is_none() => {
+                    cwd = payload["cwd"].as_str().map(PathBuf::from);
+                }
+                Some("response_item")
+                    if title.is_none()
+                        && payload["type"] == "message"
+                        && payload["role"] == "user" =>
+                {
+                    title = title_from(&text_of(&payload["content"]));
+                }
+                _ => {}
             }
-            None if id.is_none() => id = entry["id"].as_str().map(str::to_owned),
-            Some("turn_context") if cwd.is_none() => {
-                cwd = payload["cwd"].as_str().map(PathBuf::from);
-            }
-            Some("response_item")
-                if title.is_none() && payload["type"] == "message" && payload["role"] == "user" =>
-            {
-                title = title_from(&text_of(&payload["content"]));
-            }
-            _ => {}
         }
-        if id.is_some() && cwd.is_some() && title.is_some() {
-            break;
-        }
-    }
+        read < 400 && !(id.is_some() && cwd.is_some() && title.is_some())
+    });
     Some((id?, cwd?, title))
 }
 
@@ -128,8 +133,19 @@ pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
 }
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
+    let markers = &["\"response_item\""];
+    if let Some(values) = tail_values(path, markers)? {
+        let builder = build(values);
+        if builder.enough() {
+            return Ok(builder);
+        }
+    }
+    Ok(build(lines(path, markers)?))
+}
+
+fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
     let mut builder = Builder::default();
-    for entry in lines(path, &["\"response_item\""])? {
+    for entry in entries {
         if entry["type"] != "response_item" {
             continue;
         }
@@ -168,7 +184,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
             _ => {}
         }
     }
-    Ok(builder)
+    builder
 }
 
 #[cfg(test)]
@@ -176,6 +192,23 @@ mod tests {
     use super::*;
     use hl_core::AgentEvent;
     use std::io::Write;
+
+    #[test]
+    fn a_large_rollout_loads_the_same_final_turns_from_its_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut text = String::new();
+        for turn in 0..1300 {
+            text.push_str(&format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {turn}\"}}]}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {turn}\"}}]}}}}\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        let markers = &["\"response_item\""];
+        let full = build(lines(&path, markers).unwrap()).finish();
+        let tail = load(&path).unwrap().finish();
+        assert_eq!(tail, full);
+    }
 
     #[test]
     fn reads_a_codex_rollout_as_a_session_and_a_transcript() {
