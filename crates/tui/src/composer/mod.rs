@@ -2370,6 +2370,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("diff", "review.open"),
     ("branch", "git.branch"),
     ("commit", "git.commit"),
+    ("pull", "git.pull"),
     ("push", "git.push"),
     ("pr", "git.pr"),
     ("worktree", "session.newWorktree"),

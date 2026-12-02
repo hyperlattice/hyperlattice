@@ -138,6 +138,9 @@ pub enum GitAction {
         cwd: PathBuf,
         message: String,
     },
+    Pull {
+        cwd: PathBuf,
+    },
     Push {
         cwd: PathBuf,
     },
@@ -593,6 +596,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("git.branch", "Git: switch or create a branch"),
         ("git.commit", "Git: commit staged changes"),
+        ("git.pull", "Git: pull current branch (fast-forward only)"),
         ("git.push", "Git: push current branch"),
         ("git.pr", "Git: create a pull request"),
         ("project.add", "Project: add a directory"),
@@ -1950,6 +1954,11 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     cwd: meta.cwd.clone(),
                 },
             })]
+        }),
+        "git.pull" => state.model.active_session().map(|meta| {
+            vec![Action::Effect(Effect::Git(GitAction::Pull {
+                cwd: meta.cwd.clone(),
+            }))]
         }),
         "git.push" => state.model.active_session().map(|meta| {
             vec![Action::Effect(Effect::Git(GitAction::Push {
@@ -3373,6 +3382,14 @@ mod tests {
         assert!(render(&state).contains("src/auth.rs"));
         press(&mut state, "esc");
         press(&mut state, "esc");
+
+        type_text(&mut state, "/pull");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Git(GitAction::Pull {
+                cwd: session.cwd.clone(),
+            })]
+        );
 
         assert_eq!(
             press(&mut state, "alt+b"),
