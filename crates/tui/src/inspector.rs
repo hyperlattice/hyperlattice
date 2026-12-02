@@ -237,6 +237,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::SyncTasks(tasks) => {
             state.shell_tasks = tasks;
+            if state.open == Some(Tab::Tasks) {
+                state.cursor = state
+                    .cursor
+                    .min(row_count(state, Tab::Tasks, cx.model).saturating_sub(1));
+            }
             Vec::new()
         }
         Msg::Open(tab) => open_tab(state, tab, cx),
@@ -992,10 +997,12 @@ mod tests {
     #[test]
     fn tasks_lists_and_stops_background_shells() {
         let mut state = booted(120, 32);
-        update(
-            &mut state,
-            Action::Command(crate::commands::Command::new("terminal.newShell")),
-        );
+        for _ in 0..2 {
+            update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("terminal.newShell")),
+            );
+        }
         update(&mut state, Action::Focus(crate::app::Focus::Composer));
 
         type_text(&mut state, "/tasks");
@@ -1003,6 +1010,12 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("[shell] Shell 1") && screen.contains("running"));
 
+        press(&mut state, "down");
+        let effects = press(&mut state, "x");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Terminal(crate::terminal::Operation::Close(_))
+        )));
         let effects = press(&mut state, "x");
         assert!(effects.iter().any(|effect| matches!(
             effect,
