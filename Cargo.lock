@@ -1012,6 +1012,7 @@ dependencies = [
  "dirs",
  "form_urlencoded",
  "hl-core",
+ "memchr",
  "open",
  "rusqlite",
  "serde",

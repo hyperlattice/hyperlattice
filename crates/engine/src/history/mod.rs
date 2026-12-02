@@ -9,7 +9,7 @@ use hl_core::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -17,6 +17,15 @@ const PER_STORE: usize = 200;
 const MAX_EVENTS: usize = 1200;
 const MAX_OUTPUT: usize = 4000;
 const HEADER_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(not(test))]
+const LOAD_TAIL_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(test)]
+const LOAD_TAIL_BYTES: u64 = 128 * 1024;
+const LOAD_TAIL_RECORDS: usize = MAX_EVENTS + MAX_EVENTS / 2;
+#[cfg(not(test))]
+const TAIL_CHUNK: usize = 256 * 1024;
+#[cfg(test)]
+const TAIL_CHUNK: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountRef {
@@ -181,6 +190,68 @@ fn lines(
     }))
 }
 
+fn tail_values(
+    path: &Path,
+    markers: &'static [&'static str],
+) -> Result<Option<Vec<Value>>, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let length = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .len();
+    if length <= TAIL_CHUNK as u64 {
+        return Ok(None);
+    }
+    let mut position = length;
+    let mut partial = Vec::new();
+    let mut records = Vec::new();
+    let mut scanned = 0u64;
+    'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records.len() < LOAD_TAIL_RECORDS {
+        let size = TAIL_CHUNK.min(position as usize);
+        position -= size as u64;
+        scanned += size as u64;
+        let mut chunk = vec![0; size];
+        file.seek(SeekFrom::Start(position))
+            .and_then(|_| file.read_exact(&mut chunk))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        chunk.extend_from_slice(&partial);
+        let mut end = chunk.len();
+        while let Some(newline) = chunk[..end].iter().rposition(|byte| *byte == b'\n') {
+            if newline + 1 < end {
+                let bytes = &chunk[newline + 1..end];
+                if markers
+                    .iter()
+                    .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
+                    && let Ok(value) = serde_json::from_str(&String::from_utf8_lossy(bytes))
+                {
+                    records.push(value);
+                }
+                if records.len() >= LOAD_TAIL_RECORDS {
+                    partial.clear();
+                    break 'chunks;
+                }
+            }
+            end = newline;
+        }
+        partial = chunk[..end].to_vec();
+    }
+    if position == 0
+        && !partial.is_empty()
+        && markers
+            .iter()
+            .any(|marker| memchr::memmem::find(&partial, marker.as_bytes()).is_some())
+        && let Ok(value) = serde_json::from_str(&String::from_utf8_lossy(&partial))
+    {
+        records.push(value);
+    }
+    if records.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    records.reverse();
+    Ok(Some(records))
+}
+
 fn header_text(path: &Path) -> String {
     let mut bytes = Vec::new();
     let _ =
@@ -334,6 +405,10 @@ struct Builder {
 }
 
 impl Builder {
+    fn enough(&self) -> bool {
+        self.events.len() > MAX_EVENTS
+    }
+
     fn user(&mut self, text: &str) {
         let Some(text) = user_text(text) else {
             return;
@@ -462,6 +537,20 @@ mod tests {
         assert_eq!(found.len(), 12);
         assert_eq!(found[0].native_id, "s11");
         assert_eq!(found[11].native_id, "s0");
+    }
+
+    #[test]
+    fn tail_values_reads_complete_records_backwards_in_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let mut lines = Vec::new();
+        for index in 0..30 {
+            lines.push(format!("{{\"marker\":\"yes\",\"index\":{index}}}"));
+        }
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let values = tail_values(&path, &["\"marker\""]).unwrap().unwrap();
+        let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
+        assert_eq!(indexes, (0..30).map(Some).collect::<Vec<_>>());
     }
 
     #[test]

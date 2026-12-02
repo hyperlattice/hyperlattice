@@ -1,6 +1,6 @@
 use super::{
     AccountRef, Builder, Found, Source, header_lines, lines, modified, parallel_filter_map,
-    text_of, title_from,
+    tail_values, text_of, title_from,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -95,8 +95,19 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
 }
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
+    let markers = &["\"response_item\""];
+    if let Some(values) = tail_values(path, markers)? {
+        let builder = build(values);
+        if builder.enough() {
+            return Ok(builder);
+        }
+    }
+    Ok(build(lines(path, markers)?))
+}
+
+fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
     let mut builder = Builder::default();
-    for entry in lines(path, &["\"response_item\""])? {
+    for entry in entries {
         if entry["type"] != "response_item" {
             continue;
         }
@@ -131,7 +142,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
             _ => {}
         }
     }
-    Ok(builder)
+    builder
 }
 
 #[cfg(test)]
@@ -139,6 +150,23 @@ mod tests {
     use super::*;
     use hl_core::AgentEvent;
     use std::io::Write;
+
+    #[test]
+    fn a_large_rollout_loads_the_same_final_turns_from_its_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut text = String::new();
+        for turn in 0..1300 {
+            text.push_str(&format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"question {turn}\"}}]}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer {turn}\"}}]}}}}\n"
+            ));
+        }
+        std::fs::write(&path, text).unwrap();
+        let markers = &["\"response_item\""];
+        let full = build(lines(&path, markers).unwrap()).finish();
+        let tail = load(&path).unwrap().finish();
+        assert_eq!(tail, full);
+    }
 
     #[test]
     fn reads_a_codex_rollout_as_a_session_and_a_transcript() {

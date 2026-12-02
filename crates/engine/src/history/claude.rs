@@ -1,6 +1,6 @@
 use super::{
-    AccountRef, Builder, Found, Source, header_text, lines, modified, parallel_filter_map, text_of,
-    title_from,
+    AccountRef, Builder, Found, Source, header_text, lines, modified, parallel_filter_map,
+    tail_values, text_of, title_from,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -88,8 +88,19 @@ fn user_blocks(content: &Value) -> String {
 }
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
+    let markers = &["\"user\"", "\"assistant\""];
+    if let Some(values) = tail_values(path, markers)? {
+        let builder = build(values);
+        if builder.enough() {
+            return Ok(builder);
+        }
+    }
+    Ok(build(lines(path, markers)?))
+}
+
+fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
     let mut builder = Builder::default();
-    for entry in lines(path, &["\"user\"", "\"assistant\""])? {
+    for entry in entries {
         if entry["isSidechain"] == true || entry["isMeta"] == true {
             continue;
         }
@@ -130,7 +141,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
             _ => {}
         }
     }
-    Ok(builder)
+    builder
 }
 
 #[cfg(test)]
