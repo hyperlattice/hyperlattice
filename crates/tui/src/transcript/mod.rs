@@ -20,12 +20,35 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    generation: u64,
+    revision: u64,
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            revision: 0,
+        }
+    }
+}
+
+impl PartialEq for Transcript {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +142,7 @@ fn review_export_text(result: &ReviewResult) -> String {
 
 impl Transcript {
     pub fn apply(&mut self, event: &AgentEvent) {
+        self.revision += 1;
         match event {
             AgentEvent::UserMessage(text) => self.push_user(text),
             AgentEvent::TextDelta(text) => match self.items.last_mut() {
@@ -222,6 +246,7 @@ impl Transcript {
     }
 
     pub fn push_user(&mut self, text: &str) {
+        self.revision += 1;
         self.items.push(Item::User(text.to_owned()));
     }
 
@@ -256,6 +281,7 @@ impl Transcript {
             }
         }
         self.items.truncate(end);
+        self.revision += 1;
     }
 
     pub fn last_assistant_message(&self) -> Option<&str> {
@@ -618,6 +644,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_permission(&mut self, request: &RequestId, option: &str) {
+        self.revision += 1;
         for item in &mut self.items {
             if let Item::Permission(prompt) = item
                 && prompt.id == *request
@@ -641,6 +668,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_question(&mut self, request: &RequestId, answers: Vec<(String, String)>) {
+        self.revision += 1;
         for item in &mut self.items {
             if let Item::Question(prompt) = item
                 && prompt.id == *request
@@ -666,6 +694,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_plan(&mut self, request: &RequestId, decision: PlanDecision) {
+        self.revision += 1;
         for item in &mut self.items {
             if let Item::PlanProposal(proposal) = item
                 && proposal.proposal.id == *request
@@ -727,9 +756,29 @@ struct SearchState {
     current: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct RowsKey {
+    session: Option<hl_core::SessionId>,
+    generation: u64,
+    revision: u64,
+    width: u16,
+    theme: Theme,
+    expanded: HashSet<Fold>,
+    verbose: bool,
+    show_thinking: bool,
+    cleared_from: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RowsCache {
+    key: RowsKey,
+    rows: Rc<Vec<render::Row>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct State {
     top: Option<usize>,
+    rows_cache: RefCell<Option<RowsCache>>,
     expanded: HashSet<Fold>,
     selected: Option<Fold>,
     verbose: bool,
@@ -770,7 +819,7 @@ impl Selection {
     }
 }
 
-fn selected_text(rows: &[render::Row], selection: Selection) -> String {
+fn selected_text(rows: &Rows, selection: Selection) -> String {
     let (start, end) = selection.span();
     let mut parts: Vec<String> = Vec::new();
     let mut last: Option<&std::rc::Rc<str>> = None;
@@ -808,6 +857,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             top: None,
+            rows_cache: RefCell::new(None),
             expanded: HashSet::new(),
             selected: None,
             verbose: false,
@@ -967,6 +1017,71 @@ fn banner(model: &Model, active: Option<hl_core::SessionId>, keymap: &Keymap) ->
     render::Banner { facts, tips }
 }
 
+fn rendered_rows(
+    state: &State,
+    transcript: &Transcript,
+    active: Option<hl_core::SessionId>,
+    theme: &Theme,
+    width: u16,
+) -> Rc<Vec<render::Row>> {
+    let key = RowsKey {
+        session: active,
+        generation: transcript.generation,
+        revision: transcript.revision,
+        width,
+        theme: theme.clone(),
+        expanded: state.expanded.clone(),
+        verbose: state.verbose,
+        show_thinking: state.show_thinking,
+        cleared_from: state.cleared_from,
+    };
+    if let Some(rows) = state
+        .rows_cache
+        .borrow()
+        .as_ref()
+        .filter(|cache| cache.key == key)
+        .map(|cache| Rc::clone(&cache.rows))
+    {
+        return rows;
+    }
+    let rows = Rc::new(render::rows(state, transcript, theme, width));
+    *state.rows_cache.borrow_mut() = Some(RowsCache {
+        key,
+        rows: Rc::clone(&rows),
+    });
+    rows
+}
+
+struct Rows {
+    prefix: Vec<render::Row>,
+    middle: Rc<Vec<render::Row>>,
+    suffix: Vec<render::Row>,
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        self.prefix.len() + self.middle.len() + self.suffix.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &render::Row> {
+        self.prefix
+            .iter()
+            .chain(self.middle.iter())
+            .chain(self.suffix.iter())
+    }
+
+    fn get(&self, index: usize) -> Option<&render::Row> {
+        if index < self.prefix.len() {
+            return self.prefix.get(index);
+        }
+        let index = index - self.prefix.len();
+        if index < self.middle.len() {
+            return self.middle.get(index);
+        }
+        self.suffix.get(index - self.middle.len())
+    }
+}
+
 fn all_rows(
     state: &State,
     model: &Model,
@@ -974,23 +1089,29 @@ fn all_rows(
     keymap: &Keymap,
     theme: &Theme,
     width: u16,
-) -> Vec<render::Row> {
-    let mut rows = if state.cleared_from > 0 {
+) -> Rows {
+    let prefix = if state.cleared_from > 0 {
         Vec::new()
     } else {
         render::banner(&banner(model, active, keymap), theme, width)
     };
+    let mut middle = None;
+    let mut suffix = Vec::new();
     if let Some(id) = active {
         let transcript = model.transcripts.get(&id);
         if let Some(transcript) = transcript {
-            rows.extend(render::rows(state, transcript, theme, width));
+            middle = Some(rendered_rows(state, transcript, active, theme, width));
         }
         if model.status_of(id) == SessionStatus::Running {
             let frame = model.now.timestamp_millis().div_euclid(THINKING_FRAME_MS);
-            rows.extend(render::thinking(state, transcript, frame, theme, width));
+            suffix = render::thinking(state, transcript, frame, theme, width);
         }
     }
-    rows
+    Rows {
+        prefix,
+        middle: middle.unwrap_or_else(|| Rc::new(Vec::new())),
+        suffix,
+    }
 }
 
 pub(crate) const THINKING_FRAME_MS: i64 = 400;
@@ -1008,7 +1129,7 @@ fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
     state.top = (first < limit).then_some(first);
 }
 
-fn work_rows(rows: &[render::Row]) -> Vec<(usize, Fold)> {
+fn work_rows(rows: &Rows) -> Vec<(usize, Fold)> {
     let mut targets = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if let Some(fold) = row.fold
@@ -1020,7 +1141,7 @@ fn work_rows(rows: &[render::Row]) -> Vec<(usize, Fold)> {
     targets
 }
 
-fn search_matches(rows: &[render::Row], query: &str) -> Vec<usize> {
+fn search_matches(rows: &Rows, query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
@@ -1032,7 +1153,7 @@ fn search_matches(rows: &[render::Row], query: &str) -> Vec<usize> {
         .collect()
 }
 
-fn jump_to_match(state: &mut State, rows: &[render::Row], height: u16) {
+fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
     let Some(search) = &mut state.search else {
         return;
     };
@@ -1652,7 +1773,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         .as_ref()
         .and_then(|s| matches.get(s.current).copied());
     for (offset, (y, row)) in (area.y..area.bottom())
-        .zip(rows.into_iter().skip(first))
+        .zip(rows.iter().skip(first))
         .enumerate()
     {
         let row_index = first + offset;
@@ -1660,8 +1781,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected);
         let selected = state
             .selection
-            .and_then(|selection| selection.columns(&row, row_index));
-        let mut line = row.line;
+            .and_then(|selection| selection.columns(row, row_index));
+        let mut line = row.line.clone();
         if highlighted {
             line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
         }
