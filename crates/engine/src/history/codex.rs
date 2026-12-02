@@ -110,7 +110,7 @@ fn has_attachment(content: &Value) -> bool {
 pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
     let mut turns = Vec::new();
     let mut user_messages = 0;
-    for entry in lines(path)? {
+    for entry in lines(path, &["\"turn_context\"", "\"response_item\""])? {
         if entry["type"] == "turn_context"
             && let Some(id) = entry["payload"]["turn_id"].as_str()
             && !turns.iter().any(|known| known == id)
