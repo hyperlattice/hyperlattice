@@ -1,7 +1,8 @@
 use crate::EngineHandle;
 use crate::accounts::{self, Failure, Profiles, Reading};
 use crate::agent::{
-    self, AgentCommand, AgentHandle, Connector, LaunchSpec, SessionControl, SessionNotice,
+    self, AgentCommand, AgentHandle, Connector, ForkLaunch, LaunchSpec, SessionControl,
+    SessionNotice,
 };
 use crate::history::{self, AccountRef, Found, Source, Stores};
 use crate::{acp, codex_app, spend};
@@ -84,6 +85,7 @@ struct Entry {
     account: AccountId,
     native: Option<String>,
     source: Option<Source>,
+    fork: Option<ForkLaunch>,
 }
 
 enum Pending {
@@ -499,6 +501,7 @@ impl Live {
                 account: found.account.id,
                 native: Some(found.native_id),
                 source: Some(found.source),
+                fork: None,
             },
         );
         (meta, new_project, changed)
@@ -580,6 +583,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        fork: None,
                     },
                 );
                 let id = meta.id;
@@ -629,6 +633,7 @@ impl Live {
                                 account,
                                 native: None,
                                 source: None,
+                                fork: None,
                             },
                         );
                         let id = meta.id;
@@ -650,59 +655,11 @@ impl Live {
                     }
                 }
             }
-            EngineCommand::ForkSession { session, .. } => {
-                let Some(entry) = self.sessions.get(&session) else {
-                    return;
-                };
-                let forked = SessionMeta {
-                    id: SessionId::random(),
-                    title: format!("{} (fork)", entry.meta.title),
-                    updated_at: Utc::now(),
-                    parent: Some(session),
-                    ..entry.meta.clone()
-                };
-                let account = entry.account;
-                let source = entry.source.clone();
-                let native = entry.native.clone();
-                self.sessions.insert(
-                    forked.id,
-                    Entry {
-                        meta: forked.clone(),
-                        account,
-                        native,
-                        source,
-                    },
-                );
-                let id = forked.id;
-                self.emit(EngineEvent::SessionUpserted(forked));
-                self.load_history(id);
+            EngineCommand::ForkSession { session, at_turn } => {
+                self.fork_session(session, at_turn, "fork");
             }
             EngineCommand::CloneSession { session } => {
-                let Some(entry) = self.sessions.get(&session) else {
-                    return;
-                };
-                let cloned = SessionMeta {
-                    id: SessionId::random(),
-                    title: format!("{} (clone)", entry.meta.title),
-                    updated_at: Utc::now(),
-                    parent: Some(session),
-                    ..entry.meta.clone()
-                };
-                let account = entry.account;
-                let source = entry.source.clone();
-                let native = entry.native.clone();
-                self.sessions.insert(
-                    cloned.id,
-                    Entry {
-                        meta: cloned.clone(),
-                        account,
-                        native,
-                        source,
-                    },
-                );
-                let id = cloned.id;
-                self.emit(EngineEvent::SessionUpserted(cloned));
-                self.load_history(id);
+                self.fork_session(session, None, "clone");
             }
             EngineCommand::CreateSideSession { parent } => {
                 let Some(entry) = self.sessions.get(&parent) else {
@@ -723,6 +680,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        fork: None,
                     },
                 );
                 self.emit(EngineEvent::SessionUpserted(side));
@@ -792,6 +750,7 @@ impl Live {
                             account,
                             native: None,
                             source: None,
+                            fork: None,
                         },
                     );
                     self.configs.insert(id, default_cfg.clone());
@@ -855,6 +814,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        fork: None,
                     },
                 );
                 self.emit(EngineEvent::SessionUpserted(meta));
@@ -955,7 +915,7 @@ impl Live {
                 self.close_agent(session);
                 self.launch(session, None);
             }
-            EngineCommand::LoadHistory { session } => self.load_history(session),
+            EngineCommand::LoadHistory { session } => self.load_history(session, None),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
                 let ids: Vec<AccountId> = self
@@ -1048,7 +1008,110 @@ impl Live {
         }
     }
 
-    fn load_history(&mut self, session: SessionId) {
+    fn fork_session(&mut self, session: SessionId, at_turn: Option<usize>, kind: &str) {
+        let Some(entry) = self.sessions.get(&session) else {
+            return;
+        };
+        let account = entry.account;
+        let meta = entry.meta.clone();
+        let native = entry.native.clone();
+        let mut source = entry.source.clone();
+        let provider = self.provider_of(account);
+        if provider == Some(ProviderId::Devin) {
+            return self.notice(
+                NoticeLevel::Info,
+                "This provider cannot fork chats in place yet.",
+            );
+        }
+        if source.is_none()
+            && provider == Some(ProviderId::Codex)
+            && let Some(native_id) = native.as_deref()
+        {
+            source = history::scan(&self.stores(Some(account)))
+                .into_iter()
+                .find(|found| found.native_id == native_id)
+                .map(|found| found.source);
+            if source.is_some()
+                && let Some(entry) = self.sessions.get_mut(&session)
+            {
+                entry.source = source.clone();
+            }
+        }
+        let before_turn_id = match (provider, at_turn, native.as_deref()) {
+            (_, Some(_), None) => {
+                return self.notice(
+                    NoticeLevel::Info,
+                    "There are no provider checkpoints to fork from yet.",
+                );
+            }
+            (Some(ProviderId::Codex), Some(turn), Some(_)) => {
+                let turns = source
+                    .as_ref()
+                    .and_then(|source| history::turn_ids(source).ok())
+                    .unwrap_or_default();
+                let Some(id) = turns.get(turn).cloned() else {
+                    return self.notice(
+                        NoticeLevel::Warning,
+                        "This chat does not expose a native checkpoint for that turn yet.",
+                    );
+                };
+                Some(id)
+            }
+            (Some(ProviderId::Codex), None, _) => None,
+            (_, Some(_), Some(_)) => {
+                return self.notice(
+                    NoticeLevel::Info,
+                    "This provider cannot fork at an earlier checkpoint yet.",
+                );
+            }
+            (_, None, _) => None,
+        };
+        let forked = SessionMeta {
+            id: SessionId::random(),
+            title: format!("{} ({kind})", meta.title),
+            updated_at: Utc::now(),
+            parent: Some(session),
+            ..meta
+        };
+        let id = forked.id;
+        let cwd = forked.cwd.clone();
+        let fork = native.clone().map(|thread_id| ForkLaunch {
+            thread_id,
+            before_turn_id,
+        });
+        self.sessions.insert(
+            id,
+            Entry {
+                meta: forked.clone(),
+                account,
+                native: None,
+                source,
+                fork: fork.clone(),
+            },
+        );
+        let config = self.configs.get(&session).cloned().unwrap_or_default();
+        self.configs.insert(id, config.clone());
+        self.emit(EngineEvent::SessionUpserted(forked));
+        self.emit(EngineEvent::SessionConfig {
+            session: id,
+            config,
+        });
+        if let Some(goal) = self.goals.get(&session).cloned() {
+            self.goals.insert(id, goal.clone());
+            self.emit(EngineEvent::SessionGoal {
+                session: id,
+                goal: Some(goal),
+            });
+        }
+        self.load_history(id, at_turn);
+        if fork.is_some()
+            && let Some(handle) = self.spawn_agent(id, account, cwd, None, fork, false)
+        {
+            self.agents.insert(id, handle);
+        }
+    }
+
+    fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
         match self
             .sessions
             .get(&session)
@@ -1058,7 +1121,12 @@ impl Live {
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || history::load(&source))
                         .await
-                        .unwrap_or_else(|_| Err("Could not read the session".into()));
+                        .unwrap_or_else(|_| Err("Could not read the session".into()))
+                        .map(|events| {
+                            truncate_turn
+                                .map(|turn| history::truncate(&events, turn))
+                                .unwrap_or(events)
+                        });
                     Job::History(session, result)
                 });
             }
@@ -1117,6 +1185,7 @@ impl Live {
         let account = entry.account;
         let cwd = entry.meta.cwd.clone();
         let native_id = entry.native.clone();
+        let fork = entry.fork.clone();
         self.emit(EngineEvent::SessionUpserted(meta));
         self.emit(EngineEvent::SessionStatus {
             session,
@@ -1132,7 +1201,7 @@ impl Live {
             },
             None => control,
         };
-        if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, false) {
+        if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, fork, false) {
             let _ = handle.send(control);
             self.agents.insert(session, handle);
         }
@@ -1167,9 +1236,13 @@ impl Live {
         let Some(entry) = self.sessions.get(&session) else {
             return;
         };
-        let (account, cwd, native_id) =
-            (entry.account, entry.meta.cwd.clone(), entry.native.clone());
-        if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, warm) {
+        let (account, cwd, native_id, fork) = (
+            entry.account,
+            entry.meta.cwd.clone(),
+            entry.native.clone(),
+            entry.fork.clone(),
+        );
+        if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, fork, warm) {
             self.agents.insert(session, handle);
         }
     }
@@ -1180,6 +1253,7 @@ impl Live {
         account: AccountId,
         cwd: PathBuf,
         native_id: Option<String>,
+        fork: Option<ForkLaunch>,
         warm: bool,
     ) -> Option<AgentHandle> {
         let provider = self.provider_of(account)?;
@@ -1195,6 +1269,7 @@ impl Live {
             handshake,
             cwd,
             native_id,
+            fork,
             config: self.configs.get(&session).cloned().unwrap_or_default(),
             command: agent_command(&self.profiles, account, provider),
             warm,
@@ -1214,6 +1289,7 @@ impl Live {
             SessionNotice::Bound { session, native_id } => {
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = Some(native_id.clone());
+                    entry.fork = None;
                     let account = entry.account;
                     if account != AccountSlot::DevinMain.id()
                         && let Some(record) = self.profiles.get(account)
@@ -1435,7 +1511,7 @@ impl Live {
                 let item = found.remove(index);
                 self.upsert(item);
             }
-            return self.load_history(session);
+            return self.load_history(session, None);
         }
         let (account, cwd) = (entry.account, entry.meta.cwd.clone());
         let Some(target_ref) = self.account_ref(account) else {
@@ -1476,7 +1552,7 @@ impl Live {
             old: session,
             new: meta,
         });
-        self.load_history(id);
+        self.load_history(id, None);
     }
 
     fn add_account(

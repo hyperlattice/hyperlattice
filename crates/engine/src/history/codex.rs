@@ -92,6 +92,19 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     Some((id?, cwd?, title))
 }
 
+pub(super) fn turn_ids(path: &Path) -> Result<Vec<String>, String> {
+    let mut turns = Vec::new();
+    for entry in lines(path)? {
+        if entry["type"] == "turn_context"
+            && let Some(id) = entry["payload"]["turn_id"].as_str()
+            && !turns.iter().any(|known| known == id)
+        {
+            turns.push(id.to_owned());
+        }
+    }
+    Ok(turns)
+}
+
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let mut builder = Builder::default();
     for entry in lines(path)? {
@@ -147,6 +160,8 @@ mod tests {
         let mut file = std::fs::File::create(&path).unwrap();
         for line in [
             r#"{"type":"session_meta","payload":{"id":"abc","cwd":"/code/api"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/code/api"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/code/api"}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}"#,
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"add retry to the client"}]}}"#,
             r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}","call_id":"c1"}}"#,
@@ -168,6 +183,7 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Add retry");
         assert_eq!(found[0].cwd, PathBuf::from("/code/api"));
+        assert_eq!(turn_ids(&path).unwrap(), ["turn-1"]);
         let events = load(&path).unwrap().finish();
         assert_eq!(
             events[0],

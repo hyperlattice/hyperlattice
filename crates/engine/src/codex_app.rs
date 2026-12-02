@@ -214,21 +214,36 @@ async fn connect(
         .map_err(|error| rpc_error(&format!("{label} initialize failed"), &error))?;
     client.send(&json!({ "method": "initialized" })).await?;
 
-    let mut params = client.thread_params();
-    let mut resumed = None;
-    if let Some(native) = spec.native_id.as_deref() {
-        params["threadId"] = json!(native);
+    let result = if let Some(fork) = &spec.fork {
+        let mut params = client.thread_params();
+        params["threadId"] = json!(fork.thread_id);
         params["excludeTurns"] = json!(true);
-        resumed = client.request("thread/resume", params.clone()).await?.ok();
-    }
-    let result = match resumed {
-        Some(result) => result,
-        None => {
-            let params = client.thread_params();
-            client
-                .request("thread/start", params)
-                .await?
-                .map_err(|error| rpc_error(&format!("{label} could not start a chat"), &error))?
+        if let Some(turn) = &fork.before_turn_id {
+            params["beforeTurnId"] = json!(turn);
+        }
+        client
+            .request("thread/fork", params)
+            .await?
+            .map_err(|error| rpc_error(&format!("{label} could not fork the chat"), &error))?
+    } else {
+        let mut params = client.thread_params();
+        let mut resumed = None;
+        if let Some(native) = spec.native_id.as_deref() {
+            params["threadId"] = json!(native);
+            params["excludeTurns"] = json!(true);
+            resumed = client.request("thread/resume", params.clone()).await?.ok();
+        }
+        match resumed {
+            Some(result) => result,
+            None => {
+                let params = client.thread_params();
+                client
+                    .request("thread/start", params)
+                    .await?
+                    .map_err(|error| {
+                        rpc_error(&format!("{label} could not start a chat"), &error)
+                    })?
+            }
         }
     };
     let thread = result
@@ -1301,6 +1316,7 @@ mod tests {
             handshake: Duration::from_secs(5),
             cwd,
             native_id: native_id.map(str::to_owned),
+            fork: None,
             config,
             command: Ok(AgentCommand::default()),
             warm: false,
@@ -1354,6 +1370,36 @@ mod tests {
         SessionControl::Prompt {
             text: text.into(),
             attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn forks_a_thread_at_a_native_turn_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = spec(dir.path().to_owned(), None, SessionConfig::default());
+        spec.fork = Some(crate::agent::ForkLaunch {
+            thread_id: "source-thread".into(),
+            before_turn_id: Some("turn-2".into()),
+        });
+        let (_handle, mut watch) = start(
+            spec,
+            mock_connector(Vec::new(), |_, mut peer| async move {
+                let init = peer.expect("initialize").await;
+                peer.reply(&init, json!({})).await;
+                peer.expect("initialized").await;
+                let fork = peer.expect("thread/fork").await;
+                assert_eq!(fork["params"]["threadId"], "source-thread");
+                assert_eq!(fork["params"]["beforeTurnId"], "turn-2");
+                assert_eq!(fork["params"]["excludeTurns"], true);
+                peer.reply(&fork, json!({ "thread": { "id": "forked-thread" } }))
+                    .await;
+                let list = peer.expect("model/list").await;
+                peer.reply(&list, json!({ "data": [] })).await;
+            }),
+        );
+        match watch.notice().await {
+            SessionNotice::Bound { native_id, .. } => assert_eq!(native_id, "forked-thread"),
+            _ => panic!("expected the forked thread binding"),
         }
     }
 

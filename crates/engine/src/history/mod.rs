@@ -120,6 +120,28 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     Ok(builder.finish())
 }
 
+pub fn turn_ids(source: &Source) -> Result<Vec<String>, String> {
+    match source {
+        Source::Codex(path) => codex::turn_ids(path),
+        Source::Claude(_) | Source::Devin { .. } => Ok(Vec::new()),
+    }
+}
+
+pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
+    let mut seen = 0;
+    let mut end = events.len();
+    for (index, event) in events.iter().enumerate() {
+        if matches!(event, AgentEvent::UserMessage(_)) {
+            if seen == turn {
+                end = index;
+                break;
+            }
+            seen += 1;
+        }
+    }
+    events[..end].to_vec()
+}
+
 fn modified(path: &Path) -> Option<DateTime<Utc>> {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -178,10 +200,8 @@ pub(crate) fn user_text(text: &str) -> Option<String> {
         })
     {
         let close = format!("</{tag}>");
-        match rest.find(&close) {
-            Some(end) => rest = rest[end + close.len()..].trim_start(),
-            None => return None,
-        }
+        let end = rest.find(&close)?;
+        rest = rest[end + close.len()..].trim_start();
     }
     let rest = rest.trim();
     if rest.is_empty() || rest.starts_with("# AGENTS.md instructions") {

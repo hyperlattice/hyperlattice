@@ -33,6 +33,12 @@ pub(crate) struct AgentCommand {
     pub env_remove: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForkLaunch {
+    pub thread_id: String,
+    pub before_turn_id: Option<String>,
+}
+
 pub(crate) struct LaunchSpec {
     pub session: SessionId,
     pub account: AccountId,
@@ -40,6 +46,7 @@ pub(crate) struct LaunchSpec {
     pub handshake: Duration,
     pub cwd: PathBuf,
     pub native_id: Option<String>,
+    pub fork: Option<ForkLaunch>,
     pub config: SessionConfig,
     pub command: Result<AgentCommand, String>,
     pub warm: bool,
