@@ -80,12 +80,11 @@ fn rows(state: &State, model: &Model) -> Vec<Row> {
         }
         return rows;
     }
-    for project in model.projects_newest_first() {
+    for (project, sessions) in model.sessions_by_project_newest_first() {
         rows.push(Row::Project(project.id));
         if state.collapsed.contains(&project.id) {
             continue;
         }
-        let sessions = model.sessions_of(project.id);
         let show_more = sessions.len() > INITIAL_SESSIONS && !state.expanded.contains(&project.id);
         let limit = if show_more {
             INITIAL_SESSIONS

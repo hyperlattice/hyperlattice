@@ -1,8 +1,9 @@
 use crate::app::{Action, Effect, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
+use crate::terminal::ShellTask;
 use crate::theme::Role;
 use crate::ui;
-use hl_core::{EngineCommand, McpState, Notice, NoticeLevel, ToolStatus};
+use hl_core::{EngineCommand, McpState, Notice, NoticeLevel, SessionId, SessionStatus, ToolStatus};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
@@ -143,6 +144,7 @@ pub struct State {
     permission_rules: Vec<String>,
     doctor: Vec<DoctorCheck>,
     scripts: Vec<ScriptEntry>,
+    shell_tasks: Vec<ShellTask>,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +154,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Loaded(u64, Reply),
+    SyncTasks(Vec<ShellTask>),
 }
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -232,6 +235,15 @@ fn open_tab(state: &mut State, tab: Tab, cx: &UpdateCx) -> Vec<Action> {
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
+        Msg::SyncTasks(tasks) => {
+            state.shell_tasks = tasks;
+            if state.open == Some(Tab::Tasks) {
+                state.cursor = state
+                    .cursor
+                    .min(row_count(state, Tab::Tasks, cx.model).saturating_sub(1));
+            }
+            Vec::new()
+        }
         Msg::Open(tab) => open_tab(state, tab, cx),
         Msg::Command(command) => {
             let tab = match command.id.as_str() {
@@ -367,15 +379,62 @@ fn on_edit(state: &mut State, tab: Tab) -> Vec<Action> {
     }
 }
 
+fn task_sessions(model: &crate::model::Model) -> Vec<SessionId> {
+    let running = |session: SessionId| {
+        matches!(
+            model.status_of(session),
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        )
+    };
+    let mut sessions: Vec<SessionId> = model
+        .sessions_in_sidebar_order()
+        .into_iter()
+        .filter(|session| running(*session))
+        .collect();
+    let archived: Vec<SessionId> = model
+        .sessions
+        .iter()
+        .filter(|meta| meta.archived && running(meta.id) && !sessions.contains(&meta.id))
+        .map(|meta| meta.id)
+        .collect();
+    sessions.extend(archived);
+    sessions
+}
+
 fn on_stop_task(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
-    let Some(session) = cx.model.active else {
-        return Vec::new();
-    };
-    let Some(transcript) = cx.model.active_transcript() else {
-        return Vec::new();
-    };
-    let subagents = transcript.subagents();
-    if let Some(agent) = subagents.get(state.cursor) {
+    let sessions = task_sessions(cx.model);
+    if let Some(session) = sessions.get(state.cursor) {
+        return vec![Action::Effect(Effect::Engine(EngineCommand::CancelTurn {
+            session: *session,
+        }))];
+    }
+    let subagents = cx
+        .model
+        .active_transcript()
+        .map(|transcript| transcript.subagents())
+        .unwrap_or_default();
+    let subagent_index = state.cursor.saturating_sub(sessions.len());
+    if let Some(agent) = subagents.get(subagent_index)
+        && let Some(session) = cx.model.active
+    {
+        if matches!(agent.status, ToolStatus::Completed | ToolStatus::Failed) {
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: "Only running subagents can be stopped.".into(),
+            })];
+        }
+        let can_stop = cx
+            .model
+            .active_session()
+            .and_then(|meta| cx.model.capabilities.get(&meta.account))
+            .is_some_and(|capabilities| capabilities.stop_subagents);
+        if !can_stop {
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: "This provider cannot stop individual subagents; cancel the turn instead."
+                    .into(),
+            })];
+        }
         return vec![Action::Effect(Effect::Engine(
             EngineCommand::StopSubagent {
                 session,
@@ -383,7 +442,16 @@ fn on_stop_task(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
             },
         ))];
     }
-    Vec::new()
+    let Some(task) = state
+        .shell_tasks
+        .get(subagent_index.saturating_sub(subagents.len()))
+    else {
+        return Vec::new();
+    };
+    vec![Action::Command(Command::with_arg(
+        "terminal.stopTask",
+        task.id.to_string(),
+    ))]
 }
 
 fn on_activate(state: &mut State, tab: Tab, cx: &UpdateCx) -> Vec<Action> {
@@ -406,6 +474,13 @@ fn on_activate(state: &mut State, tab: Tab, cx: &UpdateCx) -> Vec<Action> {
                     server: server.name.clone(),
                 },
             ))]
+        }
+        Tab::Tasks => {
+            let Some(session) = task_sessions(cx.model).get(state.cursor).copied() else {
+                return Vec::new();
+            };
+            state.open = None;
+            vec![Action::SelectSession(session)]
         }
         Tab::Skills => {
             let Some(skill) = state.skills.get(state.cursor) else {
@@ -634,33 +709,59 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                 .collect()
         }
         Tab::Tasks => {
-            let Some(transcript) = model.active_transcript() else {
-                return vec![("No active session.".into(), Role::TextMuted)];
-            };
-            let subagents = transcript.subagents();
-            if subagents.is_empty() {
+            let sessions = task_sessions(model);
+            let mut rows: Vec<(String, Role)> = sessions
+                .iter()
+                .filter_map(|session| {
+                    let meta = model.session(*session)?;
+                    let (icon, label, role) = match model.status_of(*session) {
+                        SessionStatus::WaitingPermission => {
+                            ("?", "waiting for permission", Role::Warning)
+                        }
+                        SessionStatus::Running => ("◐", "running", Role::StatusRunning),
+                        _ => return None,
+                    };
+                    Some((format!("{icon} [chat] {}  ·  {label}", meta.title), role))
+                })
+                .collect();
+            let subagents = model
+                .active_transcript()
+                .map(|transcript| transcript.subagents())
+                .unwrap_or_default();
+            rows.extend(subagents.into_iter().map(|agent| {
+                let (icon, role) = match agent.status {
+                    ToolStatus::InProgress | ToolStatus::Pending => ("◐", Role::StatusRunning),
+                    ToolStatus::Completed => ("✓", Role::Success),
+                    ToolStatus::Failed => ("✕", Role::Error),
+                };
+                (
+                    format!(
+                        "{icon} [{}] {}  ·  {}",
+                        agent.kind, agent.title, agent.summary
+                    ),
+                    role,
+                )
+            }));
+            rows.extend(state.shell_tasks.iter().map(|task| {
+                if task.ended {
+                    (
+                        format!("✓ [shell] {}  ·  exited", task.label),
+                        Role::Success,
+                    )
+                } else {
+                    (
+                        format!("◐ [shell] {}  ·  running", task.label),
+                        Role::StatusRunning,
+                    )
+                }
+            }));
+            if rows.is_empty() {
                 return vec![(
-                    "No subagents or background tasks in this session.".into(),
+                    "No running chats, subagents, or background tasks.".into(),
                     Role::TextMuted,
                 )];
             }
-            subagents
-                .into_iter()
-                .map(|agent| {
-                    let (icon, role) = match agent.status {
-                        ToolStatus::InProgress | ToolStatus::Pending => ("◐", Role::StatusRunning),
-                        ToolStatus::Completed => ("✓", Role::Success),
-                        ToolStatus::Failed => ("✕", Role::Error),
-                    };
-                    (
-                        format!(
-                            "{icon} [{}] {}  ·  {}",
-                            agent.kind, agent.title, agent.summary
-                        ),
-                        role,
-                    )
-                })
-                .collect()
+            rows
         }
         Tab::Skills => {
             if state.pending {
@@ -869,7 +970,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let hint = match tab {
             Tab::Context => "c compact context  ·  Tab next view  ·  Esc close",
             Tab::Mcp => "Enter reconnect  ·  r refresh  ·  Tab next view  ·  Esc close",
-            Tab::Tasks => "x stop task  ·  Tab next view  ·  Esc close",
+            Tab::Tasks => "Enter focus chat  ·  x stop task  ·  Tab next view  ·  Esc close",
             Tab::Skills => "Enter insert skill  ·  e open SKILL.md  ·  Tab next view  ·  Esc close",
             Tab::Memory => "Enter/e open in editor  ·  r refresh  ·  Tab next view  ·  Esc close",
             Tab::Permissions => "m change mode  ·  r refresh  ·  Tab next view  ·  Esc close",
@@ -950,6 +1051,49 @@ mod tests {
         type_text(&mut state, "/tasks");
         press(&mut state, "enter");
         assert!(render(&state).contains("Inspect auth"));
+        press(&mut state, "down");
+        state
+            .model
+            .capabilities
+            .get_mut(&account)
+            .unwrap()
+            .stop_subagents = false;
+        assert!(press(&mut state, "x").is_empty());
+        assert!(render(&state).contains("cannot stop individual subagents"));
+        state
+            .model
+            .capabilities
+            .get_mut(&account)
+            .unwrap()
+            .stop_subagents = true;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::SubagentUpdate(SubagentInfo {
+                    id: "sub-1".into(),
+                    title: "Inspect auth".into(),
+                    kind: "explore".into(),
+                    status: ToolStatus::Completed,
+                    summary: "Done".into(),
+                }),
+            }),
+        );
+        assert!(press(&mut state, "x").is_empty());
+        assert!(render(&state).contains("Only running subagents can be stopped"));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::SubagentUpdate(SubagentInfo {
+                    id: "sub-1".into(),
+                    title: "Inspect auth".into(),
+                    kind: "explore".into(),
+                    status: ToolStatus::InProgress,
+                    summary: "Reading files".into(),
+                }),
+            }),
+        );
         assert_eq!(
             press(&mut state, "x"),
             vec![Effect::Engine(EngineCommand::StopSubagent {
@@ -957,6 +1101,73 @@ mod tests {
                 subagent: "sub-1".into(),
             })]
         );
+    }
+
+    #[test]
+    fn tasks_lists_and_stops_background_shells() {
+        let mut state = booted(120, 32);
+        for _ in 0..2 {
+            update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("terminal.newShell")),
+            );
+        }
+        update(&mut state, Action::Focus(crate::app::Focus::Composer));
+
+        type_text(&mut state, "/tasks");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("[shell] Shell 1") && screen.contains("running"));
+
+        press(&mut state, "down");
+        let effects = press(&mut state, "x");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Terminal(crate::terminal::Operation::Close(_))
+        )));
+        let effects = press(&mut state, "x");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Terminal(crate::terminal::Operation::Close(_))
+        )));
+        assert!(!render(&state).contains("[shell] Shell 1"));
+    }
+
+    #[test]
+    fn tasks_focuses_and_cancels_running_chats() {
+        let mut state = booted(120, 32);
+        let active = state.model.active.unwrap();
+        let target = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.id != active)
+            .unwrap()
+            .id;
+        let title = state.model.session(target).unwrap().title.clone();
+        state
+            .model
+            .status
+            .insert(target, hl_core::SessionStatus::Running);
+        state
+            .model
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == target)
+            .unwrap()
+            .archived = true;
+
+        type_text(&mut state, "/tasks");
+        press(&mut state, "enter");
+        assert!(render(&state).contains(&format!("[chat] {title}")));
+        assert_eq!(
+            press(&mut state, "x"),
+            vec![Effect::Engine(EngineCommand::CancelTurn {
+                session: target
+            })]
+        );
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(target));
     }
 
     #[test]
