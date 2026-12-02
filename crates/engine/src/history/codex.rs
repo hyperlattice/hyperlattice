@@ -1,5 +1,6 @@
 use super::{
     AccountRef, Builder, Found, Source, header_lines, lines, modified, text_of, title_from,
+    user_text,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -92,8 +93,9 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     Some((id?, cwd?, title))
 }
 
-pub(super) fn turn_ids(path: &Path) -> Result<Vec<String>, String> {
+pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
     let mut turns = Vec::new();
+    let mut user_messages = 0;
     for entry in lines(path)? {
         if entry["type"] == "turn_context"
             && let Some(id) = entry["payload"]["turn_id"].as_str()
@@ -101,8 +103,15 @@ pub(super) fn turn_ids(path: &Path) -> Result<Vec<String>, String> {
         {
             turns.push(id.to_owned());
         }
+        if entry["type"] == "response_item"
+            && entry["payload"]["type"] == "message"
+            && entry["payload"]["role"] == "user"
+            && user_text(&text_of(&entry["payload"]["content"])).is_some()
+        {
+            user_messages += 1;
+        }
     }
-    Ok(turns)
+    Ok((turns, user_messages))
 }
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
@@ -183,7 +192,7 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Add retry");
         assert_eq!(found[0].cwd, PathBuf::from("/code/api"));
-        assert_eq!(turn_ids(&path).unwrap(), ["turn-1"]);
+        assert_eq!(turn_ids(&path).unwrap().0, ["turn-1"]);
         let events = load(&path).unwrap().finish();
         assert_eq!(
             events[0],

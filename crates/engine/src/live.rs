@@ -13,7 +13,7 @@ use hl_core::{
     ProjectId, ProviderId, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting,
     SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -86,6 +86,7 @@ struct Entry {
     native: Option<String>,
     source: Option<Source>,
     fork: Option<ForkLaunch>,
+    history_cutoff: Option<usize>,
 }
 
 enum Pending {
@@ -127,6 +128,7 @@ struct Live {
     owners: BTreeMap<String, String>,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
+    steered: HashSet<SessionId>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -274,6 +276,7 @@ async fn run(
         owners,
         launches: HashMap::new(),
         agents: HashMap::new(),
+        steered: HashSet::new(),
         agent_notices,
         connector,
         ledger: std::sync::Arc::default(),
@@ -502,6 +505,7 @@ impl Live {
                 native: Some(found.native_id),
                 source: Some(found.source),
                 fork: None,
+                history_cutoff: None,
             },
         );
         (meta, new_project, changed)
@@ -584,6 +588,7 @@ impl Live {
                         native: None,
                         source: None,
                         fork: None,
+                        history_cutoff: None,
                     },
                 );
                 let id = meta.id;
@@ -634,6 +639,7 @@ impl Live {
                                 native: None,
                                 source: None,
                                 fork: None,
+                                history_cutoff: None,
                             },
                         );
                         let id = meta.id;
@@ -681,6 +687,7 @@ impl Live {
                         native: None,
                         source: None,
                         fork: None,
+                        history_cutoff: None,
                     },
                 );
                 self.emit(EngineEvent::SessionUpserted(side));
@@ -751,6 +758,7 @@ impl Live {
                             native: None,
                             source: None,
                             fork: None,
+                            history_cutoff: None,
                         },
                     );
                     self.configs.insert(id, default_cfg.clone());
@@ -815,6 +823,7 @@ impl Live {
                         native: None,
                         source: None,
                         fork: None,
+                        history_cutoff: None,
                     },
                 );
                 self.emit(EngineEvent::SessionUpserted(meta));
@@ -1023,6 +1032,12 @@ impl Live {
                 "This provider cannot fork chats in place yet.",
             );
         }
+        if at_turn.is_some() && self.steered.contains(&session) {
+            return self.notice(
+                NoticeLevel::Info,
+                "Checkpoint forks are unavailable after steering this chat.",
+            );
+        }
         if source.is_none()
             && provider == Some(ProviderId::Codex)
             && let Some(native_id) = native.as_deref()
@@ -1045,10 +1060,16 @@ impl Live {
                 );
             }
             (Some(ProviderId::Codex), Some(turn), Some(_)) => {
-                let turns = source
+                let (turns, user_messages) = source
                     .as_ref()
                     .and_then(|source| history::turn_ids(source).ok())
                     .unwrap_or_default();
+                if turns.len() != user_messages {
+                    return self.notice(
+                        NoticeLevel::Info,
+                        "Checkpoint forks are unavailable after steering this chat.",
+                    );
+                }
                 let Some(id) = turns.get(turn).cloned() else {
                     return self.notice(
                         NoticeLevel::Warning,
@@ -1087,6 +1108,7 @@ impl Live {
                 native: None,
                 source,
                 fork: fork.clone(),
+                history_cutoff: at_turn,
             },
         );
         let config = self.configs.get(&session).cloned().unwrap_or_default();
@@ -1115,22 +1137,23 @@ impl Live {
         match self
             .sessions
             .get(&session)
-            .and_then(|entry| entry.source.clone())
+            .map(|entry| (entry.source.clone(), entry.history_cutoff))
         {
-            Some(source) => {
+            Some((Some(source), cutoff)) => {
+                let cutoff = truncate_turn.or(cutoff);
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || history::load(&source))
                         .await
                         .unwrap_or_else(|_| Err("Could not read the session".into()))
                         .map(|events| {
-                            truncate_turn
+                            cutoff
                                 .map(|turn| history::truncate(&events, turn))
                                 .unwrap_or(events)
                         });
                     Job::History(session, result)
                 });
             }
-            None if self.sessions.contains_key(&session) => self.emit(EngineEvent::History {
+            Some((None, _)) => self.emit(EngineEvent::History {
                 session,
                 events: Vec::new(),
             }),
@@ -1172,6 +1195,9 @@ impl Live {
             }
             _ => None,
         };
+        if matches!(control, SessionControl::Steer { .. }) {
+            self.steered.insert(session);
+        }
         let Some(entry) = self.sessions.get_mut(&session) else {
             return;
         };

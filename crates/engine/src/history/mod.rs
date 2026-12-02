@@ -120,10 +120,10 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     Ok(builder.finish())
 }
 
-pub fn turn_ids(source: &Source) -> Result<Vec<String>, String> {
+pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
     match source {
         Source::Codex(path) => codex::turn_ids(path),
-        Source::Claude(_) | Source::Devin { .. } => Ok(Vec::new()),
+        Source::Claude(_) | Source::Devin { .. } => Ok((Vec::new(), 0)),
     }
 }
 

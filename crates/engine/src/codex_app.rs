@@ -195,7 +195,7 @@ async fn connect(
         default_model: None,
     };
     let label = client.label;
-    client
+    let initialize = client
         .request(
             "initialize",
             json!({
@@ -212,6 +212,16 @@ async fn connect(
         )
         .await?
         .map_err(|error| rpc_error(&format!("{label} initialize failed"), &error))?;
+    if spec
+        .fork
+        .as_ref()
+        .is_some_and(|fork| fork.before_turn_id.is_some())
+        && !supports_checkpoint_forks(&initialize)
+    {
+        return Err(format!(
+            "{label} checkpoint forks require Codex 0.145.0 or newer."
+        ));
+    }
     client.send(&json!({ "method": "initialized" })).await?;
 
     let result = if let Some(fork) = &spec.fork {
@@ -1254,6 +1264,26 @@ fn review_target(target: &ReviewTarget) -> Value {
     }
 }
 
+fn supports_checkpoint_forks(initialize: &Value) -> bool {
+    let version = initialize
+        .pointer("/serverInfo/version")
+        .and_then(Value::as_str)
+        .or_else(|| initialize.get("userAgent").and_then(Value::as_str));
+    let Some(version) = version else {
+        return false;
+    };
+    let mut parts = version
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|part| !part.is_empty())
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or_default()
+        .split('.');
+    let major = parts.next().and_then(|part| part.parse::<u64>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
+    matches!((major, minor), (Some(0), Some(minor)) if minor >= 145)
+        || matches!(major, Some(major) if major > 0)
+}
+
 fn rpc_error(prefix: &str, error: &Value) -> String {
     match error.get("message").and_then(Value::as_str) {
         Some(message) => format!("{prefix}: {message}"),
@@ -1373,6 +1403,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn checkpoint_forks_require_a_codex_version_that_honors_boundaries() {
+        assert!(!supports_checkpoint_forks(&json!({
+            "serverInfo": { "version": "0.142.0" }
+        })));
+        assert!(supports_checkpoint_forks(&json!({
+            "serverInfo": { "version": "0.145.0" }
+        })));
+        assert!(supports_checkpoint_forks(&json!({
+            "userAgent": "codex/0.145.0"
+        })));
+        assert!(!supports_checkpoint_forks(&json!({})));
+    }
+
     #[tokio::test]
     async fn forks_a_thread_at_a_native_turn_boundary() {
         let dir = tempfile::tempdir().unwrap();
@@ -1385,7 +1429,11 @@ mod tests {
             spec,
             mock_connector(Vec::new(), |_, mut peer| async move {
                 let init = peer.expect("initialize").await;
-                peer.reply(&init, json!({})).await;
+                peer.reply(
+                    &init,
+                    json!({ "serverInfo": { "name": "codex", "version": "0.145.0" } }),
+                )
+                .await;
                 peer.expect("initialized").await;
                 let fork = peer.expect("thread/fork").await;
                 assert_eq!(fork["params"]["threadId"], "source-thread");
