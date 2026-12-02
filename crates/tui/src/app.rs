@@ -3213,6 +3213,27 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_waiting_chat_removes_permission_attention() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.expect("an active session");
+        state
+            .model
+            .status
+            .insert(session, SessionStatus::WaitingPermission);
+        assert_eq!(
+            state.model.attention(session),
+            Some(crate::model::Attention::Waiting)
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionCleared { session }),
+        );
+        assert_eq!(state.model.status_of(session), SessionStatus::Idle);
+        assert_eq!(state.model.attention(session), None);
+    }
+
+    #[test]
     fn background_attention_events_ring_and_show_a_header_count() {
         let mut state = booted(140, 30);
         state.model.unread.clear();

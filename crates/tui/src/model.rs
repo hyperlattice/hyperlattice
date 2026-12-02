@@ -151,6 +151,7 @@ impl Model {
                 self.token_usage.remove(&session);
                 self.goals.remove(&session);
                 self.attention_pending.remove(&session);
+                self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History { session, events } => {
                 let mut transcript = Transcript::default();
