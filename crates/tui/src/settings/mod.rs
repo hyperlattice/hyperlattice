@@ -45,7 +45,7 @@ impl Page {
             Page::Providers => "Providers",
             Page::Theme => "Theme",
             Page::Keybindings => "Keybindings",
-            Page::Defaults => "Defaults",
+            Page::Defaults => "Default account",
         }
     }
 }
@@ -78,8 +78,8 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("settings.open", "Settings: open"),
-        CommandSpec::new("settings.close", "Settings: close"),
-        CommandSpec::new("settings.apply", "Settings: apply the selected option"),
+        CommandSpec::new("settings.close", "Settings: close").hidden(),
+        CommandSpec::new("settings.apply", "Settings: apply the selected option").hidden(),
     ]
 }
 
