@@ -529,6 +529,8 @@ fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
 }
 
 fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    let (text, explicit) = math::delimit(text);
+    let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
     let mut styles = vec![base];
     let mut lines = Vec::new();
@@ -636,10 +638,11 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
             }
             Event::InlineMath(source) => {
                 let raw = &text[range.clone()];
-                let formula = math::looks_like_math(&source, text[range.end..].chars().next())
-                    .then(|| math::render(&source, false))
-                    .flatten()
-                    .map_or_else(|| raw.to_owned(), |lines| lines.join(" "));
+                let formula = (explicit.contains(&range.start)
+                    || math::looks_like_math(&source, text[range.end..].chars().next()))
+                .then(|| math::render(&source, false))
+                .flatten()
+                .map_or_else(|| raw.to_owned(), |lines| lines.join(" "));
                 for (index, part) in formula.split('\n').enumerate() {
                     if index > 0 {
                         finish_line(&mut lines, &mut line);
@@ -741,4 +744,42 @@ fn code_span(text: &str, stack: &ScopeStack, theme: &Theme) -> Span<'static> {
         text.replace('\t', "    "),
         theme.pair(role, Role::MarkdownCodeBg),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rendered(text: &str, width: u16) -> Vec<String> {
+        markdown(text, &Theme::dark(), width)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn bracket_delimited_latex_renders_like_dollar_math() {
+        let reply = r"Here is one:
+
+\[
+\begin{pmatrix}
+3 & -2 & 7 \\
+0 & 5 & 1 \\
+-4 & 6 & 2
+\end{pmatrix}
+\]
+
+Inline \(e^{x}\) and \(a b\), not `\(code\)`.";
+        let lines = rendered(reply, 80);
+        assert_eq!(
+            lines,
+            [
+                "Here is one:",
+                "  ⎛ 3   -2  7 ⎞",
+                "  ⎜ 0   5   1 ⎟",
+                "  ⎝ -4  6   2 ⎠",
+                r"Inline eˣ and a b, not \(code\).",
+            ]
+        );
+    }
 }

@@ -1,3 +1,6 @@
+use pulldown_cmark::{Event, Parser as Markdown, Tag};
+use std::borrow::Cow;
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 const SUP_PLAIN: &str = "0123456789+-−=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVWαβγδεθιϕφχ∘′";
@@ -10,6 +13,51 @@ pub(super) fn looks_like_math(source: &str, next: Option<char>) -> bool {
     let single_letter = chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none();
     !next.is_some_and(|c| c.is_ascii_digit())
         && (single_letter || source.contains(['\\', '^', '_', '{', '}', '=', '+', '<', '>', '(']))
+}
+
+pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>) {
+    if !text.contains("\\[") && !text.contains("\\(") && !text.contains("$$") {
+        return (Cow::Borrowed(text), Vec::new());
+    }
+    let code: Vec<Range<usize>> = Markdown::new(text)
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))))
+        .map(|(_, range)| range)
+        .collect();
+    let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
+    let mut output = String::with_capacity(text.len());
+    let mut explicit = Vec::new();
+    let mut at = 0;
+    while let Some(next) = text[at..].chars().next() {
+        let rest = &text[at..];
+        let pair = [
+            ("\\[", "\\]", true),
+            ("$$", "$$", true),
+            ("\\(", "\\)", false),
+        ]
+        .into_iter()
+        .find(|(open, _, _)| rest.starts_with(open));
+        if let Some((open, close, display)) = pair
+            && !in_code(at)
+            && let Some(length) = rest[open.len()..].find(close)
+        {
+            let inner = &rest[open.len()..open.len() + length];
+            let blank = inner.lines().skip(1).any(|line| line.trim().is_empty());
+            if !blank && !inner.trim().is_empty() && !in_code(at + open.len() + length) {
+                let inner = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+                let delimiter = if display { "$$" } else { "$" };
+                if !display {
+                    explicit.push(output.len());
+                }
+                output.push_str(&format!("{delimiter}{inner}{delimiter}"));
+                at += open.len() + length + close.len();
+                continue;
+            }
+        }
+        output.push(next);
+        at += next.len_utf8();
+    }
+    (Cow::Owned(output), explicit)
 }
 
 pub(super) fn render(source: &str, display: bool) -> Option<Vec<String>> {
@@ -1054,6 +1102,19 @@ mod tests {
         for source in [r"\unknown{x}", r"\frac{a}", r"x^{", r"a & b", r"\left( x"] {
             assert!(inline(source).is_none(), "{source}");
         }
+    }
+
+    #[test]
+    fn bracket_delimiters_become_dollar_math_outside_code() {
+        let delimited = |text| delimit(text).0.into_owned();
+        assert_eq!(delimited("a \\(x^2\\) b"), "a $x^2$ b");
+        assert_eq!(delimited("\\[\nx\n- y\n\\]"), "$$x - y$$");
+        assert_eq!(delimited("$$\na \\\\\n-b\n$$"), "$$a \\\\ -b$$");
+        assert_eq!(delimited("`\\(x\\)` \\(y\\)"), "`\\(x\\)` $y$");
+        assert_eq!(delimited("```\n\\[x\\]\n```"), "```\n\\[x\\]\n```");
+        assert_eq!(delimited("still \\[streaming"), "still \\[streaming");
+        assert_eq!(delimited("\\[a\n\nb\\]"), "\\[a\n\nb\\]");
+        assert_eq!(delimit("a \\(b\\) \\(c\\)").1, [2, 6]);
     }
 
     #[test]

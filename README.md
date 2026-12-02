@@ -38,7 +38,8 @@ Hyperlattice imports the 200 most recent chats from each store:
 
 `hyperlattice --engine fake` runs the demo engine with sample chats instead.
 
-In assistant replies, wrap inline math in `$...$` or a standalone equation in `$$...$$`. For example,
+In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
+`\[...\]`. A standalone equation may span several lines. For example,
 `$\alpha_i^2$` displays as αᵢ² and `$e^x$` as eˣ. The transcript draws Greek letters, operators, arrows,
 `\mathbb` and `\mathcal` letters, accents, `\frac`, `\sqrt`, `\left`/`\right` and matrix, `cases` and `aligned`
 environments with terminal characters. Scripts use Unicode superscripts and subscripts. A script with a
