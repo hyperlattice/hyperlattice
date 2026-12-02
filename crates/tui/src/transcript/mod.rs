@@ -23,11 +23,18 @@ use ratatui::layout::Rect;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, Default)]
 pub struct Transcript {
     pub items: Vec<Item>,
     revision: u64,
+}
+
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
 impl PartialEq for Transcript {
@@ -188,7 +195,7 @@ impl Transcript {
             AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
             AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
         }
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     pub fn revision(&self) -> u64 {
@@ -197,7 +204,7 @@ impl Transcript {
 
     pub fn push_user(&mut self, text: &str) {
         self.items.push(Item::User(text.to_owned()));
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     pub(crate) fn user_messages(&self) -> impl Iterator<Item = &str> {
@@ -231,7 +238,7 @@ impl Transcript {
             }
         }
         self.items.truncate(end);
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     pub fn last_assistant_message(&self) -> Option<&str> {
@@ -562,7 +569,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 prompt.answer = Some(option.to_owned());
             }
         }
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     pub fn pending_question(&self) -> Option<&QuestionPrompt> {
@@ -586,7 +593,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 prompt.answers = Some(answers.clone());
             }
         }
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     pub fn pending_plan(&self) -> Option<&PlanProposalItem> {
@@ -612,7 +619,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 proposal.decision = Some(decision.clone());
             }
         }
-        self.revision += 1;
+        self.revision = next_revision();
     }
 
     fn tool_mut(&mut self, id: &ToolCallId) -> Option<&mut ToolCall> {
@@ -1713,6 +1720,15 @@ mod tests {
             transcript.apply(event);
         }
         transcript
+    }
+
+    #[test]
+    fn replacement_transcripts_never_reuse_a_revision() {
+        let mut first = Transcript::default();
+        first.apply(&AgentEvent::TextDelta("old".into()));
+        let mut replacement = Transcript::default();
+        replacement.apply(&AgentEvent::TextDelta("new".into()));
+        assert_ne!(first.revision(), replacement.revision());
     }
 
     #[test]
