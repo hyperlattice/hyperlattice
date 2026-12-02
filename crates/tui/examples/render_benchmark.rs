@@ -21,7 +21,6 @@ fn main() {
             "## Subsystem {index}\n\nUse a small immutable state update. \\(x^2 + y^2\\) stays inline.\n\n```rust\nfn update(state: &mut State, event: Event) -> Vec<Effect> {{\n    let started = Instant::now();\n    state.apply(event);\n    vec![Effect::Refresh {{ elapsed: started.elapsed() }}]\n}}\n```\n\n```mermaid\nflowchart LR\n    input --> update --> render --> terminal\n```\n\n- keep the hot path allocation-free\n- cache work that does not change\n- measure before and after\n\n"
         )));
     }
-    // Prime one draw so lazy syntax/theme setup is not attributed to the loop.
     let _ = render(&state);
     let started = Instant::now();
     for _ in 0..iterations {
