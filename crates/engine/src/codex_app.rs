@@ -1243,6 +1243,72 @@ fn permission(value: Option<&str>) -> Option<(&'static str, &'static str, Value)
 }
 
 fn parse_review_result(text: &str) -> Option<ReviewResult> {
+    parse_json_review_result(text).or_else(|| parse_formatted_review_result(text))
+}
+
+fn parse_formatted_review_result(text: &str) -> Option<ReviewResult> {
+    let normalized = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let header = lines
+        .iter()
+        .position(|line| matches!(line.trim(), "Review comment:" | "Full review comments:"))?;
+    let overall_explanation = lines[..header].join("\n").trim().to_owned();
+    let mut findings = Vec::new();
+    let mut index = header + 1;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.trim().is_empty() {
+            index += 1;
+            continue;
+        }
+        let Some(entry) = line.trim_start().strip_prefix("- ") else {
+            break;
+        };
+        let entry = entry
+            .strip_prefix("[x] ")
+            .or_else(|| entry.strip_prefix("[ ] "))
+            .unwrap_or(entry);
+        let (title, location) = entry.rsplit_once(" — ")?;
+        let (path, range) = location.rsplit_once(':')?;
+        let (start, end) = range.split_once('-')?;
+        let mut body = Vec::new();
+        index += 1;
+        while index < lines.len() {
+            let body_line = lines[index];
+            if body_line.trim_start().starts_with("- ") {
+                break;
+            }
+            if let Some(text) = body_line.strip_prefix("  ") {
+                body.push(text);
+            } else if !body_line.trim().is_empty() {
+                break;
+            }
+            index += 1;
+        }
+        findings.push(ReviewFinding {
+            title: title.to_owned(),
+            body: body.join("\n").trim().to_owned(),
+            priority: title
+                .strip_prefix("[P")
+                .and_then(|rest| rest.chars().next())
+                .and_then(|digit| digit.to_digit(10))
+                .and_then(|digit| u8::try_from(digit).ok())
+                .unwrap_or(2),
+            confidence_pct: 0,
+            path: PathBuf::from(path),
+            line_start: start.parse().ok()?,
+            line_end: end.parse().ok()?,
+        });
+    }
+    Some(ReviewResult {
+        findings,
+        overall_correctness: String::new(),
+        overall_explanation,
+        overall_confidence_pct: None,
+    })
+}
+
+fn parse_json_review_result(text: &str) -> Option<ReviewResult> {
     let trimmed = text.trim();
     let payload = if trimmed.starts_with("```") {
         trimmed
@@ -1496,6 +1562,25 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn parses_codex_formatted_review_output() {
+        let text = "One issue remains.\n\nFull review comments:\n\n- [P1] Preserve queued input — /tmp/src/app.rs:10-12\n  Cancellation drops the draft.\n  Restore it before cancelling.";
+
+        let result = parse_review_result(text).unwrap();
+
+        assert_eq!(result.overall_explanation, "One issue remains.");
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].title, "[P1] Preserve queued input");
+        assert_eq!(result.findings[0].priority, 1);
+        assert_eq!(result.findings[0].path, Path::new("/tmp/src/app.rs"));
+        assert_eq!(result.findings[0].line_start, 10);
+        assert_eq!(result.findings[0].line_end, 12);
+        assert_eq!(
+            result.findings[0].body,
+            "Cancellation drops the draft.\nRestore it before cancelling."
+        );
     }
 
     #[test]
