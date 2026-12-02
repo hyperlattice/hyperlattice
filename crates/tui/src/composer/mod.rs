@@ -1,5 +1,6 @@
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec, Registry};
+use crate::keymap::Keymap;
 use crate::layout::Layout;
 use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
@@ -555,7 +556,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "composer.cycleEffort" => return step_effort(cx, 1, true),
             "composer.mode" => return configure(cx, SettingKind::Mode, "Interaction mode"),
             "composer.plan" => {
-                if let Some(session) = cx.active {
+                if let Some(session) = command.target.or(cx.active) {
                     let mut actions = vec![
                         Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
                             session,
@@ -933,6 +934,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     cx.model,
                     cx.active,
                     cx.commands,
+                    cx.keymap,
                 );
                 let panel = slash_bounds(cx.layout, entries.len());
                 let inner = panel.inner(Margin::new(1, 1));
@@ -1107,6 +1109,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             cx.model,
                             cx.active,
                             cx.commands,
+                            cx.keymap,
                         )
                         .len();
                         state.slash = Some((selected + 1).min(count.saturating_sub(1)));
@@ -1118,11 +1121,19 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             cx.model,
                             cx.active,
                             cx.commands,
+                            cx.keymap,
                         );
                         if let Some(entry) =
                             entries.get(selected.min(entries.len().saturating_sub(1)))
                         {
-                            let completed = format!("/{} ", entry.name);
+                            let mut completed = format!("/{}", entry.name);
+                            if entry.command.id == "settings.open"
+                                && let Some(page) = entry.command.arg.as_deref()
+                            {
+                                completed.push(' ');
+                                completed.push_str(page);
+                            }
+                            completed.push(' ');
                             reset_input(state);
                             state.input.insert_str(completed);
                         }
@@ -1134,6 +1145,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             cx.model,
                             cx.active,
                             cx.commands,
+                            cx.keymap,
                         );
                         if !entries.is_empty() {
                             return choose_slash(state, entries, selected);
@@ -1368,9 +1380,16 @@ fn resolve_slash_command(
         Some((name, arg)) => (name, Some(arg.trim()).filter(|s| !s.is_empty())),
         None => (rest, None),
     };
-    let mut entry = slash_entries(name, cx.model, context, cx.commands)
-        .into_iter()
-        .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
+    let mut entry = SLASH_NAMES
+        .iter()
+        .chain(SLASH_ALIASES)
+        .find(|(builtin, _)| name.eq_ignore_ascii_case(builtin))
+        .and_then(|&(builtin, id)| builtin_slash_entry(builtin, id, cx.commands, cx.keymap))
+        .or_else(|| {
+            slash_entries(name, cx.model, context, cx.commands, cx.keymap)
+                .into_iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        })?;
     if let Some(arg) = arg {
         if entry.command.id == "composer.slash" {
             entry.command.arg = Some(format!("{} {arg}", entry.name));
@@ -1388,7 +1407,7 @@ fn starts_turn(actions: &[Action]) -> bool {
         Action::Command(command) => match command.id.as_str() {
             "composer.slash" | "composer.steer" | "session.start" | "session.compact"
             | "session.recap" | "session.bugCatcher" | "session.init" => true,
-            "session.review" => command
+            "composer.plan" | "session.review" => command
                 .arg
                 .as_deref()
                 .is_some_and(|arg| !arg.trim().is_empty()),
@@ -2412,9 +2431,10 @@ struct SlashEntry {
     name: String,
     title: String,
     command: Command,
+    key: Option<String>,
 }
 
-const SLASH_ALIASES: &[(&str, &str)] = &[
+const SLASH_NAMES: &[(&str, &str)] = &[
     ("new", "session.new"),
     ("clear", "session.clear"),
     ("resume", "session.resume"),
@@ -2425,30 +2445,28 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("clone", "session.clone"),
     ("side", "session.side"),
     ("rewind", "session.rewind"),
-    ("undo", "session.rewind"),
     ("compact", "session.compact"),
     ("recap", "session.recap"),
     ("review", "session.review"),
     ("bug-catcher", "session.bugCatcher"),
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),
-    ("cwd", "session.pwd"),
     ("cd", "session.cd"),
     ("copy-path", "session.copyPath"),
     ("init", "session.init"),
     ("rename", "session.rename"),
-    ("name", "session.name"),
     ("session", "session.info"),
     ("archive", "session.archive"),
     ("delete", "session.delete"),
     ("export", "session.export"),
     ("import", "session.import"),
     ("copy", "transcript.copy"),
+    ("copy-last", "transcript.copyLast"),
     ("verbose", "transcript.toggleVerbose"),
     ("thinking", "transcript.toggleThinking"),
     ("raw", "transcript.toggleRaw"),
     ("clear-view", "transcript.clearView"),
-    ("find", "transcript.search"),
+    ("search", "transcript.search"),
     ("diff", "review.open"),
     ("branch", "git.branch"),
     ("commit", "git.commit"),
@@ -2458,7 +2476,6 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("model", "composer.model"),
     ("scoped-models", "composer.scopedModels"),
     ("effort", "composer.effort"),
-    ("reasoning", "composer.effort"),
     ("mode", "composer.mode"),
     ("plan", "composer.plan"),
     ("fast", "composer.fast"),
@@ -2470,62 +2487,99 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
     ("context", "inspector.context"),
-    ("cost", "inspector.context"),
     ("mcp", "inspector.mcp"),
     ("tasks", "inspector.tasks"),
-    ("agents", "inspector.tasks"),
-    ("subagents", "inspector.tasks"),
-    ("ps", "inspector.tasks"),
-    ("stop", "terminal.stopAll"),
-    ("clean", "terminal.stopAll"),
+    ("stop", "turn.cancel"),
+    ("stop-all", "terminal.stopAll"),
     ("skills", "inspector.skills"),
     ("memory", "inspector.memory"),
-    ("memories", "inspector.memory"),
     ("hooks", "inspector.hooks"),
     ("plugins", "inspector.plugins"),
     ("doctor", "inspector.doctor"),
     ("scripts", "inspector.scripts"),
     ("add-dir", "project.add"),
     ("editor", "project.openInEditor"),
-    ("status", "usage.open"),
     ("usage", "usage.open"),
     ("refresh", "usage.refresh"),
-    ("theme", "settings.open"),
-    ("keybindings", "settings.open"),
-    ("keymap", "settings.open"),
-    ("config", "settings.open"),
     ("settings", "settings.open"),
     ("account", "accounts.switch"),
     ("accounts", "accounts.open"),
-    ("add-account", "accounts.add"),
-    ("connect", "accounts.add"),
-    ("login", "accounts.open"),
+    ("login", "accounts.add"),
     ("logout", "accounts.logout"),
     ("reload", "app.reload"),
     ("warnings", "notices.warnings"),
     ("changelog", "app.changelog"),
-    ("split", "terminal.toggle"),
     ("terminal", "terminal.toggle"),
     ("chat", "chat.toggle"),
     ("grid", "terminal.grid"),
-    ("orchestrator", "terminal.grid"),
-    ("orchestrate", "terminal.grid"),
     ("shell", "terminal.newShell"),
     ("broadcast", "terminal.broadcast"),
-    ("sync", "terminal.broadcast"),
     ("spawn", "terminal.spawn"),
     ("pane", "terminal.focusPane"),
     ("pane-name", "terminal.renamePane"),
     ("sidebar", "sidebar.toggle"),
-    ("sessions", "sidebar.toggle"),
     ("group", "sidebar.group"),
     ("help", "help.open"),
-    ("hotkeys", "help.open"),
-    ("search", "palette.open"),
+    ("commands", "palette.open"),
     ("cli", "session.openInCli"),
-    ("exit", "app.quit"),
     ("quit", "app.quit"),
 ];
+
+const SLASH_ALIASES: &[(&str, &str)] = &[
+    ("undo", "session.rewind"),
+    ("cwd", "session.pwd"),
+    ("name", "session.name"),
+    ("find", "transcript.search"),
+    ("reasoning", "composer.effort"),
+    ("cost", "inspector.context"),
+    ("agents", "inspector.tasks"),
+    ("subagents", "inspector.tasks"),
+    ("ps", "inspector.tasks"),
+    ("clean", "terminal.stopAll"),
+    ("memories", "inspector.memory"),
+    ("status", "usage.open"),
+    ("theme", "settings.open"),
+    ("keybindings", "settings.open"),
+    ("keymap", "settings.open"),
+    ("config", "settings.open"),
+    ("add-account", "accounts.add"),
+    ("connect", "accounts.add"),
+    ("split", "terminal.toggle"),
+    ("orchestrator", "terminal.grid"),
+    ("orchestrate", "terminal.grid"),
+    ("sync", "terminal.broadcast"),
+    ("sessions", "sidebar.toggle"),
+    ("hotkeys", "help.open"),
+    ("palette", "palette.open"),
+    ("exit", "app.quit"),
+];
+
+fn builtin_slash_entry(
+    name: &str,
+    id: &str,
+    registry: &Registry,
+    keymap: &Keymap,
+) -> Option<SlashEntry> {
+    let spec = registry.get(id)?;
+    let command = match name {
+        "theme" => Command::with_arg(id, "theme"),
+        "keybindings" | "keymap" => Command::with_arg(id, "keybindings"),
+        _ => Command::new(id),
+    };
+    Some(SlashEntry {
+        name: name.to_owned(),
+        title: spec.title.clone(),
+        command,
+        key: keymap.key_for(id).map(|key| key.to_string()),
+    })
+}
+
+fn builtin_slash_name(name: &str) -> bool {
+    SLASH_NAMES
+        .iter()
+        .chain(SLASH_ALIASES)
+        .any(|(builtin, _)| name.eq_ignore_ascii_case(builtin))
+}
 
 fn slash_query(state: &State) -> Option<&str> {
     let [line] = state.input.lines() else {
@@ -2540,21 +2594,12 @@ fn slash_entries(
     model: &Model,
     active: Option<SessionId>,
     registry: &Registry,
+    keymap: &Keymap,
 ) -> Vec<SlashEntry> {
     let query = query.to_lowercase();
-    let aliases = SLASH_ALIASES.iter().filter_map(|&(name, id)| {
-        let spec = registry.get(id)?;
-        let command = match name {
-            "theme" => Command::with_arg(id, "theme"),
-            "keybindings" | "keymap" => Command::with_arg(id, "keybindings"),
-            _ => Command::new(id),
-        };
-        Some(SlashEntry {
-            name: name.to_owned(),
-            title: spec.title.clone(),
-            command,
-        })
-    });
+    let aliases = SLASH_NAMES
+        .iter()
+        .filter_map(|&(name, id)| builtin_slash_entry(name, id, registry, keymap));
     let native = active
         .and_then(|id| model.session(id))
         .and_then(|session| model.capabilities.get(&session.account))
@@ -2562,27 +2607,44 @@ fn slash_entries(
         .flat_map(|caps| &caps.slash_commands)
         .filter_map(|slash| {
             let name = slash.name.trim().trim_start_matches('/');
-            if name.is_empty()
-                || name.contains('.')
-                || SLASH_ALIASES
-                    .iter()
-                    .any(|(alias, _)| name.eq_ignore_ascii_case(alias))
-            {
+            if name.is_empty() || name.contains('.') || builtin_slash_name(name) {
                 return None;
             }
             Some(SlashEntry {
                 name: name.to_owned(),
                 title: slash.description.clone(),
                 command: Command::with_arg("composer.slash", name),
+                key: None,
             })
         });
+    let exact_alias = if query.is_empty() {
+        None
+    } else {
+        SLASH_ALIASES
+            .iter()
+            .find(|(name, _)| query.eq_ignore_ascii_case(name))
+            .map(|(_, id)| *id)
+    };
     let mut entries: Vec<_> = aliases
         .chain(native)
         .filter(|entry| entry.name.to_lowercase().contains(&query))
         .collect();
+    if let Some(alias_target) = exact_alias
+        && !entries.iter().any(|entry| entry.command.id == alias_target)
+        && let Some((alias, _)) = SLASH_ALIASES
+            .iter()
+            .find(|(name, _)| query.eq_ignore_ascii_case(name))
+        && let Some(mut entry) = builtin_slash_entry(alias, alias_target, registry, keymap)
+    {
+        if let Some((canonical, _)) = SLASH_NAMES.iter().find(|(_, id)| *id == alias_target) {
+            entry.name = (*canonical).to_owned();
+        }
+        entries.push(entry);
+    }
     entries.sort_by_key(|entry| {
         let name = entry.name.to_lowercase();
-        (name != query, !name.starts_with(&query))
+        let exact = name == query || exact_alias.is_some_and(|id| entry.command.id == id);
+        (!exact, !name.starts_with(&query))
     });
     entries
 }
@@ -2623,6 +2685,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         cx.model,
         cx.active,
         cx.commands,
+        cx.keymap,
     );
     let panel = slash_bounds(cx.layout, entries.len());
     if panel.is_empty() {
@@ -2654,13 +2717,25 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             cx.theme.fg(Role::Text)
         };
         buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
+        let key_width = entry
+            .key
+            .as_deref()
+            .map(UnicodeWidthStr::width)
+            .unwrap_or(0) as u16;
+        let reserved = if key_width == 0 { 0 } else { key_width + 1 };
+        let label_width = inner.width.saturating_sub(reserved);
         buf.set_stringn(
             inner.x,
             y,
             format!("/{}  {}", entry.name, entry.title),
-            inner.width as usize,
+            label_width as usize,
             style,
         );
+        if let Some(key) = entry.key
+            && key_width < inner.width
+        {
+            buf.set_stringn(inner.right() - key_width, y, key, key_width as usize, style);
+        }
     }
 }
 
@@ -2810,7 +2885,7 @@ mod tests {
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{
         AgentEvent, Attachment, EngineCommand, EngineEvent, ReviewTarget, SessionSetting,
-        StopReason,
+        SessionStatus, StopReason,
     };
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
@@ -2925,10 +3000,119 @@ mod tests {
     }
 
     #[test]
+    fn slash_names_are_unique_registered_and_alias_free() {
+        let state = booted(100, 30);
+        let mut names = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for &(name, id) in super::SLASH_NAMES {
+            assert!(names.insert(name), "duplicate slash name /{name}");
+            assert!(ids.insert(id), "slash name /{name} repeats command {id}");
+            assert!(
+                state.commands.get(id).is_some(),
+                "slash name /{name} points to unregistered command {id}"
+            );
+        }
+        for &(name, id) in super::SLASH_ALIASES {
+            assert!(!names.contains(name), "alias /{name} is also listed");
+            assert!(
+                state.commands.get(id).is_some(),
+                "alias /{name} points to unregistered command {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_slash_aliases_execute_and_surface_their_canonical_name() {
+        let mut state = booted(100, 30);
+        let entries = super::slash_entries(
+            "undo",
+            &state.model,
+            state.model.active,
+            &state.commands,
+            &state.keymap,
+        );
+        assert_eq!(
+            entries.first().map(|entry| entry.name.as_str()),
+            Some("rewind")
+        );
+        let themed = super::slash_entries(
+            "theme",
+            &state.model,
+            state.model.active,
+            &state.commands,
+            &state.keymap,
+        );
+        assert_eq!(
+            themed.first().map(|entry| entry.name.as_str()),
+            Some("settings")
+        );
+        assert_eq!(
+            themed
+                .first()
+                .and_then(|entry| entry.command.arg.as_deref()),
+            Some("theme")
+        );
+
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/undo");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Rewind to checkpoint"));
+    }
+
+    #[test]
+    fn tab_completing_a_settings_alias_keeps_its_page() {
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/theme");
+        press(&mut state, "tab");
+        assert!(render(&state).contains("/settings theme"));
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Theme"));
+        assert!(render(&state).contains("dark  ·  Active"));
+    }
+
+    #[test]
+    fn the_name_alias_still_reports_the_current_title() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/name");
+        let effects = press(&mut state, "enter");
+        assert!(render(&state).contains("Session name:"), "{effects:?}");
+    }
+
+    #[test]
+    fn slash_stop_cancels_the_turn_and_search_searches_the_transcript() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        state.model.status.insert(session, SessionStatus::Running);
+        type_text(&mut state, "/stop");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::CancelTurn { session })]
+        );
+
+        type_text(&mut state, "/search");
+        press(&mut state, "enter");
+        assert_eq!(state.focus, Focus::Transcript);
+    }
+
+    #[test]
+    fn slash_menu_shows_bound_keys() {
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/");
+        assert!(render(&state).contains("Ctrl+N"));
+    }
+
+    #[test]
     fn slash_menu_has_no_dotted_command_ids_and_supports_logout_and_sidebar() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
-        let entries = super::slash_entries("", &state.model, state.model.active, &state.commands);
+        let entries = super::slash_entries(
+            "",
+            &state.model,
+            state.model.active,
+            &state.commands,
+            &state.keymap,
+        );
         assert!(!entries.is_empty());
         assert!(
             entries.iter().all(|entry| !entry.name.contains('.')),
@@ -2967,22 +3151,31 @@ mod tests {
     }
 
     #[test]
-    fn every_slash_alias_runs_its_registered_command_and_responds() {
+    fn every_slash_name_and_alias_runs_its_registered_command_and_responds() {
         let mut failures = Vec::new();
-        for &(name, id) in super::SLASH_ALIASES {
+        for &(name, id) in super::SLASH_NAMES {
             let mut state = booted(100, 30);
             press(&mut state, "alt+4");
             assert!(
                 state.commands.get(id).is_some(),
                 "/{name} points to unregistered command {id}"
             );
-            let entries =
-                super::slash_entries(name, &state.model, state.model.active, &state.commands);
+            let entries = super::slash_entries(
+                name,
+                &state.model,
+                state.model.active,
+                &state.commands,
+                &state.keymap,
+            );
             let entry = entries
                 .iter()
                 .find(|entry| entry.name == name)
                 .unwrap_or_else(|| panic!("/{name} is missing from the slash menu"));
             assert_eq!(entry.command.id, id, "/{name} runs the wrong command");
+        }
+        for &(name, id) in super::SLASH_NAMES.iter().chain(super::SLASH_ALIASES) {
+            let mut state = booted(100, 30);
+            press(&mut state, "alt+4");
             let before = render(&state);
             type_text(&mut state, &format!("/{name}"));
             let effects = press(&mut state, "enter");
@@ -3243,6 +3436,167 @@ mod tests {
             effects.contains(&Effect::CopyText(
                 original_cwd.to_string_lossy().into_owned()
             )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_queued_plan_stays_on_its_chat_and_holds_follow_ups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /plan inspect the migration");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue follow up");
+        press(&mut state, "enter");
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Focus(Focus::Composer));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Mode("plan".into()),
+            }))
+        );
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "inspect the migration".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { text, .. }) if text == "follow up"
+        )));
+        assert_eq!(super::queued(&state.composer, session), 1);
+    }
+
+    #[test]
+    fn a_bare_queued_plan_does_not_hold_follow_ups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /plan");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue follow up");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Mode("plan".into()),
+            }))
+        );
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "follow up".into(),
+            attachments: Vec::new(),
+        })));
+        assert_eq!(super::queued(&state.composer, session), 0);
+    }
+
+    #[test]
+    fn a_queued_copy_last_copies_the_originating_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        for (chat, text) in [(session, "source reply"), (other, "other reply")] {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Agent {
+                    session: chat,
+                    event: AgentEvent::TextDelta(text.into()),
+                }),
+            );
+        }
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /copy-last");
+        press(&mut state, "enter");
+        update(&mut state, Action::SelectSession(other));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CopyText(text) if text.contains("source reply"))),
+            "{effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::CopyText(text) if text.contains("other reply"))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_queued_name_command_renames_the_originating_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /name better title");
+        press(&mut state, "enter");
+        update(&mut state, Action::SelectSession(other));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::RenameSession {
+                session,
+                title: "better title".into(),
+            })),
             "{effects:?}"
         );
     }
