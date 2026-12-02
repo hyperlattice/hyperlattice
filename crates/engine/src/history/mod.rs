@@ -160,6 +160,28 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     Ok(builder.finish())
 }
 
+pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
+    match source {
+        Source::Codex(path) => codex::turn_ids(path),
+        Source::Claude(_) | Source::Devin { .. } => Ok((Vec::new(), 0)),
+    }
+}
+
+pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
+    let mut seen = 0;
+    let mut end = events.len();
+    for (index, event) in events.iter().enumerate() {
+        if matches!(event, AgentEvent::UserMessage(_)) {
+            if seen == turn {
+                end = index;
+                break;
+            }
+            seen += 1;
+        }
+    }
+    events[..end].to_vec()
+}
+
 fn modified(path: &Path) -> Option<DateTime<Utc>> {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -306,7 +328,7 @@ fn clip(text: &str, limit: usize) -> String {
     }
 }
 
-pub(crate) fn user_text(text: &str) -> Option<String> {
+fn user_text(text: &str) -> Option<String> {
     if let Some(start) = text.find("<user_request>") {
         let inner = &text[start + "<user_request>".len()..];
         let inner = inner
@@ -598,6 +620,7 @@ mod tests {
 
     #[test]
     fn ids_are_stable_and_scoped_to_the_account() {
+        use hl_core::AccountSlot;
         assert_eq!(
             session_id(AccountSlot::CodexMain.slug(), "abc"),
             session_id(AccountSlot::CodexMain.slug(), "abc")

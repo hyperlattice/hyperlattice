@@ -27,7 +27,7 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    pub fn message(&self) -> &'static str {
+    pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::SignedOut => "Signed out",
             Self::Unavailable(reason) => reason,
@@ -227,7 +227,7 @@ impl Profiles {
         Ok(())
     }
 
-    pub fn isolated(&self, id: AccountId) -> Option<PathBuf> {
+    fn isolated(&self, id: AccountId) -> Option<PathBuf> {
         let record = self.get(id)?;
         Some(self.data.join("accounts").join(&record.slug))
     }
@@ -250,12 +250,12 @@ impl Profiles {
         Some(isolated)
     }
 
-    pub fn login_file(&self, id: AccountId) -> Option<PathBuf> {
+    fn login_file(&self, id: AccountId) -> Option<PathBuf> {
         let record = self.get(id)?;
         Some(self.directory(id)?.join(login_name(record.provider)))
     }
 
-    pub fn has_isolated_login(&self, id: AccountId) -> bool {
+    fn has_isolated_login(&self, id: AccountId) -> bool {
         let Some(record) = self.get(id) else {
             return false;
         };
@@ -504,7 +504,7 @@ pub fn check_home(provider: ProviderId, path: &Path) -> Result<PathBuf, &'static
     }
 }
 
-pub fn check_codex_home(path: &Path) -> Result<PathBuf, &'static str> {
+fn check_codex_home(path: &Path) -> Result<PathBuf, &'static str> {
     if !path.is_dir() {
         return Err("That folder does not exist");
     }

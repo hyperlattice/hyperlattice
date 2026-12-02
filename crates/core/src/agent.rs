@@ -28,6 +28,7 @@ pub enum AgentEvent {
         questions: Vec<AgentQuestion>,
     },
     SubagentUpdate(SubagentInfo),
+    ReviewResult(ReviewResult),
     Compacted {
         summary: String,
         before_tokens: Option<u64>,
@@ -72,6 +73,7 @@ pub enum ToolKind {
     Execute,
     Think,
     Fetch,
+    SwitchMode,
     Other,
 }
 
@@ -227,6 +229,25 @@ pub enum RevertScope {
     ConversationAndCode,
     ConversationOnly,
     CodeOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFinding {
+    pub title: String,
+    pub body: String,
+    pub priority: u8,
+    pub confidence_pct: Option<u8>,
+    pub path: PathBuf,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewResult {
+    pub findings: Vec<ReviewFinding>,
+    pub overall_correctness: String,
+    pub overall_explanation: String,
+    pub overall_confidence_pct: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

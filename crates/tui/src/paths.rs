@@ -89,13 +89,6 @@ impl Launch {
             Self::Home { home, .. } => home.as_deref(),
         }
     }
-
-    pub fn workspace(&self) -> Option<&Path> {
-        match self {
-            Self::Workspace(dir) => Some(dir),
-            Self::Home { .. } => None,
-        }
-    }
 }
 
 pub fn display(path: &Path) -> String {

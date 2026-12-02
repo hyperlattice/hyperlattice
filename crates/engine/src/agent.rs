@@ -1,7 +1,7 @@
 use hl_core::{
     AccountId, AgentEvent, Attachment, EngineEvent, ModeInfo, ModelInfo, PermissionKind,
-    PermissionOption, ProviderError, RequestId, ReviewTarget, SessionConfig, SessionId,
-    SessionSetting, SessionStatus, SlashCommand, StopReason, ToolKind,
+    PermissionOption, PlanDecision, ProviderError, RequestId, ReviewTarget, SessionConfig,
+    SessionId, SessionSetting, SessionStatus, SlashCommand, StopReason, ToolKind,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -33,6 +33,12 @@ pub(crate) struct AgentCommand {
     pub env_remove: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForkLaunch {
+    pub thread_id: String,
+    pub before_turn_id: Option<String>,
+}
+
 pub(crate) struct LaunchSpec {
     pub session: SessionId,
     pub account: AccountId,
@@ -40,6 +46,7 @@ pub(crate) struct LaunchSpec {
     pub handshake: Duration,
     pub cwd: PathBuf,
     pub native_id: Option<String>,
+    pub fork: Option<ForkLaunch>,
     pub config: SessionConfig,
     pub command: Result<AgentCommand, String>,
     pub warm: bool,
@@ -66,6 +73,10 @@ pub(crate) enum SessionControl {
     RespondQuestion {
         request: RequestId,
         answers: Vec<(String, String)>,
+    },
+    RespondPlan {
+        request: RequestId,
+        decision: PlanDecision,
     },
     SetSetting(SessionSetting),
     Close,
@@ -102,6 +113,9 @@ pub(crate) enum SessionNotice {
     TurnFinished {
         session: SessionId,
         account: AccountId,
+    },
+    StartupCancelled {
+        session: SessionId,
     },
     Disconnected {
         session: SessionId,
@@ -216,7 +230,7 @@ pub(crate) fn cancel_startup(
         session,
         status: SessionStatus::Idle,
     });
-    let _ = notices.send(SessionNotice::Disconnected { session });
+    let _ = notices.send(SessionNotice::StartupCancelled { session });
 }
 
 pub(crate) fn startup_failed(

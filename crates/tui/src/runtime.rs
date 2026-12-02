@@ -5,7 +5,7 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::theme::{ColorDepth, Theme};
-use crate::{composer, inspector, review, settings, terminal as shell};
+use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
 use chrono::Utc;
 use color_eyre::Result;
 use futures::StreamExt;
@@ -25,16 +25,18 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Read, Stdout, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
 const MAX_BATCH: usize = 512;
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -193,6 +195,36 @@ struct Channels<'a> {
     input: &'a mpsc::UnboundedSender<InputControl>,
 }
 
+fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
+    if notices::has_visible(&state.notices) {
+        return true;
+    }
+    if now.timestamp() / 60 != state.model.now.timestamp() / 60 {
+        return true;
+    }
+    let frame = |at: chrono::DateTime<Utc>| {
+        at.timestamp_millis()
+            .div_euclid(transcript::THINKING_FRAME_MS)
+    };
+    state
+        .model
+        .status
+        .values()
+        .any(|status| *status == hl_core::SessionStatus::Running)
+        && frame(now) != frame(state.model.now)
+}
+
+fn input_driven(action: &Action) -> bool {
+    matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
+}
+
+fn needs_redraw(state: &AppState, action: &Action) -> bool {
+    match action {
+        Action::Tick(now) => tick_needs_redraw(state, *now),
+        _ => true,
+    }
+}
+
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut AppState,
@@ -207,27 +239,72 @@ async fn event_loop(
         input,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    let mut redraw = true;
+    let mut last_draw = None::<Instant>;
+    let mut pending = VecDeque::new();
+    let mut immediate_redraw = false;
     loop {
         let size = terminal.size()?;
-        let mut effects = if (size.width, size.height) != state.size {
+        let resized = (size.width, size.height) != state.size;
+        let mut effects = if resized {
+            redraw = true;
+            immediate_redraw = true;
             app::update(state, Action::Resize(size.width, size.height))
         } else {
             Vec::new()
         };
-        terminal.draw(|frame| app::view(state, frame))?;
+        let mut draw_now = redraw;
+        if redraw
+            && !immediate_redraw
+            && let Some(wait) = last_draw.and_then(|at| FRAME_INTERVAL.checked_sub(at.elapsed()))
+        {
+            if pending.is_empty() {
+                match timeout(wait, inbox.recv()).await {
+                    Ok(Some(action)) => pending.push_back(action),
+                    Ok(None) => return Ok(()),
+                    Err(_) => {}
+                }
+            }
+            if !pending.is_empty() {
+                draw_now = false;
+            }
+        }
+        immediate_redraw = false;
+        if draw_now {
+            last_draw = Some(Instant::now());
+            terminal.draw(|frame| app::view(state, frame))?;
+            redraw = false;
+        }
 
-        let Some(action) = inbox.recv().await else {
-            return Ok(());
+        let action = if let Some(action) = pending.pop_front() {
+            action
+        } else {
+            let Some(action) = inbox.recv().await else {
+                return Ok(());
+            };
+            action
         };
+        let needed = needs_redraw(state, &action);
+        redraw |= needed;
+        immediate_redraw |= needed && input_driven(&action);
         effects.extend(app::update(state, action));
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
-                Ok(action) => effects.extend(app::update(state, action)),
+                Ok(action) => {
+                    let needed = needs_redraw(state, &action);
+                    redraw |= needed;
+                    immediate_redraw |= needed && input_driven(&action);
+                    effects.extend(app::update(state, action));
+                }
                 Err(_) => break,
             }
         }
         for effect in effects {
             let failure = match effect {
+                Effect::Alert => write!(io::stdout(), "\x07")
+                    .and_then(|()| io::stdout().flush())
+                    .err()
+                    .map(|error| error.to_string()),
                 Effect::Quit => {
                     let _ = engine.send(EngineCommand::Shutdown);
                     return Ok(());
@@ -310,7 +387,8 @@ async fn event_loop(
                 }
                 Effect::ImportSessionFile(path) => match std::fs::read_to_string(&path) {
                     Ok(content) => {
-                        let (title, events) = crate::transcript::Transcript::from_jsonl(&content);
+                        let (title, exported_cwd, events) =
+                            crate::transcript::Transcript::from_jsonl(&content);
                         if events.is_empty() {
                             Some(format!("No session messages found in {}.", path.display()))
                         } else {
@@ -319,10 +397,11 @@ async fn event_loop(
                                     .map(|s| s.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| "Imported session".into())
                             });
-                            let cwd = path
-                                .parent()
+                            let cwd = exported_cwd
                                 .filter(|p| p.is_dir())
-                                .map(Path::to_path_buf)
+                                .or_else(|| {
+                                    path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+                                })
                                 .or_else(|| std::env::current_dir().ok())
                                 .unwrap_or_else(|| PathBuf::from("."));
                             let _ = actions.send(Action::SessionImported { title, cwd, events });
@@ -1180,6 +1259,23 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 Err(err) => notify(NoticeLevel::Error, format!("Could not commit: {err}")),
             }
         }
+        GitAction::Pull { cwd } => match git_command(&cwd)
+            .args(["pull", "--ff-only", "--no-rebase"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let text = if stdout.contains("Already up to date") {
+                    "Already up to date.".into()
+                } else {
+                    "Pulled latest changes.".into()
+                };
+                notify(NoticeLevel::Success, text);
+            }
+            Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
+            Err(err) => notify(NoticeLevel::Error, format!("Could not pull: {err}")),
+        },
         GitAction::Push { cwd } => match git_command(&cwd).args(["push"]).output() {
             Ok(out) if out.status.success() => {
                 notify(NoticeLevel::Success, "Pushed branch to remote.".into());
@@ -1187,6 +1283,120 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
             Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
             Err(err) => notify(NoticeLevel::Error, format!("Could not push: {err}")),
         },
+        GitAction::FinishWorktree {
+            session,
+            cwd,
+            root,
+            branch,
+        } => {
+            let status = git_command(&cwd).args(["status", "--porcelain"]).output();
+            match status {
+                Ok(out) if out.status.success() && out.stdout.is_empty() => {}
+                Ok(out) if out.status.success() => {
+                    notify(
+                        NoticeLevel::Warning,
+                        "Worktree has uncommitted or untracked files; commit, stash, or remove them first.".into(),
+                    );
+                    return;
+                }
+                Ok(out) => {
+                    notify(NoticeLevel::Warning, git_error(&out));
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not inspect the worktree: {err}"),
+                    );
+                    return;
+                }
+            }
+            let attached = git_command(&cwd)
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .output();
+            match attached {
+                Ok(out) if out.status.success() => {}
+                Ok(_) => {
+                    notify(
+                        NoticeLevel::Warning,
+                        "Worktree HEAD is detached; attach it to a branch before cleanup.".into(),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not inspect the worktree HEAD: {err}"),
+                    );
+                    return;
+                }
+            }
+            let merged = git_command(&root)
+                .args(["merge-base", "--is-ancestor", &branch, "HEAD"])
+                .output();
+            match merged {
+                Ok(out) if out.status.success() => {}
+                Ok(out) if out.status.code() == Some(1) => {
+                    notify(
+                        NoticeLevel::Warning,
+                        format!(
+                            "Branch {branch} is not merged into the main checkout; merge it or create a PR first."
+                        ),
+                    );
+                    return;
+                }
+                Ok(out) => {
+                    notify(NoticeLevel::Warning, git_error(&out));
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not inspect the worktree branch: {err}"),
+                    );
+                    return;
+                }
+            }
+            let removed = git_command(&root)
+                .args(["worktree", "remove"])
+                .arg(&cwd)
+                .output();
+            match removed {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    notify(NoticeLevel::Warning, git_error(&out));
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not remove the worktree: {err}"),
+                    );
+                    return;
+                }
+            }
+            let branch_removed = git_command(&root).args(["branch", "-d", &branch]).output();
+            match branch_removed {
+                Ok(out) if out.status.success() => {
+                    notify(
+                        NoticeLevel::Success,
+                        "Finished worktree and deleted its branch.".into(),
+                    );
+                }
+                Ok(out) => notify(
+                    NoticeLevel::Warning,
+                    format!(
+                        "Worktree removed, but the branch remains: {}",
+                        git_error(&out)
+                    ),
+                ),
+                Err(err) => notify(
+                    NoticeLevel::Warning,
+                    format!("Worktree removed, but the branch could not be deleted: {err}"),
+                ),
+            }
+            let _ = actions.send(Action::WorktreeFinished { session });
+        }
         GitAction::CreatePr { cwd, title } => {
             let gh = executable("gh");
             let output = std::process::Command::new(&gh)
@@ -1588,4 +1798,193 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
         }
     }
     scripts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+    use chrono::Duration;
+
+    #[test]
+    fn idle_ticks_within_the_same_minute_do_not_redraw() {
+        let mut state = testing::booted(80, 24);
+        for status in state.model.status.values_mut() {
+            *status = hl_core::SessionStatus::Idle;
+        }
+        let now = testing::now();
+        state.model.now = now;
+        assert!(!needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(200))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::minutes(1))
+        ));
+    }
+
+    #[test]
+    fn running_ticks_redraw_only_when_the_thinking_frame_changes() {
+        let mut state = testing::booted(80, 24);
+        let now = chrono::DateTime::from_timestamp_millis(800).unwrap();
+        state.model.now = now;
+        let session = state.model.active.unwrap();
+        state
+            .model
+            .status
+            .insert(session, hl_core::SessionStatus::Running);
+        assert!(!needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(200))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(400))
+        ));
+    }
+
+    use hl_core::SessionId;
+
+    fn git_ok(cwd: &Path, args: &[&str]) {
+        let output = git_command(cwd).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("README.md"), "test\n").unwrap();
+        git_ok(&root, &["add", "README.md"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        (dir, root)
+    }
+
+    #[test]
+    fn finish_worktree_removes_only_clean_merged_worktrees() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("feature");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "feature", wt.to_str().unwrap()],
+        );
+        let session = SessionId::random();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session,
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "feature".into(),
+            },
+            &actions,
+        );
+        assert!(!wt.exists());
+        let branches = git_command(&root)
+            .args(["branch", "--list", "feature"])
+            .output()
+            .unwrap();
+        assert!(branches.stdout.is_empty());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { session: id } if id == session);
+        }
+        assert!(finished);
+    }
+
+    #[test]
+    fn finish_worktree_refuses_dirty_worktrees() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("dirty");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "dirty", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("new.txt"), "dirty").unwrap();
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "dirty".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { .. });
+        }
+        assert!(!finished);
+    }
+
+    #[test]
+    fn finish_worktree_refuses_detached_heads() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("detached");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "detached", wt.to_str().unwrap()],
+        );
+        git_ok(&wt, &["switch", "--detach"]);
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "detached".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { .. });
+        }
+        assert!(!finished);
+    }
+
+    #[test]
+    fn finish_worktree_refuses_unmerged_branches() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("unmerged");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "unmerged", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("change.txt"), "unmerged").unwrap();
+        git_ok(&wt, &["add", "change.txt"]);
+        git_ok(&wt, &["commit", "-m", "unmerged"]);
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "unmerged".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let branches = git_command(&root)
+            .args(["branch", "--list", "unmerged"])
+            .output()
+            .unwrap();
+        assert!(!branches.stdout.is_empty());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { .. });
+        }
+        assert!(!finished);
+    }
 }
