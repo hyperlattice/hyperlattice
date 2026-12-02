@@ -2,8 +2,8 @@ use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
 use hl_core::{
     Account, AccountId, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
-    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend, TokenUsage,
-    UsageState,
+    PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend,
+    TokenUsage, UsageState,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -29,6 +29,7 @@ pub struct Model {
     pub configs: HashMap<SessionId, SessionConfig>,
     pub goals: HashMap<SessionId, SessionGoal>,
     pub transcripts: HashMap<SessionId, Transcript>,
+    pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
@@ -51,6 +52,7 @@ impl Model {
             configs: HashMap::new(),
             goals: HashMap::new(),
             transcripts: HashMap::new(),
+            prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
             mcp: HashMap::new(),
@@ -135,6 +137,9 @@ impl Model {
                 self.token_usage.remove(&session);
                 self.goals.remove(&session);
             }
+            EngineEvent::PromptCommands { session, commands } => {
+                self.prompt_commands.insert(session, commands);
+            }
             EngineEvent::History { session, events } => {
                 let mut transcript = Transcript::default();
                 for event in &events {
@@ -177,6 +182,8 @@ impl Model {
         self.configs.retain(|session, _| known.contains(session));
         self.goals.retain(|session, _| known.contains(session));
         self.transcripts
+            .retain(|session, _| known.contains(session));
+        self.prompt_commands
             .retain(|session, _| known.contains(session));
         self.token_usage
             .retain(|session, _| known.contains(session));

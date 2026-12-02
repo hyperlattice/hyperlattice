@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCommand {
+    pub name: String,
+    pub description: String,
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineCommand {
     AddProject {
         root: PathBuf,
@@ -228,6 +235,10 @@ pub enum EngineEvent {
     History {
         session: SessionId,
         events: Vec<AgentEvent>,
+    },
+    PromptCommands {
+        session: SessionId,
+        commands: Vec<PromptCommand>,
     },
     Agent {
         session: SessionId,

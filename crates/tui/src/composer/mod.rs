@@ -17,7 +17,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Margin, Rect};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
@@ -811,7 +811,31 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             "composer.slash" => {
                 if let Some(name) = command.arg {
-                    return send(state, cx, format!("/{name}"));
+                    let raw = name.clone();
+                    let (name, args) = match name.split_once(char::is_whitespace) {
+                        Some((name, args)) => (name, args.trim()),
+                        None => (name.as_str(), ""),
+                    };
+                    let project = cx
+                        .active
+                        .and_then(|session| cx.model.prompt_commands.get(&session))
+                        .into_iter()
+                        .flatten()
+                        .find(|entry| entry.name.eq_ignore_ascii_case(name));
+                    if let Some(project) = project {
+                        let mut text = if project.prompt.contains("$ARGUMENTS") {
+                            project.prompt.replace("$ARGUMENTS", args)
+                        } else if args.is_empty() {
+                            project.prompt.clone()
+                        } else {
+                            format!("{}\n\n{args}", project.prompt)
+                        };
+                        if text.ends_with('\n') {
+                            text.pop();
+                        }
+                        return send(state, cx, text);
+                    }
+                    return send(state, cx, format!("/{raw}"));
                 }
                 if is_empty(state) {
                     state.input.insert_char('/');
@@ -2471,6 +2495,23 @@ fn slash_entries(
             command,
         })
     });
+    let project = active
+        .and_then(|id| model.prompt_commands.get(&id))
+        .into_iter()
+        .flatten()
+        .filter_map(|slash| {
+            if SLASH_ALIASES
+                .iter()
+                .any(|(alias, _)| slash.name.eq_ignore_ascii_case(alias))
+            {
+                return None;
+            }
+            Some(SlashEntry {
+                name: slash.name.clone(),
+                title: slash.description.clone(),
+                command: Command::with_arg("composer.slash", slash.name.clone()),
+            })
+        });
     let native = active
         .and_then(|id| model.session(id))
         .and_then(|session| model.capabilities.get(&session.account))
@@ -2492,9 +2533,12 @@ fn slash_entries(
                 command: Command::with_arg("composer.slash", name),
             })
         });
+    let mut seen = HashSet::new();
     let mut entries: Vec<_> = aliases
+        .chain(project)
         .chain(native)
         .filter(|entry| entry.name.to_lowercase().contains(&query))
+        .filter(|entry| seen.insert(entry.name.to_lowercase()))
         .collect();
     entries.sort_by_key(|entry| {
         let name = entry.name.to_lowercase();
@@ -2832,6 +2876,33 @@ mod tests {
             vec![Effect::Engine(EngineCommand::Prompt {
                 session: state.model.active.unwrap(),
                 text: "/insights".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn project_slash_commands_expand_markdown_prompts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        type_text(&mut state, "/audit this change");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "Audit this change carefully".into(),
                 attachments: Vec::new(),
             })]
         );
