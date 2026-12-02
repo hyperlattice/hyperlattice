@@ -20,7 +20,7 @@ use hl_core::{
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 pub type ActionSender = tokio::sync::mpsc::UnboundedSender<Action>;
@@ -275,6 +275,7 @@ pub struct AppState {
     pending_side_prompt: Option<String>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
+    context_alerts: HashMap<SessionId, u8>,
 }
 
 macro_rules! cx {
@@ -344,6 +345,7 @@ impl AppState {
             pending_side_prompt: None,
             pending_carry_draft: None,
             focus_after_permission: None,
+            context_alerts: HashMap::new(),
         };
         state.relayout();
         state
@@ -1252,7 +1254,33 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::History { session, .. } => touches_active = active == Some(*session),
         EngineEvent::SessionRemoved(session) => {
+            state.context_alerts.remove(session);
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
+        }
+        EngineEvent::TokenUsage { session, usage } => {
+            if let Some(pct) = usage.context_pct() {
+                let tier = if pct >= 95.0 {
+                    2
+                } else if pct >= 80.0 {
+                    1
+                } else {
+                    0
+                };
+                let previous = state.context_alerts.insert(*session, tier).unwrap_or(0);
+                if tier > previous {
+                    follow_ups.push(notice(
+                        if tier == 2 {
+                            NoticeLevel::Warning
+                        } else {
+                            NoticeLevel::Info
+                        },
+                        format!(
+                            "{} is at {pct:.0}% context. Use /compact before the window fills.",
+                            title(*session)
+                        ),
+                    ));
+                }
+            }
         }
         EngineEvent::Agent { session, event } => {
             touches_active = active == Some(*session);
@@ -2962,6 +2990,38 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::RequestId;
+
+    #[test]
+    fn token_usage_warns_as_context_fills() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TokenUsage {
+                session,
+                usage: hl_core::TokenUsage {
+                    input_tokens: 85,
+                    context_window: 100,
+                    ..Default::default()
+                },
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("85% context") && screen.contains("/compact"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::TokenUsage {
+                session,
+                usage: hl_core::TokenUsage {
+                    input_tokens: 96,
+                    context_window: 100,
+                    ..Default::default()
+                },
+            }),
+        );
+        assert!(render(&state).contains("96% context"));
+    }
 
     #[test]
     fn startup_opens_a_session_ready_for_input() {
