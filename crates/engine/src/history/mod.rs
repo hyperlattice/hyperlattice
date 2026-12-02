@@ -152,13 +152,10 @@ fn lines(
 
 fn header_text(path: &Path) -> String {
     let mut bytes = Vec::new();
-    let complete = std::fs::File::open(path)
-        .and_then(|file| file.take(HEADER_BYTES).read_to_end(&mut bytes))
-        .is_ok()
-        && bytes.len() < HEADER_BYTES as usize;
+    let _ =
+        std::fs::File::open(path).and_then(|file| file.take(HEADER_BYTES).read_to_end(&mut bytes));
     let valid = match std::str::from_utf8(&bytes) {
-        Ok(_) if complete => bytes.len(),
-        Ok(_) => line_end(&bytes),
+        Ok(_) => bytes.len(),
         Err(error) => line_end(&bytes[..error.valid_up_to()]),
     };
     bytes.truncate(valid);
@@ -436,6 +433,17 @@ mod tests {
             ["first", "second"]
         );
         assert_eq!(header_lines(&path).collect::<Vec<_>>(), ["first", "second"]);
+    }
+
+    #[test]
+    fn the_header_keeps_a_valid_record_that_reaches_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let padding = "x".repeat(HEADER_BYTES as usize - 20);
+        let record = format!("{{"cwd":"{padding}"}}");
+        assert_eq!(record.len(), HEADER_BYTES as usize);
+        std::fs::write(&path, record).unwrap();
+        assert_eq!(header_text(&path).len(), HEADER_BYTES as usize);
     }
 
     #[test]
