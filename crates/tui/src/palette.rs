@@ -66,15 +66,12 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
             command: Command::with_arg("project.select", project.id.to_string()),
         });
     let sessions = model
-        .sessions_in_sidebar_order()
+        .sessions_by_project_newest_first()
         .into_iter()
-        .filter_map(|id| model.session(id))
-        .map(|session| Entry {
+        .flat_map(|(project, sessions)| sessions.into_iter().map(move |session| (project, session)))
+        .map(|(project, session)| Entry {
             label: session.title.clone(),
-            detail: model.project(session.project).map_or_else(
-                || "Session".into(),
-                |project| format!("Session / {}", project.name),
-            ),
+            detail: format!("Session / {}", project.name),
             command: Command::with_arg("session.select", session.id.to_string()),
         });
     let settings = Page::ALL.into_iter().map(|page| Entry {
