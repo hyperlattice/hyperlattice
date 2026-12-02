@@ -1651,7 +1651,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .map(str::to_owned);
             vec![engine(EngineCommand::CreateSideSession { parent })]
         }),
-        "session.name" => state.model.active_session().map(|meta| {
+        "session.name" => command_session_meta(state, &command).map(|meta| {
             if let Some(title) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 vec![engine(EngineCommand::RenameSession {
                     session: meta.id,

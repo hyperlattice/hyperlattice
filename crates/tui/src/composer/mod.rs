@@ -3440,6 +3440,40 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_name_command_renames_the_originating_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /name better title");
+        press(&mut state, "enter");
+        update(&mut state, Action::SelectSession(other));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::RenameSession {
+                session,
+                title: "better title".into(),
+            })),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn a_file_mention_and_clipboard_image_stay_with_the_queued_message() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+4");
