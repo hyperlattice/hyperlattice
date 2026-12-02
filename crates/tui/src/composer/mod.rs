@@ -755,6 +755,27 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Effect(Effect::EditInExternalEditor { initial })];
             }
             "composer.steer" => {
+                if let Some(session) = command.target {
+                    let Some(text) = command.arg.filter(|v| !v.trim().is_empty()) else {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "Type a message after /steer to steer the running turn.".into(),
+                        })];
+                    };
+                    return vec![if cx.model.turn_running(session) {
+                        Action::SteerTurn {
+                            session,
+                            text,
+                            attachments: Vec::new(),
+                        }
+                    } else {
+                        Action::SubmitPrompt {
+                            session,
+                            text,
+                            attachments: Vec::new(),
+                        }
+                    }];
+                }
                 let text = command
                     .arg
                     .filter(|v| !v.trim().is_empty())
@@ -1020,15 +1041,22 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.slash = None;
         }
         Msg::TurnEnded(session) => {
-            if let Some(queue) = state.queues.get_mut(&session) {
-                let prompt = queue.pop_front();
+            let mut actions = Vec::new();
+            while let Some(queue) = state.queues.get_mut(&session) {
+                let Some(prompt) = queue.pop_front() else {
+                    break;
+                };
                 if queue.is_empty() {
                     state.queues.remove(&session);
                 }
-                return prompt
-                    .map(|prompt| dispatch_prompt(state, session, prompt, cx))
-                    .unwrap_or_default();
+                let dispatched = dispatch_prompt(state, session, prompt, cx);
+                let starts = starts_turn(&dispatched);
+                actions.extend(dispatched);
+                if starts || !state.queues.contains_key(&session) {
+                    break;
+                }
             }
+            return actions;
         }
         Msg::TurnCancelled(session) => {
             if let Some(mut queue) = state.queues.remove(&session)
@@ -1354,6 +1382,22 @@ fn resolve_slash_command(
     Some(entry.command)
 }
 
+fn starts_turn(actions: &[Action]) -> bool {
+    actions.iter().any(|action| match action {
+        Action::SubmitPrompt { .. } | Action::SteerTurn { .. } => true,
+        Action::Command(command) => match command.id.as_str() {
+            "composer.slash" | "session.start" | "session.compact" | "session.recap"
+            | "session.bugCatcher" | "session.init" => true,
+            "session.review" => command
+                .arg
+                .as_deref()
+                .is_some_and(|arg| !arg.trim().is_empty()),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
 fn dispatch_prompt(
     state: &mut State,
     session: SessionId,
@@ -1553,7 +1597,12 @@ fn apply_preset(state: &mut State, preset: Preset, cx: &UpdateCx) -> Vec<Action>
             text: prompt,
             attachments: Vec::new(),
         };
-        if cx.model.turn_running(session) {
+        let text = prompt.text.trim();
+        let steer = text
+            .split_once(char::is_whitespace)
+            .map_or(text, |(name, _)| name)
+            == "/steer";
+        if cx.model.turn_running(session) && !steer {
             state.queues.entry(session).or_default().push_back(prompt);
         } else {
             actions.extend(dispatch_prompt(state, session, prompt, cx));
@@ -3023,6 +3072,64 @@ mod tests {
         assert!(!render(&state).contains("/insights"));
         press(&mut state, "alt+up");
         assert!(render(&state).contains("/insights"));
+    }
+
+    #[test]
+    fn a_steer_preset_reaches_the_running_turn_immediately() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        state.composer.presets.push(crate::prefs::Preset {
+            name: "steer".into(),
+            prompt: Some("/steer narrow the scope".into()),
+            model: None,
+            effort: None,
+            mode: None,
+            permission: None,
+            fast: false,
+        });
+        type_text(&mut state, "/presets");
+        press(&mut state, "enter");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SteerTurn {
+                session,
+                text: "narrow the scope".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn a_queued_local_command_does_not_strand_follow_ups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /review");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue follow up");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "follow up".into(),
+                attachments: Vec::new(),
+            })),
+            "{effects:?}"
+        );
+        assert!(render(&state).contains("Code review"));
     }
 
     #[test]
