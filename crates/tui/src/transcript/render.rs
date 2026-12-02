@@ -388,6 +388,7 @@ fn work_title(item: &Item) -> String {
                 ToolKind::Execute => "$",
                 ToolKind::Think => "think",
                 ToolKind::Fetch => "fetch",
+                ToolKind::SwitchMode => "mode",
                 ToolKind::Other => "tool",
             };
             let mark = match call.status {

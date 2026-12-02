@@ -1045,9 +1045,14 @@ impl Live {
                     SessionControl::RespondQuestion { request, answers },
                 );
             }
-            EngineCommand::RespondPlan { .. }
-            | EngineCommand::StopSubagent { .. }
-            | EngineCommand::Shutdown => {}
+            EngineCommand::RespondPlan {
+                session,
+                request,
+                decision,
+            } => {
+                self.forward(session, SessionControl::RespondPlan { request, decision });
+            }
+            EngineCommand::StopSubagent { .. } | EngineCommand::Shutdown => {}
         }
     }
 
