@@ -1311,7 +1311,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     .restore_session
                     .take()
                     .filter(|session| state.model.session(*session).is_some())
-                    .or_else(|| state.model.sessions_in_sidebar_order().first().copied());
+                    .or_else(|| {
+                        sidebar::sessions_in_order(&state.sidebar, &state.model)
+                            .first()
+                            .copied()
+                    });
                 follow_ups.extend(restored.map(Action::SelectSession));
             }
         }
@@ -1474,7 +1478,7 @@ fn confirm(title: String, value: &str, label: &str, purpose: Purpose) -> Action 
 
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
-    let sessions = || state.model.sessions_in_sidebar_order();
+    let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
     let step_session = |offset: isize| {
         let sessions = sessions();
         let count = sessions.len() as isize;
@@ -3121,7 +3125,7 @@ mod tests {
     #[test]
     fn output_in_a_background_session_marks_it_unread() {
         let mut state = booted(100, 30);
-        let background = state.model.sessions_in_sidebar_order()[1];
+        let background = sidebar::sessions_in_order(&state.sidebar, &state.model)[1];
         update(
             &mut state,
             Action::Engine(EngineEvent::Agent {

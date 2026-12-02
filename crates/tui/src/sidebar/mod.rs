@@ -79,6 +79,34 @@ fn pinned_first<'a>(
     pinned
 }
 
+pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
+    if state.by_account {
+        let mut sessions: Vec<_> = model
+            .sessions
+            .iter()
+            .filter(|meta| !meta.archived)
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        let sessions = pinned_first(state, sessions);
+        return model
+            .session_accounts()
+            .flat_map(|account| {
+                sessions
+                    .iter()
+                    .filter(move |session| session.account == account.id)
+                    .map(|session| session.id)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    model
+        .projects_newest_first()
+        .into_iter()
+        .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
+        .map(|session| session.id)
+        .collect()
+}
+
 fn rows(state: &State, model: &Model) -> Vec<Row> {
     let mut rows = Vec::new();
     if state.by_account {
@@ -106,12 +134,13 @@ fn rows(state: &State, model: &Model) -> Vec<Row> {
             continue;
         }
         let sessions = pinned_first(state, model.sessions_of(project.id));
-        let show_more = sessions.len() > INITIAL_SESSIONS && !state.expanded.contains(&project.id);
-        let limit = if show_more {
-            INITIAL_SESSIONS
-        } else {
-            sessions.len()
-        };
+        let pinned = sessions
+            .iter()
+            .take_while(|session| state.pinned.contains(&session.id))
+            .count();
+        let initial = pinned.max(INITIAL_SESSIONS);
+        let show_more = sessions.len() > initial && !state.expanded.contains(&project.id);
+        let limit = if show_more { initial } else { sessions.len() };
         rows.extend(
             sessions
                 .into_iter()
@@ -353,7 +382,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     if !state.pinned.remove(&session) {
                         state.pinned.insert(session);
                     }
-                    state.cursor = Some(Row::Session(session));
+                    state.cursor =
+                        if crate::sidebar::rows(state, cx.model).contains(&Row::Session(session)) {
+                            Some(Row::Session(session))
+                        } else {
+                            cx.model
+                                .session(session)
+                                .map(|meta| Row::Project(meta.project))
+                        };
                     return vec![Action::Effect(Effect::SavePrefs)];
                 }
             }
@@ -834,6 +870,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
+    use super::{INITIAL_SESSIONS, Row, rows};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
@@ -940,6 +977,72 @@ mod tests {
             vec![Effect::SavePrefs]
         );
         assert!(!state.prefs().pinned_sessions.contains(&pinned));
+    }
+
+    #[test]
+    fn pinning_updates_numeric_session_shortcuts() {
+        let mut state = booted(100, 30);
+        let older = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.title == "tui-plan")
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.pin", older.to_string())),
+        );
+        press(&mut state, "alt+1");
+        assert_eq!(state.model.active, Some(older));
+    }
+
+    #[test]
+    fn every_pinned_chat_stays_before_show_more_and_unpinning_keeps_a_visible_cursor() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .projects
+            .iter()
+            .find(|project| project.name == "website")
+            .unwrap()
+            .id;
+        let pinned: Vec<_> = state
+            .model
+            .sessions_of(project)
+            .into_iter()
+            .take(INITIAL_SESSIONS + 1)
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(pinned.len(), INITIAL_SESSIONS + 1);
+        for session in &pinned {
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.pin", session.to_string())),
+            );
+        }
+        let visible = rows(&state.sidebar, &state.model);
+        let more = visible
+            .iter()
+            .position(|row| matches!(row, Row::More(row_project) if *row_project == project))
+            .unwrap();
+        for session in &pinned {
+            let position = visible
+                .iter()
+                .position(|row| *row == Row::Session(*session))
+                .unwrap();
+            assert!(position < more);
+        }
+
+        let hidden_after_unpin = pinned[INITIAL_SESSIONS];
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.pin",
+                hidden_after_unpin.to_string(),
+            )),
+        );
+        assert_eq!(state.sidebar.cursor, Some(Row::Project(project)));
     }
 
     #[test]
