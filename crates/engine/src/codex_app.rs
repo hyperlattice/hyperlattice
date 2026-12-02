@@ -1287,11 +1287,7 @@ fn parse_formatted_review_result(text: &str) -> Option<ReviewResult> {
         index += 1;
         while index < lines.len() {
             let body_line = lines[index];
-            let next_finding = body_line
-                .trim_start()
-                .strip_prefix("- ")
-                .is_some_and(|entry| parse_review_entry_location(entry).is_some());
-            if next_finding {
+            if body_line.starts_with("- ") {
                 break;
             }
             if let Some(text) = body_line.strip_prefix("  ") {
@@ -1582,7 +1578,7 @@ mod tests {
 
     #[test]
     fn parses_codex_formatted_review_output() {
-        let text = "One issue remains.\n\nFull review comments:\n\n- [P1] Preserve queued input — /tmp/src/app — draft.rs:10-12\n  Cancellation drops the draft.\n  - Restore it before cancelling.\n  - [P2] Check the test — /tmp/src/test.rs:3-4\n  Add coverage.";
+        let text = "One issue remains.\n\nFull review comments:\n\n- [P1] Preserve queued input — /tmp/src/app — draft.rs:10-12\n  Cancellation drops the draft.\n  - Restore it before cancelling.\n  - Compare the helper — /tmp/src/helper.rs:30-31\n- [P2] Check the test — /tmp/src/test.rs:3-4\n  Add coverage.";
 
         let result = parse_review_result(text).unwrap();
 
@@ -1598,7 +1594,7 @@ mod tests {
         assert_eq!(result.findings[0].line_end, 12);
         assert_eq!(
             result.findings[0].body,
-            "Cancellation drops the draft.\n- Restore it before cancelling."
+            "Cancellation drops the draft.\n- Restore it before cancelling.\n- Compare the helper — /tmp/src/helper.rs:30-31"
         );
         assert_eq!(result.findings[1].title, "[P2] Check the test");
         assert_eq!(result.findings[1].path, Path::new("/tmp/src/test.rs"));
