@@ -57,6 +57,7 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         ),
         literal("Alt+Enter", "New line (also Shift+Enter or Ctrl+J)"),
         literal("/", "/tree /fork /clone /side /rewind /goal /cd /raw"),
+        literal("/review", "Code review · /bug-catcher hunts for bugs"),
         bound(
             "composer.searchHistory",
             "Ctrl+R",
@@ -259,5 +260,14 @@ mod tests {
         assert!(!render(&state).contains("Keyboard shortcuts"));
         type_text(&mut state, "why?");
         assert!(!render(&state).contains("Keyboard shortcuts"));
+    }
+
+    #[test]
+    fn the_shortcuts_list_review_and_bug_catcher() {
+        let mut state = booted(120, 40);
+        type_text(&mut state, "?");
+        let screen = render(&state);
+        assert!(screen.contains("/review"));
+        assert!(screen.contains("Code review · /bug-catcher hunts for bugs"));
     }
 }

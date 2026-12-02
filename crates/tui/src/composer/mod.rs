@@ -758,6 +758,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
+                if text.is_empty() && state.attachments.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a message after /steer to steer the running turn.".into(),
+                    })];
+                }
                 return steer(state, cx, text);
             }
             "composer.queue" => {
@@ -765,6 +771,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
+                if text.is_empty() && state.attachments.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a message after /queue to queue a follow-up.".into(),
+                    })];
+                }
                 return enqueue(state, cx, text);
             }
             "composer.popQueued" => {
@@ -1312,7 +1324,7 @@ fn resolve_slash_command(text: &str, cx: &UpdateCx) -> Option<Command> {
     if let Some(arg) = arg {
         if entry.command.id == "composer.slash" {
             entry.command.arg = Some(format!("{} {arg}", entry.name));
-        } else {
+        } else if entry.command.arg.is_none() {
             entry.command.arg = Some(arg.to_owned());
         }
     }
@@ -2346,6 +2358,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("compact", "session.compact"),
     ("recap", "session.recap"),
     ("review", "session.review"),
+    ("bug-catcher", "session.bugCatcher"),
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),
     ("cwd", "session.pwd"),
@@ -2877,6 +2890,65 @@ mod tests {
         type_text(&mut state, "/sidebar");
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
         assert_ne!(crate::sidebar::is_open(&state.sidebar), sidebar_before);
+    }
+
+    #[test]
+    fn every_slash_alias_runs_its_registered_command_and_responds() {
+        for &(name, id) in super::SLASH_ALIASES {
+            let mut state = booted(100, 30);
+            press(&mut state, "alt+4");
+            assert!(
+                state.commands.get(id).is_some(),
+                "/{name} points to unregistered command {id}"
+            );
+            let entries =
+                super::slash_entries(name, &state.model, state.model.active, &state.commands);
+            let entry = entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("/{name} is missing from the slash menu"));
+            assert_eq!(entry.command.id, id, "/{name} runs the wrong command");
+            let before = render(&state);
+            type_text(&mut state, &format!("/{name}"));
+            let effects = press(&mut state, "enter");
+            let after = render(&state);
+            assert!(
+                !after.contains("Unknown command"),
+                "/{name} reached no handler for {id}"
+            );
+            assert!(
+                !effects.is_empty() || before != after,
+                "/{name} ({id}) did nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_aliases_with_a_fixed_page_keep_it_when_given_text() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/theme light");
+        press(&mut state, "enter");
+        assert!(render(&state).starts_with("╭ Theme "));
+        press(&mut state, "esc");
+        type_text(&mut state, "/keymap ctrl");
+        press(&mut state, "enter");
+        assert!(render(&state).starts_with("╭ Keybindings "));
+    }
+
+    #[test]
+    fn bare_steer_queue_and_pane_explain_what_they_need() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/steer");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Type a message after /steer"));
+        type_text(&mut state, "/queue");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Type a message after /queue"));
+        type_text(&mut state, "/pane");
+        assert!(press(&mut state, "enter").is_empty());
+        assert!(render(&state).contains("Type the pane number after /pane"));
     }
 
     #[test]

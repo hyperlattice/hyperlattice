@@ -111,6 +111,23 @@ mod tests {
     }
 
     #[test]
+    fn every_registered_command_has_a_handler() {
+        let registry = Registry::builtin();
+        for spec in registry.specs() {
+            let mut state = crate::testing::booted(100, 30);
+            crate::app::update(
+                &mut state,
+                crate::app::Action::Command(Command::new(spec.id.clone())),
+            );
+            assert!(
+                !crate::testing::render(&state).contains("Unknown command"),
+                "{} is registered but has no handler",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
     fn every_default_key_points_at_a_registered_command() {
         let registry = Registry::builtin();
         for binding in Keymap::defaults().bindings() {

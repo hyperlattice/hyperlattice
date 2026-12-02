@@ -557,6 +557,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.review", "Session: run AI code review"),
         (
+            "session.bugCatcher",
+            "Session: hunt for bugs in the current changes",
+        ),
+        (
             "session.goal",
             "Session: set, view, pause, or clear a task goal",
         ),
@@ -1427,6 +1431,18 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
     if command.id == "session.tree" {
         return vec![Action::Tree(tree::Msg::Command(command))];
     }
+    if command.id == "terminal.focusPane"
+        && command
+            .arg
+            .as_deref()
+            .and_then(|arg| arg.trim().parse::<usize>().ok())
+            .is_none_or(|index| index == 0)
+    {
+        return vec![notice(
+            NoticeLevel::Info,
+            "Type the pane number after /pane, for example /pane 2.",
+        )];
+    }
     match command.namespace() {
         "sidebar" => vec![Action::Sidebar(sidebar::Msg::Command(command))],
         "transcript" => vec![Action::Transcript(transcript::Msg::Command(command))],
@@ -1850,6 +1866,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ReviewTarget { session },
             })]
         }),
+        "session.bugCatcher" => Some(bug_catcher(state, command.arg)),
         "session.init" => state.model.active.map(|session| {
             vec![Action::SubmitPrompt {
                 session,
@@ -2216,6 +2233,35 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         )]),
     };
     actions.unwrap_or_default()
+}
+
+const BUG_CATCHER_PROMPT: &str = "Hunt for bugs in the current changes. Read the diff and the code it touches, then look for real defects: logic errors, off-by-one mistakes, unhandled errors and edge cases, race conditions, resource leaks, broken invariants, and security holes. Report only problems you can justify, each with the file and line, why it is wrong, how to reproduce it, and a concrete fix. Skip style nits. If you find nothing, say so.";
+
+fn bug_catcher(state: &AppState, focus: Option<String>) -> Vec<Action> {
+    let Some(meta) = state.model.active_session() else {
+        return vec![Action::Command(Command::new("inspector.doctor"))];
+    };
+    let text = match focus.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        Some(focus) => format!("{BUG_CATCHER_PROMPT}\n\nFocus on: {focus}"),
+        None => BUG_CATCHER_PROMPT.to_owned(),
+    };
+    let review = state
+        .model
+        .capabilities
+        .get(&meta.account)
+        .is_some_and(|caps| caps.review);
+    if review {
+        vec![Action::Effect(Effect::Engine(EngineCommand::StartReview {
+            session: meta.id,
+            target: ReviewTarget::Custom(text),
+        }))]
+    } else {
+        vec![Action::SubmitPrompt {
+            session: meta.id,
+            text,
+            attachments: Vec::new(),
+        }]
+    }
 }
 
 fn answer_permission(state: &mut AppState, kinds: &[PermissionKind]) -> Vec<Action> {
@@ -2962,6 +3008,72 @@ mod tests {
     use super::*;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::RequestId;
+
+    #[test]
+    fn bug_catcher_reviews_with_the_agent_or_prompts_it_or_opens_doctor() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/bug-catcher");
+        let effects = press(&mut state, "enter");
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::StartReview {
+                session,
+                target: ReviewTarget::Custom(BUG_CATCHER_PROMPT.into()),
+            })]
+        );
+
+        type_text(&mut state, "/bug-catcher the login flow");
+        let effects = press(&mut state, "enter");
+        let [
+            Effect::Engine(EngineCommand::StartReview {
+                target: ReviewTarget::Custom(text),
+                ..
+            }),
+        ] = effects.as_slice()
+        else {
+            panic!("expected a review, got {effects:?}");
+        };
+        assert!(text.starts_with(BUG_CATCHER_PROMPT));
+        assert!(text.ends_with("Focus on: the login flow"));
+
+        let plain = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| {
+                state
+                    .model
+                    .capabilities
+                    .get(&meta.account)
+                    .is_some_and(|caps| !caps.review)
+            })
+            .map(|meta| meta.id)
+            .expect("a session whose agent has no review");
+        update(&mut state, Action::SelectSession(plain));
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("session.bugCatcher")),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { session, text, .. })
+                if *session == plain && text == BUG_CATCHER_PROMPT
+        )));
+
+        let mut idle = crate::testing::empty(100, 30);
+        let effects = update(
+            &mut idle,
+            Action::Command(Command::new("session.bugCatcher")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::LoadInspector(_)))
+        );
+        assert!(render(&idle).contains("Doctor"));
+    }
 
     #[test]
     fn startup_opens_a_session_ready_for_input() {
