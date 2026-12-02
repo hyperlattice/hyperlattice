@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 const RECENT_SECONDS: i64 = 5 * 3600;
 const WEEK_SECONDS: i64 = 7 * 24 * 3600;
+const READ_BUFFER: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -16,10 +17,10 @@ enum Format {
 }
 
 impl Format {
-    fn marker(self) -> &'static [u8] {
+    fn marker(self) -> &'static str {
         match self {
-            Format::Codex => b"\"token_count\"",
-            Format::Claude => b"\"usage\"",
+            Format::Codex => "\"token_count\"",
+            Format::Claude => "\"usage\"",
         }
     }
 }
@@ -33,7 +34,10 @@ struct Tally {
 }
 
 impl Tally {
-    fn read(&mut self, path: &Path, format: Format) {
+    fn read(&mut self, path: &Path, listed: Option<u64>, format: Format) {
+        if listed == Some(self.offset) {
+            return;
+        }
         let Ok(mut file) = std::fs::File::open(path) else {
             return;
         };
@@ -44,16 +48,18 @@ impl Tally {
         if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
             return;
         }
-        let mut reader = BufReader::new(file.take(len - self.offset));
+        let mut reader = BufReader::with_capacity(READ_BUFFER, file.take(len - self.offset));
+        let marker = format.marker();
         let mut line = Vec::new();
         loop {
             line.clear();
             match reader.read_until(b'\n', &mut line) {
                 Ok(count) if count > 0 && line.ends_with(b"\n") => {
                     self.offset += count as u64;
-                    let marker = format.marker();
-                    if line.windows(marker.len()).any(|window| window == marker) {
-                        self.record(&line, format);
+                    if let Ok(text) = std::str::from_utf8(&line)
+                        && text.contains(marker)
+                    {
+                        self.record(text, format);
                     }
                 }
                 _ => break,
@@ -61,8 +67,8 @@ impl Tally {
         }
     }
 
-    fn record(&mut self, line: &[u8], format: Format) {
-        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+    fn record(&mut self, line: &str, format: Format) {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
             return;
         };
         let Some(at) = entry["timestamp"]
@@ -147,9 +153,12 @@ impl Ledger {
             let mut files = Vec::new();
             collect(&root, 0, since, &mut files);
             let mut spend = TokenSpend::default();
-            for path in files {
-                let tally = self.files.entry(path.clone()).or_default();
-                tally.read(&path, format);
+            for (path, listed) in files {
+                let tally = match self.files.get_mut(&path) {
+                    Some(tally) => tally,
+                    None => self.files.entry(path.clone()).or_default(),
+                };
+                tally.read(&path, listed, format);
                 tally.spent.retain(|(at, _)| *at >= since);
                 for &(at, tokens) in &tally.spent {
                     spend.week += tokens;
@@ -164,7 +173,7 @@ impl Ledger {
     }
 }
 
-fn collect(dir: &Path, depth: usize, since: i64, files: &mut Vec<PathBuf>) {
+fn collect(dir: &Path, depth: usize, since: i64, files: &mut Vec<(PathBuf, Option<u64>)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -182,7 +191,7 @@ fn collect(dir: &Path, depth: usize, since: i64, files: &mut Vec<PathBuf>) {
                 .modified()
                 .is_ok_and(|time| DateTime::<Utc>::from(time).timestamp() >= since)
         {
-            files.push(path);
+            files.push((path, (!meta.is_symlink()).then_some(meta.len())));
         }
     }
 }

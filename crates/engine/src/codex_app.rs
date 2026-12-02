@@ -196,7 +196,7 @@ async fn connect(
         default_model: None,
     };
     let label = client.label;
-    client
+    let initialize = client
         .request(
             "initialize",
             json!({
@@ -213,23 +213,48 @@ async fn connect(
         )
         .await?
         .map_err(|error| rpc_error(&format!("{label} initialize failed"), &error))?;
+    if spec
+        .fork
+        .as_ref()
+        .is_some_and(|fork| fork.before_turn_id.is_some())
+        && !supports_checkpoint_forks(&initialize)
+    {
+        return Err(format!(
+            "{label} checkpoint forks require Codex 0.145.0 or newer."
+        ));
+    }
     client.send(&json!({ "method": "initialized" })).await?;
 
-    let mut params = client.thread_params();
-    let mut resumed = None;
-    if let Some(native) = spec.native_id.as_deref() {
-        params["threadId"] = json!(native);
+    let result = if let Some(fork) = &spec.fork {
+        let mut params = client.thread_params();
+        params["threadId"] = json!(fork.thread_id);
         params["excludeTurns"] = json!(true);
-        resumed = client.request("thread/resume", params.clone()).await?.ok();
-    }
-    let result = match resumed {
-        Some(result) => result,
-        None => {
-            let params = client.thread_params();
-            client
-                .request("thread/start", params)
-                .await?
-                .map_err(|error| rpc_error(&format!("{label} could not start a chat"), &error))?
+        if let Some(turn) = &fork.before_turn_id {
+            params["beforeTurnId"] = json!(turn);
+        }
+        client
+            .request("thread/fork", params)
+            .await?
+            .map_err(|error| rpc_error(&format!("{label} could not fork the chat"), &error))?
+    } else {
+        let mut params = client.thread_params();
+        let mut resumed = None;
+        if let Some(native) = spec.native_id.as_deref() {
+            params["threadId"] = json!(native);
+            params["excludeTurns"] = json!(true);
+            resumed = client.request("thread/resume", params.clone()).await?.ok();
+        }
+        match resumed {
+            Some(result) => result,
+            None => {
+                let params = client.thread_params();
+                client
+                    .request("thread/start", params)
+                    .await?
+                    .map_err(|error| {
+                        rpc_error(&format!("{label} could not start a chat"), &error)
+                    })?
+            }
         }
     };
     let thread = result
@@ -1392,6 +1417,26 @@ fn review_target(target: &ReviewTarget) -> Value {
     }
 }
 
+fn supports_checkpoint_forks(initialize: &Value) -> bool {
+    let version = initialize
+        .pointer("/serverInfo/version")
+        .and_then(Value::as_str)
+        .or_else(|| initialize.get("userAgent").and_then(Value::as_str));
+    let Some(version) = version else {
+        return false;
+    };
+    let mut parts = version
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|part| !part.is_empty())
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or_default()
+        .split('.');
+    let major = parts.next().and_then(|part| part.parse::<u64>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
+    matches!((major, minor), (Some(0), Some(minor)) if minor >= 145)
+        || matches!(major, Some(major) if major > 0)
+}
+
 fn rpc_error(prefix: &str, error: &Value) -> String {
     match error.get("message").and_then(Value::as_str) {
         Some(message) => format!("{prefix}: {message}"),
@@ -1454,6 +1499,7 @@ mod tests {
             handshake: Duration::from_secs(5),
             cwd,
             native_id: native_id.map(str::to_owned),
+            fork: None,
             config,
             command: Ok(AgentCommand::default()),
             warm: false,
@@ -1507,6 +1553,60 @@ mod tests {
         SessionControl::Prompt {
             text: text.into(),
             attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn checkpoint_forks_require_a_codex_version_that_honors_boundaries() {
+        assert!(!supports_checkpoint_forks(&json!({
+            "serverInfo": { "version": "0.142.0" }
+        })));
+        assert!(!supports_checkpoint_forks(&json!({
+            "serverInfo": { "version": "0.143.0" }
+        })));
+        assert!(!supports_checkpoint_forks(&json!({
+            "serverInfo": { "version": "0.144.0" }
+        })));
+        assert!(supports_checkpoint_forks(&json!({
+            "serverInfo": { "version": "0.145.0" }
+        })));
+        assert!(supports_checkpoint_forks(&json!({
+            "userAgent": "codex/0.145.0"
+        })));
+        assert!(!supports_checkpoint_forks(&json!({})));
+    }
+
+    #[tokio::test]
+    async fn forks_a_thread_at_a_native_turn_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = spec(dir.path().to_owned(), None, SessionConfig::default());
+        spec.fork = Some(crate::agent::ForkLaunch {
+            thread_id: "source-thread".into(),
+            before_turn_id: Some("turn-2".into()),
+        });
+        let (_handle, mut watch) = start(
+            spec,
+            mock_connector(Vec::new(), |_, mut peer| async move {
+                let init = peer.expect("initialize").await;
+                peer.reply(
+                    &init,
+                    json!({ "serverInfo": { "name": "codex", "version": "0.145.0" } }),
+                )
+                .await;
+                peer.expect("initialized").await;
+                let fork = peer.expect("thread/fork").await;
+                assert_eq!(fork["params"]["threadId"], "source-thread");
+                assert_eq!(fork["params"]["beforeTurnId"], "turn-2");
+                assert_eq!(fork["params"]["excludeTurns"], true);
+                peer.reply(&fork, json!({ "thread": { "id": "forked-thread" } }))
+                    .await;
+                let list = peer.expect("model/list").await;
+                peer.reply(&list, json!({ "data": [] })).await;
+            }),
+        );
+        match watch.notice().await {
+            SessionNotice::Bound { native_id, .. } => assert_eq!(native_id, "forked-thread"),
+            _ => panic!("expected the forked thread binding"),
         }
     }
 

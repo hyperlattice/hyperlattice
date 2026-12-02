@@ -61,6 +61,16 @@ fn split_hint(layout: &Layout, keymap: &Keymap, theme: &Theme) -> Option<Line<'s
     ]))
 }
 
+fn attention_meter(model: &Model, theme: &Theme) -> Option<Line<'static>> {
+    let count = model.attention_count();
+    (count > 0).then(|| {
+        Line::from(vec![
+            Span::styled("! ", theme.fg(Role::Warning)),
+            Span::styled(count.to_string(), theme.fg(Role::Warning)),
+        ])
+    })
+}
+
 fn right_items(
     model: &Model,
     layout: &Layout,
@@ -68,9 +78,10 @@ fn right_items(
     theme: &Theme,
     area: Rect,
 ) -> Vec<Item> {
-    let mut lines: Vec<(Line<'static>, &'static str)> = usage_meter(model, theme)
-        .map(|line| (line, "usage.open"))
+    let mut lines: Vec<(Line<'static>, &'static str)> = attention_meter(model, theme)
+        .map(|line| (line, "session.nextAttention"))
         .into_iter()
+        .chain(usage_meter(model, theme).map(|line| (line, "usage.open")))
         .chain(split_hint(layout, keymap, theme).map(|line| (line, SPLIT_TOGGLE)))
         .collect();
     let total = |lines: &[(Line<'static>, &'static str)]| {
@@ -80,7 +91,11 @@ fn right_items(
             .sum::<u16>()
     };
     while total(&lines) > area.width / 2 {
-        lines.remove(0);
+        let removable = lines
+            .iter()
+            .position(|(_, command)| *command != "session.nextAttention")
+            .unwrap_or(0);
+        lines.remove(removable);
     }
     let mut x = area.right() - total(&lines);
     lines

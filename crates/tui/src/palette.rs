@@ -35,6 +35,16 @@ pub fn captures_input(state: &State) -> bool {
     state.open
 }
 
+const UNLISTED: [&str; 7] = [
+    "palette.open",
+    "session.select",
+    "project.select",
+    "accounts.open",
+    "composer.account",
+    "session.name",
+    "accounts.signIn",
+];
+
 struct Entry {
     label: String,
     detail: String,
@@ -45,13 +55,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
     let commands = registry
         .specs()
         .iter()
-        .filter(|spec| {
-            spec.listed
-                && !matches!(
-                    spec.id.as_str(),
-                    "palette.open" | "session.select" | "project.select"
-                )
-        })
+        .filter(|spec| spec.listed && !UNLISTED.contains(&spec.id.as_str()))
         .map(|spec| Entry {
             label: spec.title.clone(),
             detail: String::new(),
@@ -77,11 +81,14 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Vec<Entry> {
             ),
             command: Command::with_arg("session.select", session.id.to_string()),
         });
-    let settings = Page::ALL.into_iter().map(|page| Entry {
-        label: page.title().into(),
-        detail: "Settings".into(),
-        command: Command::with_arg("settings.open", page.id()),
-    });
+    let settings = Page::ALL
+        .into_iter()
+        .filter(|page| *page != Page::Accounts)
+        .map(|page| Entry {
+            label: page.title().into(),
+            detail: "Settings".into(),
+            command: Command::with_arg("settings.open", page.id()),
+        });
     let entries = commands.chain(projects).chain(sessions).chain(settings);
     if state.query.trim().is_empty() {
         return entries.collect();
@@ -254,7 +261,59 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
+    use super::{State, matches};
+    use crate::commands::Registry;
     use crate::testing::{booted, press, render, type_text};
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_palette_entry_is_a_distinct_action_with_a_distinct_label() {
+        let state = booted(100, 30);
+        let entries = matches(&State::default(), &Registry::builtin(), &state.model);
+        let mut labels = HashSet::new();
+        let mut commands = HashSet::new();
+        for entry in &entries {
+            assert!(labels.insert(entry.label.clone()), "{}", entry.label);
+            assert!(commands.insert(entry.command.clone()), "{}", entry.label);
+        }
+        let account_screens = entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    (entry.command.id.as_str(), entry.command.arg.as_deref()),
+                    ("usage.open" | "accounts.open", _)
+                        | ("accounts.signIn", None)
+                        | ("settings.open", Some("accounts"))
+                )
+            })
+            .count();
+        assert_eq!(account_screens, 1);
+    }
+
+    #[test]
+    fn the_palette_hides_aliases_and_internal_overlay_commands() {
+        let mut state = booted(100, 30);
+        for title in [
+            "Settings: close",
+            "Settings: apply the selected option",
+            "Help: close the shortcuts",
+            "Accounts: open the account manager",
+            "Accounts: connect the selected account",
+            "Composer: switch active account",
+            "Session: view or set session display name",
+        ] {
+            press(&mut state, "ctrl+p");
+            type_text(&mut state, title);
+            assert_eq!(render(&state).matches(title).count(), 1, "{title}");
+            press(&mut state, "esc");
+        }
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "accounts usage");
+        let screen = render(&state);
+        assert!(screen.contains("Usage: open accounts and usage"));
+        press(&mut state, "enter");
+        assert!(render(&state).contains("╭ Accounts & usage"));
+    }
 
     #[test]
     fn the_palette_finds_sessions_projects_and_settings() {
@@ -290,5 +349,17 @@ mod tests {
         type_text(&mut state, "settings theme");
         press(&mut state, "enter");
         assert!(render(&state).lines().next().unwrap().contains(" Theme "));
+
+        press(&mut state, "esc");
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "default account");
+        press(&mut state, "enter");
+        assert!(
+            render(&state)
+                .lines()
+                .next()
+                .unwrap()
+                .contains(" Default account ")
+        );
     }
 }
