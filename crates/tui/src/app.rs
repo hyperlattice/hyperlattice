@@ -1377,6 +1377,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     }
     state.model.active = Some(session);
     state.model.unread.remove(&session);
+    state.chat_open = true;
     state.model.acknowledge_failure(session);
     state.focus_after_permission = None;
     state.focus = Focus::Composer;
@@ -3310,6 +3311,35 @@ mod tests {
             },
         );
         assert_eq!(state.model.attention(session), None);
+    }
+
+    #[test]
+    fn attention_selection_reveals_a_chat_collapsed_behind_the_terminal() {
+        let mut state = booted(140, 30);
+        update(&mut state, Action::Command(Command::new("terminal.toggle")));
+        update(&mut state, Action::Command(Command::new("chat.toggle")));
+        assert!(!state.layout.chat_shown);
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        let sessions = state.model.sessions_in_sidebar_order();
+        for session in &sessions {
+            state.model.status.insert(*session, SessionStatus::Idle);
+        }
+        let background = state
+            .model
+            .sessions_in_sidebar_order()
+            .into_iter()
+            .find(|session| Some(*session) != state.model.active)
+            .expect("a background session");
+        state.model.unread.insert(background);
+
+        update(
+            &mut state,
+            Action::Command(Command::new("session.nextAttention")),
+        );
+        assert_eq!(state.model.active, Some(background));
+        assert!(state.layout.chat_shown);
+        assert!(!state.model.unread.contains(&background));
     }
 
     #[test]
