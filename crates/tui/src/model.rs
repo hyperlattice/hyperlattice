@@ -31,6 +31,7 @@ pub struct Model {
     pub status: HashMap<SessionId, SessionStatus>,
     pub unread: HashSet<SessionId>,
     pub attention_pending: HashSet<SessionId>,
+    pub acknowledged_failures: HashSet<SessionId>,
     pub usage: HashMap<AccountId, UsageState>,
     pub usage_read_at: HashMap<AccountId, DateTime<Utc>>,
     pub capabilities: HashMap<AccountId, Capabilities>,
@@ -54,6 +55,7 @@ impl Model {
             status: HashMap::new(),
             unread: HashSet::new(),
             attention_pending: HashSet::new(),
+            acknowledged_failures: HashSet::new(),
             usage: HashMap::new(),
             usage_read_at: HashMap::new(),
             capabilities: HashMap::new(),
@@ -106,6 +108,10 @@ impl Model {
                 self.forget_missing_sessions();
             }
             EngineEvent::SessionStatus { session, status } => {
+                let was = self.status_of(session);
+                if status != was {
+                    self.acknowledged_failures.remove(&session);
+                }
                 self.status.insert(session, status);
             }
             EngineEvent::SessionConfig { session, config } => {
@@ -170,6 +176,9 @@ impl Model {
                         | AgentEvent::UserMessage(_)
                 );
                 self.transcripts.entry(session).or_default().apply(&event);
+                if matches!(&event, AgentEvent::Error(_)) {
+                    self.acknowledged_failures.remove(&session);
+                }
                 if needs_input {
                     self.attention_pending.insert(session);
                 } else if refresh {
@@ -205,6 +214,8 @@ impl Model {
         self.status.retain(|session, _| known.contains(session));
         self.unread.retain(|session| known.contains(session));
         self.attention_pending
+            .retain(|session| known.contains(session));
+        self.acknowledged_failures
             .retain(|session| known.contains(session));
         self.configs.retain(|session, _| known.contains(session));
         self.goals.retain(|session, _| known.contains(session));
@@ -297,7 +308,9 @@ impl Model {
         {
             return Some(Attention::Waiting);
         }
-        if self.status_of(session) == SessionStatus::Failed {
+        if self.status_of(session) == SessionStatus::Failed
+            && !self.acknowledged_failures.contains(&session)
+        {
             return Some(Attention::Failed);
         }
         if self.status_of(session) == SessionStatus::Idle && self.unread.contains(&session) {
@@ -313,6 +326,12 @@ impl Model {
             .filter(|session| Some(session.id) != self.active)
             .filter(|session| self.attention(session.id).is_some())
             .count()
+    }
+
+    pub fn acknowledge_failure(&mut self, session: SessionId) {
+        if self.status_of(session) == SessionStatus::Failed {
+            self.acknowledged_failures.insert(session);
+        }
     }
 
     pub fn refresh_attention(&mut self, session: SessionId) {

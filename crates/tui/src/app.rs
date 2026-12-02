@@ -1377,6 +1377,7 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
     }
     state.model.active = Some(session);
     state.model.unread.remove(&session);
+    state.model.acknowledge_failure(session);
     state.focus_after_permission = None;
     state.focus = Focus::Composer;
     state.focus_permission_prompt();
@@ -3166,14 +3167,20 @@ mod tests {
             state.model.status.insert(*session, SessionStatus::Idle);
         }
         state.model.unread.clear();
+        state.model.attention_pending.clear();
         let waiting = sessions[1];
         let failed = sessions[2];
-        let unread = sessions[3];
+        let failed_next = sessions[3];
+        let unread = sessions[4];
         state
             .model
             .status
             .insert(waiting, SessionStatus::WaitingPermission);
         state.model.status.insert(failed, SessionStatus::Failed);
+        state
+            .model
+            .status
+            .insert(failed_next, SessionStatus::Failed);
         state.model.unread.insert(unread);
 
         update(
@@ -3188,8 +3195,11 @@ mod tests {
             Action::Command(Command::new("session.nextAttention")),
         );
         assert_eq!(state.model.active, Some(failed));
-        state.model.status.insert(failed, SessionStatus::Idle);
-
+        update(
+            &mut state,
+            Action::Command(Command::new("session.nextAttention")),
+        );
+        assert_eq!(state.model.active, Some(failed_next));
         update(
             &mut state,
             Action::Command(Command::new("session.nextAttention")),
