@@ -2062,11 +2062,13 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "project.openInEditor" => target_project(state, &command)
             .and_then(|project| state.model.project(project))
             .map(|project| vec![Action::Effect(Effect::OpenInEditor(project.root.clone()))]),
-        "turn.cancel" => state
-            .model
-            .active
-            .filter(|session| state.model.turn_running(*session))
-            .map(|session| vec![engine(EngineCommand::CancelTurn { session })]),
+        "turn.cancel" => command_session(state, &command).map(|session| {
+            if state.model.turn_running(session) {
+                vec![engine(EngineCommand::CancelTurn { session })]
+            } else {
+                vec![notice(NoticeLevel::Info, "No turn is running in this chat.")]
+            }
+        }),
         "permission.allowOnce" => Some(answer_permission(state, &[PermissionKind::AllowOnce])),
         "permission.allowAlways" => Some(answer_permission(state, &[PermissionKind::AllowAlways])),
         "permission.reject" => Some(answer_permission(

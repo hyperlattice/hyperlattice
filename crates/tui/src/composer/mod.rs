@@ -3122,22 +3122,31 @@ mod tests {
     }
 
     #[test]
-    fn every_slash_alias_runs_its_registered_command_and_responds() {
+    fn every_slash_name_and_alias_runs_its_registered_command_and_responds() {
         let mut failures = Vec::new();
-        for &(name, id) in super::SLASH_ALIASES {
+        for &(name, id) in super::SLASH_NAMES {
             let mut state = booted(100, 30);
             press(&mut state, "alt+4");
             assert!(
                 state.commands.get(id).is_some(),
                 "/{name} points to unregistered command {id}"
             );
-            let entries =
-                super::slash_entries(name, &state.model, state.model.active, &state.commands);
+            let entries = super::slash_entries(
+                name,
+                &state.model,
+                state.model.active,
+                &state.commands,
+                &state.keymap,
+            );
             let entry = entries
                 .iter()
                 .find(|entry| entry.name == name)
                 .unwrap_or_else(|| panic!("/{name} is missing from the slash menu"));
             assert_eq!(entry.command.id, id, "/{name} runs the wrong command");
+        }
+        for &(name, id) in super::SLASH_NAMES.iter().chain(super::SLASH_ALIASES) {
+            let mut state = booted(100, 30);
+            press(&mut state, "alt+4");
             let before = render(&state);
             type_text(&mut state, &format!("/{name}"));
             let effects = press(&mut state, "enter");
