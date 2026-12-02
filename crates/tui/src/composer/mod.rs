@@ -556,7 +556,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             "composer.cycleEffort" => return step_effort(cx, 1, true),
             "composer.mode" => return configure(cx, SettingKind::Mode, "Interaction mode"),
             "composer.plan" => {
-                if let Some(session) = cx.active {
+                if let Some(session) = command.target.or(cx.active) {
                     let mut actions = vec![
                         Action::Effect(Effect::Engine(EngineCommand::SetSessionConfig {
                             session,
@@ -1405,8 +1405,8 @@ fn starts_turn(actions: &[Action]) -> bool {
     actions.iter().any(|action| match action {
         Action::SubmitPrompt { .. } | Action::SteerTurn { .. } => true,
         Action::Command(command) => match command.id.as_str() {
-            "composer.slash" | "composer.steer" | "session.start" | "session.compact"
-            | "session.recap" | "session.bugCatcher" | "session.init" => true,
+            "composer.slash" | "composer.steer" | "composer.plan" | "session.start"
+            | "session.compact" | "session.recap" | "session.bugCatcher" | "session.init" => true,
             "session.review" => command
                 .arg
                 .as_deref()
@@ -3438,6 +3438,52 @@ mod tests {
             )),
             "{effects:?}"
         );
+    }
+
+    #[test]
+    fn a_queued_plan_stays_on_its_chat_and_holds_follow_ups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /plan inspect the migration");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue follow up");
+        press(&mut state, "enter");
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Focus(Focus::Composer));
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Mode("plan".into()),
+            }))
+        );
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "inspect the migration".into(),
+            attachments: Vec::new(),
+        })));
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { text, .. }) if text == "follow up"
+        )));
+        assert_eq!(super::queued(&state.composer, session), 1);
     }
 
     #[test]
