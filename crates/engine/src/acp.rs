@@ -230,53 +230,80 @@ async fn connect_and_initialize(
     };
     let cwd_str = cwd_path.to_string_lossy().into_owned();
 
-    let mut session_result = None;
-    if let Some(native_id) = spec.native_id.as_deref()
-        && load_session
-        && let Ok(result) = client
+    let result = if let Some(fork) = &spec.fork {
+        let result = client
             .request_blocking(
-                "session/load",
+                "session/fork",
                 json!({
-                    "sessionId": native_id,
+                    "sessionId": fork.thread_id,
                     "cwd": cwd_str,
                     "mcpServers": []
                 }),
-                true,
+                false,
             )
             .await?
-    {
-        client.acp_session_id = result["sessionId"].as_str().unwrap_or(native_id).to_owned();
-        session_result = Some(result);
-    }
-
-    let result = match session_result {
-        Some(result) => result,
-        None => {
-            let result = client
+            .map_err(|error| {
+                format_rpc_error(&format!("{} session/fork failed", spec.label), &error)
+            })?;
+        let session_id = result["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("{} session/fork did not return a sessionId.", spec.label))?;
+        client.acp_session_id = session_id.to_owned();
+        result
+    } else {
+        let mut session_result = None;
+        if let Some(native_id) = spec.native_id.as_deref()
+            && load_session
+            && let Ok(result) = client
                 .request_blocking(
-                    "session/new",
+                    "session/load",
                     json!({
+                        "sessionId": native_id,
                         "cwd": cwd_str,
                         "mcpServers": []
                     }),
-                    false,
+                    true,
                 )
                 .await?
-                .map_err(|error| {
-                    format_rpc_error(&format!("{} session/new failed", spec.label), &error)
-                })?;
-            let session_id = result["sessionId"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| format!("{} session/new did not return a sessionId.", spec.label))?;
-            client.acp_session_id = session_id.to_owned();
-            let _ = client.notices.send(SessionNotice::Bound {
-                session: client.session,
-                native_id: client.acp_session_id.clone(),
-            });
-            result
+        {
+            client.acp_session_id = result["sessionId"].as_str().unwrap_or(native_id).to_owned();
+            session_result = Some(result);
+        }
+
+        match session_result {
+            Some(result) => result,
+            None => {
+                let result = client
+                    .request_blocking(
+                        "session/new",
+                        json!({
+                            "cwd": cwd_str,
+                            "mcpServers": []
+                        }),
+                        false,
+                    )
+                    .await?
+                    .map_err(|error| {
+                        format_rpc_error(&format!("{} session/new failed", spec.label), &error)
+                    })?;
+                let session_id = result["sessionId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        format!("{} session/new did not return a sessionId.", spec.label)
+                    })?;
+                client.acp_session_id = session_id.to_owned();
+                result
+            }
         }
     };
+    if spec.native_id.as_deref() != Some(client.acp_session_id.as_str()) {
+        let _ = client.notices.send(SessionNotice::Bound {
+            session: client.session,
+            native_id: client.acp_session_id.clone(),
+        });
+    }
 
     client.ingest_session_metadata(&result);
     if let Some(mode) = spec.config.mode.as_deref() {
@@ -1473,9 +1500,49 @@ mod tests {
             handshake: Duration::from_secs(30),
             cwd,
             native_id,
+            fork: None,
             config: hl_core::SessionConfig::default(),
             command: Ok(crate::agent::AgentCommand::default()),
             warm: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_startup_uses_session_fork_instead_of_loading_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = test_spec(dir.path().to_owned(), None);
+        spec.fork = Some(crate::agent::ForkLaunch {
+            thread_id: "source-session".into(),
+            before_turn_id: None,
+        });
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
+            let init = peer.read().await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1, "agentCapabilities": {} }
+            }))
+            .await;
+            let fork = peer.read().await;
+            assert_eq!(fork["method"], "session/fork");
+            assert_eq!(fork["params"]["sessionId"], "source-session");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": fork["id"],
+                "result": { "sessionId": "forked-session" }
+            }))
+            .await;
+        });
+        let (events_tx, _events) = mpsc::unbounded_channel();
+        let (notices_tx, mut notices) = mpsc::unbounded_channel();
+        let _handle = spawn_session(spec, connector, events_tx, notices_tx);
+        let notice = timeout(Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match notice {
+            SessionNotice::Bound { native_id, .. } => assert_eq!(native_id, "forked-session"),
+            _ => panic!("expected the forked session binding"),
         }
     }
 
