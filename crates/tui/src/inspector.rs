@@ -380,16 +380,25 @@ fn on_edit(state: &mut State, tab: Tab) -> Vec<Action> {
 }
 
 fn task_sessions(model: &crate::model::Model) -> Vec<SessionId> {
-    model
+    let running = |session: SessionId| {
+        matches!(
+            model.status_of(session),
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        )
+    };
+    let mut sessions: Vec<SessionId> = model
         .sessions_in_sidebar_order()
         .into_iter()
-        .filter(|session| {
-            matches!(
-                model.status_of(*session),
-                SessionStatus::Running | SessionStatus::WaitingPermission
-            )
-        })
-        .collect()
+        .filter(|session| running(*session))
+        .collect();
+    let archived: Vec<SessionId> = model
+        .sessions
+        .iter()
+        .filter(|meta| meta.archived && running(meta.id) && !sessions.contains(&meta.id))
+        .map(|meta| meta.id)
+        .collect();
+    sessions.extend(archived);
+    sessions
 }
 
 fn on_stop_task(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
@@ -1080,6 +1089,13 @@ mod tests {
             .model
             .status
             .insert(target, hl_core::SessionStatus::Running);
+        state
+            .model
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == target)
+            .unwrap()
+            .archived = true;
 
         type_text(&mut state, "/tasks");
         press(&mut state, "enter");
