@@ -5,7 +5,7 @@ use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
 use crate::theme::{ColorDepth, Theme};
-use crate::{composer, inspector, review, settings, terminal as shell};
+use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
 use chrono::Utc;
 use color_eyre::Result;
 use futures::StreamExt;
@@ -193,6 +193,32 @@ struct Channels<'a> {
     input: &'a mpsc::UnboundedSender<InputControl>,
 }
 
+fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
+    if notices::has_visible(&state.notices) {
+        return true;
+    }
+    if now.timestamp() / 60 != state.model.now.timestamp() / 60 {
+        return true;
+    }
+    let frame = |at: chrono::DateTime<Utc>| {
+        at.timestamp_millis()
+            .div_euclid(transcript::THINKING_FRAME_MS)
+    };
+    state
+        .model
+        .status
+        .values()
+        .any(|status| *status == hl_core::SessionStatus::Running)
+        && frame(now) != frame(state.model.now)
+}
+
+fn needs_redraw(state: &AppState, action: &Action) -> bool {
+    match action {
+        Action::Tick(now) => tick_needs_redraw(state, *now),
+        _ => true,
+    }
+}
+
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut AppState,
@@ -207,22 +233,32 @@ async fn event_loop(
         input,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
+    let mut redraw = true;
     loop {
         let size = terminal.size()?;
-        let mut effects = if (size.width, size.height) != state.size {
+        let resized = (size.width, size.height) != state.size;
+        let mut effects = if resized {
+            redraw = true;
             app::update(state, Action::Resize(size.width, size.height))
         } else {
             Vec::new()
         };
-        terminal.draw(|frame| app::view(state, frame))?;
+        if redraw {
+            terminal.draw(|frame| app::view(state, frame))?;
+            redraw = false;
+        }
 
         let Some(action) = inbox.recv().await else {
             return Ok(());
         };
+        redraw |= needs_redraw(state, &action);
         effects.extend(app::update(state, action));
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
-                Ok(action) => effects.extend(app::update(state, action)),
+                Ok(action) => {
+                    redraw |= needs_redraw(state, &action);
+                    effects.extend(app::update(state, action));
+                }
                 Err(_) => break,
             }
         }
@@ -1588,4 +1624,49 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
         }
     }
     scripts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+    use chrono::Duration;
+
+    #[test]
+    fn idle_ticks_within_the_same_minute_do_not_redraw() {
+        let mut state = testing::booted(80, 24);
+        for status in state.model.status.values_mut() {
+            *status = hl_core::SessionStatus::Idle;
+        }
+        let now = testing::now();
+        state.model.now = now;
+        assert!(!needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(200))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::minutes(1))
+        ));
+    }
+
+    #[test]
+    fn running_ticks_redraw_only_when_the_thinking_frame_changes() {
+        let mut state = testing::booted(80, 24);
+        let now = chrono::DateTime::from_timestamp_millis(800).unwrap();
+        state.model.now = now;
+        let session = state.model.active.unwrap();
+        state
+            .model
+            .status
+            .insert(session, hl_core::SessionStatus::Running);
+        assert!(!needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(200))
+        ));
+        assert!(needs_redraw(
+            &state,
+            &Action::Tick(now + Duration::milliseconds(400))
+        ));
+    }
 }
