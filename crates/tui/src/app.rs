@@ -1458,6 +1458,13 @@ fn command_session(state: &AppState, command: &Command) -> Option<SessionId> {
     command.target.or(state.model.active)
 }
 
+fn command_session_meta<'a>(
+    state: &'a AppState,
+    command: &Command,
+) -> Option<&'a hl_core::SessionMeta> {
+    command_session(state, command).and_then(|session| state.model.session(session))
+}
+
 fn target_project(state: &AppState, command: &Command) -> Option<ProjectId> {
     match &command.arg {
         Some(arg) => arg.parse().ok(),
@@ -1612,7 +1619,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             } else {
                 None
             };
-            explicit_session.or(state.model.active).map(|session| {
+            explicit_session.or(command.target).or(state.model.active).map(|session| {
                 let mut out = vec![
                     engine(EngineCommand::ClearSession { session }),
                     notice(NoticeLevel::Info, "Cleared conversation history."),
@@ -1660,14 +1667,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "session.info" => Some(vec![Action::Inspector(inspector::Msg::Open(
             inspector::Tab::Context,
         ))]),
-        "session.recap" => state.model.active.map(|session| {
+        "session.recap" => command_session(state, &command).map(|session| {
             vec![Action::SubmitPrompt {
                 session,
                 text: "Provide a concise recap of our conversation so far: decisions made, files changed, and next steps.".into(),
                 attachments: Vec::new(),
             }]
         }),
-        "session.goal" => state.model.active.map(|session| {
+        "session.goal" => command_session(state, &command).map(|session| {
             let arg = command.arg.as_deref().map(str::trim).unwrap_or("");
             match arg {
                 "" => {
@@ -1751,14 +1758,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 ],
             }
         }),
-        "session.pwd" => state.model.active_session().map(|meta| {
+        "session.pwd" => command_session_meta(state, &command).map(|meta| {
             let shown = paths::display(&meta.cwd);
             vec![
                 Action::Effect(Effect::CopyText(meta.cwd.to_string_lossy().into_owned())),
                 notice(NoticeLevel::Info, format!("Working directory: {shown} (copied)")),
             ]
         }),
-        "session.cd" => state.model.active_session().map(|meta| {
+        "session.cd" => command_session_meta(state, &command).map(|meta| {
             let session = meta.id;
             if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0 {
                 return vec![notice(
@@ -1875,7 +1882,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 attachments: Vec::new(),
             }]
         }),
-        "session.export" => state.model.active_session().map(|meta| {
+        "session.export" => command_session_meta(state, &command).map(|meta| {
             let session = meta.id;
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 let path = resolve_dir(&meta.cwd, arg.trim());
@@ -1898,7 +1905,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ExportPath { session },
             })]
         }),
-        "git.branch" => state.model.active_session().map(|meta| {
+        "git.branch" => command_session_meta(state, &command).map(|meta| {
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![Action::Effect(Effect::Git(GitAction::CheckoutBranch {
                     session: meta.id,
@@ -1912,7 +1919,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 cwd: meta.cwd.clone(),
             }))]
         }),
-        "git.commit" => state.model.active_session().map(|meta| {
+        "git.commit" => command_session_meta(state, &command).map(|meta| {
             if let Some(message) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![Action::Effect(Effect::Git(GitAction::Commit {
                     cwd: meta.cwd.clone(),
@@ -1929,12 +1936,12 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
             })]
         }),
-        "git.push" => state.model.active_session().map(|meta| {
+        "git.push" => command_session_meta(state, &command).map(|meta| {
             vec![Action::Effect(Effect::Git(GitAction::Push {
                 cwd: meta.cwd.clone(),
             }))]
         }),
-        "git.pr" => state.model.active_session().map(|meta| {
+        "git.pr" => command_session_meta(state, &command).map(|meta| {
             vec![Action::OpenPicker(picker::Spec {
                 title: "Create pull request: title".into(),
                 kind: picker::Kind::Input {
@@ -1989,7 +1996,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }),
         "session.rename" => match &command.arg {
             Some(arg) if arg.parse::<SessionId>().is_err() && !arg.trim().is_empty() => {
-                state.model.active.map(|session| {
+                command_session(state, &command).map(|session| {
                     vec![engine(EngineCommand::RenameSession {
                         session,
                         title: arg.trim().to_owned(),
