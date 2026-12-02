@@ -1,7 +1,7 @@
 use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
 use hl_core::{
-    Account, AccountId, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
+    Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
     SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend, TokenUsage,
     UsageState,
 };
@@ -16,6 +16,13 @@ pub enum StatusMark {
     Unread,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Attention {
+    Waiting,
+    Failed,
+    Unread,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
@@ -23,6 +30,7 @@ pub struct Model {
     pub sessions: Vec<SessionMeta>,
     pub status: HashMap<SessionId, SessionStatus>,
     pub unread: HashSet<SessionId>,
+    pub attention_pending: HashSet<SessionId>,
     pub usage: HashMap<AccountId, UsageState>,
     pub usage_read_at: HashMap<AccountId, DateTime<Utc>>,
     pub capabilities: HashMap<AccountId, Capabilities>,
@@ -45,6 +53,7 @@ impl Model {
             sessions: Vec::new(),
             status: HashMap::new(),
             unread: HashSet::new(),
+            attention_pending: HashSet::new(),
             usage: HashMap::new(),
             usage_read_at: HashMap::new(),
             capabilities: HashMap::new(),
@@ -129,11 +138,13 @@ impl Model {
                 if let Some(transcript) = self.transcripts.get_mut(&session) {
                     transcript.truncate_to_turn(turn);
                 }
+                self.refresh_attention(session);
             }
             EngineEvent::SessionCleared { session } => {
                 self.transcripts.insert(session, Transcript::default());
                 self.token_usage.remove(&session);
                 self.goals.remove(&session);
+                self.attention_pending.remove(&session);
             }
             EngineEvent::History { session, events } => {
                 let mut transcript = Transcript::default();
@@ -141,10 +152,29 @@ impl Model {
                     transcript.apply(event);
                 }
                 self.transcripts.insert(session, transcript);
+                self.refresh_attention(session);
             }
             EngineEvent::Launch(_) | EngineEvent::LoginLink { .. } => {}
             EngineEvent::Agent { session, event } => {
+                let needs_input = matches!(
+                    &event,
+                    AgentEvent::PermissionRequest { .. }
+                        | AgentEvent::QuestionRequest { .. }
+                        | AgentEvent::PlanProposal(_)
+                );
+                let refresh = matches!(
+                    &event,
+                    AgentEvent::PermissionResolved { .. }
+                        | AgentEvent::TurnEnded(_)
+                        | AgentEvent::Error(_)
+                        | AgentEvent::UserMessage(_)
+                );
                 self.transcripts.entry(session).or_default().apply(&event);
+                if needs_input {
+                    self.attention_pending.insert(session);
+                } else if refresh {
+                    self.refresh_attention(session);
+                }
                 if self.active != Some(session) {
                     self.unread.insert(session);
                 }
@@ -174,6 +204,8 @@ impl Model {
         let known: HashSet<SessionId> = self.sessions.iter().map(|session| session.id).collect();
         self.status.retain(|session, _| known.contains(session));
         self.unread.retain(|session| known.contains(session));
+        self.attention_pending
+            .retain(|session| known.contains(session));
         self.configs.retain(|session, _| known.contains(session));
         self.goals.retain(|session, _| known.contains(session));
         self.transcripts
@@ -256,6 +288,43 @@ impl Model {
             SessionStatus::Running => StatusMark::Running,
             SessionStatus::Idle if self.unread.contains(&session) => StatusMark::Unread,
             SessionStatus::Idle => StatusMark::Idle,
+        }
+    }
+
+    pub fn attention(&self, session: SessionId) -> Option<Attention> {
+        if self.status_of(session) == SessionStatus::WaitingPermission
+            || self.attention_pending.contains(&session)
+        {
+            return Some(Attention::Waiting);
+        }
+        if self.status_of(session) == SessionStatus::Failed {
+            return Some(Attention::Failed);
+        }
+        if self.status_of(session) == SessionStatus::Idle && self.unread.contains(&session) {
+            return Some(Attention::Unread);
+        }
+        None
+    }
+
+    pub fn attention_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|session| !session.archived)
+            .filter(|session| Some(session.id) != self.active)
+            .filter(|session| self.attention(session.id).is_some())
+            .count()
+    }
+
+    pub fn refresh_attention(&mut self, session: SessionId) {
+        let pending = self.transcripts.get(&session).is_some_and(|transcript| {
+            transcript.pending_permission().is_some()
+                || transcript.pending_question().is_some()
+                || transcript.pending_plan().is_some()
+        });
+        if pending {
+            self.attention_pending.insert(session);
+        } else {
+            self.attention_pending.remove(&session);
         }
     }
 

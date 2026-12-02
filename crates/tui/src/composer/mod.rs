@@ -2336,6 +2336,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("clear", "session.clear"),
     ("resume", "session.resume"),
     ("next", "session.next"),
+    ("next-waiting", "session.nextAttention"),
     ("prev", "session.prev"),
     ("tree", "session.tree"),
     ("fork", "session.fork"),
