@@ -79,6 +79,44 @@ pub struct PlanProposalItem {
     pub decision: Option<PlanDecision>,
 }
 
+fn review_export_text(result: &ReviewResult) -> String {
+    let mut out = String::new();
+    if !result.overall_correctness.is_empty() {
+        out.push_str(&format!("Correctness: {}\n", result.overall_correctness));
+    }
+    if !result.overall_explanation.is_empty() {
+        out.push_str(result.overall_explanation.trim());
+        out.push('\n');
+    }
+    if !out.is_empty() && !result.findings.is_empty() {
+        out.push('\n');
+    }
+    for finding in &result.findings {
+        let lines = if finding.line_start == finding.line_end {
+            finding.line_start.to_string()
+        } else {
+            format!("{}-{}", finding.line_start, finding.line_end)
+        };
+        let confidence = if finding.confidence_pct == 0 {
+            "confidence unknown".to_owned()
+        } else {
+            format!("{}% confidence", finding.confidence_pct)
+        };
+        out.push_str(&format!(
+            "- [P{} · {}] {} — {}:{}\n",
+            finding.priority,
+            confidence,
+            finding.title,
+            finding.path.display(),
+            lines
+        ));
+        for line in finding.body.lines() {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    out
+}
+
 impl Transcript {
     pub fn apply(&mut self, event: &AgentEvent) {
         match event {
@@ -291,6 +329,12 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                         escape(text)
                     ));
                 }
+                Item::Review(result) => {
+                    out.push_str(&format!(
+                        "<div class=\"review\"><h2>Review</h2><pre>{}</pre></div>\n",
+                        escape(&review_export_text(result))
+                    ));
+                }
                 Item::Tool(call) => {
                     out.push_str(&format!(
                         "<p class=\"tool\">Tool: {} ({:?})</p>\n",
@@ -345,6 +389,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
                 Item::Assistant(text) => serde_json::json!({ "role": "assistant", "text": text }),
                 Item::Thought(text) => serde_json::json!({ "role": "thought", "text": text }),
+                Item::Review(result) => {
+                    serde_json::json!({ "role": "review", "review": result })
+                }
                 Item::Shell {
                     command,
                     output,
@@ -413,6 +460,15 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 (Some("assistant"), Some(t)) => events.push(AgentEvent::TextDelta(t.to_owned())),
                 (Some("thought"), Some(t)) => events.push(AgentEvent::ThoughtDelta(t.to_owned())),
                 (Some("note"), Some(t)) => events.push(AgentEvent::StatusNote(t.to_owned())),
+                (Some("review"), _) => {
+                    if let Some(result) = value
+                        .get("review")
+                        .cloned()
+                        .and_then(|review| serde_json::from_value::<ReviewResult>(review).ok())
+                    {
+                        events.push(AgentEvent::ReviewResult(result));
+                    }
+                }
                 (Some("shell"), _) => {
                     if let Some(cmd) = value.get("command").and_then(|v| v.as_str()) {
                         events.push(AgentEvent::ShellOutput {
@@ -501,6 +557,11 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     out.push_str("> Thinking: ");
                     out.push_str(text);
                     out.push_str("\n\n");
+                }
+                Item::Review(result) => {
+                    out.push_str("## Review\n\n");
+                    out.push_str(&review_export_text(result));
+                    out.push('\n');
                 }
                 Item::Tool(call) => {
                     out.push_str(&format!("- Tool: `{}` ({:?})\n", call.title, call.status));
@@ -1616,7 +1677,7 @@ mod tests {
     use super::*;
     use crate::app::update as dispatch;
     use crate::testing::{booted, press, render};
-    use hl_core::EngineEvent;
+    use hl_core::{EngineEvent, ReviewFinding, ReviewResult};
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
 
@@ -2042,12 +2103,33 @@ mod tests {
         press(&mut state, "ctrl+l");
         assert!(render(&state).contains("split the db module"));
 
-        let transcript = state.model.active_transcript().unwrap();
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::ReviewResult(ReviewResult {
+            findings: vec![ReviewFinding {
+                title: "Preserve queued input".into(),
+                body: "Cancellation drops the draft.".into(),
+                priority: 1,
+                confidence_pct: 87,
+                path: "/tmp/src/app.rs".into(),
+                line_start: 10,
+                line_end: 12,
+            }],
+            overall_correctness: "patch is incorrect".into(),
+            overall_explanation: "One issue remains.".into(),
+            overall_confidence_pct: Some(90),
+        }));
+        let markdown = transcript.to_markdown("Demo");
+        assert!(markdown.contains("## Review") && markdown.contains("Preserve queued input"));
         let html = transcript.to_html("Demo");
         assert!(html.contains("<!doctype html>") && html.contains("Demo"));
         let jsonl = transcript.to_jsonl("Demo");
         let (title, events) = Transcript::from_jsonl(&jsonl);
         assert_eq!(title.as_deref(), Some("Demo"));
         assert!(!events.is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ReviewResult(result) if result.findings[0].title == "Preserve queued input"))
+        );
     }
 }
