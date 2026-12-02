@@ -19,6 +19,7 @@ pub struct State {
     cursor: Option<Row>,
     collapsed: HashSet<ProjectId>,
     expanded: HashSet<ProjectId>,
+    pinned: HashSet<SessionId>,
     menu: Option<Menu>,
     usage_offset: usize,
     by_account: bool,
@@ -31,6 +32,7 @@ impl Default for State {
             cursor: None,
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
+            pinned: HashSet::new(),
             menu: None,
             usage_offset: 0,
             by_account: false,
@@ -60,6 +62,23 @@ struct Menu {
     selected: usize,
 }
 
+fn pinned_first<'a>(
+    state: &State,
+    sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
+) -> Vec<&'a hl_core::SessionMeta> {
+    let mut pinned = Vec::new();
+    let mut rest = Vec::new();
+    for session in sessions {
+        if state.pinned.contains(&session.id) {
+            pinned.push(session);
+        } else {
+            rest.push(session);
+        }
+    }
+    pinned.extend(rest);
+    pinned
+}
+
 fn rows(state: &State, model: &Model) -> Vec<Row> {
     let mut rows = Vec::new();
     if state.by_account {
@@ -69,6 +88,7 @@ fn rows(state: &State, model: &Model) -> Vec<Row> {
             .filter(|meta| !meta.archived)
             .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        let sessions = pinned_first(state, sessions);
         for account in model.session_accounts() {
             rows.push(Row::Account(account.id));
             rows.extend(
@@ -85,7 +105,7 @@ fn rows(state: &State, model: &Model) -> Vec<Row> {
         if state.collapsed.contains(&project.id) {
             continue;
         }
-        let sessions = model.sessions_of(project.id);
+        let sessions = pinned_first(state, model.sessions_of(project.id));
         let show_more = sessions.len() > INITIAL_SESSIONS && !state.expanded.contains(&project.id);
         let limit = if show_more {
             INITIAL_SESSIONS
@@ -110,6 +130,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("sidebar.toggle", "Sidebar: show or hide"),
         ("sidebar.expand", "Sidebar: expand or collapse a project"),
         ("sidebar.more", "Sidebar: show more sessions"),
+        ("sidebar.pin", "Sidebar: pin or unpin the active chat"),
         ("sidebar.context", "Sidebar: open the context menu"),
         (
             "sidebar.group",
@@ -132,6 +153,7 @@ pub fn captures_input(state: &State) -> bool {
 pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.open = prefs.sidebar_open;
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
+    state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.by_account = prefs.sidebar_by_account;
 }
 
@@ -139,6 +161,8 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.sidebar_open = state.open;
     prefs.collapsed_projects = state.collapsed.iter().copied().collect();
     prefs.collapsed_projects.sort_unstable();
+    prefs.pinned_sessions = state.pinned.iter().copied().collect();
+    prefs.pinned_sessions.sort_unstable();
     prefs.sidebar_by_account = state.by_account;
 }
 
@@ -233,6 +257,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
     match row {
         Row::Account(_) => &[],
         Row::Session(_) => &[
+            ("Pin or unpin", "sidebar.pin"),
             ("Rename", "session.rename"),
             ("Archive", "session.archive"),
             ("Delete", "session.delete"),
@@ -317,6 +342,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.by_account = !state.by_account;
                 state.cursor = cx.model.active.map(Row::Session);
                 return vec![Action::Effect(Effect::SavePrefs)];
+            }
+            "sidebar.pin" => {
+                let session = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.parse().ok())
+                    .or(cx.model.active);
+                if let Some(session) = session.filter(|&id| cx.model.session(id).is_some()) {
+                    if !state.pinned.remove(&session) {
+                        state.pinned.insert(session);
+                    }
+                    state.cursor = Some(Row::Session(session));
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
             }
             "sidebar.expand" | "sidebar.more" => {
                 let project = command
@@ -631,6 +670,15 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     .account(session.account)
                     .map(|account| account.badge())
                     .unwrap_or_default();
+                if state.pinned.contains(&session.id) && area.width > 12 {
+                    buf.set_stringn(
+                        area.right() - 10,
+                        y,
+                        "*",
+                        1,
+                        style.fg(theme.color(Role::Accent)),
+                    );
+                }
                 buf.set_stringn(
                     area.right() - 9,
                     y,
@@ -788,7 +836,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
-    use crate::testing::{booted, press, render};
+    use crate::testing::{booted, press, render, type_text};
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
     #[test]
@@ -816,7 +864,7 @@ mod tests {
         update(&mut state, mouse(MouseButton::Left, 2));
         update(&mut state, mouse(MouseButton::Right, 3));
         assert!(render(&state).contains("Copy path"));
-        for _ in 0..3 {
+        for _ in 0..4 {
             press(&mut state, "down");
         }
         let path = state
@@ -837,6 +885,61 @@ mod tests {
         update(&mut state, Action::Command(Command::new("sidebar.group")));
         assert!(state.prefs().sidebar_by_account);
         assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn pinned_chats_move_to_the_top_and_stay_in_preferences() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.unwrap();
+        type_text(&mut state, "/pin");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().pinned_sessions.contains(&active));
+
+        let pinned = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+        let before = render(&state);
+        let deploy_before = before
+            .lines()
+            .position(|line| line.contains("deploy-preview"));
+        let pricing_before = before
+            .lines()
+            .position(|line| line.contains("pricing-table"));
+        assert!(pricing_before > deploy_before);
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.pin", pinned.to_string()))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        let after = render(&state);
+        let deploy = after
+            .lines()
+            .position(|line| line.contains("deploy-preview"));
+        let pricing = after
+            .lines()
+            .position(|line| line.contains("pricing-table"));
+        assert!(pricing < deploy);
+        assert!(
+            after
+                .lines()
+                .any(|line| line.contains("pricing-table") && line.contains('*'))
+        );
+
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.pin", pinned.to_string()))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        assert!(!state.prefs().pinned_sessions.contains(&pinned));
     }
 
     #[test]
