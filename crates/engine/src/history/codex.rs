@@ -120,11 +120,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
             "local_shell_call" => builder.tool(call, "shell", &item["action"]),
             "web_search_call" => builder.tool(call, "web search", &item["action"]),
             "function_call_output" | "custom_tool_call_output" => {
-                let output = match &item["output"] {
-                    Value::String(text) => text.clone(),
-                    other => text_of(other),
-                };
-                builder.output(call, &output);
+                builder.output(call, &text_of(&item["output"]));
             }
             _ => {}
         }

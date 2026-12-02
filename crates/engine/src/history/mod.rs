@@ -4,8 +4,8 @@ mod devin;
 
 use chrono::{DateTime, Utc};
 use hl_core::{
-    AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
-    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    AccountId, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall, ToolCallId,
+    ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -24,8 +24,9 @@ pub struct AccountRef {
     pub slug: String,
 }
 
+#[cfg(test)]
 impl AccountRef {
-    pub fn from_slot(slot: AccountSlot) -> Self {
+    pub(super) fn from_slot(slot: hl_core::AccountSlot) -> Self {
         Self {
             id: slot.id(),
             provider: slot.provider(),
@@ -156,7 +157,7 @@ fn clip(text: &str, limit: usize) -> String {
     }
 }
 
-pub(crate) fn user_text(text: &str) -> Option<String> {
+fn user_text(text: &str) -> Option<String> {
     if let Some(start) = text.find("<user_request>") {
         let inner = &text[start + "<user_request>".len()..];
         let inner = inner
@@ -373,6 +374,7 @@ mod tests {
 
     #[test]
     fn ids_are_stable_and_scoped_to_the_account() {
+        use hl_core::AccountSlot;
         assert_eq!(
             session_id(AccountSlot::CodexMain.slug(), "abc"),
             session_id(AccountSlot::CodexMain.slug(), "abc")
