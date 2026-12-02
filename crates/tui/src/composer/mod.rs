@@ -69,6 +69,7 @@ struct Draft {
 struct Prompt {
     text: String,
     attachments: Vec<Attachment>,
+    literal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +227,10 @@ fn start_chat(state: &mut State, text: String) -> Vec<Action> {
 }
 
 fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    enqueue_with(state, cx, text, false)
+}
+
+fn enqueue_with(state: &mut State, cx: &UpdateCx, text: String, literal: bool) -> Vec<Action> {
     let Some(session) = cx.active else {
         return start_chat(state, text);
     };
@@ -235,6 +240,7 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
+        literal,
     };
     reset_input(state);
     if cx.model.turn_running(session) {
@@ -246,6 +252,14 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
 }
 
 fn send(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    send_with(state, cx, text, false)
+}
+
+fn send_literal(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    send_with(state, cx, text, true)
+}
+
+fn send_with(state: &mut State, cx: &UpdateCx, text: String, literal: bool) -> Vec<Action> {
     let Some(session) = cx.active else {
         return start_chat(state, text);
     };
@@ -261,11 +275,12 @@ fn send(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
         if can_steer {
             return steer(state, cx, text);
         }
-        return enqueue(state, cx, text);
+        return enqueue_with(state, cx, text, literal);
     }
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
+        literal,
     };
     reset_input(state);
     vec![submit(session, prompt)]
@@ -823,17 +838,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         .flatten()
                         .find(|entry| entry.name.eq_ignore_ascii_case(name));
                     if let Some(project) = project {
-                        let mut text = if project.prompt.contains("$ARGUMENTS") {
-                            project.prompt.replace("$ARGUMENTS", args)
-                        } else if args.is_empty() {
-                            project.prompt.clone()
-                        } else {
-                            format!("{}\n\n{args}", project.prompt)
-                        };
-                        if text.ends_with('\n') {
-                            text.pop();
-                        }
-                        return send(state, cx, text);
+                        return send_literal(
+                            state,
+                            cx,
+                            expand_project_prompt(&project.prompt, args),
+                        );
                     }
                     return send(state, cx, format!("/{raw}"));
                 }
@@ -1288,9 +1297,47 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     Vec::new()
 }
 
+fn expand_project_prompt(prompt: &str, args: &str) -> String {
+    let mut text = if prompt.contains("$ARGUMENTS") {
+        prompt.replace("$ARGUMENTS", args)
+    } else if args.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!("{prompt}\n\n{args}")
+    };
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
+fn project_prompt(text: &str, cx: &UpdateCx) -> Option<String> {
+    let rest = text.strip_prefix('/')?;
+    let (name, args) = match rest.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, args.trim()),
+        None => (rest, ""),
+    };
+    if SLASH_ALIASES
+        .iter()
+        .any(|(alias, _)| name.eq_ignore_ascii_case(alias))
+    {
+        return None;
+    }
+    let project = cx
+        .active
+        .and_then(|session| cx.model.prompt_commands.get(&session))
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
+    Some(expand_project_prompt(&project.prompt, args))
+}
+
 fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     let input = state.input.lines().join("\n");
     let text = input.trim();
+    if let Some(prompt) = project_prompt(text, cx) {
+        return send_literal(state, cx, prompt);
+    }
     if state.attachments.is_empty()
         && let Some(rest) = text.strip_prefix('!')
     {
@@ -1350,7 +1397,8 @@ fn dispatch_prompt(
     cx: &UpdateCx,
 ) -> Vec<Action> {
     let text = prompt.text.trim();
-    if prompt.attachments.is_empty()
+    if !prompt.literal
+        && prompt.attachments.is_empty()
         && let Some(rest) = text.strip_prefix('!')
     {
         let (local_only, command) = match rest.strip_prefix('!') {
@@ -1368,7 +1416,8 @@ fn dispatch_prompt(
             })];
         }
     }
-    if prompt.attachments.is_empty()
+    if !prompt.literal
+        && prompt.attachments.is_empty()
         && let Some(command) = resolve_slash_command(text, cx)
     {
         let _ = state;
@@ -1544,6 +1593,7 @@ fn apply_preset(state: &mut State, preset: Preset, cx: &UpdateCx) -> Vec<Action>
             Prompt {
                 text: prompt,
                 attachments: Vec::new(),
+                literal: false,
             },
             cx,
         );
@@ -2768,7 +2818,10 @@ mod tests {
     use crate::app::{Action, Effect, update};
     use crate::clipboard::Clip;
     use crate::testing::{booted, press, render, type_text};
-    use hl_core::{AgentEvent, Attachment, EngineCommand, EngineEvent, SessionSetting, StopReason};
+    use hl_core::{
+        AgentEvent, Attachment, EngineCommand, EngineEvent, SessionSetting, SessionStatus,
+        StopReason,
+    };
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
     #[test]
@@ -2903,6 +2956,75 @@ mod tests {
             vec![Effect::Engine(EngineCommand::Prompt {
                 session,
                 text: "Audit this change carefully".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn project_commands_expand_with_attachments() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session: session.id,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "Audit $ARGUMENTS carefully".into(),
+                }],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Composer(Msg::Attach(Attachment::File(
+                session.cwd.join("src/auth.rs"),
+            ))),
+        );
+        type_text(&mut state, "/audit this change");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: session.id,
+                text: "Audit this change carefully".into(),
+                attachments: vec![Attachment::File(session.cwd.join("src/auth.rs"))],
+            })]
+        );
+    }
+
+    #[test]
+    fn queued_project_commands_stay_agent_prompts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active_session().unwrap().clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session: session.id,
+                commands: vec![hl_core::PromptCommand {
+                    name: "danger".into(),
+                    description: "Prompt shaped like a shell command".into(),
+                    prompt: "!echo prompt-text".into(),
+                }],
+            }),
+        );
+        state
+            .model
+            .status
+            .insert(session.id, SessionStatus::Running);
+        let account = session.account;
+        let capabilities = state.model.capabilities.get_mut(&account).unwrap();
+        capabilities.steer = false;
+
+        type_text(&mut state, "/danger");
+        assert!(press(&mut state, "enter").is_empty());
+        assert_eq!(
+            update(&mut state, Action::Composer(Msg::TurnEnded(session.id))),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: session.id,
+                text: "!echo prompt-text".into(),
                 attachments: Vec::new(),
             })]
         );
