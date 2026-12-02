@@ -759,6 +759,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
+                if text.is_empty() && state.attachments.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a message after /steer to steer the running turn.".into(),
+                    })];
+                }
                 return steer(state, cx, text);
             }
             "composer.queue" => {
@@ -766,6 +772,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .arg
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
+                if text.is_empty() && state.attachments.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a message after /queue to queue a follow-up.".into(),
+                    })];
+                }
                 return enqueue(state, cx, text);
             }
             "composer.popQueued" => {
@@ -812,7 +824,17 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             "composer.slash" => {
                 if let Some(name) = command.arg {
-                    return send(state, cx, format!("/{name}"));
+                    let text = format!("/{name}");
+                    if let Some(session) = command.target {
+                        return vec![submit(
+                            session,
+                            Prompt {
+                                text,
+                                attachments: Vec::new(),
+                            },
+                        )];
+                    }
+                    return send(state, cx, text);
                 }
                 if is_empty(state) {
                     state.input.insert_char('/');
@@ -1293,7 +1315,7 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
         })];
     }
     if state.attachments.is_empty()
-        && let Some(command) = resolve_slash_command(text, cx, cx.active)
+        && let Some(command) = resolve_slash_command(text, cx, cx.active, None)
     {
         if command.id == "session.bugCatcher" && cx.active.is_none() {
             return vec![Action::Notify(Notice {
@@ -1307,19 +1329,24 @@ fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     send(state, cx, text.to_owned())
 }
 
-fn resolve_slash_command(text: &str, cx: &UpdateCx, target: Option<SessionId>) -> Option<Command> {
+fn resolve_slash_command(
+    text: &str,
+    cx: &UpdateCx,
+    context: Option<SessionId>,
+    target: Option<SessionId>,
+) -> Option<Command> {
     let rest = text.strip_prefix('/')?;
     let (name, arg) = match rest.split_once(char::is_whitespace) {
         Some((name, arg)) => (name, Some(arg.trim()).filter(|s| !s.is_empty())),
         None => (rest, None),
     };
-    let mut entry = slash_entries(name, cx.model, target, cx.commands)
+    let mut entry = slash_entries(name, cx.model, context, cx.commands)
         .into_iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
     if let Some(arg) = arg {
         if entry.command.id == "composer.slash" {
             entry.command.arg = Some(format!("{} {arg}", entry.name));
-        } else {
+        } else if entry.command.arg.is_none() {
             entry.command.arg = Some(arg.to_owned());
         }
     }
@@ -1353,7 +1380,7 @@ fn dispatch_prompt(
         }
     }
     if prompt.attachments.is_empty()
-        && let Some(command) = resolve_slash_command(text, cx, Some(session))
+        && let Some(command) = resolve_slash_command(text, cx, Some(session), Some(session))
     {
         let _ = state;
         return vec![Action::Command(command)];
@@ -2730,7 +2757,7 @@ fn view_modal(state: &State, modal: Modal, cx: &ViewCx, area: Rect, buf: &mut Bu
 #[cfg(test)]
 mod tests {
     use super::Msg;
-    use crate::app::{Action, Effect, update};
+    use crate::app::{Action, Effect, Focus, update};
     use crate::clipboard::Clip;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{
@@ -2889,6 +2916,91 @@ mod tests {
         type_text(&mut state, "/sidebar");
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
         assert_ne!(crate::sidebar::is_open(&state.sidebar), sidebar_before);
+    }
+
+    #[test]
+    fn every_slash_alias_runs_its_registered_command_and_responds() {
+        let mut failures = Vec::new();
+        for &(name, id) in super::SLASH_ALIASES {
+            let mut state = booted(100, 30);
+            press(&mut state, "alt+4");
+            assert!(
+                state.commands.get(id).is_some(),
+                "/{name} points to unregistered command {id}"
+            );
+            let entries =
+                super::slash_entries(name, &state.model, state.model.active, &state.commands);
+            let entry = entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("/{name} is missing from the slash menu"));
+            assert_eq!(entry.command.id, id, "/{name} runs the wrong command");
+            let before = render(&state);
+            type_text(&mut state, &format!("/{name}"));
+            let effects = press(&mut state, "enter");
+            let after = render(&state);
+            assert!(
+                !after.contains("Unknown command"),
+                "/{name} reached no handler for {id}"
+            );
+            if effects.is_empty() && before == after {
+                failures.push(format!("/{name} ({id}) did nothing"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn fixed_settings_pages_ignore_extra_slash_text() {
+        let mut state = booted(100, 30);
+        type_text(&mut state, "/theme light");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Theme"));
+        assert!(render(&state).contains("dark  ·  Active"));
+        press(&mut state, "esc");
+
+        type_text(&mut state, "/keymap ctrl+p");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Keybindings"));
+        assert!(render(&state).contains("Enter rebind"));
+    }
+
+    #[test]
+    fn a_queued_provider_command_stays_with_the_originating_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != session)
+            .unwrap()
+            .id;
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /insights");
+        press(&mut state, "enter");
+        update(&mut state, Action::SelectSession(other));
+        update(&mut state, Action::Focus(Focus::Composer));
+        type_text(&mut state, "draft in the other chat");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "/insights".into(),
+                attachments: Vec::new(),
+            })]
+        );
+        assert!(render(&state).contains("draft in the other chat"));
     }
 
     #[test]
