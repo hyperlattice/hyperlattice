@@ -33,6 +33,23 @@ fn main() {
         elapsed.as_secs_f64() * 1000.0 / f64::from(iterations)
     );
 
+    let started = Instant::now();
+    for index in 0..iterations {
+        state
+            .model
+            .transcripts
+            .entry(session)
+            .or_default()
+            .apply(&AgentEvent::TextDelta(format!(" streamed-{index}")));
+        let _ = render(&state);
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "stream_iterations={iterations} total_ms={:.3} avg_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / f64::from(iterations)
+    );
+
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test backend");
     terminal
         .draw(|frame| view(&state, frame))
