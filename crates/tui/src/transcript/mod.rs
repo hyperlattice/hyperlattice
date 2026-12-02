@@ -697,13 +697,17 @@ fn cached_rows(
     theme: &Theme,
     width: u16,
 ) -> Rc<Vec<render::Row>> {
-    if let Some(rows) = {
+    let hit = {
         let caches = transcript.render_cache.0.borrow();
         caches
             .iter()
-            .find(|cache| cache.matches(state, theme, width))
-            .map(|cache| Rc::clone(&cache.rows))
-    } {
+            .position(|cache| cache.matches(state, theme, width))
+    };
+    if let Some(index) = hit {
+        let mut caches = transcript.render_cache.0.borrow_mut();
+        let cache = caches.remove(index);
+        let rows = Rc::clone(&cache.rows);
+        caches.insert(0, cache);
         return rows;
     }
 
@@ -719,7 +723,7 @@ fn cached_rows(
     };
     let mut caches = transcript.render_cache.0.borrow_mut();
     caches.insert(0, cache);
-    caches.truncate(4);
+    caches.truncate(2);
     rows
 }
 
@@ -1706,14 +1710,16 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let selected = state
             .selection
             .and_then(|selection| selection.columns(row, row_index));
-        let mut line = row.line.clone();
-        if highlighted {
+        let owned = highlighted.then(|| {
+            let mut line = (*row.line).clone();
             line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
-        }
+            line
+        });
+        let line = owned.as_ref().map_or(row.line.as_ref(), |line| line);
         if line.style.bg.is_some() {
             buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
         }
-        buf.set_line(area.x, y, &line, area.width);
+        buf.set_line(area.x, y, line, area.width);
         if let Some((from, to)) = selected {
             let from = from.min(area.width);
             let to = to.min(area.width);
@@ -2186,6 +2192,20 @@ mod tests {
         assert!(Rc::ptr_eq(
             &first,
             &cached_rows(&view, &transcript, &theme, 80)
+        ));
+        let second = cached_rows(&view, &transcript, &theme, 81);
+        assert!(Rc::ptr_eq(
+            &first,
+            &cached_rows(&view, &transcript, &theme, 80)
+        ));
+        let _third = cached_rows(&view, &transcript, &theme, 82);
+        assert!(Rc::ptr_eq(
+            &first,
+            &cached_rows(&view, &transcript, &theme, 80)
+        ));
+        assert!(!Rc::ptr_eq(
+            &second,
+            &cached_rows(&view, &transcript, &theme, 81)
         ));
 
         transcript.apply(&AgentEvent::TextDelta("more".into()));
