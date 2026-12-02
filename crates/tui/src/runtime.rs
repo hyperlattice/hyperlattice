@@ -1180,6 +1180,19 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                 Err(err) => notify(NoticeLevel::Error, format!("Could not commit: {err}")),
             }
         }
+        GitAction::Pull { cwd } => match git_command(&cwd).args(["pull", "--ff-only"]).output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let text = if stdout.contains("Already up to date") {
+                    "Already up to date.".into()
+                } else {
+                    "Pulled latest changes.".into()
+                };
+                notify(NoticeLevel::Success, text);
+            }
+            Ok(out) => notify(NoticeLevel::Warning, git_error(&out)),
+            Err(err) => notify(NoticeLevel::Error, format!("Could not pull: {err}")),
+        },
         GitAction::Push { cwd } => match git_command(&cwd).args(["push"]).output() {
             Ok(out) if out.status.success() => {
                 notify(NoticeLevel::Success, "Pushed branch to remote.".into());
