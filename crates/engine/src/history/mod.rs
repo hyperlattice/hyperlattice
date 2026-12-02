@@ -439,8 +439,10 @@ mod tests {
     fn the_header_keeps_a_valid_record_that_reaches_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chat.jsonl");
-        let padding = "x".repeat(HEADER_BYTES as usize - 20);
-        let record = format!("{{"cwd":"{padding}"}}");
+        let prefix = "{\"cwd\":\"";
+        let suffix = "\"}";
+        let padding = "x".repeat(HEADER_BYTES as usize - prefix.len() - suffix.len());
+        let record = format!("{prefix}{padding}{suffix}");
         assert_eq!(record.len(), HEADER_BYTES as usize);
         std::fs::write(&path, record).unwrap();
         assert_eq!(header_text(&path).len(), HEADER_BYTES as usize);
