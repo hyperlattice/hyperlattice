@@ -88,16 +88,25 @@ pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId
             .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
-        return model
-            .session_accounts()
-            .flat_map(|account| {
+        let mut ordered = Vec::new();
+        for account in model.session_accounts() {
+            ordered.extend(
                 sessions
                     .iter()
-                    .filter(move |session| session.account == account.id)
-                    .map(|session| session.id)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+                    .filter(|session| session.account == account.id)
+                    .map(|session| session.id),
+            );
+        }
+        let grouped: HashSet<_> = ordered.iter().copied().collect();
+        ordered.extend(
+            model
+                .projects_newest_first()
+                .into_iter()
+                .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
+                .map(|session| session.id)
+                .filter(|session| !grouped.contains(session)),
+        );
+        return ordered;
     }
     model
         .projects_newest_first()
@@ -870,7 +879,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SESSIONS, Row, rows};
+    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order};
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
@@ -1043,6 +1052,25 @@ mod tests {
             )),
         );
         assert_eq!(state.sidebar.cursor, Some(Row::Project(project)));
+    }
+
+    #[test]
+    fn account_grouping_keeps_saved_chats_from_signed_out_accounts_in_session_order() {
+        let mut state = booted(100, 30);
+        let saved = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.title == "deploy-preview")
+            .unwrap()
+            .id;
+        let account = state.model.session(saved).unwrap().account;
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        state
+            .model
+            .usage
+            .insert(account, hl_core::UsageState::SignedOut);
+        assert!(sessions_in_order(&state.sidebar, &state.model).contains(&saved));
     }
 
     #[test]
