@@ -80,7 +80,10 @@ fn transcript() -> Transcript {
         items.push(Item::Assistant(reply(turn)));
         items.push(Item::TurnEnd(StopReason::EndTurn));
     }
-    Transcript { items }
+    Transcript {
+        items,
+        ..Transcript::default()
+    }
 }
 
 fn loaded(width: u16, height: u16) -> crate::app::AppState {
@@ -91,9 +94,9 @@ fn loaded(width: u16, height: u16) -> crate::app::AppState {
     state
 }
 
-fn digest(rows: &[render::Row]) -> u64 {
+fn digest(rows: &RowSet) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for row in rows {
+    for row in rows.iter() {
         format!("{:?}", row.line).hash(&mut hasher);
         row.fold.hash(&mut hasher);
         row.user_marker.hash(&mut hasher);
