@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, Found, Source, header_lines, lines, modified, text_of, title_from,
+    AccountRef, Builder, Found, Source, header_text, lines, modified, text_of, title_from,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut custom = None;
     let mut generated = None;
     let mut first = None;
-    for line in header_lines(path) {
+    for line in header_text(path).lines() {
         let wanted = cwd.is_none()
             || line.contains("\"custom-title\"")
             || line.contains("\"ai-title\"")
@@ -57,7 +57,7 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
         if !wanted {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if cwd.is_none() {
@@ -91,7 +91,7 @@ fn user_blocks(content: &Value) -> String {
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let mut builder = Builder::default();
-    for entry in lines(path)? {
+    for entry in lines(path, &["\"user\"", "\"assistant\""])? {
         if entry["isSidechain"] == true || entry["isMeta"] == true {
             continue;
         }
