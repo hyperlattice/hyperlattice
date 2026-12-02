@@ -1215,6 +1215,26 @@ fn run_git_action(git_action: GitAction, actions: &ActionSender) {
                     return;
                 }
             }
+            let attached = git_command(&cwd)
+                .args(["symbolic-ref", "-q", "HEAD"])
+                .output();
+            match attached {
+                Ok(out) if out.status.success() => {}
+                Ok(_) => {
+                    notify(
+                        NoticeLevel::Warning,
+                        "Worktree HEAD is detached; attach it to a branch before cleanup.".into(),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    notify(
+                        NoticeLevel::Error,
+                        format!("Could not inspect the worktree HEAD: {err}"),
+                    );
+                    return;
+                }
+            }
             let merged = git_command(&root)
                 .args(["merge-base", "--is-ancestor", &branch, "HEAD"])
                 .output();
@@ -1759,6 +1779,33 @@ mod tests {
                 cwd: wt.clone(),
                 root: root.clone(),
                 branch: "dirty".into(),
+            },
+            &actions,
+        );
+        assert!(wt.exists());
+        let mut finished = false;
+        while let Ok(action) = rx.try_recv() {
+            finished |= matches!(action, Action::WorktreeFinished { .. });
+        }
+        assert!(!finished);
+    }
+
+    #[test]
+    fn finish_worktree_refuses_detached_heads() {
+        let (_dir, root) = repo();
+        let wt = root.join(".worktrees").join("detached");
+        git_ok(
+            &root,
+            &["worktree", "add", "-b", "detached", wt.to_str().unwrap()],
+        );
+        git_ok(&wt, &["switch", "--detach"]);
+        let (actions, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_git_action(
+            GitAction::FinishWorktree {
+                session: SessionId::random(),
+                cwd: wt.clone(),
+                root: root.clone(),
+                branch: "detached".into(),
             },
             &actions,
         );
