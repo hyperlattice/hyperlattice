@@ -1075,7 +1075,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if let Some(entry) =
                             entries.get(selected.min(entries.len().saturating_sub(1)))
                         {
-                            let completed = format!("/{} ", entry.name);
+                            let completed = entry.completion.clone();
                             reset_input(state);
                             state.input.insert_str(completed);
                         }
@@ -2339,6 +2339,7 @@ fn chip_entries(
 
 struct SlashEntry {
     name: String,
+    completion: String,
     title: String,
     command: Command,
     key: Option<String>,
@@ -2476,6 +2477,7 @@ fn builtin_slash_entry(
     };
     Some(SlashEntry {
         name: name.to_owned(),
+        completion: format!("/{name} "),
         title: spec.title.clone(),
         command,
         key: keymap.key_for(id).map(|key| key.to_string()),
@@ -2520,6 +2522,7 @@ fn slash_entries(
             }
             Some(SlashEntry {
                 name: name.to_owned(),
+                completion: format!("/{name} "),
                 title: slash.description.clone(),
                 command: Command::with_arg("composer.slash", name),
                 key: None,
@@ -2545,6 +2548,10 @@ fn slash_entries(
         && let Some((canonical, _)) = SLASH_NAMES.iter().find(|(_, id)| *id == alias_target)
         && let Some(mut entry) = builtin_slash_entry(alias, alias_target, registry, keymap)
     {
+        entry.completion = match entry.command.arg.as_deref() {
+            Some(arg) => format!("/{canonical} {arg} "),
+            None => format!("/{canonical} "),
+        };
         entry.name = (*canonical).to_owned();
         entries.push(entry);
     }
@@ -2958,6 +2965,10 @@ mod tests {
                 .first()
                 .and_then(|entry| entry.command.arg.as_deref()),
             Some("theme")
+        );
+        assert_eq!(
+            themed.first().map(|entry| entry.completion.as_str()),
+            Some("/settings theme ")
         );
 
         press(&mut state, "alt+4");
