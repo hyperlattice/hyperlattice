@@ -1555,7 +1555,7 @@ const STATUSLINE_ITEMS: &[(&str, &str)] = &[
     ("goal", "Active task goal"),
 ];
 
-const DEFAULT_STATUSLINE: &[&str] = &["model", "effort", "speed"];
+const DEFAULT_STATUSLINE: &[&str] = &["model", "effort", "context", "speed"];
 
 fn current_statusline(state: &State) -> Vec<String> {
     state
@@ -2779,7 +2779,7 @@ mod tests {
             .find(|line| line.contains("codex-large"))
             .unwrap();
         assert!(
-            bar.contains("codex-large · high effort · standard speed"),
+            bar.contains("codex-large · high effort · ctx 51% · standard speed"),
             "{bar}"
         );
         assert!(bar.trim_end().ends_with("Alt+Enter new line │"), "{bar}");
@@ -2797,7 +2797,7 @@ mod tests {
             &mut state,
             Action::Engine(EngineEvent::SessionConfig { session, config }),
         );
-        assert!(render(&state).contains("high effort · fast speed"));
+        assert!(render(&state).contains("ctx 51% · fast speed"));
 
         type_text(&mut state, "first");
         assert!(press(&mut state, "alt+enter").is_empty());
@@ -3164,7 +3164,7 @@ mod tests {
         );
         assert_eq!(
             state.prefs().status_line.unwrap(),
-            ["model", "effort", "weekly-limit", "speed"]
+            ["model", "effort", "context", "weekly-limit", "speed"]
         );
     }
 
