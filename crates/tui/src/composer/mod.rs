@@ -1405,9 +1405,9 @@ fn starts_turn(actions: &[Action]) -> bool {
     actions.iter().any(|action| match action {
         Action::SubmitPrompt { .. } | Action::SteerTurn { .. } => true,
         Action::Command(command) => match command.id.as_str() {
-            "composer.slash" | "composer.steer" | "composer.plan" | "session.start"
-            | "session.compact" | "session.recap" | "session.bugCatcher" | "session.init" => true,
-            "session.review" => command
+            "composer.slash" | "composer.steer" | "session.start" | "session.compact"
+            | "session.recap" | "session.bugCatcher" | "session.init" => true,
+            "composer.plan" | "session.review" => command
                 .arg
                 .as_deref()
                 .is_some_and(|arg| !arg.trim().is_empty()),
@@ -3484,6 +3484,39 @@ mod tests {
             Effect::Engine(EngineCommand::Prompt { text, .. }) if text == "follow up"
         )));
         assert_eq!(super::queued(&state.composer, session), 1);
+    }
+
+    #[test]
+    fn a_bare_queued_plan_does_not_hold_follow_ups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /plan");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue follow up");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session,
+                setting: SessionSetting::Mode("plan".into()),
+            }))
+        );
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "follow up".into(),
+            attachments: Vec::new(),
+        })));
+        assert_eq!(super::queued(&state.composer, session), 0);
     }
 
     #[test]
