@@ -1706,14 +1706,16 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let selected = state
             .selection
             .and_then(|selection| selection.columns(row, row_index));
-        let mut line = row.line.clone();
-        if highlighted {
+        let owned = highlighted.then(|| {
+            let mut line = (*row.line).clone();
             line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
-        }
+            line
+        });
+        let line = owned.as_ref().map_or(row.line.as_ref(), |line| line);
         if line.style.bg.is_some() {
             buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
         }
-        buf.set_line(area.x, y, &line, area.width);
+        buf.set_line(area.x, y, line, area.width);
         if let Some((from, to)) = selected {
             let from = from.min(area.width);
             let to = to.min(area.width);

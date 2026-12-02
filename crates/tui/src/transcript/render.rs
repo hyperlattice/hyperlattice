@@ -14,7 +14,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone)]
 pub(super) struct Row {
-    pub line: Line<'static>,
+    pub line: Rc<Line<'static>>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
     pub copy: Option<Rc<str>>,
@@ -523,7 +523,7 @@ pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
 
 fn blank() -> Row {
     Row {
-        line: Line::default(),
+        line: Rc::default(),
         fold: None,
         user_marker: false,
         copy: None,
@@ -540,7 +540,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
     let width = usize::from(width.max(1));
     if line.width() <= width {
         rows.push(Row {
-            line,
+            line: Rc::new(line),
             fold,
             user_marker: false,
             copy: None,
@@ -581,7 +581,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
             }
         }
         rows.push(Row {
-            line: Line::from(spans).style(line.style),
+            line: Rc::new(Line::from(spans).style(line.style)),
             fold,
             user_marker: false,
             copy: None,
@@ -1164,7 +1164,7 @@ mod tests {
         let reply = "## Plan\n\nSee $e^{x}$ and **bold** wrapping words.\n\n```rust\nfn main() {}\n```\n\n```mermaid\nflowchart LR\nA --> B\n```";
         let snapshot = |rows: &[Row]| -> Vec<(Line<'static>, Option<String>)> {
             rows.iter()
-                .map(|row| (row.line.clone(), row.copy.as_deref().map(str::to_owned)))
+                .map(|row| ((*row.line).clone(), row.copy.as_deref().map(str::to_owned)))
                 .collect()
         };
         for width in [24, 80, 24] {
