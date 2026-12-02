@@ -307,6 +307,8 @@ impl AppState {
         transcript::apply_prefs(&mut transcript, &options.prefs);
         let mut idle_transcript = transcript::State::default();
         transcript::apply_prefs(&mut idle_transcript, &options.prefs);
+        let mut idle_composer = composer::State::default();
+        composer::apply_prefs(&mut idle_composer, &options.prefs);
         let mut terminal = terminal::State::new(options.actions);
         terminal::apply_prefs(&mut terminal, &options.prefs);
         let chat_open = options.prefs.chat_open;
@@ -335,7 +337,7 @@ impl AppState {
             target: None,
             main_session: None,
             idle_transcript,
-            idle_composer: composer::State::default(),
+            idle_composer,
             chat_open,
             theme_pref: options.prefs.theme,
             restore_session: options.prefs.last_session,
@@ -958,6 +960,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             sidebar::apply_prefs(&mut state.sidebar, &prefs);
             settings::apply_prefs(&mut state.settings, &prefs);
             composer::apply_prefs(&mut state.composer, &prefs);
+            composer::apply_prefs(&mut state.idle_composer, &prefs);
             transcript::apply_prefs(&mut state.transcript, &prefs);
             terminal::apply_prefs(&mut state.terminal, &prefs);
             state.chat_open = prefs.chat_open;
@@ -1003,6 +1006,11 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Terminal(terminal::Msg::Run { cwd, command })]
         }
         Action::Effect(effect) => {
+            if matches!(effect, Effect::SavePrefs) {
+                let mut prefs = Prefs::default();
+                composer::write_prefs(&state.composer, &mut prefs);
+                composer::apply_prefs(&mut state.idle_composer, &prefs);
+            }
             effects.push(effect);
             Vec::new()
         }
@@ -3468,6 +3476,17 @@ mod tests {
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("paneFocus"));
         assert!(render(&state).contains("[1] fix-auth-bug · Claude main"));
+    }
+
+    #[test]
+    fn inactive_split_composers_use_the_saved_statusline() {
+        let mut state = booted(150, 32);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/statusline model effort speed");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        press(&mut state, "ctrl+t");
+        let screen = render(&state);
+        assert!(!screen.contains("ctx 51%"), "{screen}");
     }
 
     #[test]
