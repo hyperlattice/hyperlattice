@@ -236,7 +236,15 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(cwd.join(".hyperlattice/commands"))
+    let dir = cwd.join(".hyperlattice/commands");
+    let (Some(project_root), Ok(command_root)) = (cwd.canonicalize().ok(), dir.canonicalize())
+    else {
+        return Vec::new();
+    };
+    if !command_root.starts_with(&project_root) {
+        return Vec::new();
+    }
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map(|entries| {
             entries
                 .filter_map(Result::ok)
@@ -249,6 +257,14 @@ fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
     paths
         .into_iter()
         .filter_map(|path| {
+            let metadata = std::fs::symlink_metadata(&path).ok()?;
+            if metadata.file_type().is_symlink() {
+                return None;
+            }
+            let canonical = path.canonicalize().ok()?;
+            if !canonical.starts_with(&command_root) {
+                return None;
+            }
             let name = path.file_stem()?.to_str()?.to_owned();
             if name.is_empty()
                 || !name
@@ -257,7 +273,7 @@ fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
             {
                 return None;
             }
-            let text = std::fs::read_to_string(path).ok()?;
+            let text = std::fs::read_to_string(&canonical).ok()?;
             let mut description = "Project prompt".to_owned();
             let mut body = text.as_str();
             if let Some(rest) = text.strip_prefix("---\n")
@@ -2268,6 +2284,22 @@ mod tests {
         assert_eq!(found[0].name, "audit");
         assert_eq!(found[0].description, "Audit a change");
         assert_eq!(found[0].prompt, "Audit $ARGUMENTS carefully");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_prompt_commands_skip_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join(".hyperlattice/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, commands.join("leak.md")).unwrap();
+        std::fs::write(commands.join("audit.md"), "Audit the change").unwrap();
+
+        let found = prompt_commands(dir.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "audit");
     }
 
     #[test]
