@@ -20,7 +20,7 @@ const HEADER_BYTES: u64 = 2 * 1024 * 1024;
 #[cfg(not(test))]
 const LOAD_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(test)]
-const LOAD_TAIL_BYTES: u64 = 128 * 1024;
+const LOAD_TAIL_BYTES: u64 = 512 * 1024;
 const LOAD_TAIL_RECORDS: usize = MAX_EVENTS + MAX_EVENTS / 2;
 #[cfg(not(test))]
 const TAIL_CHUNK: usize = 256 * 1024;
