@@ -1,7 +1,7 @@
 use super::{Fold, Item, State, Transcript, math};
 use crate::theme::{Role, Theme};
 use hl_core::{FileDiff, PlanStatus, ToolContent, ToolKind, ToolStatus};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
@@ -25,6 +25,7 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
     let skip = state.cleared_from.min(transcript.items.len());
     let mut items = transcript.items.iter().enumerate().skip(skip).peekable();
     while let Some((index, item)) = items.next() {
+        let followed = items.peek().is_some();
         if is_work(item) {
             let mut group = vec![(index, item)];
             while items.peek().is_some_and(|(_, item)| is_work(item)) {
@@ -73,7 +74,7 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                     }
                 }
                 Item::Assistant(text) => {
-                    rows.extend(assistant(text, theme, width).iter().cloned());
+                    rows.extend(assistant(text, theme, width, followed).iter().cloned());
                 }
                 Item::Thought(text) => {
                     if !state.show_thinking && !state.verbose {
@@ -190,36 +191,51 @@ thread_local! {
     static ASSISTANT: RefCell<Memo> = RefCell::default();
 }
 
-fn assistant(text: &str, theme: &Theme, width: u16) -> Rc<[Row]> {
+fn assistant(text: &str, theme: &Theme, width: u16, complete: bool) -> Rc<[Row]> {
+    if !complete {
+        return assistant_rows(text, theme, width, false).into();
+    }
     ASSISTANT.with_borrow_mut(|memo| {
-        if memo.theme.as_ref() != Some(theme) {
-            *memo = Memo {
-                theme: Some(theme.clone()),
-                ..Memo::default()
-            };
-        }
-        if let Some(rows) = memo.current.get(&width).and_then(|rows| rows.get(text)) {
-            return Rc::clone(rows);
-        }
-        let rows = memo
-            .previous
-            .get_mut(&width)
-            .and_then(|rows| rows.remove(text))
-            .unwrap_or_else(|| assistant_rows(text, theme, width).into());
-        let weight = rendered_weight(text, &rows);
-        if weight <= MEMO_BYTES / 2 {
-            if memo.bytes + weight > MEMO_BYTES {
-                memo.previous = std::mem::take(&mut memo.current);
-                memo.bytes = 0;
-            }
-            memo.bytes += weight;
-            memo.current
-                .entry(width)
-                .or_default()
-                .insert(text.to_owned(), Rc::clone(&rows));
-        }
-        rows
+        memoized(memo, text, theme, width, || {
+            assistant_rows(text, theme, width, true)
+        })
     })
+}
+
+fn memoized(
+    memo: &mut Memo,
+    text: &str,
+    theme: &Theme,
+    width: u16,
+    render: impl FnOnce() -> Vec<Row>,
+) -> Rc<[Row]> {
+    if memo.theme.as_ref() != Some(theme) {
+        *memo = Memo {
+            theme: Some(theme.clone()),
+            ..Memo::default()
+        };
+    }
+    if let Some(rows) = memo.current.get(&width).and_then(|rows| rows.get(text)) {
+        return Rc::clone(rows);
+    }
+    let rows = memo
+        .previous
+        .get_mut(&width)
+        .and_then(|rows| rows.remove(text))
+        .unwrap_or_else(|| render().into());
+    let weight = rendered_weight(text, &rows);
+    if weight <= MEMO_BYTES / 2 {
+        if memo.bytes + weight > MEMO_BYTES {
+            memo.previous = std::mem::take(&mut memo.current);
+            memo.bytes = 0;
+        }
+        memo.bytes += weight;
+        memo.current
+            .entry(width)
+            .or_default()
+            .insert(text.to_owned(), Rc::clone(&rows));
+    }
+    rows
 }
 
 fn rendered_weight(text: &str, rows: &[Row]) -> usize {
@@ -241,7 +257,32 @@ fn rendered_weight(text: &str, rows: &[Row]) -> usize {
     text.len() + rendered
 }
 
-fn assistant_rows(text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+thread_local! {
+    static BLOCKS: RefCell<Memo> = RefCell::default();
+}
+
+fn assistant_rows(text: &str, theme: &Theme, width: u16, complete: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let blocks = markdown_blocks(text);
+    for (index, block) in blocks.iter().enumerate() {
+        if !complete && index + 1 == blocks.len() {
+            rows.extend(markdown_rows(block, theme, width));
+        } else {
+            rows.extend(cached_block(block, theme, width).iter().cloned());
+        }
+    }
+    rows
+}
+
+fn cached_block(text: &str, theme: &Theme, width: u16) -> Rc<[Row]> {
+    BLOCKS.with_borrow_mut(|memo| {
+        memoized(memo, text, theme, width, || {
+            markdown_rows(text, theme, width)
+        })
+    })
+}
+
+fn markdown_rows(text: &str, theme: &Theme, width: u16) -> Vec<Row> {
     let mut rows = Vec::new();
     for (line, copy) in markdown(text, theme, width) {
         let start = rows.len();
@@ -251,6 +292,67 @@ fn assistant_rows(text: &str, theme: &Theme, width: u16) -> Vec<Row> {
         }
     }
     rows
+}
+
+fn markdown_blocks(text: &str) -> Vec<&str> {
+    if text.contains("\\[") {
+        return vec![text];
+    }
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
+    let mut ranges = Vec::new();
+    let mut fallback = false;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    start = range.start;
+                }
+                depth += 1;
+                match tag {
+                    Tag::Link { link_type, .. } | Tag::Image { link_type, .. }
+                        if matches!(
+                            link_type,
+                            LinkType::Reference
+                                | LinkType::ReferenceUnknown
+                                | LinkType::Collapsed
+                                | LinkType::CollapsedUnknown
+                                | LinkType::Shortcut
+                                | LinkType::ShortcutUnknown
+                        ) =>
+                    {
+                        fallback = true;
+                    }
+                    Tag::HtmlBlock => fallback = true,
+                    _ => {}
+                }
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    ranges.push((start, range.end));
+                }
+            }
+            Event::Rule if depth == 0 => ranges.push((range.start, range.end)),
+            _ => {}
+        }
+    }
+    if fallback || ranges.len() < 2 {
+        return vec![text];
+    }
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    for &(block_start, _) in ranges.iter().skip(1) {
+        if block_start > start {
+            blocks.push(&text[start..block_start]);
+            start = block_start;
+        }
+    }
+    if start < text.len() {
+        blocks.push(&text[start..]);
+    }
+    blocks
 }
 
 pub(super) fn thinking(
@@ -883,6 +985,98 @@ mod tests {
     }
 
     #[test]
+    fn markdown_blocks_match_the_whole_render() {
+        let text = "## Plan\n\nA paragraph with **bold**, *italic*, `code`, and enough words to wrap across the width of the terminal.\n\nAnother paragraph after a blank line.\n\n> quoted text\n> more quote\n\n1. first\n2. second\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n\n// done\n```\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nFinal words with a [link](https://example.com).";
+        assert!(markdown_blocks(text).len() > 3);
+        let theme = Theme::dark();
+        for width in [24, 80, 120] {
+            let whole = markdown_rows(text, &theme, width);
+            let snapshot = |rows: &[Row]| {
+                rows.iter()
+                    .map(|row| (row.line.clone(), row.copy.as_deref().map(str::to_owned)))
+                    .collect::<Vec<_>>()
+            };
+            for complete in [false, true] {
+                let split = assistant_rows(text, &theme, width, complete);
+                assert_eq!(snapshot(&split), snapshot(&whole));
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_block_combinations_match_the_whole_render() {
+        let parts = [
+            "plain paragraph with **bold** words",
+            "# heading",
+            "> quoted\n> text",
+            "- one\n- two",
+            "1. one\n2. two",
+            "```rust\nfn main() {}\n```",
+            "---",
+        ];
+        let theme = Theme::dark();
+        let snapshot = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.clone(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for first in parts {
+            for second in parts {
+                for third in parts {
+                    let text = format!("{first}\n\n{second}\n\n{third}\n");
+                    let whole = markdown_rows(&text, &theme, 48);
+                    for complete in [false, true] {
+                        let split = assistant_rows(&text, &theme, 48, complete);
+                        assert_eq!(snapshot(&split), snapshot(&whole), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_blocks_cover_math_boundaries() {
+        let text = "Before math.\n\n$$x^2$$\n\nAfter math.";
+        let theme = Theme::dark();
+        let snapshot = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.clone(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            snapshot(&assistant_rows(text, &theme, 80, true)),
+            snapshot(&markdown_rows(text, &theme, 80))
+        );
+    }
+
+    #[test]
+    fn markdown_block_fallbacks_render_as_one_piece() {
+        for text in [
+            "A [reference][link].\n\n[link]: https://example.com",
+            "<div>\n\ninside html",
+            "<pre>\n\nstill html</pre>\n\nafter html",
+            "Before math.\n\n\\[\nx^2\n\\]\n\nAfter math.",
+        ] {
+            assert_eq!(markdown_blocks(text), [text]);
+        }
+    }
+
+    #[test]
+    fn streaming_assistant_messages_are_not_memoized_as_whole_texts() {
+        let reply = "# streaming\n\npartial text";
+        let first = assistant(reply, &Theme::dark(), 80, false);
+        assert!(!Rc::ptr_eq(
+            &first,
+            &assistant(reply, &Theme::dark(), 80, false)
+        ));
+        let first = assistant(reply, &Theme::dark(), 80, true);
+        assert!(Rc::ptr_eq(
+            &first,
+            &assistant(reply, &Theme::dark(), 80, true)
+        ));
+    }
+
+    #[test]
     fn memoized_assistant_rows_match_fresh_renders() {
         let reply = "## Plan\n\nSee $e^{x}$ and **bold** wrapping words.\n\n```rust\nfn main() {}\n```\n\n```mermaid\nflowchart LR\nA --> B\n```";
         let snapshot = |rows: &[Row]| -> Vec<(Line<'static>, Option<String>)> {
@@ -891,18 +1085,21 @@ mod tests {
                 .collect()
         };
         for width in [24, 80, 24] {
-            let fresh = assistant_rows(reply, &Theme::dark(), width);
+            let fresh = assistant_rows(reply, &Theme::dark(), width, true);
             assert_eq!(
-                snapshot(&assistant(reply, &Theme::dark(), width)),
+                snapshot(&assistant(reply, &Theme::dark(), width, true)),
                 snapshot(&fresh)
             );
         }
-        let first = assistant(reply, &Theme::dark(), 80);
-        assert!(Rc::ptr_eq(&first, &assistant(reply, &Theme::dark(), 80)));
+        let first = assistant(reply, &Theme::dark(), 80, true);
+        assert!(Rc::ptr_eq(
+            &first,
+            &assistant(reply, &Theme::dark(), 80, true)
+        ));
         let streamed = format!("{reply} more");
         assert_eq!(
-            snapshot(&assistant(&streamed, &Theme::dark(), 80)),
-            snapshot(&assistant_rows(&streamed, &Theme::dark(), 80))
+            snapshot(&assistant(&streamed, &Theme::dark(), 80, true)),
+            snapshot(&assistant_rows(&streamed, &Theme::dark(), 80, true))
         );
     }
 
