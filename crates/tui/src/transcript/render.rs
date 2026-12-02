@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[derive(Clone)]
 pub(super) struct Row {
     pub line: Line<'static>,
     pub fold: Option<Fold>,
