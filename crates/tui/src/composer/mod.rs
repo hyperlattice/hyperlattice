@@ -1546,6 +1546,7 @@ const STATUSLINE_ITEMS: &[(&str, &str)] = &[
     ("mode", "Interaction mode (build/plan)"),
     ("permission", "Approvals: ask, auto, full access or bypass"),
     ("context", "Context window used"),
+    ("cost", "Estimated session cost"),
     ("tokens", "Tokens used in this chat"),
     ("five-hour-limit", "5-hour usage limit of this account"),
     ("weekly-limit", "Weekly usage limit of this account"),
@@ -2306,6 +2307,11 @@ fn chip_entries(
                 .flatten()
                 .map(|label| (label, "composer.permission")),
             "context" => ctx_label.clone().map(|label| (label, "inspector.context")),
+            "cost" => model
+                .token_usage
+                .get(&session.id)
+                .and_then(|usage| usage.cost_usd)
+                .map(|cost| (format!("${cost:.2}"), "inspector.context")),
             "branch" => session
                 .branch
                 .as_ref()
@@ -3140,7 +3146,7 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Command bar"));
         assert!(screen.contains("Preview: codex-large  high effort  standard speed"));
-        for _ in 0..11 {
+        for _ in 0..12 {
             press(&mut state, "down");
         }
         press(&mut state, "space");
