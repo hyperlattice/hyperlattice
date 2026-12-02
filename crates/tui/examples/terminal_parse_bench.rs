@@ -34,7 +34,8 @@ fn main() {
         control.extend_from_slice(format!("\x1b[2K\rprogress {index}\x1b[1A\x1b[1B").as_bytes());
     }
     for (label, bytes) in [("plain", plain), ("colored", colored), ("control", control)] {
-        measure(label, &bytes, 2000);
-        measure(label, &bytes, 0);
+        for scrollback in [2000, 200, 50, 0] {
+            measure(label, &bytes, scrollback);
+        }
     }
 }
