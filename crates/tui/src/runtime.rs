@@ -228,6 +228,10 @@ async fn event_loop(
         }
         for effect in effects {
             let failure = match effect {
+                Effect::Alert => write!(io::stdout(), "\x07")
+                    .and_then(|()| io::stdout().flush())
+                    .err()
+                    .map(|error| error.to_string()),
                 Effect::Quit => {
                     let _ = engine.send(EngineCommand::Shutdown);
                     return Ok(());

@@ -251,12 +251,16 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
         screen.send(b"\x1b[A\r");
         screen.wait_for("light  ·  Active")?;
         screen.escape();
-        screen.wait_for_prompt("Ask Claude main")?;
+        screen.wait_until("the settings overlay closes", |text| {
+            !text.contains("smoke  ·  Active") && !text.contains("light  ·  Active")
+        })?;
         screen.send(b"?");
         screen.wait_for("Keyboard shortcuts")?;
         screen.wait_for("New chat in this folder")?;
         screen.escape();
-        screen.wait_for_prompt("Ask Claude main")?;
+        screen.wait_until("the help overlay closes", |text| {
+            !text.contains("Keyboard shortcuts")
+        })?;
         screen.send(b"/quit\r");
         Ok::<(), String>(())
     })();
