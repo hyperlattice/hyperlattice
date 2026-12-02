@@ -2012,6 +2012,14 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::CopyText(t) if t.contains("retries with backoff")))
         );
+
+        crate::testing::type_text(&mut state, "/copy-last");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::CopyText(t) if t.contains("retries with backoff")))
+        );
     }
 
     #[test]

@@ -2360,6 +2360,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("export", "session.export"),
     ("import", "session.import"),
     ("copy", "transcript.copy"),
+    ("copy-last", "transcript.copyLast"),
     ("verbose", "transcript.toggleVerbose"),
     ("thinking", "transcript.toggleThinking"),
     ("raw", "transcript.toggleRaw"),
