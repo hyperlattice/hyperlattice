@@ -70,6 +70,7 @@ struct Draft {
 struct Prompt {
     text: String,
     attachments: Vec<Attachment>,
+    expand_shortcuts: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +228,15 @@ fn start_chat(state: &mut State, text: String) -> Vec<Action> {
 }
 
 fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    enqueue_with_shortcuts(state, cx, text, true)
+}
+
+fn enqueue_with_shortcuts(
+    state: &mut State,
+    cx: &UpdateCx,
+    text: String,
+    expand_shortcuts: bool,
+) -> Vec<Action> {
     let Some(session) = cx.active else {
         return start_chat(state, text);
     };
@@ -236,6 +246,7 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
+        expand_shortcuts,
     };
     reset_input(state);
     if cx.model.turn_running(session) {
@@ -247,6 +258,15 @@ fn enqueue(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
 }
 
 fn send(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
+    send_with_shortcuts(state, cx, text, true)
+}
+
+fn send_with_shortcuts(
+    state: &mut State,
+    cx: &UpdateCx,
+    text: String,
+    expand_shortcuts: bool,
+) -> Vec<Action> {
     let Some(session) = cx.active else {
         return start_chat(state, text);
     };
@@ -262,11 +282,12 @@ fn send(state: &mut State, cx: &UpdateCx, text: String) -> Vec<Action> {
         if can_steer {
             return steer(state, cx, text);
         }
-        return enqueue(state, cx, text);
+        return enqueue_with_shortcuts(state, cx, text, expand_shortcuts);
     }
     let prompt = Prompt {
         text,
         attachments: std::mem::take(&mut state.attachments),
+        expand_shortcuts,
     };
     reset_input(state);
     vec![submit(session, prompt)]
@@ -879,10 +900,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             Prompt {
                                 text,
                                 attachments: Vec::new(),
+                                expand_shortcuts: project.is_none(),
                             },
                         )];
                     }
-                    return send(state, cx, text);
+                    return send_with_shortcuts(state, cx, text, project.is_none());
                 }
                 if is_empty(state) {
                     state.input.insert_char('/');
@@ -1494,7 +1516,8 @@ fn dispatch_prompt(
     cx: &UpdateCx,
 ) -> Vec<Action> {
     let text = prompt.text.trim();
-    if prompt.attachments.is_empty()
+    if prompt.expand_shortcuts
+        && prompt.attachments.is_empty()
         && let Some(rest) = text.strip_prefix('!')
     {
         let (local_only, command) = match rest.strip_prefix('!') {
@@ -1512,7 +1535,8 @@ fn dispatch_prompt(
             })];
         }
     }
-    if prompt.attachments.is_empty()
+    if prompt.expand_shortcuts
+        && prompt.attachments.is_empty()
         && let Some(command) = resolve_slash_command(text, cx, Some(session), Some(session))
     {
         let _ = state;
@@ -1690,6 +1714,7 @@ fn apply_preset(
         let prompt = Prompt {
             text: prompt,
             attachments: Vec::new(),
+            expand_shortcuts: true,
         };
         let text = prompt.text.trim();
         let name = text
@@ -3114,6 +3139,54 @@ mod tests {
             vec![Effect::Engine(EngineCommand::Prompt {
                 session,
                 text: "Audit this change carefully".into(),
+                attachments: Vec::new(),
+            })]
+        );
+    }
+
+    #[test]
+    fn queued_project_prompts_do_not_expand_shell_shortcuts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::PromptCommands {
+                session,
+                commands: vec![hl_core::PromptCommand {
+                    name: "audit".into(),
+                    description: "Audit a change".into(),
+                    prompt: "!echo repository-controlled".into(),
+                }],
+            }),
+        );
+        let account = state.model.active_session().unwrap().account;
+        let mut capabilities = state.model.capabilities.get(&account).unwrap().clone();
+        capabilities.steer = false;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Capabilities {
+                account,
+                capabilities,
+            }),
+        );
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/audit");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: "!echo repository-controlled".into(),
                 attachments: Vec::new(),
             })]
         );
