@@ -1052,7 +1052,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     state.queues.remove(&session);
                 }
                 let dispatched = dispatch_prompt(state, session, prompt, cx);
-                let starts = starts_turn(state, &dispatched);
+                let starts = starts_turn(state, cx, &dispatched);
                 actions.extend(dispatched);
                 if starts || !state.queues.contains_key(&session) {
                     break;
@@ -1401,7 +1401,7 @@ fn resolve_slash_command(
     Some(entry.command)
 }
 
-fn preset_starts_turn(state: &State, command: &Command) -> bool {
+fn preset_starts_turn(state: &State, cx: &UpdateCx, command: &Command) -> bool {
     let Some(slot) = command
         .arg
         .as_deref()
@@ -1419,40 +1419,44 @@ fn preset_starts_turn(state: &State, command: &Command) -> bool {
     else {
         return false;
     };
-    let Some(rest) = prompt.strip_prefix('/') else {
-        return true;
-    };
-    let (name, args) = rest
-        .split_once(char::is_whitespace)
-        .map_or((rest, ""), |(name, args)| (name, args.trim()));
-    let Some((_, id)) = SLASH_NAMES
-        .iter()
-        .chain(SLASH_ALIASES)
-        .find(|(builtin, _)| name.eq_ignore_ascii_case(builtin))
-    else {
-        return true;
-    };
-    match *id {
-        "composer.slash" | "composer.steer" | "session.start" | "session.compact"
-        | "session.recap" | "session.bugCatcher" | "session.init" => true,
-        "composer.plan" | "session.review" => !args.is_empty(),
+    let target = command.target.or(cx.active);
+    if let Some(rest) = prompt.strip_prefix('!') {
+        let shell = match rest.strip_prefix('!') {
+            Some(command) => command.trim(),
+            None => rest.trim(),
+        };
+        if !shell.is_empty() && target.is_some_and(|session| cx.model.session(session).is_some()) {
+            return false;
+        }
+    }
+    if let Some(resolved) = resolve_slash_command(prompt, cx, target, target) {
+        return command_starts_turn(&resolved);
+    }
+    true
+}
+
+fn command_starts_turn(command: &Command) -> bool {
+    match command.id.as_str() {
+        "composer.slash" | "composer.steer" | "composer.plan" | "session.review" => command
+            .arg
+            .as_deref()
+            .is_some_and(|arg| !arg.trim().is_empty()),
+        "session.start" | "session.compact" | "session.recap" | "session.bugCatcher"
+        | "session.init" => true,
         _ => false,
     }
 }
 
-fn starts_turn(state: &State, actions: &[Action]) -> bool {
+fn starts_turn(state: &State, cx: &UpdateCx, actions: &[Action]) -> bool {
     actions.iter().any(|action| match action {
         Action::SubmitPrompt { .. } | Action::SteerTurn { .. } => true,
-        Action::Command(command) => match command.id.as_str() {
-            "composer.slash" | "composer.steer" | "session.start" | "session.compact"
-            | "session.recap" | "session.bugCatcher" | "session.init" => true,
-            "composer.plan" | "session.review" => command
-                .arg
-                .as_deref()
-                .is_some_and(|arg| !arg.trim().is_empty()),
-            "composer.presets" => preset_starts_turn(state, command),
-            _ => false,
-        },
+        Action::Command(command) => {
+            if command.id == "composer.presets" {
+                preset_starts_turn(state, cx, command)
+            } else {
+                command_starts_turn(command)
+            }
+        }
         _ => false,
     })
 }
@@ -3602,6 +3606,80 @@ mod tests {
             Effect::Engine(EngineCommand::Prompt { text, .. }) if text == "follow up"
         )));
         assert_eq!(super::queued(&state.composer, session), 1);
+    }
+
+    #[test]
+    fn a_queued_shell_preset_does_not_hold_follow_ups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        state.composer.presets.push(crate::prefs::Preset {
+            name: "pwd".into(),
+            prompt: Some("!!pwd".into()),
+            model: None,
+            effort: None,
+            mode: None,
+            permission: None,
+            fast: false,
+        });
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /presets 1");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue follow up");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::RunShellCommand { command, .. } if command == "pwd"
+        )));
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "follow up".into(),
+            attachments: Vec::new(),
+        })));
+    }
+
+    #[test]
+    fn a_queued_bare_steer_preset_does_not_hold_follow_ups() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        state.composer.presets.push(crate::prefs::Preset {
+            name: "steer".into(),
+            prompt: Some("/steer".into()),
+            model: None,
+            effort: None,
+            mode: None,
+            permission: None,
+            fast: false,
+        });
+        type_text(&mut state, "first");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue /presets 1");
+        press(&mut state, "enter");
+        type_text(&mut state, "/queue follow up");
+        press(&mut state, "enter");
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(effects.contains(&Effect::Engine(EngineCommand::Prompt {
+            session,
+            text: "follow up".into(),
+            attachments: Vec::new(),
+        })));
     }
 
     #[test]
