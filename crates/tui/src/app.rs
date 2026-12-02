@@ -927,10 +927,15 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             if let Some(meta) = state.model.sessions.iter_mut().find(|s| s.id == session) {
                 meta.branch = Some(branch.clone());
             }
-            vec![notice(
-                NoticeLevel::Success,
-                format!("Switched to branch {branch}."),
-            )]
+            vec![
+                Action::Effect(Effect::Engine(EngineCommand::RefreshPromptCommands {
+                    session,
+                })),
+                notice(
+                    NoticeLevel::Success,
+                    format!("Switched to branch {branch}."),
+                ),
+            ]
         }
         Action::OpenPicker(spec) => {
             picker::update(&mut state.picker, picker::Msg::Open(spec), &cx!(state))
@@ -3064,6 +3069,24 @@ mod tests {
                 text: "second".into(),
                 attachments: Vec::new(),
             })]
+        );
+    }
+
+    #[test]
+    fn changing_a_branch_refreshes_project_prompt_commands() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let effects = update(
+            &mut state,
+            Action::GitBranchChanged {
+                session,
+                branch: "feature".into(),
+            },
+        );
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::RefreshPromptCommands {
+                session
+            }))
         );
     }
 

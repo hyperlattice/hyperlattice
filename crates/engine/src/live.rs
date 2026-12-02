@@ -107,6 +107,7 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, Result<Vec<AgentEvent>, String>),
+    PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
         found: Vec<Found>,
         after: Option<(SessionId, DateTime<Utc>)>,
@@ -1023,6 +1024,7 @@ impl Live {
                 self.close_agent(session);
                 self.launch(session, None);
             }
+            EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
@@ -1118,9 +1120,12 @@ impl Live {
 
     fn emit_prompt_commands(&mut self, session: SessionId) {
         if let Some(entry) = self.sessions.get(&session) {
-            self.emit(EngineEvent::PromptCommands {
-                session,
-                commands: prompt_commands(&entry.meta.cwd),
+            let cwd = entry.meta.cwd.clone();
+            self.tasks.spawn(async move {
+                let commands = tokio::task::spawn_blocking(move || prompt_commands(&cwd))
+                    .await
+                    .unwrap_or_default();
+                Job::PromptCommands(session, commands)
             });
         }
     }
@@ -1868,6 +1873,11 @@ impl Live {
                 Ok(events) => self.emit(EngineEvent::History { session, events }),
                 Err(error) => self.notice(NoticeLevel::Warning, error),
             },
+            Job::PromptCommands(session, commands) => {
+                if self.sessions.contains_key(&session) {
+                    self.emit(EngineEvent::PromptCommands { session, commands });
+                }
+            }
             Job::Spend(readings) => {
                 for (account, spend) in readings {
                     if self.spend.insert(account, spend) != Some(spend) {

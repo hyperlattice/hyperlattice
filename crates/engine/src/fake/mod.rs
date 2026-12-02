@@ -858,7 +858,8 @@ impl World {
                     text: format!("{name} connected via {}.", method.short_label()),
                 }));
             }
-            EngineCommand::LoadHistory { .. }
+            EngineCommand::RefreshPromptCommands { .. }
+            | EngineCommand::LoadHistory { .. }
             | EngineCommand::OpenInCli { .. }
             | EngineCommand::LaunchEnded { .. }
             | EngineCommand::Shutdown => {}
