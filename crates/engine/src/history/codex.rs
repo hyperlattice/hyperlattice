@@ -1,5 +1,6 @@
 use super::{
-    AccountRef, Builder, Found, Source, header_lines, lines, modified, text_of, title_from,
+    AccountRef, Builder, Found, Source, header_lines, lines, modified, parallel_filter_map,
+    text_of, title_from,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -11,24 +12,21 @@ pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found
     collect(&home.join("sessions"), 0, &mut files);
     files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     files.truncate(limit);
-    files
-        .into_iter()
-        .filter_map(|path| {
-            let (id, cwd, first) = header(&path)?;
-            Some(Found {
-                account: account.clone(),
-                title: names
-                    .get(&id)
-                    .cloned()
-                    .or(first)
-                    .unwrap_or_else(|| "Codex session".into()),
-                native_id: id,
-                cwd,
-                updated_at: modified(&path)?,
-                source: Source::Codex(path),
-            })
+    parallel_filter_map(&files, |path| {
+        let (id, cwd, first) = header(path)?;
+        Some(Found {
+            account: account.clone(),
+            title: names
+                .get(&id)
+                .cloned()
+                .or(first)
+                .unwrap_or_else(|| "Codex session".into()),
+            native_id: id,
+            cwd,
+            updated_at: modified(path)?,
+            source: Source::Codex(path.clone()),
         })
-        .collect()
+    })
 }
 
 fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
