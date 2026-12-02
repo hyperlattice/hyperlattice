@@ -2345,6 +2345,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("undo", "session.rewind"),
     ("compact", "session.compact"),
     ("recap", "session.recap"),
+    ("retry", "session.retry"),
     ("review", "session.review"),
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),

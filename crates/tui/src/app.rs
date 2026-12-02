@@ -570,6 +570,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "session.export",
             "Session: export transcript (md / html / jsonl)",
         ),
+        ("session.retry", "Session: retry the last prompt"),
         ("session.import", "Session: import a JSONL session"),
         (
             "session.info",
@@ -1854,6 +1855,27 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             vec![Action::SubmitPrompt {
                 session,
                 text: "Analyze this codebase and create or update AGENTS.md / CLAUDE.md with build commands, architecture, test commands, and key conventions.".into(),
+                attachments: Vec::new(),
+            }]
+        }),
+        "session.retry" => state.model.active.map(|session| {
+            if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0 {
+                return vec![notice(
+                    NoticeLevel::Warning,
+                    "Wait for the current turn and queued prompts before retrying.",
+                )];
+            }
+            let Some(text) = state
+                .model
+                .transcripts
+                .get(&session)
+                .and_then(|transcript| transcript.user_messages().next())
+            else {
+                return vec![notice(NoticeLevel::Info, "No earlier prompt to retry.")];
+            };
+            vec![Action::SubmitPrompt {
+                session,
+                text: text.to_owned(),
                 attachments: Vec::new(),
             }]
         }),
@@ -3334,6 +3356,22 @@ mod tests {
 
         type_text(&mut state, "/reload");
         assert_eq!(press(&mut state, "enter"), vec![Effect::ReloadConfig]);
+
+        let retry_text = state
+            .model
+            .active_transcript()
+            .and_then(|transcript| transcript.user_messages().next())
+            .expect("the fixture has a prompt")
+            .to_owned();
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session: session.id,
+                text: retry_text,
+                attachments: Vec::new(),
+            })]
+        );
 
         type_text(&mut state, "/export out.jsonl");
         let effects = press(&mut state, "enter");
