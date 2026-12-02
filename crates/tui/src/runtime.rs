@@ -25,16 +25,18 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Read, Stdout, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
 const MAX_BATCH: usize = 512;
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -212,6 +214,10 @@ fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
         && frame(now) != frame(state.model.now)
 }
 
+fn input_driven(action: &Action) -> bool {
+    matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
+}
+
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
     match action {
         Action::Tick(now) => tick_needs_redraw(state, *now),
@@ -234,29 +240,60 @@ async fn event_loop(
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     let mut redraw = true;
+    let mut last_draw = None::<Instant>;
+    let mut pending = VecDeque::new();
+    let mut immediate_redraw = false;
     loop {
         let size = terminal.size()?;
         let resized = (size.width, size.height) != state.size;
         let mut effects = if resized {
             redraw = true;
+            immediate_redraw = true;
             app::update(state, Action::Resize(size.width, size.height))
         } else {
             Vec::new()
         };
-        if redraw {
+        let mut draw_now = redraw;
+        if redraw
+            && !immediate_redraw
+            && let Some(wait) = last_draw.and_then(|at| FRAME_INTERVAL.checked_sub(at.elapsed()))
+        {
+            if pending.is_empty() {
+                match timeout(wait, inbox.recv()).await {
+                    Ok(Some(action)) => pending.push_back(action),
+                    Ok(None) => return Ok(()),
+                    Err(_) => {}
+                }
+            }
+            if !pending.is_empty() {
+                draw_now = false;
+            }
+        }
+        immediate_redraw = false;
+        if draw_now {
+            last_draw = Some(Instant::now());
             terminal.draw(|frame| app::view(state, frame))?;
             redraw = false;
         }
 
-        let Some(action) = inbox.recv().await else {
-            return Ok(());
+        let action = if let Some(action) = pending.pop_front() {
+            action
+        } else {
+            let Some(action) = inbox.recv().await else {
+                return Ok(());
+            };
+            action
         };
-        redraw |= needs_redraw(state, &action);
+        let needed = needs_redraw(state, &action);
+        redraw |= needed;
+        immediate_redraw |= needed && input_driven(&action);
         effects.extend(app::update(state, action));
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
                 Ok(action) => {
-                    redraw |= needs_redraw(state, &action);
+                    let needed = needs_redraw(state, &action);
+                    redraw |= needed;
+                    immediate_redraw |= needed && input_driven(&action);
                     effects.extend(app::update(state, action));
                 }
                 Err(_) => break,
