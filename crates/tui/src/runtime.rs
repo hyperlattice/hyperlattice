@@ -314,7 +314,8 @@ async fn event_loop(
                 }
                 Effect::ImportSessionFile(path) => match std::fs::read_to_string(&path) {
                     Ok(content) => {
-                        let (title, events) = crate::transcript::Transcript::from_jsonl(&content);
+                        let (title, exported_cwd, events) =
+                            crate::transcript::Transcript::from_jsonl(&content);
                         if events.is_empty() {
                             Some(format!("No session messages found in {}.", path.display()))
                         } else {
@@ -323,10 +324,11 @@ async fn event_loop(
                                     .map(|s| s.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| "Imported session".into())
                             });
-                            let cwd = path
-                                .parent()
+                            let cwd = exported_cwd
                                 .filter(|p| p.is_dir())
-                                .map(Path::to_path_buf)
+                                .or_else(|| {
+                                    path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+                                })
                                 .or_else(|| std::env::current_dir().ok())
                                 .unwrap_or_else(|| PathBuf::from("."));
                             let _ = actions.send(Action::SessionImported { title, cwd, events });

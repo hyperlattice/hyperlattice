@@ -6,8 +6,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
     AccountId, AgentEvent, AgentQuestion, Attachment, EngineEvent, FileDiff, ModelInfo,
     PermissionKind, PermissionOption, PlanItem, PlanStatus, ProviderError, QuestionOption,
-    RequestId, ReviewTarget, SessionConfig, SessionId, SessionSetting, SessionStatus, StopReason,
-    TokenUsage, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    RequestId, ReviewFinding, ReviewResult, ReviewTarget, SessionConfig, SessionId, SessionSetting,
+    SessionStatus, StopReason, TokenUsage, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus,
+    ToolUpdate,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -925,7 +926,20 @@ impl Client {
         };
         let kind = item["type"].as_str().unwrap_or_default();
         match kind {
-            "agentMessage" | "plan" | "exitedReviewMode" => {
+            "exitedReviewMode" => {
+                let body = item
+                    .get("review")
+                    .or_else(|| item.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(result) = parse_review_result(body) {
+                    self.emit(AgentEvent::ReviewResult(result));
+                } else if !self.streamed.contains(id) {
+                    self.text(id, body);
+                }
+                return;
+            }
+            "agentMessage" | "plan" => {
                 let body = item
                     .get("text")
                     .or_else(|| item.get("review"))
@@ -1253,6 +1267,145 @@ fn permission(value: Option<&str>) -> Option<(&'static str, &'static str, Value)
     })
 }
 
+fn parse_review_result(text: &str) -> Option<ReviewResult> {
+    parse_json_review_result(text).or_else(|| parse_formatted_review_result(text))
+}
+
+fn parse_review_entry_location(entry: &str) -> Option<(String, PathBuf, u32, u32)> {
+    entry.match_indices(" — ").find_map(|(index, delimiter)| {
+        let location = &entry[index + delimiter.len()..];
+        let (path, range) = location.rsplit_once(':')?;
+        let (start, end) = range.split_once('-')?;
+        Some((
+            entry[..index].to_owned(),
+            PathBuf::from(path),
+            start.parse().ok()?,
+            end.parse().ok()?,
+        ))
+    })
+}
+
+fn parse_formatted_review_result(text: &str) -> Option<ReviewResult> {
+    let normalized = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let header = lines
+        .iter()
+        .position(|line| matches!(line.trim(), "Review comment:" | "Full review comments:"))?;
+    let overall_explanation = lines[..header].join("\n").trim().to_owned();
+    let mut findings = Vec::new();
+    let mut index = header + 1;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.trim().is_empty() {
+            index += 1;
+            continue;
+        }
+        let Some(entry) = line.trim_start().strip_prefix("- ") else {
+            break;
+        };
+        let entry = entry
+            .strip_prefix("[x] ")
+            .or_else(|| entry.strip_prefix("[ ] "))
+            .unwrap_or(entry);
+        let (title, path, line_start, line_end) = parse_review_entry_location(entry)?;
+        let mut body = Vec::new();
+        index += 1;
+        while index < lines.len() {
+            let body_line = lines[index];
+            if body_line.starts_with("- ") {
+                break;
+            }
+            if let Some(text) = body_line.strip_prefix("  ") {
+                body.push(text);
+            } else if !body_line.trim().is_empty() {
+                break;
+            }
+            index += 1;
+        }
+        findings.push(ReviewFinding {
+            title: title.to_owned(),
+            body: body.join("\n").trim().to_owned(),
+            priority: title
+                .strip_prefix("[P")
+                .and_then(|rest| rest.chars().next())
+                .and_then(|digit| digit.to_digit(10))
+                .and_then(|digit| u8::try_from(digit).ok())
+                .unwrap_or(2),
+            confidence_pct: None,
+            path,
+            line_start,
+            line_end,
+        });
+    }
+    Some(ReviewResult {
+        findings,
+        overall_correctness: String::new(),
+        overall_explanation,
+        overall_confidence_pct: None,
+    })
+}
+
+fn parse_json_review_result(text: &str) -> Option<ReviewResult> {
+    let trimmed = text.trim();
+    let payload = if trimmed.starts_with("```") {
+        trimmed
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with("```"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        trimmed.to_owned()
+    };
+    let value: Value = serde_json::from_str(payload.trim()).ok()?;
+    let findings = value
+        .get("findings")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|finding| {
+            let location = finding.get("code_location")?;
+            let range = location.get("line_range")?;
+            Some(ReviewFinding {
+                title: finding.get("title")?.as_str()?.to_owned(),
+                body: finding
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                priority: finding
+                    .get("priority")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2)
+                    .min(3) as u8,
+                confidence_pct: confidence_pct(finding.get("confidence_score")),
+                path: PathBuf::from(location.get("absolute_file_path")?.as_str()?),
+                line_start: u32::try_from(range.get("start")?.as_u64()?).ok()?,
+                line_end: u32::try_from(range.get("end")?.as_u64()?).ok()?,
+            })
+        })
+        .collect();
+    Some(ReviewResult {
+        findings,
+        overall_correctness: value
+            .get("overall_correctness")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        overall_explanation: value
+            .get("overall_explanation")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        overall_confidence_pct: confidence_pct(value.get("overall_confidence_score")),
+    })
+}
+
+fn confidence_pct(value: Option<&Value>) -> Option<u8> {
+    value
+        .and_then(Value::as_f64)
+        .map(|score| (score.clamp(0.0, 1.0) * 100.0).round() as u8)
+}
+
 fn review_target(target: &ReviewTarget) -> Value {
     match target {
         ReviewTarget::Uncommitted => json!({ "type": "uncommittedChanges" }),
@@ -1521,6 +1674,58 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn parses_codex_formatted_review_output() {
+        let text = "One issue remains.\n\nFull review comments:\n\n- [P1] Preserve queued input — /tmp/src/app — draft.rs:10-12\n  Cancellation drops the draft.\n  - Restore it before cancelling.\n  - Compare the helper — /tmp/src/helper.rs:30-31\n- [P2] Check the test — /tmp/src/test.rs:3-4\n  Add coverage.";
+
+        let result = parse_review_result(text).unwrap();
+
+        assert_eq!(result.overall_explanation, "One issue remains.");
+        assert_eq!(result.findings.len(), 2);
+        assert_eq!(result.findings[0].title, "[P1] Preserve queued input");
+        assert_eq!(result.findings[0].priority, 1);
+        assert_eq!(
+            result.findings[0].path,
+            Path::new("/tmp/src/app — draft.rs")
+        );
+        assert_eq!(result.findings[0].line_start, 10);
+        assert_eq!(result.findings[0].line_end, 12);
+        assert_eq!(
+            result.findings[0].body,
+            "Cancellation drops the draft.\n- Restore it before cancelling.\n- Compare the helper — /tmp/src/helper.rs:30-31"
+        );
+        assert_eq!(result.findings[1].title, "[P2] Check the test");
+        assert_eq!(result.findings[1].path, Path::new("/tmp/src/test.rs"));
+    }
+
+    #[test]
+    fn parses_structured_review_output() {
+        let payload = r##"{
+            "findings": [{
+                "title": "Preserve queued input",
+                "body": "Cancellation drops the user's draft.",
+                "confidence_score": 0.87,
+                "priority": 1,
+                "code_location": {
+                    "absolute_file_path": "/tmp/src/app.rs",
+                    "line_range": { "start": 10, "end": 12 }
+                }
+            }],
+            "overall_correctness": "patch is incorrect",
+            "overall_explanation": "One data-loss path remains.",
+            "overall_confidence_score": 0.75
+        }"##;
+        let result = parse_review_result(payload).unwrap();
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].title, "Preserve queued input");
+        assert_eq!(result.findings[0].confidence_pct, Some(87));
+        assert_eq!(result.findings[0].path, Path::new("/tmp/src/app.rs"));
+        assert_eq!(result.findings[0].line_start, 10);
+        assert_eq!(result.overall_confidence_pct, Some(75));
+        assert!(parse_review_result(&format!("```json\n{payload}\n```")).is_some());
+        assert!(parse_review_result("No findings.").is_none());
     }
 
     #[tokio::test]
@@ -1901,10 +2106,26 @@ mod tests {
                 assert_eq!(review["params"]["target"]["branch"], "main");
                 peer.reply(&review, json!({ "turn": { "id": "turn-r" } }))
                     .await;
+                let review_payload = json!({
+                    "findings": [{
+                        "title": "Preserve queued input",
+                        "body": "Cancellation drops the draft.",
+                        "confidence_score": 0.9,
+                        "priority": 1,
+                        "code_location": {
+                            "absolute_file_path": "/tmp/src/app.rs",
+                            "line_range": { "start": 10, "end": 12 }
+                        }
+                    }],
+                    "overall_correctness": "patch is incorrect",
+                    "overall_explanation": "One issue remains.",
+                    "overall_confidence_score": 0.8
+                })
+                .to_string();
                 peer.notify(
                     "item/completed",
                     json!({ "threadId": "thr-2", "item": {
-                        "type": "exitedReviewMode", "id": "rv", "review": "Looks good."
+                        "type": "exitedReviewMode", "id": "rv", "review": review_payload
                     } }),
                 )
                 .await;
@@ -1931,10 +2152,12 @@ mod tests {
                 "main".into(),
             )))
             .unwrap();
-        assert_eq!(
-            watch.agent().await,
-            AgentEvent::TextDelta("Looks good.".into())
-        );
+        let AgentEvent::ReviewResult(result) = watch.agent().await else {
+            panic!("expected structured review results");
+        };
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].title, "Preserve queued input");
+        assert_eq!(result.findings[0].line_end, 12);
         assert_eq!(
             watch.agent().await,
             AgentEvent::TurnEnded(StopReason::EndTurn)
