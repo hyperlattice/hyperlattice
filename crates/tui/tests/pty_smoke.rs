@@ -359,6 +359,20 @@ fn fake_codex_app_server() {
                 "threadId": "fake-thread", "itemId": "m", "delta": format!("FAKE CODEX heard {text}")
             } }),
             );
+            if text == "draw the build pipeline" {
+                for chunk in [
+                    "\n\n```mermaid\nflowchart LR\nA[Compile] --> ",
+                    "B[Test] --> C[Ship]\n```",
+                    "\n\nVariance $\\sigma^2 = e^",
+                    "{x}$ here.",
+                ] {
+                    send(
+                        serde_json::json!({ "method": "item/agentMessage/delta", "params": {
+                        "threadId": "fake-thread", "itemId": "m", "delta": chunk
+                    } }),
+                    );
+                }
+            }
             send(serde_json::json!({ "method": "turn/completed", "params": {
                 "threadId": "fake-thread", "turn": { "id": "fake-turn", "status": "completed" }
             } }));
@@ -438,9 +452,12 @@ fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
     };
     let checks = (|| {
         screen.wait_for("Ask Codex Main anything")?;
-        screen.send(b"fix the build\r");
+        screen.send(b"draw the build pipeline\r");
         screen.wait_until("the reply next to the composer", |text| {
-            text.contains("FAKE CODEX heard fix the build") && text.contains("Ask Codex Main")
+            text.contains("FAKE CODEX heard draw the build pipeline")
+                && text.contains("│ Compile │──▶│ Test │──▶│ Ship │")
+                && text.contains("Variance σ² = eˣ here.")
+                && text.contains("Ask Codex Main")
         })?;
         if screen.parser.screen().alternate_screen() {
             screen.send(&[0x11]);

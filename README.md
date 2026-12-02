@@ -38,6 +38,22 @@ Hyperlattice imports the 200 most recent chats from each store:
 
 `hyperlattice --engine fake` runs the demo engine with sample chats instead.
 
+In assistant replies, wrap inline math in `$...$` or a standalone equation in `$$...$$`. For example,
+`$\alpha_i^2$` displays as αᵢ² and `$e^x$` as eˣ. The transcript draws Greek letters, operators, arrows,
+`\mathbb` and `\mathcal` letters, accents, `\frac`, `\sqrt`, `\left`/`\right` and matrix, `cases` and `aligned`
+environments with terminal characters. Scripts use Unicode superscripts and subscripts. A script with a
+character Unicode lacks is written out, so `$e^{i\pi}$` displays as e^(iπ). Standalone equations stack fractions,
+matrices and radicals over several rows, and fall back to one line when they are wider than the pane. Inline
+`$...$` text that does not look like math, such as `$5/$10`, stays as typed. Expressions with unsupported notation
+stay visible as LaTeX source.
+
+Assistant replies can also draw simple Mermaid flowcharts. Use a Markdown fence labeled `mermaid` and start
+with `flowchart LR`, `flowchart TD` or `flowchart TB`. Connect node IDs with `-->`, label edges with `-->|text|` or
+`-- text -->`, and add node labels in `[]`, `()` or `{}`. A diagram made of straight chains is drawn as boxes, and
+horizontal chains stack vertically in narrow panes. A diagram with branches or merges is drawn as a tree, and a
+node that is reached again is marked `(above)`. Styling lines are ignored, and other unsupported diagrams appear as
+source. To see an example, open the `tui-plan` chat in the fake engine.
+
 ## Controls
 
 | Input | Action |

@@ -1,3 +1,5 @@
+mod math;
+mod mermaid;
 mod render;
 
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
@@ -1604,6 +1606,53 @@ mod tests {
             .filter(|item| matches!(item, Item::Plan(_)))
             .count();
         assert_eq!(plans, 1);
+    }
+
+    #[test]
+    fn fake_tui_plan_shows_latex_and_a_flowchart() {
+        let mut state = booted(120, 40);
+        let session = state
+            .model
+            .sessions
+            .iter()
+            .find(|s| s.title == "tui-plan")
+            .unwrap()
+            .id;
+        dispatch(&mut state, Action::SelectSession(session));
+        let screen = render(&state);
+        assert!(screen.contains("Inline math: αᵢ², e⁻ˣ and x ∈ ℝ."));
+        assert!(screen.contains("E = mc²"));
+        assert!(screen.contains("σ = "));
+        assert!(screen.contains("╲╱"));
+        assert!(screen.contains("∑ᵢ₌₁ᴺ (xᵢ - μ)²"));
+        assert!(screen.contains("Prices like $5/$10 stay as typed."));
+        assert!(screen.contains("│ Input │──▶│ Model │──▶│ Output │"));
+        assert!(screen.contains("└─▶ Good?"));
+        assert!(screen.contains("├─yes─▶ Ship"));
+        assert!(screen.contains("└─no─▶ Model"));
+    }
+
+    #[test]
+    fn streamed_latex_renders_in_the_transcript() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+1");
+        let session = state.model.active.unwrap();
+        let append = |text: &str| {
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta(text.into()),
+            })
+        };
+        dispatch(&mut state, append(r"Read $\alpha_i^2"));
+        dispatch(&mut state, append("$ here.\n\n$$E=mc^{2}$$\n\n"));
+        dispatch(
+            &mut state,
+            append(r"Source `$x^2$`, $\frac{a}{b}$ and $\unknown{x}$ cost $5/$10."),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("Read αᵢ² here."));
+        assert!(screen.contains("E=mc²"));
+        assert!(screen.contains(r"Source $x^2$, a/b and $\unknown{x}$ cost $5/$10."));
     }
 
     #[test]

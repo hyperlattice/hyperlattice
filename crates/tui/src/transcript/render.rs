@@ -1,4 +1,4 @@
-use super::{Fold, Item, State, Transcript};
+use super::{Fold, Item, State, Transcript, math};
 use crate::theme::{Role, Theme};
 use hl_core::{FileDiff, PlanStatus, ToolContent, ToolKind, ToolStatus};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -68,7 +68,7 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                     }
                 }
                 Item::Assistant(text) => {
-                    for line in markdown(text, theme) {
+                    for line in markdown(text, theme, width) {
                         push(&mut rows, line, None, width);
                     }
                 }
@@ -528,7 +528,7 @@ fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<Line<'static>> {
     let base = theme.fg(Role::MessageAssistant);
     let mut styles = vec![base];
     let mut lines = Vec::new();
@@ -538,12 +538,22 @@ fn markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
     let finish_line = |lines: &mut Vec<_>, line: &mut Vec<_>| {
         lines.push(Line::from(std::mem::take(line)));
     };
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(text, options) {
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         if let Some((language, content)) = &mut code {
             match event {
                 Event::End(TagEnd::CodeBlock) => {
-                    lines.extend(code_lines(content, language, theme));
+                    if language.eq_ignore_ascii_case("mermaid")
+                        && let Some(diagram) = super::mermaid::flowchart(content, width.into())
+                    {
+                        lines.extend(
+                            diagram
+                                .into_iter()
+                                .map(|row| Line::styled(row, theme.fg(Role::MarkdownCode))),
+                        );
+                    } else {
+                        lines.extend(code_lines(content, language, theme));
+                    }
                     code = None;
                 }
                 Event::Text(text) => content.push_str(&text),
@@ -623,6 +633,32 @@ fn markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
                     }
                     line.push(Span::styled(part.to_owned(), current));
                 }
+            }
+            Event::InlineMath(source) => {
+                let raw = &text[range.clone()];
+                let formula = math::looks_like_math(&source, text[range.end..].chars().next())
+                    .then(|| math::render(&source, false))
+                    .flatten()
+                    .map_or_else(|| raw.to_owned(), |lines| lines.join(" "));
+                for (index, part) in formula.split('\n').enumerate() {
+                    if index > 0 {
+                        finish_line(&mut lines, &mut line);
+                    }
+                    line.push(Span::styled(part.to_owned(), current));
+                }
+            }
+            Event::DisplayMath(source) => {
+                if !line.is_empty() {
+                    finish_line(&mut lines, &mut line);
+                }
+                let fits =
+                    |rows: &Vec<String>| rows.iter().all(|row| row.width() + 2 <= width.into());
+                let formula = math::render(&source, true)
+                    .filter(fits)
+                    .or_else(|| math::render(&source, false))
+                    .map(|rows| rows.into_iter().map(|row| format!("  {row}")).collect())
+                    .unwrap_or_else(|| text[range].lines().map(str::to_owned).collect::<Vec<_>>());
+                lines.extend(formula.into_iter().map(|row| Line::styled(row, current)));
             }
             Event::Code(text) => line.push(Span::styled(
                 text.into_string(),

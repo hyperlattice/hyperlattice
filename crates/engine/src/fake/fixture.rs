@@ -263,6 +263,16 @@ pub fn fixture(now: DateTime<Utc>) -> Fixture {
                     "The plan has ten phases. Phase 0 settles the protocol questions and Phase 1 builds the base skeleton against a fake engine.".into(),
                 ),
                 AgentEvent::TurnEnded(StopReason::EndTurn),
+                AgentEvent::UserMessage("Show me a LaTeX rendering test.".into()),
+                AgentEvent::TextDelta(
+                    "Inline math: $\\alpha_i^2$, $e^{-x}$ and $x \\in \\mathbb{R}$.\n\nMass–energy equivalence:\n\n$$E = mc^2$$\n\nStandard deviation:\n\n$$\\sigma = \\sqrt{\\frac{1}{N} \\sum_{i=1}^{N} (x_i - \\mu)^2}$$\n\nPrices like $5/$10 stay as typed.".into(),
+                ),
+                AgentEvent::TurnEnded(StopReason::EndTurn),
+                AgentEvent::UserMessage("Draw the model pipeline.".into()),
+                AgentEvent::TextDelta(
+                    "```mermaid\nflowchart LR\n    A[Input] --> B[Model]\n    B --> C[Output]\n```\n\n```mermaid\nflowchart TD\n    C[Output] --> D{Good?}\n    D -->|yes| E[Ship]\n    D -->|no| B[Model]\n```".into(),
+                ),
+                AgentEvent::TurnEnded(StopReason::EndTurn),
             ],
         ),
         (DEPLOY_PREVIEW, failed_history),
