@@ -295,7 +295,7 @@ fn markdown_rows(text: &str, theme: &Theme, width: u16) -> Vec<Row> {
 }
 
 fn markdown_blocks(text: &str) -> Vec<&str> {
-    if text.contains("\\[") {
+    if text.contains("\\[") || multiline_math(text) {
         return vec![text];
     }
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
@@ -357,6 +357,23 @@ fn markdown_blocks(text: &str) -> Vec<&str> {
 
 fn line_start(text: &str, offset: usize) -> usize {
     text[..offset].rfind('\n').map_or(0, |at| at + 1)
+}
+
+fn multiline_math(text: &str) -> bool {
+    for (open, close) in [("$$", "$$"), ("\\(", "\\)")] {
+        let mut rest = text;
+        while let Some(start) = rest.find(open) {
+            let after = &rest[start + open.len()..];
+            let Some(end) = after.find(close) else {
+                break;
+            };
+            if after[..end].contains('\n') {
+                return true;
+            }
+            rest = &after[end + close.len()..];
+        }
+    }
+    false
 }
 
 pub(super) fn thinking(
@@ -1051,6 +1068,30 @@ mod tests {
             snapshot(&assistant_rows(text, &theme, 80, true)),
             snapshot(&markdown_rows(text, &theme, 80))
         );
+    }
+
+    #[test]
+    fn markdown_blocks_keep_indented_code_and_math_intact() {
+        let theme = Theme::dark();
+        let snapshot = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.clone(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for text in [
+            "before\n\n    indented_code()\n\nafter",
+            "before\n\n  ```rust\n  fn main() {}\n  ```\n\nafter",
+            "before\n\n$$\na\n+ b\n$$\n\nafter",
+            "before\n\n\\(a\n+ b\\)\n\nafter",
+        ] {
+            for complete in [false, true] {
+                assert_eq!(
+                    snapshot(&assistant_rows(text, &theme, 80, complete)),
+                    snapshot(&markdown_rows(text, &theme, 80)),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]
