@@ -6,6 +6,7 @@ use crate::ui;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -23,7 +24,7 @@ pub enum Msg {
 pub fn commands() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("help.open", "Help: show keyboard shortcuts"),
-        CommandSpec::new("help.close", "Help: close the shortcuts"),
+        CommandSpec::new("help.close", "Help: close the shortcuts").hidden(),
     ]
 }
 
@@ -36,129 +37,122 @@ enum Line {
     Key(String, &'static str),
 }
 
+const KEY_GAP: usize = 2;
+
 fn lines(keymap: &Keymap) -> Vec<Line> {
-    let bound = |id: &str, fallback: &str, what: &'static str| {
+    let key =
+        |id: &str, fallback: &str| ui::key_label(keymap, id).unwrap_or_else(|| fallback.into());
+    let bound = |id: &str, fallback: &str, what: &'static str| Line::Key(key(id, fallback), what);
+    let both = |first: (&str, &str), second: (&str, &str), what: &'static str| {
         Line::Key(
-            ui::key_label(keymap, id).unwrap_or_else(|| fallback.into()),
+            format!("{} / {}", key(first.0, first.1), key(second.0, second.1)),
             what,
         )
     };
     let literal = |key: &str, what: &'static str| Line::Key(key.into(), what);
     vec![
-        Line::Section("Chat & Steering"),
-        literal("Enter", "Send / steer while running · !cmd · !!cmd local"),
-        literal(
-            "Tab",
-            "Queue follow-up while running (completes / commands)",
-        ),
-        literal(
-            "Alt+Up / Shift+←",
-            "Pop queued prompt (Esc restores on cancel)",
-        ),
-        literal("Alt+Enter", "New line (also Shift+Enter or Ctrl+J)"),
-        literal("/", "/tree /fork /clone /side /rewind /goal /cd /raw"),
+        Line::Section("Prompt"),
+        literal("Enter", "Send, or steer the running turn"),
+        literal("Tab", "Queue a follow-up while a turn runs"),
+        literal("Alt+Enter", "New line"),
+        literal("Alt+Up", "Edit the last queued prompt"),
+        literal("/", "Slash commands"),
+        literal("!", "Run a shell command"),
+        bound("composer.searchHistory", "Ctrl+R", "Search prompt history"),
         bound(
-            "composer.searchHistory",
-            "Ctrl+R",
-            "Search history (Ctrl+R/S) · Ctrl+G $EDITOR",
+            "composer.externalEditor",
+            "Ctrl+G",
+            "Edit the prompt in your editor",
         ),
-        literal(
-            "Esc Esc · Ctrl+C",
-            "Rewind/fork · Cancel/clear (2x Ctrl+C exits)",
-        ),
-        Line::Section("Chats & Navigation"),
+        literal("Esc", "Close a menu or cancel the running turn"),
+        Line::Section("Chats"),
         bound("session.new", "Ctrl+N", "New chat in this folder"),
-        bound(
-            "palette.open",
-            "Ctrl+P",
-            "Command palette (chats, folders, commands)",
-        ),
+        bound("palette.open", "Ctrl+P", "Find chats, folders and commands"),
         bound("sidebar.toggle", "Ctrl+B", "Show or hide the chats list"),
-        bound(
-            "session.tree",
-            "Ctrl+Shift+T",
-            "Session tree navigator (/tree)",
+        both(
+            ("session.next", "Ctrl+Tab"),
+            ("session.prev", "Alt+Left"),
+            "Next / previous chat",
         ),
-        literal(
-            "Ctrl+Tab / Alt+←",
-            "Next / prev chat (Alt+←/→ · Alt+1..9 · F6)",
-        ),
-        Line::Section("Models, Reasoning & Modes"),
-        literal("Shift+Tab / Alt+M", "Toggle build / plan mode"),
-        literal(
-            "Alt+. / Alt+,",
-            "Raise / lower reasoning (Shift+↑/↓ · Alt+E)",
-        ),
-        bound(
-            "composer.model",
-            "Alt+P",
-            "Model picker (Alt+]/[ cycle /scoped-models)",
-        ),
-        bound(
-            "accounts.switch",
-            "Alt+S",
-            "Switch account (/account [name] · Ctrl+Shift+A)",
-        ),
-        bound(
-            "composer.permission",
-            "Alt+A",
-            "Permission mode picker · Alt+F fast mode",
-        ),
-        Line::Section("Transcript & Tools"),
-        literal(
-            "Ctrl+Up / Down",
-            "Prev / next prompt (PgUp/Dn · Ctrl+Home/End)",
-        ),
-        bound(
-            "transcript.search",
-            "Ctrl+F",
-            "Search transcript (Ctrl+Shift+F · Ctrl+G next)",
-        ),
-        literal(
-            "Ctrl+X / Alt+C",
-            "Copy last response (/copy for code blocks)",
-        ),
-        bound(
-            "transcript.clearView",
-            "Ctrl+L",
-            "Clear view (keeps history) · Alt+R raw mode",
-        ),
-        bound(
-            "transcript.toggleVerbose",
-            "Alt+O",
-            "Expand tools · Alt+T thinking blocks",
-        ),
-        bound(
-            "inspector.context",
-            "Alt+I",
-            "Context/cost/session · /mcp /tasks /ps /skills /doctor",
-        ),
-        bound(
-            "git.branch",
-            "Alt+B",
-            "Git branch (/commit /pr /worktree) · Alt+G diff",
-        ),
+        literal("Alt+1..9", "Jump to a chat by number"),
+        bound("session.tree", "Ctrl+Shift+T", "Conversation tree"),
+        Line::Section("Split screen"),
         bound(
             "terminal.toggle",
             "Ctrl+T",
-            "Split screen: open or close (Ctrl+Shift+G grid · Ctrl+Alt+D shell)",
+            "Open or close a chat on the right",
         ),
+        bound("terminal.grid", "Ctrl+Shift+G", "Show a grid of chats"),
+        bound("terminal.splitShell", "Ctrl+Alt+D", "Open a shell pane"),
         bound(
             "chat.toggle",
             "Ctrl+Shift+B",
-            "Collapse/show side chat (/grid /spawn /broadcast)",
+            "Collapse or show the main chat",
+        ),
+        bound("focus.next", "F6", "Focus the next pane"),
+        Line::Section("Model & modes"),
+        bound("composer.model", "Alt+P", "Choose a model"),
+        both(
+            ("composer.effortUp", "Alt+."),
+            ("composer.effortDown", "Alt+,"),
+            "Raise / lower reasoning",
         ),
         bound(
-            "settings.open",
-            "Ctrl+,",
-            "Settings (/keymap /theme /statusline /reload /warnings)",
+            "composer.cycleMode",
+            "Shift+Tab",
+            "Switch build / plan mode",
         ),
+        bound("composer.permission", "Alt+A", "Choose a permission mode"),
+        bound("composer.fast", "Alt+F", "Toggle fast mode"),
+        bound("accounts.switch", "Alt+S", "Switch account"),
+        Line::Section("Transcript"),
+        bound("transcript.search", "Ctrl+F", "Search the transcript"),
+        both(
+            ("transcript.prevPrompt", "Ctrl+Up"),
+            ("transcript.nextPrompt", "Ctrl+Down"),
+            "Previous / next prompt",
+        ),
+        bound("transcript.copyLast", "Ctrl+X", "Copy the last response"),
+        bound(
+            "transcript.toggleVerbose",
+            "Alt+O",
+            "Expand all tool output",
+        ),
+        bound(
+            "transcript.toggleThinking",
+            "Alt+T",
+            "Show or hide thinking",
+        ),
+        bound("transcript.toggleRaw", "Alt+R", "Plain-text scrollback"),
+        bound(
+            "transcript.clearView",
+            "Ctrl+L",
+            "Clear the view, keep the history",
+        ),
+        Line::Section("Workspace"),
+        bound("review.open", "Alt+G", "Review Git changes"),
+        bound("git.branch", "Alt+B", "Switch or create a branch"),
+        bound("inspector.context", "Alt+I", "Context and token use"),
+        bound("usage.open", "Ctrl+U", "Accounts & usage"),
+        bound("settings.open", "Ctrl+,", "Settings"),
+        literal("?", "This list"),
         bound("app.quit", "Ctrl+Q", "Quit"),
     ]
 }
 
+fn key_width(lines: &[Line]) -> usize {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Key(key, _) => Some(key.width()),
+            Line::Section(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 fn bounds(area: Rect, count: usize) -> Rect {
-    ui::centered(area, 76, u16::try_from(count + 3).unwrap_or(u16::MAX))
+    ui::centered(area, 70, u16::try_from(count + 3).unwrap_or(u16::MAX))
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -210,6 +204,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     };
     let width = usize::from(inner.width);
+    let keys = key_width(&lines);
     let body = Rect::new(
         inner.x,
         inner.y,
@@ -222,14 +217,23 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 buf.set_stringn(inner.x + 1, y, *title, width, cx.theme.fg(Role::Accent));
             }
             Line::Key(key, what) => {
-                buf.set_stringn(inner.x + 3, y, key, 16, cx.theme.fg(Role::Text));
                 buf.set_stringn(
-                    inner.x + 20,
+                    inner.x + 3,
                     y,
-                    *what,
-                    width.saturating_sub(20),
-                    cx.theme.fg(Role::TextMuted),
+                    key,
+                    width.saturating_sub(3),
+                    cx.theme.fg(Role::Text),
                 );
+                let x = 3 + keys + KEY_GAP;
+                if x < width {
+                    buf.set_stringn(
+                        inner.x + x as u16,
+                        y,
+                        *what,
+                        width - x,
+                        cx.theme.fg(Role::TextMuted),
+                    );
+                }
             }
         }
     }
@@ -246,7 +250,33 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
+    use super::{Line, lines};
+    use crate::keymap::Keymap;
     use crate::testing::{booted, press, render, type_text};
+    use std::collections::HashSet;
+
+    #[test]
+    fn each_shortcut_is_listed_once_and_shown_in_full() {
+        let mut state = booted(100, 60);
+        type_text(&mut state, "?");
+        let screen = render(&state);
+        let mut seen = HashSet::new();
+        for line in lines(&Keymap::defaults()) {
+            let Line::Key(key, what) = line else {
+                continue;
+            };
+            assert!(seen.insert(what), "{what} is listed twice");
+            assert!(
+                screen
+                    .lines()
+                    .any(|row| row.contains(&format!(" {key} ")) && row.contains(what)),
+                "{key} {what} is clipped\n{screen}"
+            );
+        }
+        for key in ["Ctrl+U", "Alt+G", "Ctrl+T", "Ctrl+Q"] {
+            assert!(screen.contains(key), "{key}");
+        }
+    }
 
     #[test]
     fn question_mark_on_an_empty_prompt_lists_the_shortcuts() {
