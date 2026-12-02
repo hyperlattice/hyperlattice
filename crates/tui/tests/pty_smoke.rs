@@ -256,6 +256,9 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
         screen.wait_for("Keyboard shortcuts")?;
         screen.wait_for("New chat in this folder")?;
         screen.escape();
+        screen.wait_until("the shortcuts close", |text| {
+            !text.contains("Keyboard shortcuts")
+        })?;
         screen.wait_for_prompt("Ask Claude main")?;
         screen.send(b"/quit\r");
         Ok::<(), String>(())
