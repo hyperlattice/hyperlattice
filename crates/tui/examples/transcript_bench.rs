@@ -17,7 +17,11 @@ fn make_state(markdown: &str, repeats: usize) -> hyperlattice::app::AppState {
         events.push(AgentEvent::UserMessage(
             "render the benchmark transcript".into(),
         ));
-        events.push(AgentEvent::TextDelta(markdown.repeat(12)));
+        events.push(AgentEvent::TextDelta(format!(
+            "# benchmark turn {}\n\n{}",
+            events.len(),
+            markdown.repeat(12)
+        )));
         events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
     }
     state.model.apply(EngineEvent::History { session, events });

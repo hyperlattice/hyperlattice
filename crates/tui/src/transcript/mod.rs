@@ -34,6 +34,22 @@ impl PartialEq for RowCache {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct AssistantRowCache(RefCell<Vec<(AssistantRowsKey, Rc<Vec<render::Row>>)>>);
+
+impl PartialEq for AssistantRowCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AssistantRowsKey {
+    text: String,
+    width: u16,
+    theme: Theme,
+}
+
 struct RowsQuery<'a> {
     width: u16,
     theme: &'a Theme,
@@ -63,6 +79,7 @@ pub struct Transcript {
     pub items: Vec<Item>,
     revision: u64,
     render_cache: RowCache,
+    assistant_cache: AssistantRowCache,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +175,39 @@ impl Transcript {
     fn bump(&mut self) {
         self.revision += 1;
         self.render_cache.0.borrow_mut().clear();
+    }
+
+    fn assistant_rows(
+        &self,
+        text: &str,
+        finalized: bool,
+        theme: &Theme,
+        width: u16,
+    ) -> Rc<Vec<render::Row>> {
+        if finalized
+            && let Some((_, rows)) = self
+                .assistant_cache
+                .0
+                .borrow()
+                .iter()
+                .find(|(key, _)| key.text == text && key.width == width && key.theme == *theme)
+        {
+            return Rc::clone(rows);
+        }
+        let rows = Rc::new(render::assistant_rows(text, theme, width));
+        if finalized {
+            let key = AssistantRowsKey {
+                text: text.to_owned(),
+                width,
+                theme: theme.clone(),
+            };
+            let mut cache = self.assistant_cache.0.borrow_mut();
+            if cache.len() >= 128 {
+                cache.remove(0);
+            }
+            cache.push((key, Rc::clone(&rows)));
+        }
+        rows
     }
 
     fn find_rows(&self, query: RowsQuery<'_>) -> Option<Rc<Vec<render::Row>>> {

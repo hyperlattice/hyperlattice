@@ -1,0 +1,66 @@
+use hl_core::{AgentEvent, EngineEvent, StopReason};
+use hyperlattice::testing::{booted, render};
+use std::time::Instant;
+
+fn make_state(markdown: &str, repeats: usize) -> hyperlattice::app::AppState {
+    let mut state = booted(120, 40);
+    let session = state
+        .model
+        .sessions
+        .iter()
+        .find(|session| session.title == "tui-plan")
+        .expect("fixture session")
+        .id;
+    state.model.active = Some(session);
+    let mut events = Vec::new();
+    for _ in 0..repeats {
+        events.push(AgentEvent::UserMessage(
+            "render the benchmark transcript".into(),
+        ));
+        events.push(AgentEvent::TextDelta(format!(
+            "# benchmark turn {}\n\n{}",
+            events.len(),
+            markdown.repeat(12)
+        )));
+        events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+    }
+    state.model.apply(EngineEvent::History { session, events });
+    state
+}
+
+fn main() {
+    let chunks = std::env::args()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let markdown = include_str!("transcript_bench_fixture.md");
+    let mut state = make_state(markdown, 3);
+    let session = state.model.active.expect("active session");
+    let text = markdown.repeat(12);
+    let chunk_len = text.len().div_ceil(chunks);
+    let start = Instant::now();
+    let mut frames = 0;
+    let mut offset = 0;
+    while offset < text.len() {
+        let mut end = (offset + chunk_len).min(text.len());
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        state
+            .model
+            .transcripts
+            .get_mut(&session)
+            .expect("transcript")
+            .apply(&AgentEvent::TextDelta(text[offset..end].to_owned()));
+        let _ = render(&state);
+        frames += 1;
+        offset = end;
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "stream_bytes={} frames={frames} total_ms={:.3} avg_ms={:.3}",
+        text.len(),
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / frames as f64
+    );
+}

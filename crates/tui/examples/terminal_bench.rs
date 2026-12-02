@@ -10,18 +10,17 @@ fn main() {
     while data.len() < 1024 * 1024 {
         data.extend_from_slice(line);
     }
-    let mut total = 0.0;
+    let mut best = f64::INFINITY;
     for _ in 0..iterations {
         let mut parser = vt100::Parser::new(30, 120, 2000);
         let start = Instant::now();
         parser.process(&data);
-        let elapsed = start.elapsed().as_secs_f64();
-        total += elapsed;
+        best = best.min(start.elapsed().as_secs_f64());
     }
     println!(
-        "terminal_bytes={} iterations={iterations} total_ms={:.3} avg_MBps={:.1}",
+        "terminal_bytes={} iterations={iterations} best_ms={:.3} best_MBps={:.1}",
         data.len(),
-        total * 1000.0,
-        data.len() as f64 / (total / iterations as f64) / 1_000_000.0
+        best * 1000.0,
+        data.len() as f64 / best / 1_000_000.0
     );
 }

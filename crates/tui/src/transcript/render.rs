@@ -7,15 +7,27 @@ use ratatui::text::{Line, Span};
 use similar::TextDiff;
 use std::rc::Rc;
 use std::sync::LazyLock;
-use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Row {
     pub line: Line<'static>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
     pub copy: Option<Rc<str>>,
+}
+
+pub(super) fn assistant_rows(text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (line, copy) in markdown(text, theme, width) {
+        let start = rows.len();
+        push(&mut rows, line, None, width);
+        for row in &mut rows[start..] {
+            row.copy.clone_from(&copy);
+        }
+    }
+    rows
 }
 
 pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width: u16) -> Vec<Row> {
@@ -71,13 +83,13 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                     }
                 }
                 Item::Assistant(text) => {
-                    for (line, copy) in markdown(text, theme, width) {
-                        let start = rows.len();
-                        push(&mut rows, line, None, width);
-                        for row in &mut rows[start..] {
-                            row.copy.clone_from(&copy);
-                        }
-                    }
+                    let finalized = index + 1 < transcript.items.len();
+                    rows.extend(
+                        transcript
+                            .assistant_rows(text, finalized, theme, width)
+                            .iter()
+                            .cloned(),
+                    );
                 }
                 Item::Thought(text) => {
                     if !state.show_thinking && !state.verbose {
@@ -825,19 +837,32 @@ fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>
         .collect()
 }
 
+fn scope_head(scope: Scope, expected: Scope) -> bool {
+    scope.atom_at(0) == expected.atom_at(0)
+}
+
 fn code_span(text: &str, stack: &ScopeStack, theme: &Theme) -> Span<'static> {
+    static COMMENT: LazyLock<Scope> = LazyLock::new(|| Scope::new("comment").unwrap());
+    static STRING: LazyLock<Scope> = LazyLock::new(|| Scope::new("string").unwrap());
+    static KEYWORD: LazyLock<Scope> = LazyLock::new(|| Scope::new("keyword").unwrap());
+    static STORAGE: LazyLock<Scope> = LazyLock::new(|| Scope::new("storage").unwrap());
+    static CONSTANT: LazyLock<Scope> = LazyLock::new(|| Scope::new("constant").unwrap());
     let role = stack
         .as_slice()
         .iter()
         .rev()
         .find_map(|scope| {
-            let name = scope.to_string();
-            match name.split('.').next().unwrap_or_default() {
-                "comment" => Some(Role::TextMuted),
-                "string" => Some(Role::Success),
-                "keyword" | "storage" => Some(Role::Accent),
-                "constant" => Some(Role::Warning),
-                _ => None,
+            let scope = *scope;
+            if scope_head(scope, *COMMENT) {
+                Some(Role::TextMuted)
+            } else if scope_head(scope, *STRING) {
+                Some(Role::Success)
+            } else if scope_head(scope, *KEYWORD) || scope_head(scope, *STORAGE) {
+                Some(Role::Accent)
+            } else if scope_head(scope, *CONSTANT) {
+                Some(Role::Warning)
+            } else {
+                None
             }
         })
         .unwrap_or(Role::MarkdownCode);
