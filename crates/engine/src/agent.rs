@@ -42,6 +42,7 @@ pub(crate) struct LaunchSpec {
     pub native_id: Option<String>,
     pub config: SessionConfig,
     pub command: Result<AgentCommand, String>,
+    pub warm: bool,
 }
 
 pub(crate) enum SessionControl {
@@ -83,6 +84,7 @@ pub(crate) enum SessionNotice {
         account: AccountId,
         models: Option<Vec<ModelInfo>>,
         modes: Option<Vec<ModeInfo>>,
+        efforts: Option<Vec<String>>,
         slash_commands: Option<Vec<SlashCommand>>,
     },
     ModeChanged {
@@ -92,6 +94,10 @@ pub(crate) enum SessionNotice {
     ModelChanged {
         session: SessionId,
         model: String,
+    },
+    EffortChanged {
+        session: SessionId,
+        effort: String,
     },
     TurnFinished {
         session: SessionId,
@@ -211,6 +217,20 @@ pub(crate) fn cancel_startup(
         status: SessionStatus::Idle,
     });
     let _ = notices.send(SessionNotice::Disconnected { session });
+}
+
+pub(crate) fn startup_failed(
+    events: &mpsc::UnboundedSender<EngineEvent>,
+    notices: &mpsc::UnboundedSender<SessionNotice>,
+    session: SessionId,
+    message: String,
+    quiet: bool,
+) {
+    if quiet {
+        let _ = notices.send(SessionNotice::Disconnected { session });
+    } else {
+        fail_session(events, notices, session, message);
+    }
 }
 
 pub(crate) fn fail_session(

@@ -22,7 +22,39 @@ use tokio::time::{Instant, interval_at};
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
+const OPTIONS_FILE: &str = "agent-options.json";
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedOptions {
+    account: AccountId,
+    models: Vec<ModelInfo>,
+    modes: Vec<ModeInfo>,
+    efforts: Vec<String>,
+}
+
+fn load_options(data: &Path, capabilities: &mut HashMap<AccountId, Capabilities>) {
+    let Some(saved) = std::fs::read_to_string(data.join(OPTIONS_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<SavedOptions>>(&text).ok())
+    else {
+        return;
+    };
+    for options in saved {
+        let Some(caps) = capabilities.get_mut(&options.account) else {
+            continue;
+        };
+        if !options.models.is_empty() {
+            caps.models = options.models;
+        }
+        if !options.modes.is_empty() {
+            caps.modes = options.modes;
+        }
+        if !options.efforts.is_empty() {
+            caps.efforts = options.efforts;
+        }
+    }
+}
 
 pub struct LiveOptions {
     pub data: PathBuf,
@@ -143,10 +175,8 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             subagents: true,
             mcp_status: true,
             session_list: true,
-            models: models(&["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["ask", "accept-edits", "bypass"]),
-            efforts: ["low", "medium", "high"].map(str::to_owned).to_vec(),
             slash_commands: slash(&[
                 ("compact", "Summarize conversation to free context"),
                 ("review", "Review current code changes"),
@@ -168,18 +198,15 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             mcp_status: true,
             in_app_login: true,
             session_list: true,
-            models: models(&["gpt-5.4", "gpt-5.3-codex", "o4-mini"]),
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["read-only", "auto", "full-access"]),
-            efforts: ["low", "medium", "high", "xhigh"]
-                .map(str::to_owned)
-                .to_vec(),
             slash_commands: slash(&[
                 ("compact", "Summarize conversation to free context"),
                 ("review", "Review current code changes"),
                 ("diff", "Show working tree changes"),
                 ("status", "Show session and account status"),
             ]),
+            ..Capabilities::default()
         },
         ProviderId::Devin => Capabilities {
             images: true,
@@ -228,11 +255,12 @@ async fn run(
         .and_then(|text| toml::from_str(&text).ok())
         .unwrap_or_default();
     let (agent_notices, mut agent_rx) = mpsc::unbounded_channel();
-    let initial_capabilities: HashMap<AccountId, Capabilities> = profiles
+    let mut initial_capabilities: HashMap<AccountId, Capabilities> = profiles
         .accounts()
         .iter()
         .map(|record| (record.id, capabilities(record.provider)))
         .collect();
+    load_options(&options.data, &mut initial_capabilities);
     let mut live = Live {
         profiles,
         usage: HashMap::new(),
@@ -554,7 +582,9 @@ impl Live {
                         source: None,
                     },
                 );
+                let id = meta.id;
                 self.emit(EngineEvent::SessionUpserted(meta));
+                self.start_agent(id, true);
             }
             EngineCommand::CreateWorktreeSession {
                 account,
@@ -601,7 +631,9 @@ impl Live {
                                 source: None,
                             },
                         );
+                        let id = meta.id;
                         self.emit(EngineEvent::SessionUpserted(meta));
+                        self.start_agent(id, true);
                     }
                     Ok(output) => {
                         let err = String::from_utf8_lossy(&output.stderr);
@@ -741,6 +773,7 @@ impl Live {
                         session,
                         config: default_cfg,
                     });
+                    self.start_agent(session, true);
                     self.notice(NoticeLevel::Success, format!("Switched account to {name}."));
                 } else {
                     let meta = SessionMeta {
@@ -767,6 +800,7 @@ impl Live {
                         session: id,
                         config: default_cfg,
                     });
+                    self.start_agent(id, true);
                     if let Some(goal) = self.goals.get(&session).cloned() {
                         self.goals.insert(id, goal.clone());
                         self.emit(EngineEvent::SessionGoal {
@@ -1098,9 +1132,57 @@ impl Live {
             },
             None => control,
         };
-        let Some(provider) = self.provider_of(account) else {
+        if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, false) {
+            let _ = handle.send(control);
+            self.agents.insert(session, handle);
+        }
+    }
+
+    fn save_options(&self) {
+        let saved: Vec<SavedOptions> = self
+            .capabilities
+            .iter()
+            .map(|(account, caps)| SavedOptions {
+                account: *account,
+                models: caps.models.clone(),
+                modes: caps.modes.clone(),
+                efforts: caps.efforts.clone(),
+            })
+            .collect();
+        if let Ok(text) = serde_json::to_string_pretty(&saved)
+            && std::fs::create_dir_all(&self.profiles.data).is_ok()
+        {
+            let _ = std::fs::write(self.profiles.data.join(OPTIONS_FILE), text);
+        }
+    }
+
+    fn start_agent(&mut self, session: SessionId, warm: bool) {
+        if self
+            .agents
+            .get(&session)
+            .is_some_and(|handle| !handle.is_closed())
+        {
+            return;
+        }
+        let Some(entry) = self.sessions.get(&session) else {
             return;
         };
+        let (account, cwd, native_id) =
+            (entry.account, entry.meta.cwd.clone(), entry.native.clone());
+        if let Some(handle) = self.spawn_agent(session, account, cwd, native_id, warm) {
+            self.agents.insert(session, handle);
+        }
+    }
+
+    fn spawn_agent(
+        &self,
+        session: SessionId,
+        account: AccountId,
+        cwd: PathBuf,
+        native_id: Option<String>,
+        warm: bool,
+    ) -> Option<AgentHandle> {
+        let provider = self.provider_of(account)?;
         let (label, handshake) = match provider {
             ProviderId::Codex => ("Codex", Duration::from_secs(60)),
             ProviderId::Claude => ("Claude Code", Duration::from_secs(600)),
@@ -1115,17 +1197,16 @@ impl Live {
             native_id,
             config: self.configs.get(&session).cloned().unwrap_or_default(),
             command: agent_command(&self.profiles, account, provider),
+            warm,
         };
         let connector = self.connector.clone();
         let (events, notices) = (self.events.clone(), self.agent_notices.clone());
-        let handle = match provider {
+        Some(match provider {
             ProviderId::Codex => codex_app::spawn_session(spec, connector, events, notices),
             ProviderId::Claude | ProviderId::Devin => {
                 acp::spawn_session(spec, connector, events, notices)
             }
-        };
-        let _ = handle.send(control);
-        self.agents.insert(session, handle);
+        })
     }
 
     fn handle_notice(&mut self, notice: SessionNotice) {
@@ -1153,6 +1234,7 @@ impl Live {
                 account,
                 models,
                 modes,
+                efforts,
                 slash_commands,
             } => {
                 let provider = self.provider_of(account).unwrap_or(ProviderId::Devin);
@@ -1175,6 +1257,13 @@ impl Live {
                     caps.modes = modes;
                     changed = true;
                 }
+                if let Some(efforts) = efforts
+                    && !efforts.is_empty()
+                    && caps.efforts != efforts
+                {
+                    caps.efforts = efforts;
+                    changed = true;
+                }
                 if let Some(commands) = slash_commands
                     && caps.slash_commands != commands
                 {
@@ -1187,6 +1276,7 @@ impl Live {
                         account,
                         capabilities: updated,
                     });
+                    self.save_options();
                 }
             }
             SessionNotice::ModeChanged { session, mode } => {
@@ -1215,7 +1305,21 @@ impl Live {
                 self.refresh(account);
             }
             SessionNotice::Disconnected { session } => {
-                self.agents.remove(&session);
+                if self
+                    .agents
+                    .get(&session)
+                    .is_some_and(|handle| handle.is_closed())
+                {
+                    self.agents.remove(&session);
+                }
+            }
+            SessionNotice::EffortChanged { session, effort } => {
+                let config = self.configs.entry(session).or_default();
+                if config.effort.as_deref() != Some(effort.as_str()) {
+                    config.effort = Some(effort);
+                    let config = config.clone();
+                    self.emit(EngineEvent::SessionConfig { session, config });
+                }
             }
         }
     }
@@ -2196,7 +2300,86 @@ mod tests {
                 None => panic!("the engine stopped"),
             }
         }
-        spawned.recv().await.expect("the prompt started an agent")
+        let mut last = spawned.recv().await.expect("the prompt started an agent");
+        while let Ok(next) = spawned.try_recv() {
+            last = next;
+        }
+        last
+    }
+
+    #[tokio::test]
+    async fn a_new_chat_starts_its_agent_before_the_first_prompt_without_an_error() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (connector, mut spawned) = recording_connector();
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.path().to_owned(),
+                adopt: false,
+                workspace: Some(workspace.path().to_owned()),
+            },
+            connector,
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected snapshot");
+        };
+        engine
+            .commands
+            .send(EngineCommand::CreateSession {
+                account: AccountSlot::CodexMain.id(),
+                project: snapshot.workspace.unwrap(),
+            })
+            .unwrap();
+        let (label, _, _) = spawned.recv().await.expect("the new chat started an agent");
+        assert_eq!(label, "Codex");
+        let quiet = tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                match engine.events.recv().await {
+                    Some(EngineEvent::Agent {
+                        event: AgentEvent::Error(error),
+                        ..
+                    }) => return Some(error.message),
+                    Some(EngineEvent::SessionStatus { status, .. })
+                        if status != SessionStatus::Idle =>
+                    {
+                        return Some(format!("{status:?}"));
+                    }
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+        })
+        .await;
+        assert!(
+            matches!(quiet, Err(_) | Ok(None)),
+            "a warm start must not touch the chat: {quiet:?}"
+        );
+    }
+
+    #[test]
+    fn saved_agent_options_replace_the_defaults_at_startup() {
+        let data = tempfile::tempdir().unwrap();
+        let account = AccountSlot::CodexMain.id();
+        let saved = vec![SavedOptions {
+            account,
+            models: vec![ModelInfo {
+                id: "gpt-real".into(),
+                label: "GPT Real".into(),
+            }],
+            modes: Vec::new(),
+            efforts: vec!["low".into(), "max".into()],
+        }];
+        std::fs::write(
+            data.path().join(OPTIONS_FILE),
+            serde_json::to_string(&saved).unwrap(),
+        )
+        .unwrap();
+        let mut caps = HashMap::from([(account, capabilities(ProviderId::Codex))]);
+        assert!(caps[&account].models.is_empty());
+        load_options(data.path(), &mut caps);
+        assert_eq!(caps[&account].models[0].id, "gpt-real");
+        assert_eq!(caps[&account].efforts, ["low", "max"]);
+        assert!(!caps[&account].modes.is_empty());
     }
 
     #[tokio::test]
@@ -2712,7 +2895,11 @@ mod tests {
             }
         }
         assert_eq!(reply, "hello from alt");
-        assert_eq!(keys.try_recv().unwrap().as_deref(), Some("alt-secret-key"));
+        let keys: Vec<Option<String>> = std::iter::from_fn(|| keys.try_recv().ok()).collect();
+        assert_eq!(
+            keys.last().cloned().flatten().as_deref(),
+            Some("alt-secret-key")
+        );
     }
 
     #[tokio::test]

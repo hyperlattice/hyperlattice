@@ -1,6 +1,6 @@
 use crate::agent::{
     AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, SessionControl, SessionNotice,
-    auto_approval, cancel_startup, clip_tail, fail_session, last_stderr,
+    auto_approval, cancel_startup, clip_tail, fail_session, last_stderr, startup_failed,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
@@ -84,6 +84,8 @@ struct Client {
     seen_tools: HashSet<String>,
     streamed: HashSet<String>,
     last_text: Option<String>,
+    efforts: HashMap<String, (Vec<String>, Option<String>)>,
+    default_model: Option<String>,
 }
 
 async fn run_session(
@@ -105,10 +107,14 @@ async fn run_session(
             tokio::select! {
                 result = &mut init => match result {
                     Ok(Ok(client)) => break client,
-                    Ok(Err(message)) => return fail_session(&events, &notices, session, message),
+                    Ok(Err(message)) => {
+                        let quiet = spec.warm && queue.is_empty();
+                        return startup_failed(&events, &notices, session, message, quiet);
+                    }
                     Err(_) => {
                         let message = format!("Timed out starting {}.", spec.label);
-                        return fail_session(&events, &notices, session, message);
+                        let quiet = spec.warm && queue.is_empty();
+                        return startup_failed(&events, &notices, session, message, quiet);
                     }
                 },
                 control = control_rx.recv() => match control {
@@ -185,6 +191,8 @@ async fn connect(
         seen_tools: HashSet::new(),
         streamed: HashSet::new(),
         last_text: None,
+        efforts: HashMap::new(),
+        default_model: None,
     };
     let label = client.label;
     client
@@ -236,38 +244,82 @@ async fn connect(
             native_id: thread,
         });
     }
-    if let Some(model) = result.get("model").and_then(Value::as_str)
+    let started_model = result
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(model) = &started_model
         && client.config.model.is_none()
     {
         let _ = client.notices.send(SessionNotice::ModelChanged {
             session: client.session,
-            model: model.to_owned(),
+            model: model.clone(),
         });
     }
+    let mut models = Vec::new();
     if let Ok(list) = client.request("model/list", json!({})).await? {
-        let models: Vec<ModelInfo> = list
+        for entry in list
             .get("data")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter(|model| !model["hidden"].as_bool().unwrap_or(false))
-            .filter_map(|model| {
-                let id = model["model"].as_str().or_else(|| model["id"].as_str())?;
-                let label = model["displayName"].as_str().unwrap_or(id);
-                Some(ModelInfo {
-                    id: id.to_owned(),
-                    label: label.to_owned(),
-                })
-            })
-            .collect();
-        if !models.is_empty() {
-            let _ = client.notices.send(SessionNotice::Capabilities {
-                account: client.account,
-                models: Some(models),
-                modes: None,
-                slash_commands: None,
+        {
+            let Some(id) = entry["model"].as_str().or_else(|| entry["id"].as_str()) else {
+                continue;
+            };
+            let label = entry["displayName"].as_str().unwrap_or(id);
+            models.push(ModelInfo {
+                id: id.to_owned(),
+                label: label.to_owned(),
             });
+            let efforts = entry["supportedReasoningEfforts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| {
+                    effort["reasoningEffort"]
+                        .as_str()
+                        .or_else(|| effort.as_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            let default = entry["defaultReasoningEffort"].as_str().map(str::to_owned);
+            client.efforts.insert(id.to_owned(), (efforts, default));
+            if entry["isDefault"].as_bool().unwrap_or(false) {
+                client.default_model = Some(id.to_owned());
+            }
         }
+    }
+    let current = client
+        .config
+        .model
+        .clone()
+        .or(started_model)
+        .or_else(|| client.default_model.clone());
+    let efforts = current
+        .as_deref()
+        .and_then(|model| client.efforts.get(model))
+        .cloned();
+    let _ = client.notices.send(SessionNotice::Capabilities {
+        account: client.account,
+        models: (!models.is_empty()).then_some(models),
+        modes: None,
+        efforts: efforts.as_ref().map(|(efforts, _)| efforts.clone()),
+        slash_commands: None,
+    });
+    let effort = result
+        .get("reasoningEffort")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| efforts.and_then(|(_, default)| default));
+    if let Some(effort) = effort
+        && client.config.effort.is_none()
+    {
+        let _ = client.notices.send(SessionNotice::EffortChanged {
+            session: client.session,
+            effort,
+        });
     }
     Ok(client)
 }
@@ -374,7 +426,20 @@ impl Client {
 
     fn apply(&mut self, setting: SessionSetting) {
         match setting {
-            SessionSetting::Model(value) => self.config.model = Some(value),
+            SessionSetting::Model(value) => {
+                if let Some((efforts, _)) = self.efforts.get(&value)
+                    && !efforts.is_empty()
+                {
+                    let _ = self.notices.send(SessionNotice::Capabilities {
+                        account: self.account,
+                        models: None,
+                        modes: None,
+                        efforts: Some(efforts.clone()),
+                        slash_commands: None,
+                    });
+                }
+                self.config.model = Some(value);
+            }
             SessionSetting::Effort(value) => self.config.effort = Some(value),
             SessionSetting::Mode(value) => self.config.mode = Some(value),
             SessionSetting::Permission(value) => self.config.permission = Some(value),
@@ -1238,6 +1303,7 @@ mod tests {
             native_id: native_id.map(str::to_owned),
             config,
             command: Ok(AgentCommand::default()),
+            warm: false,
         }
     }
 
@@ -1247,6 +1313,13 @@ mod tests {
     }
 
     impl Watch {
+        async fn notice(&mut self) -> SessionNotice {
+            timeout(Duration::from_secs(5), self.notices.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
         async fn agent(&mut self) -> AgentEvent {
             loop {
                 match timeout(Duration::from_secs(5), self.events.recv()).await {
@@ -1281,6 +1354,72 @@ mod tests {
         SessionControl::Prompt {
             text: text.into(),
             attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connected_chat_reports_the_models_efforts_of_its_model_and_its_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, mut watch) = start(
+            spec(dir.path().to_owned(), None, SessionConfig::default()),
+            mock_connector(Vec::new(), |_, mut peer| async move {
+                let init = peer.expect("initialize").await;
+                peer.reply(&init, json!({})).await;
+                peer.expect("initialized").await;
+                let start = peer.expect("thread/start").await;
+                peer.reply(
+                    &start,
+                    json!({ "thread": { "id": "thr" }, "model": "gpt-a" }),
+                )
+                .await;
+                let list = peer.expect("model/list").await;
+                peer.reply(
+                    &list,
+                    json!({ "data": [
+                        { "model": "gpt-a", "displayName": "GPT A", "defaultReasoningEffort": "xhigh",
+                          "supportedReasoningEfforts": [
+                            { "reasoningEffort": "low" }, { "reasoningEffort": "xhigh" }, { "reasoningEffort": "max" }
+                          ] },
+                        { "model": "gpt-b", "displayName": "GPT B", "defaultReasoningEffort": "low",
+                          "supportedReasoningEfforts": [{ "reasoningEffort": "minimal" }, { "reasoningEffort": "low" }] }
+                    ] }),
+                )
+                .await;
+                let _ = peer.lines.next_line().await;
+            }),
+        );
+        let (mut efforts, mut effort) = (None, None);
+        while efforts.is_none() || effort.is_none() {
+            match watch.notice().await {
+                SessionNotice::Capabilities {
+                    models: Some(models),
+                    efforts: list,
+                    ..
+                } => {
+                    assert_eq!(models.len(), 2);
+                    efforts = list;
+                }
+                SessionNotice::EffortChanged { effort: value, .. } => effort = Some(value),
+                _ => {}
+            }
+        }
+        assert_eq!(efforts.unwrap(), ["low", "xhigh", "max"]);
+        assert_eq!(effort.as_deref(), Some("xhigh"));
+        handle
+            .send(SessionControl::SetSetting(SessionSetting::Model(
+                "gpt-b".into(),
+            )))
+            .unwrap();
+        loop {
+            if let SessionNotice::Capabilities {
+                efforts: Some(list),
+                models: None,
+                ..
+            } = watch.notice().await
+            {
+                assert_eq!(list, ["minimal", "low"]);
+                break;
+            }
         }
     }
 

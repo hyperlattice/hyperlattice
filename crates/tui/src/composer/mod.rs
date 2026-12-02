@@ -438,7 +438,7 @@ fn configure(cx: &UpdateCx, kind: SettingKind, title: &str) -> Vec<Action> {
     if items.is_empty() {
         return vec![Action::Notify(Notice {
             level: NoticeLevel::Info,
-            text: format!("{title} has no options for this account."),
+            text: format!("{title} options appear once this chat connects to its agent."),
         })];
     }
     vec![Action::OpenPicker(Spec {

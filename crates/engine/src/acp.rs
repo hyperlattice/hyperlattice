@@ -1,6 +1,7 @@
 use crate::agent::{
     AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, SessionControl, SessionNotice,
     auto_approval, cancel_startup, compact_prompt, fail_session, last_stderr, review_prompt,
+    startup_failed,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
@@ -69,16 +70,14 @@ async fn run_session(
                 result = &mut init => match result {
                     Ok(Ok(client)) => break client,
                     Ok(Err(message)) => {
-                        fail_session(&events, &notices, session, message);
+                        let quiet = spec.warm && queued_prompts.is_empty();
+                        startup_failed(&events, &notices, session, message, quiet);
                         return;
                     }
                     Err(_) => {
-                        fail_session(
-                            &events,
-                            &notices,
-                            session,
-                            format!("Timed out starting {}.", spec.label),
-                        );
+                        let message = format!("Timed out starting {}.", spec.label);
+                        let quiet = spec.warm && queued_prompts.is_empty();
+                        startup_failed(&events, &notices, session, message, quiet);
                         return;
                     }
                 },
@@ -148,6 +147,8 @@ struct AcpClient {
     advertised_models: HashSet<String>,
     model_config_id: Option<String>,
     mode_config_id: Option<String>,
+    effort_config_id: Option<String>,
+    speed_config_id: Option<String>,
     active_prompt_id: Option<u64>,
     permission: Option<String>,
     pending_permissions: HashMap<RequestId, PendingPermission>,
@@ -185,6 +186,8 @@ async fn connect_and_initialize(
         advertised_models: HashSet::new(),
         model_config_id: None,
         mode_config_id: None,
+        effort_config_id: None,
+        speed_config_id: None,
         active_prompt_id: None,
         permission: spec.config.permission.clone(),
         pending_permissions: HashMap::new(),
@@ -285,6 +288,14 @@ async fn connect_and_initialize(
         let _ = client
             .apply_setting(&SessionSetting::Model(model.to_owned()))
             .await;
+    }
+    if let Some(effort) = spec.config.effort.as_deref() {
+        let _ = client
+            .apply_setting(&SessionSetting::Effort(effort.to_owned()))
+            .await;
+    }
+    if spec.config.fast {
+        let _ = client.apply_setting(&SessionSetting::Fast(true)).await;
     }
     Ok(client)
 }
@@ -628,6 +639,21 @@ impl AcpClient {
         Ok(())
     }
 
+    async fn set_config_option(&mut self, config_id: &str, value: &str) -> Result<(), String> {
+        let id = self.next_id();
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": self.acp_session_id,
+                "configId": config_id,
+                "value": value
+            }
+        }))
+        .await
+    }
+
     async fn apply_setting(&mut self, setting: &SessionSetting) -> Result<(), String> {
         match setting {
             SessionSetting::Permission(mode) => {
@@ -661,6 +687,17 @@ impl AcpClient {
                     .await
                 }
             }
+            SessionSetting::Effort(effort) => match self.effort_config_id.clone() {
+                Some(config_id) => self.set_config_option(&config_id, effort).await,
+                None => Ok(()),
+            },
+            SessionSetting::Fast(fast) => match self.speed_config_id.clone() {
+                Some(config_id) => {
+                    self.set_config_option(&config_id, if *fast { "on" } else { "off" })
+                        .await
+                }
+                None => Ok(()),
+            },
             SessionSetting::Model(model) if self.advertised_models.contains(model) => {
                 let id = self.next_id();
                 if let Some(config_id) = &self.model_config_id {
@@ -950,6 +987,7 @@ impl AcpClient {
                     account: self.account,
                     models: None,
                     modes: None,
+                    efforts: None,
                     slash_commands: Some(commands),
                 });
             }
@@ -987,8 +1025,8 @@ impl AcpClient {
                 }
             }
             "config_option_update" => {
-                let (models, modes) = self.parse_config_options(update.get("configOptions"));
-                self.publish_options(models, modes);
+                let options = self.parse_config_options(update.get("configOptions"));
+                self.publish_options(options);
             }
             _ => {}
         }
@@ -1051,43 +1089,71 @@ impl AcpClient {
             });
         }
 
-        let (cfg_models, cfg_modes) = self.parse_config_options(result.get("configOptions"));
-        if !cfg_models.is_empty() {
-            models = cfg_models;
+        let configured = self.parse_config_options(result.get("configOptions"));
+        if !configured.models.is_empty() {
+            models = configured.models;
         }
-        if !cfg_modes.is_empty() {
-            modes = cfg_modes;
+        if !configured.modes.is_empty() {
+            modes = configured.modes;
         }
 
-        self.publish_options(models, modes);
+        self.publish_options(Options {
+            models,
+            modes,
+            efforts: configured.efforts,
+        });
     }
 
-    fn publish_options(&mut self, models: Vec<ModelInfo>, modes: Vec<ModeInfo>) {
+    fn publish_options(&mut self, options: Options) {
+        let Options {
+            models,
+            modes,
+            efforts,
+        } = options;
         for mode in &modes {
             self.advertised_modes.insert(mode.id.clone());
         }
         for model in &models {
             self.advertised_models.insert(model.id.clone());
         }
-        if !models.is_empty() || !modes.is_empty() {
+        if !models.is_empty() || !modes.is_empty() || !efforts.is_empty() {
             let _ = self.notices.send(SessionNotice::Capabilities {
                 account: self.account,
                 models: (!models.is_empty()).then_some(models),
                 modes: (!modes.is_empty()).then_some(modes),
+                efforts: (!efforts.is_empty()).then_some(efforts),
                 slash_commands: None,
             });
         }
     }
 
-    fn parse_config_options(&mut self, options: Option<&Value>) -> (Vec<ModelInfo>, Vec<ModeInfo>) {
-        let mut models = Vec::new();
-        let mut modes = Vec::new();
+    fn parse_config_options(&mut self, options: Option<&Value>) -> Options {
+        let mut parsed = Options::default();
         for option in options.and_then(Value::as_array).into_iter().flatten() {
             let Some(id) = option.get("id").and_then(Value::as_str) else {
                 continue;
             };
             let category = option.get("category").and_then(Value::as_str);
             let entries = collect_select_options(option.get("options"));
+            let current = option
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if category == Some("thought_level") || id == "effort" {
+                self.effort_config_id = Some(id.to_owned());
+                if let Some(current) = current {
+                    let _ = self.notices.send(SessionNotice::EffortChanged {
+                        session: self.session,
+                        effort: current.to_owned(),
+                    });
+                }
+                parsed.efforts = entries.into_iter().map(|(value, _)| value).collect();
+                continue;
+            }
+            if category == Some("speed") || id == "fast" {
+                self.speed_config_id = Some(id.to_owned());
+                continue;
+            }
             if category == Some("model") || id == "model" {
                 self.model_config_id = Some(id.to_owned());
                 if let Some(current) = option
@@ -1100,7 +1166,7 @@ impl AcpClient {
                         model: current.to_owned(),
                     });
                 }
-                models = entries
+                parsed.models = entries
                     .into_iter()
                     .map(|(value, label)| ModelInfo { id: value, label })
                     .collect();
@@ -1116,14 +1182,21 @@ impl AcpClient {
                         mode: current.to_owned(),
                     });
                 }
-                modes = entries
+                parsed.modes = entries
                     .into_iter()
                     .map(|(value, label)| ModeInfo { id: value, label })
                     .collect();
             }
         }
-        (models, modes)
+        parsed
     }
+}
+
+#[derive(Default)]
+struct Options {
+    models: Vec<ModelInfo>,
+    modes: Vec<ModeInfo>,
+    efforts: Vec<String>,
 }
 
 fn collect_select_options(value: Option<&Value>) -> Vec<(String, String)> {
@@ -1402,6 +1475,7 @@ mod tests {
             native_id,
             config: hl_core::SessionConfig::default(),
             command: Ok(crate::agent::AgentCommand::default()),
+            warm: false,
         }
     }
 
@@ -1713,6 +1787,80 @@ mod tests {
         }
         assert_eq!(bound.as_deref(), Some("devin-sess-1"));
         assert!(saw_cmd);
+    }
+
+    #[tokio::test]
+    async fn effort_comes_from_the_thought_level_option_and_is_set_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = test_spec(dir.path().to_owned(), None);
+        let (seen_tx, mut seen) = mpsc::unbounded_channel::<Value>();
+        let connector = mock_connector(Vec::new(), move |_, mut peer| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                let init = peer.read().await;
+                peer.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                    .await;
+                let created = peer.read().await;
+                assert_eq!(created["method"], "session/new");
+                peer.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": created["id"],
+                    "result": {
+                        "sessionId": "s-1",
+                        "configOptions": [
+                            { "id": "model", "category": "model", "currentValue": "opus",
+                              "options": [{ "value": "opus", "name": "Opus" }, { "value": "sonnet", "name": "Sonnet" }] },
+                            { "id": "effort", "category": "thought_level", "currentValue": "xhigh",
+                              "options": [{ "value": "low", "name": "Low" }, { "value": "xhigh", "name": "Xhigh" }, { "value": "max", "name": "Max" }] },
+                            { "id": "fast", "category": "speed", "currentValue": "off",
+                              "options": [{ "value": "off", "name": "Off" }, { "value": "on", "name": "On" }] }
+                        ]
+                    }
+                }))
+                .await;
+                for _ in 0..2 {
+                    let _ = seen_tx.send(peer.read().await);
+                }
+                let _ = peer.lines.next_line().await;
+            }
+        });
+        let (events_tx, _events) = mpsc::unbounded_channel();
+        let (notices_tx, mut notices) = mpsc::unbounded_channel();
+        let handle = spawn_session(spec, connector, events_tx, notices_tx);
+        let (mut efforts, mut effort) = (None, None);
+        while efforts.is_none() || effort.is_none() {
+            match tokio::time::timeout(Duration::from_secs(5), notices.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                SessionNotice::Capabilities {
+                    efforts: Some(list),
+                    ..
+                } => efforts = Some(list),
+                SessionNotice::EffortChanged { effort: value, .. } => effort = Some(value),
+                _ => {}
+            }
+        }
+        assert_eq!(efforts.unwrap(), ["low", "xhigh", "max"]);
+        assert_eq!(effort.as_deref(), Some("xhigh"));
+        handle
+            .send(SessionControl::SetSetting(SessionSetting::Effort(
+                "max".into(),
+            )))
+            .unwrap();
+        handle
+            .send(SessionControl::SetSetting(SessionSetting::Fast(true)))
+            .unwrap();
+        for (config, value) in [("effort", "max"), ("fast", "on")] {
+            let sent = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent["method"], "session/set_config_option");
+            assert_eq!(sent["params"]["configId"], config);
+            assert_eq!(sent["params"]["value"], value);
+        }
     }
 
     #[tokio::test]
