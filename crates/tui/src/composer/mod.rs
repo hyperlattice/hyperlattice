@@ -2331,6 +2331,23 @@ struct SlashEntry {
     command: Command,
 }
 
+fn slash_usage(name: &str) -> &'static str {
+    match name {
+        "side" | "steer" | "queue" => " <prompt>",
+        "compact" => " [instructions]",
+        "review" => " [target]",
+        "goal" => " <text>",
+        "cd" | "mention" | "add-dir" => " <path>",
+        "rename" => " [title]",
+        "export" | "import" => " [path]",
+        "find" => " <text>",
+        "commit" => " [message]",
+        "worktree" => " [branch]",
+        "statusline" => " [items]",
+        _ => "",
+    }
+}
+
 const SLASH_ALIASES: &[(&str, &str)] = &[
     ("new", "session.new"),
     ("clear", "session.clear"),
@@ -2573,7 +2590,12 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         buf.set_stringn(
             inner.x,
             y,
-            format!("/{}  {}", entry.name, entry.title),
+            format!(
+                "/{}{}  {}",
+                entry.name,
+                slash_usage(&entry.name),
+                entry.title
+            ),
             inner.width as usize,
             style,
         );
@@ -2843,6 +2865,9 @@ mod tests {
         press(&mut state, "alt+4");
         let entries = super::slash_entries("", &state.model, state.model.active, &state.commands);
         assert!(!entries.is_empty());
+        assert_eq!(super::slash_usage("goal"), " <text>");
+        assert_eq!(super::slash_usage("review"), " [target]");
+        assert_eq!(super::slash_usage("cd"), " <path>");
         assert!(
             entries.iter().all(|entry| !entry.name.contains('.')),
             "found dotted slash command names: {:?}",
