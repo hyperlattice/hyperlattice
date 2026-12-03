@@ -9,7 +9,9 @@ use crate::{composer, inspector, notices, review, settings, terminal as shell, t
 use chrono::Utc;
 use eyre::Result;
 use futures_util::StreamExt;
-use hl_core::{EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId};
+use hl_core::{
+    AgentEvent, EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId,
+};
 use hl_engine::EngineHandle;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use process_wrap::std::ChildWrapper;
@@ -1446,10 +1448,56 @@ async fn hand_off(
     }
 }
 
+fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Result<(), EngineEvent> {
+    match (current, next) {
+        (
+            EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta(text),
+            },
+            EngineEvent::Agent {
+                session: next_session,
+                event: AgentEvent::TextDelta(next_text),
+            },
+        ) if session == &next_session => {
+            text.push_str(&next_text);
+            Ok(())
+        }
+        (
+            EngineEvent::Agent {
+                session,
+                event: AgentEvent::ThoughtDelta(text),
+            },
+            EngineEvent::Agent {
+                session: next_session,
+                event: AgentEvent::ThoughtDelta(next_text),
+            },
+        ) if session == &next_session => {
+            text.push_str(&next_text);
+            Ok(())
+        }
+        (_, next) => Err(next),
+    }
+}
+
 async fn pump_engine(mut events: mpsc::UnboundedReceiver<EngineEvent>, actions: ActionSender) {
-    while let Some(event) = events.recv().await {
-        if actions.send(Action::Engine(event)).is_err() {
-            break;
+    while let Some(first) = events.recv().await {
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH {
+            let Ok(next) = events.try_recv() else {
+                break;
+            };
+            if let Some(last) = batch.last_mut() {
+                match merge_engine_event(last, next) {
+                    Ok(()) => continue,
+                    Err(next) => batch.push(next),
+                }
+            }
+        }
+        for event in batch {
+            if actions.send(Action::Engine(event)).is_err() {
+                return;
+            }
         }
     }
 }
@@ -2602,6 +2650,34 @@ mod tests {
     }
 
     use hl_core::SessionId;
+
+    #[test]
+    fn adjacent_stream_deltas_coalesce() {
+        let session = SessionId::random();
+        let mut current = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta("hello".into()),
+        };
+        let next = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta(" world".into()),
+        };
+        assert!(merge_engine_event(&mut current, next).is_ok());
+        let EngineEvent::Agent {
+            event: AgentEvent::TextDelta(text),
+            ..
+        } = &current
+        else {
+            panic!("text delta remains");
+        };
+        assert_eq!(text, "hello world");
+
+        let other = EngineEvent::Agent {
+            session,
+            event: AgentEvent::ThoughtDelta("thinking".into()),
+        };
+        assert!(merge_engine_event(&mut current, other).is_err());
+    }
 
     fn git_ok(cwd: &Path, args: &[&str]) {
         let output = git_command(cwd).args(args).output().unwrap();
