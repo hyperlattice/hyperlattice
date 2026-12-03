@@ -30,6 +30,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Stdout, Write, stdout};
 #[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1436,14 +1438,77 @@ struct OutputCapture {
 struct PipeCapture {
     output: Arc<Mutex<OutputCapture>>,
     done: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 }
 
+impl PipeCapture {
+    fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn output_capture() -> (Arc<Mutex<OutputCapture>>, Arc<AtomicBool>, Arc<AtomicBool>) {
+    (
+        Arc::new(Mutex::new(OutputCapture {
+            bytes: Vec::new(),
+            truncated: false,
+        })),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+fn append_capture(capture: &Arc<Mutex<OutputCapture>>, chunk: &[u8], count: usize) {
+    if let Ok(mut capture) = capture.lock() {
+        let room = INLINE_SHELL_OUTPUT_LIMIT.saturating_sub(capture.bytes.len());
+        capture.bytes.extend_from_slice(&chunk[..count.min(room)]);
+        capture.truncated |= count > room;
+    }
+}
+
+#[cfg(unix)]
+fn capture_output(pipe: impl Read + AsFd + Send + 'static) -> PipeCapture {
+    let (capture, done, stop) = output_capture();
+    let writer = Arc::clone(&capture);
+    let finished = Arc::clone(&done);
+    let stopping = Arc::clone(&stop);
+    thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut chunk = [0; 8192];
+        loop {
+            if stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut fds = [rustix::event::PollFd::new(
+                &pipe,
+                rustix::event::PollFlags::IN | rustix::event::PollFlags::HUP,
+            )];
+            let wait = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            };
+            match rustix::event::poll(&mut fds, Some(&wait)) {
+                Ok(0) => continue,
+                Ok(_) => match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => append_capture(&writer, &chunk, count),
+                },
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+        }
+        finished.store(true, Ordering::SeqCst);
+    });
+    PipeCapture {
+        output: capture,
+        done,
+        stop,
+    }
+}
+
+#[cfg(not(unix))]
 fn capture_output(pipe: impl Read + Send + 'static) -> PipeCapture {
-    let capture = Arc::new(Mutex::new(OutputCapture {
-        bytes: Vec::new(),
-        truncated: false,
-    }));
-    let done = Arc::new(AtomicBool::new(false));
+    let (capture, done, stop) = output_capture();
     let writer = Arc::clone(&capture);
     let finished = Arc::clone(&done);
     thread::spawn(move || {
@@ -1452,13 +1517,7 @@ fn capture_output(pipe: impl Read + Send + 'static) -> PipeCapture {
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(count) => {
-                    if let Ok(mut capture) = writer.lock() {
-                        let room = INLINE_SHELL_OUTPUT_LIMIT.saturating_sub(capture.bytes.len());
-                        capture.bytes.extend_from_slice(&chunk[..count.min(room)]);
-                        capture.truncated |= count > room;
-                    }
-                }
+                Ok(count) => append_capture(&writer, &chunk, count),
             }
         }
         finished.store(true, Ordering::SeqCst);
@@ -1466,6 +1525,7 @@ fn capture_output(pipe: impl Read + Send + 'static) -> PipeCapture {
     PipeCapture {
         output: capture,
         done,
+        stop,
     }
 }
 
@@ -1594,6 +1654,12 @@ fn run_inline_shell_bounded(
         && drain_started.elapsed() < Duration::from_millis(100)
     {
         thread::sleep(Duration::from_millis(1));
+    }
+    if let Some(capture) = &stdout_capture {
+        capture.stop();
+    }
+    if let Some(capture) = &stderr_capture {
+        capture.stop();
     }
     let (out, out_truncated) = stdout_capture
         .as_ref()
@@ -2298,6 +2364,21 @@ mod tests {
     use super::*;
     use crate::testing;
     use chrono::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_threads_stop_while_pipe_writers_remain_open() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let capture = capture_output(reader);
+        capture.stop();
+        for _ in 0..100 {
+            if capture.done.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(capture.done.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn import_reads_are_bounded_and_utf8_checked() {
