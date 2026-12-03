@@ -29,6 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
 tokio.workspace = true
+tempfile.workspace = true
 toml.workspace = true
 tui-term.workspace = true
 unicode-width.workspace = true
@@ -36,4 +37,3 @@ uuid.workspace = true
 vt100.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true

@@ -1157,15 +1157,24 @@ fn run_inline_shell(cwd: &Path, command: &str) -> (String, Option<i32>) {
     }
 }
 
+fn create_prompt_file(initial: &str) -> Result<tempfile::TempPath, String> {
+    let mut file = tempfile::Builder::new()
+        .prefix("hyperlattice-prompt-")
+        .suffix(".md")
+        .tempfile()
+        .map_err(|err| format!("Could not create temp prompt file: {err}"))?;
+    file.write_all(initial.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|err| format!("Could not write temp prompt file: {err}"))?;
+    Ok(file.into_temp_path())
+}
+
 async fn edit_in_external_editor(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     input: &mpsc::UnboundedSender<InputControl>,
     initial: &str,
 ) -> Result<Option<String>, String> {
-    let path =
-        std::env::temp_dir().join(format!("hyperlattice-prompt-{}.md", uuid::Uuid::new_v4()));
-    std::fs::write(&path, initial)
-        .map_err(|err| format!("Could not create temp prompt file: {err}"))?;
+    let path = create_prompt_file(initial)?;
     let editor = std::env::var_os("VISUAL")
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("EDITOR").filter(|value| !value.is_empty()))
@@ -1865,6 +1874,22 @@ mod tests {
         git_ok(&root, &["add", "README.md"]);
         git_ok(&root, &["commit", "-m", "initial"]);
         (dir, root)
+    }
+
+    #[test]
+    fn prompt_files_keep_the_initial_draft() {
+        let file = create_prompt_file("draft prompt").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "draft prompt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_files_are_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let file = create_prompt_file("secret draft").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
     #[test]
