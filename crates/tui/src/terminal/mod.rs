@@ -586,14 +586,23 @@ fn close_pane_at(
     let pane = tab.panes.remove(pane_index);
     actions.push(effect(Operation::Close(pane.id)));
     if tab.panes.is_empty() {
+        let selected_tab = state.tab;
         state.tabs.remove(tab_index);
-        state.tab = state.tab.min(state.tabs.len().saturating_sub(1));
+        state.tab = if tab_index < selected_tab {
+            selected_tab - 1
+        } else {
+            selected_tab.min(state.tabs.len().saturating_sub(1))
+        };
         state.open = !state.tabs.is_empty();
     } else {
         if let Some(splits) = tab.splits.clone().without(pane.id) {
             tab.splits = splits;
         }
-        tab.active = tab.active.min(tab.panes.len() - 1);
+        if tab.active > pane_index {
+            tab.active -= 1;
+        } else {
+            tab.active = tab.active.min(tab.panes.len() - 1);
+        }
         tab.zoomed &= tab.panes.len() > 1;
     }
 }
