@@ -622,6 +622,15 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                 (index * (plot_width - 1)) / (count - 1)
             }
     };
+    let continuous_x = |index: usize| {
+        axis_x as f64
+            + 1.0
+            + if count == 1 {
+                plot_width as f64 / 2.0
+            } else {
+                index as f64 * (plot_width - 1) as f64 / (count - 1) as f64
+            }
+    };
     for canvas in canvases.iter_mut().take(height) {
         canvas.put_text(axis_x, "│");
     }
@@ -679,34 +688,29 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                     .values
                     .iter()
                     .enumerate()
-                    .map(|(index, value)| (point_x(index), row_position(*value), *value))
+                    .map(|(index, value)| (continuous_x(index), row_position(*value), *value))
                     .collect();
                 for window in points.windows(2) {
                     let [(x1, y1, _), (x2, y2, _)] = window else {
                         continue;
                     };
-                    if x1 == x2 {
-                        let low = (*y1).min(*y2).max(0.0).ceil() as usize;
-                        let high = (*y1).max(*y2).min((height - 1) as f64).floor();
-                        if high >= low as f64 {
-                            for canvas in canvases.iter_mut().take(high as usize + 1).skip(low) {
-                                canvas.put_text(*x1, "·");
-                            }
-                        }
-                    } else {
-                        for x in *x1..=*x2 {
-                            let ratio = (x - *x1) as f64 / (*x2 - *x1) as f64;
-                            let y = *y1 + (*y2 - *y1) * ratio;
-                            if (0.0..=(height - 1) as f64).contains(&y) {
-                                canvases[y.round() as usize].put_text(x, "·");
-                            }
+                    let (dx, dy) = (x2 - x1, y2 - y1);
+                    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+                    for step in 0..=steps {
+                        let fraction = step as f64 / steps as f64;
+                        let x = x1 + dx * fraction;
+                        let y = y1 + dy * fraction;
+                        if (0.0..=(height - 1) as f64).contains(&y)
+                            && (axis_x + 1..=axis_x + plot_width).contains(&(x.round() as usize))
+                        {
+                            canvases[y.round() as usize].put_text(x.round() as usize, "·");
                         }
                     }
                 }
                 if count <= plot_width {
                     for (x, y, value) in points {
                         if (y_min..=y_max).contains(&value) {
-                            canvases[y.round() as usize].put_text(x, mark);
+                            canvases[y.round() as usize].put_text(x.round() as usize, mark);
                         }
                     }
                 }
@@ -1377,6 +1381,17 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn steep_xy_chart_lines_keep_visible_crossings() {
+        let mut values = vec![50; 40];
+        values[1] = -100;
+        values[2] = 200;
+        let values: Vec<String> = values.into_iter().map(|value| value.to_string()).collect();
+        let source = format!("xychart\ny-axis 0 --> 100\nline [{}]", values.join(", "));
+        let rows = render(&source, 32).unwrap();
+        assert!(rows[1..7].iter().any(|row| row.contains('·')), "{rows:?}");
     }
 
     #[test]
