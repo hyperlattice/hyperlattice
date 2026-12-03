@@ -34,7 +34,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -46,6 +46,7 @@ const MAX_BATCH: usize = 512;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
+const SHELL_OUTPUT_CREDIT: usize = 256 * 1024;
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -556,14 +557,56 @@ async fn event_loop(
     }
 }
 
+struct ShellFlow {
+    credit: Mutex<usize>,
+    available: Condvar,
+    closed: AtomicBool,
+}
+
+impl ShellFlow {
+    fn new() -> Self {
+        Self {
+            credit: Mutex::new(SHELL_OUTPUT_CREDIT),
+            available: Condvar::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        let mut credit = self.credit.lock().unwrap();
+        while *credit < bytes && !self.closed.load(Ordering::SeqCst) {
+            credit = self.available.wait(credit).unwrap();
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        *credit -= bytes;
+        true
+    }
+
+    fn restore(&self, bytes: usize) {
+        let mut credit = self.credit.lock().unwrap();
+        *credit = (*credit + bytes).min(SHELL_OUTPUT_CREDIT);
+        drop(credit);
+        self.available.notify_all();
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.available.notify_all();
+    }
+}
+
 struct ShellProcess {
     input: std::sync::mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
+    flow: Arc<ShellFlow>,
 }
 
 impl Drop for ShellProcess {
     fn drop(&mut self) {
+        self.flow.close();
         let _ = self.killer.kill();
     }
 }
@@ -609,10 +652,13 @@ fn open_shell(
     let killer = child.clone_killer();
 
     let output = actions.clone();
+    let flow = Arc::new(ShellFlow::new());
+    let reading = Arc::clone(&flow);
     std::thread::spawn(move || {
         let mut bytes = [0; 8192];
         while let Ok(count) = reader.read(&mut bytes) {
             if count == 0
+                || !reading.take(count)
                 || output
                     .send(Action::Terminal(shell::Msg::Output {
                         pane,
@@ -645,6 +691,7 @@ fn open_shell(
         input,
         killer,
         master: pty.master,
+        flow,
     })
 }
 
@@ -676,6 +723,12 @@ fn shell_operation(
         shell::Operation::Write { pane, bytes } => {
             if let Some(shell) = shells.get(&pane) {
                 let _ = shell.input.send(bytes);
+            }
+            None
+        }
+        shell::Operation::Acknowledge { pane, bytes } => {
+            if let Some(shell) = shells.get(&pane) {
+                shell.flow.restore(bytes);
             }
             None
         }
@@ -2176,6 +2229,36 @@ mod tests {
         let file = create_prompt_file("secret draft").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    #[test]
+    fn shell_flow_blocks_until_output_is_acknowledged() {
+        let flow = Arc::new(ShellFlow::new());
+        assert!(flow.take(SHELL_OUTPUT_CREDIT));
+        let reading = Arc::clone(&flow);
+        let (done, waiting) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            assert!(reading.take(1));
+            done.send(()).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(waiting.try_recv().is_err());
+        flow.restore(1);
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn shell_flow_close_unblocks_a_waiting_reader() {
+        let flow = Arc::new(ShellFlow::new());
+        assert!(flow.take(SHELL_OUTPUT_CREDIT));
+        let reading = Arc::clone(&flow);
+        let reader = std::thread::spawn(move || assert!(!reading.take(1)));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        flow.close();
+        reader.join().unwrap();
     }
 
     #[test]

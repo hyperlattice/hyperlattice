@@ -74,6 +74,10 @@ pub enum Operation {
         pane: PaneId,
         bytes: Vec<u8>,
     },
+    Acknowledge {
+        pane: PaneId,
+        bytes: usize,
+    },
     Close(PaneId),
 }
 
@@ -1047,11 +1051,20 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         }
         Msg::Output { pane, bytes } => {
             if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
+                let consumed = bytes.len();
                 parser.process(&bytes);
-                let bytes = std::mem::take(&mut parser.callbacks_mut().0);
-                if !bytes.is_empty() {
-                    return vec![effect(Operation::Write { pane, bytes })];
+                let replies = std::mem::take(&mut parser.callbacks_mut().0);
+                let mut actions = vec![effect(Operation::Acknowledge {
+                    pane,
+                    bytes: consumed,
+                })];
+                if !replies.is_empty() {
+                    actions.push(effect(Operation::Write {
+                        pane,
+                        bytes: replies,
+                    }));
                 }
+                return actions;
             }
         }
         Msg::Exited(pane) => {
@@ -1444,13 +1457,19 @@ mod tests {
                 bytes: bytes.to_vec(),
             })
         };
-        assert!(update(&mut state, output(b"abc\x1b[6")).is_empty());
+        assert_eq!(
+            update(&mut state, output(b"abc\x1b[6")),
+            vec![Effect::Terminal(Operation::Acknowledge { pane, bytes: 6 })]
+        );
         assert_eq!(
             update(&mut state, output(b"n")),
-            vec![Effect::Terminal(Operation::Write {
-                pane,
-                bytes: b"\x1b[1;4R".to_vec(),
-            })]
+            vec![
+                Effect::Terminal(Operation::Acknowledge { pane, bytes: 1 }),
+                Effect::Terminal(Operation::Write {
+                    pane,
+                    bytes: b"\x1b[1;4R".to_vec(),
+                })
+            ]
         );
         assert!(render(&state).contains("abc"));
         assert_eq!(
