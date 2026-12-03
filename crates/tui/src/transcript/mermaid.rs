@@ -18,9 +18,10 @@ const MAX_NODES: usize = 200;
 const MAX_EDGES: usize = 400;
 
 pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
-    let Some(kind) = source.lines().map(str::trim).find(|line| !line.is_empty()) else {
-        return None;
-    };
+    let kind = source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
     if kind == "sequenceDiagram" {
         sequence(source, width)
     } else if matches!(kind, "stateDiagram" | "stateDiagram-v2") {
