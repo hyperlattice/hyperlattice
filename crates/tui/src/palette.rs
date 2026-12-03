@@ -71,6 +71,7 @@ struct Entry {
     label: String,
     detail: String,
     command: Command,
+    ordinal: usize,
 }
 
 type EntryCache = RefCell<Option<(EntryKey, Rc<Vec<Entry>>)>>;
@@ -84,6 +85,7 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Entry> {
             label: spec.title.clone(),
             detail: String::new(),
             command: Command::new(&spec.id),
+            ordinal: 0,
         });
     let projects = model
         .projects_newest_first()
@@ -92,6 +94,7 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Entry> {
             label: project.name.clone(),
             detail: "Project".into(),
             command: Command::with_arg("project.select", project.id.to_string()),
+            ordinal: 0,
         });
     let sessions = model
         .sessions_by_project_newest_first()
@@ -101,6 +104,7 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Entry> {
             label: session.title.clone(),
             detail: format!("Session / {}", project.name),
             command: Command::with_arg("session.select", session.id.to_string()),
+            ordinal: 0,
         });
     let settings = Page::ALL
         .into_iter()
@@ -109,11 +113,17 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Entry> {
             label: page.title().into(),
             detail: "Settings".into(),
             command: Command::with_arg("settings.open", page.id()),
+            ordinal: 0,
         });
     commands
         .chain(projects)
         .chain(sessions)
         .chain(settings)
+        .enumerate()
+        .map(|(ordinal, mut entry)| {
+            entry.ordinal = ordinal;
+            entry
+        })
         .collect()
 }
 
@@ -139,7 +149,7 @@ fn filter_entries(query: &str, entries: &[Entry]) -> Vec<Entry> {
             Some((rank, entry.clone()))
         })
         .collect();
-    matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    matches.sort_by_key(|(rank, entry)| (std::cmp::Reverse(*rank), entry.ordinal));
     matches.into_iter().map(|(_, entry)| entry).collect()
 }
 
@@ -184,7 +194,10 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Rc<Vec<Entry>> 
             .map(|(key, entries)| (key.query.clone(), Rc::clone(entries)));
         let candidates = previous
             .filter(|(query, _)| {
-                state.query.len() > query.len() && state.query.starts_with(query.as_str())
+                !state.query.contains('!')
+                    && !query.contains('!')
+                    && state.query.len() > query.len()
+                    && state.query.starts_with(query.as_str())
             })
             .map(|(_, entries)| entries)
             .unwrap_or(base);
@@ -371,6 +384,46 @@ mod tests {
             })
             .count();
         assert_eq!(account_screens, 1);
+    }
+
+    #[test]
+    fn extending_an_exclusion_search_reconsiders_previously_excluded_entries() {
+        let app = booted(100, 30);
+        let registry = Registry::builtin();
+        let mut state = State::default();
+        state.query = "!rename".into();
+        let _ = matches(&state, &registry, &app.model);
+        state.query.push('s');
+        let results = matches(&state, &registry, &app.model);
+        assert!(
+            results
+                .iter()
+                .any(|entry| entry.command.id == "session.rename")
+        );
+    }
+
+    #[test]
+    fn typed_and_pasted_tied_results_have_the_same_order() {
+        let mut app = booted(100, 30);
+        app.model.sessions[0].title = "tied result".into();
+        app.model.sessions[1].title = "tied result".into();
+        let registry = Registry::builtin();
+        let mut typed = State::default();
+        for c in "tied".chars() {
+            typed.query.push(c);
+            let _ = matches(&typed, &registry, &app.model);
+        }
+        let mut pasted = State::default();
+        pasted.query = "tied".into();
+        let typed: Vec<_> = matches(&typed, &registry, &app.model)
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect();
+        let pasted: Vec<_> = matches(&pasted, &registry, &app.model)
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect();
+        assert_eq!(typed, pasted);
     }
 
     #[test]
