@@ -83,7 +83,7 @@ fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
             display_math = !display_math;
         }
         offset = end;
-        if fence.is_none() && !display_math && content.trim().is_empty() {
+        if line.ends_with('\n') && fence.is_none() && !display_math && content.trim().is_empty() {
             blocks.push(&text[start..end]);
             start = end;
         }
@@ -151,10 +151,11 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
 }
 
 fn ends_in_blank_line(block: &str) -> bool {
-    block
-        .split_inclusive('\n')
-        .next_back()
-        .is_some_and(|line| line.trim().is_empty())
+    block.ends_with('\n')
+        && block
+            .split_inclusive('\n')
+            .next_back()
+            .is_some_and(|line| line.trim().is_empty())
 }
 
 fn markdown_append_rows(
@@ -1428,6 +1429,24 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(rendered, ["/* start", "middle", "end */ after"]);
+    }
+
+    #[test]
+    fn partial_blank_lines_do_not_split_streamed_markdown() {
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        markdown_rows(&state, &transcript, 0, "alpha\n ", &theme, 80);
+        let text = "alpha\n beta";
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| row.line.to_string().trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&markdown_rows(&state, &transcript, 0, text, &theme, 80)),
+            rows(&markdown_item_rows(&State::default(), text, &theme, 80))
+        );
     }
 
     #[test]
