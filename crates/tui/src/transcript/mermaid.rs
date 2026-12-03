@@ -619,7 +619,7 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
             + if count == 1 {
                 plot_width / 2
             } else {
-                (index * (plot_width - 1)) / (count - 1)
+                ((index * (plot_width - 1)) as f64 / (count - 1) as f64).round() as usize
             }
     };
     let continuous_x = |index: usize| {
@@ -719,10 +719,12 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                         let fraction = step as f64 / steps as f64;
                         let x = x1 + dx * fraction;
                         let y = y1 + dy * fraction;
-                        if (0.0..=(height - 1) as f64).contains(&y)
+                        let visible_y = y >= -1e-9 && y <= (height - 1) as f64 + 1e-9;
+                        if visible_y
                             && (axis_x + 1..=axis_x + plot_width).contains(&(x.round() as usize))
                         {
-                            canvases[y.round() as usize].put_text(x.round() as usize, "·");
+                            let y = y.clamp(0.0, (height - 1) as f64).round() as usize;
+                            canvases[y].put_text(x.round() as usize, "·");
                         }
                     }
                 }
