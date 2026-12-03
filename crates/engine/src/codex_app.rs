@@ -1,6 +1,6 @@
 use crate::agent::{
     AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, RpcLines, SessionControl,
-    SessionNotice, auto_approval, cancel_startup, clip_tail, fail_session, last_stderr,
+    SessionNotice, auto_approval, cancel_startup, clip_tail, fail_session, last_stderr, push_tail,
     startup_failed,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -60,6 +60,31 @@ enum Ask {
     },
 }
 
+#[derive(Default)]
+struct CommandOutputState {
+    command: String,
+    output: String,
+    truncated: bool,
+}
+
+impl CommandOutputState {
+    fn new(command: String) -> Self {
+        Self {
+            command,
+            output: String::new(),
+            truncated: false,
+        }
+    }
+
+    fn streamed_output(&self) -> String {
+        if self.truncated {
+            format!("…{}", self.output)
+        } else {
+            self.output.clone()
+        }
+    }
+}
+
 struct Client {
     session: SessionId,
     account: AccountId,
@@ -82,7 +107,7 @@ struct Client {
     cancelling: bool,
     cancel_deadline: Option<Pin<Box<Sleep>>>,
     asks: HashMap<RequestId, Ask>,
-    tools: HashMap<String, (String, String)>,
+    tools: HashMap<String, CommandOutputState>,
     seen_tools: HashSet<String>,
     streamed: HashSet<String>,
     last_text: Option<String>,
@@ -798,11 +823,11 @@ impl Client {
             "item/commandExecution/outputDelta" => {
                 let item = text("itemId").to_owned();
                 let delta = text("delta").to_owned();
-                if let Some((command, output)) = self.tools.get_mut(&item) {
-                    output.push_str(&delta);
+                if let Some(state) = self.tools.get_mut(&item) {
+                    state.truncated |= push_tail(&mut state.output, &delta, MAX_TOOL_OUTPUT);
                     let content = vec![ToolContent::Terminal {
-                        command: command.clone(),
-                        output: clip_tail(output, MAX_TOOL_OUTPUT),
+                        command: state.command.clone(),
+                        output: state.streamed_output(),
                         exit_code: None,
                     }];
                     self.emit(AgentEvent::ToolUpdate(ToolUpdate {
@@ -918,7 +943,8 @@ impl Client {
         };
         if item["type"] == "commandExecution" {
             let command = item["command"].as_str().unwrap_or_default().to_owned();
-            self.tools.insert(id.to_owned(), (command, String::new()));
+            self.tools
+                .insert(id.to_owned(), CommandOutputState::new(command));
         }
         self.start_tool(id, kind, title, content);
     }
@@ -969,11 +995,16 @@ impl Client {
         self.start_tool(id, tool_kind, title, Vec::new());
         let content = match kind {
             "commandExecution" => {
-                let (command, streamed) = self.tools.remove(id).unwrap_or_default();
-                let output = item["aggregatedOutput"].as_str().unwrap_or(&streamed);
+                let state = self.tools.remove(id).unwrap_or_default();
+                let output = item["aggregatedOutput"].as_str().map_or_else(
+                    || state.streamed_output(),
+                    |output| clip_tail(output, MAX_TOOL_OUTPUT),
+                );
                 vec![ToolContent::Terminal {
-                    command: item["command"].as_str().map_or(command, str::to_owned),
-                    output: clip_tail(output, MAX_TOOL_OUTPUT),
+                    command: item["command"]
+                        .as_str()
+                        .map_or(state.command, str::to_owned),
+                    output,
                     exit_code: item["exitCode"]
                         .as_i64()
                         .and_then(|code| i32::try_from(code).ok()),
@@ -1027,7 +1058,7 @@ impl Client {
                 if let (Some(id), Some(command)) = (&item, command) {
                     self.tools
                         .entry(id.0.clone())
-                        .or_insert_with(|| (command.to_owned(), String::new()));
+                        .or_insert_with(|| CommandOutputState::new(command.to_owned()));
                     self.start_tool(&id.0, ToolKind::Execute, command_title(command), Vec::new());
                 }
                 let title = params
@@ -1790,6 +1821,12 @@ mod tests {
                         json!({ "threadId": thread, "itemId": "c1", "delta": "hi" }),
                     )
                     .await;
+                    let long_output = format!("{}tail", "x".repeat(4500));
+                    peer.notify(
+                        "item/commandExecution/outputDelta",
+                        json!({ "threadId": thread, "itemId": "c1", "delta": long_output }),
+                    )
+                    .await;
                     peer.notify(
                         "item/completed",
                         json!({ "threadId": thread, "item": {
@@ -1902,6 +1939,17 @@ mod tests {
             panic!("expected streamed output");
         };
         assert_eq!(streaming.status, None);
+        let AgentEvent::ToolUpdate(large) = watch.agent().await else {
+            panic!("expected large streamed output");
+        };
+        let Some(ToolContent::Terminal { output, .. }) =
+            large.content.as_ref().and_then(|c| c.first())
+        else {
+            panic!("expected terminal content");
+        };
+        assert!(output.starts_with('…'));
+        assert!(output.ends_with("tail"));
+        assert!(output.len() <= MAX_TOOL_OUTPUT + '…'.len_utf8());
         let AgentEvent::ToolUpdate(done) = watch.agent().await else {
             panic!("expected the finished command");
         };

@@ -373,14 +373,39 @@ pub(crate) fn compact_prompt(instructions: Option<&str>) -> String {
     }
 }
 
+fn tail_start(text: &str, limit: usize) -> usize {
+    let mut start = text.len().saturating_sub(limit);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+pub(crate) fn push_tail(text: &mut String, delta: &str, limit: usize) -> bool {
+    if delta.len() >= limit {
+        let truncated = !text.is_empty() || delta.len() > limit;
+        let start = tail_start(delta, limit);
+        text.clear();
+        text.push_str(&delta[start..]);
+        return truncated;
+    }
+    let overflow = (text.len() + delta.len()).saturating_sub(limit);
+    if overflow > 0 {
+        let mut start = overflow;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text.drain(..start);
+    }
+    text.push_str(delta);
+    overflow > 0
+}
+
 pub(crate) fn clip_tail(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
-    let mut start = text.len() - limit;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = tail_start(text, limit);
     format!("…{}", &text[start..])
 }
 
@@ -502,6 +527,18 @@ mod tests {
             auto_approval(Some("bypass"), ToolKind::Edit, reject_only),
             None
         );
+    }
+
+    #[test]
+    fn push_tail_bounds_streamed_output_without_losing_utf8_boundaries() {
+        let mut output = String::new();
+        assert!(!push_tail(&mut output, "abcd", 4));
+        assert_eq!(output, "abcd");
+        assert!(push_tail(&mut output, "é", 4));
+        assert_eq!(output, "cdé");
+        assert!(push_tail(&mut output, "🙂🙂🙂", 4));
+        assert_eq!(output, "🙂");
+        assert!(output.len() <= 4);
     }
 
     #[tokio::test]
