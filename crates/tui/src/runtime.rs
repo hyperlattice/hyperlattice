@@ -670,9 +670,7 @@ fn retire_shell_action(shells: &mut HashMap<shell::PaneId, ShellProcess>, action
     let remove = if let Some(process) = shells.get_mut(&pane) {
         if exited {
             process.exited = true;
-            process.input.take();
             process.killer.take();
-            process.master.take();
         } else {
             process.drained = true;
         }
