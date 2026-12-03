@@ -492,7 +492,10 @@ fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'st
 }
 
 fn terminal_hint() -> Action {
-    Action::StatusNote("/terminal opens a regular terminal window".into())
+    Action::Notify(Notice {
+        level: NoticeLevel::Hint,
+        text: "/terminal opens a regular terminal window".into(),
+    })
 }
 
 fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
