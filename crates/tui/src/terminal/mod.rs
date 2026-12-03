@@ -940,11 +940,15 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         "terminal.copy" => {
-            let text = state
-                .active()
-                .and_then(|pane| pane.parser.as_ref())
-                .map(|parser| parser.screen().contents())
-                .unwrap_or_default();
+            let text = if state.open {
+                state
+                    .active()
+                    .and_then(|pane| pane.parser.as_ref())
+                    .map(|parser| parser.screen().contents())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             if text.trim().is_empty() {
                 actions.push(Action::Notify(Notice {
                     level: NoticeLevel::Info,
@@ -1618,6 +1622,20 @@ mod tests {
             effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::CopyText(text) if text.contains("copy me"))),
+            "{effects:?}"
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.close")),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(_))),
             "{effects:?}"
         );
     }
