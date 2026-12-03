@@ -17,6 +17,157 @@ const MAX_LINES: usize = 500;
 const MAX_NODES: usize = 200;
 const MAX_EDGES: usize = 400;
 
+pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
+    if source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| line == "sequenceDiagram")
+    {
+        sequence(source, width)
+    } else {
+        flowchart(source, width)
+    }
+}
+
+fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
+    if source.len() > MAX_SOURCE_LEN || source.lines().count() > MAX_LINES {
+        return None;
+    }
+    let mut participants: Vec<String> = Vec::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
+    let mut messages = Vec::new();
+    for line in source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if line == "sequenceDiagram" || line.starts_with("%%") {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("participant ")
+            .or_else(|| line.strip_prefix("actor "))
+        {
+            let (id, label) = rest
+                .split_once(" as ")
+                .map_or((rest, rest), |(id, label)| (id, label));
+            let id = id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            if !participants.iter().any(|known| known == id) {
+                if participants.len() >= MAX_NODES {
+                    return None;
+                }
+                participants.push(id.to_owned());
+            }
+            labels.insert(id.to_owned(), clean(label.trim())?.to_owned());
+            continue;
+        }
+        let mut parsed = None;
+        for arrow in ["-->>", "->>", "-->", "->"] {
+            if let Some((from, rest)) = line.split_once(arrow) {
+                let (to, text) = rest
+                    .split_once(':')
+                    .map_or((rest, ""), |(to, text)| (to, text));
+                parsed = Some((from.trim(), to.trim(), text.trim(), arrow.contains("--")));
+                break;
+            }
+        }
+        let Some((from, to, text, dashed)) = parsed else {
+            continue;
+        };
+        for id in [from, to] {
+            if id.is_empty() {
+                return None;
+            }
+            if !participants.iter().any(|known| known == id) {
+                if participants.len() >= MAX_NODES {
+                    return None;
+                }
+                participants.push(id.to_owned());
+            }
+        }
+        if messages.len() >= MAX_EDGES {
+            return None;
+        }
+        messages.push((
+            from.to_owned(),
+            to.to_owned(),
+            clean_message(text)?.to_owned(),
+            dashed,
+        ));
+    }
+    if participants.len() < 2 || messages.is_empty() {
+        return None;
+    }
+    let lane = (width.max(participants.len()) / participants.len()).clamp(8, 24);
+    if lane * participants.len() > width.max(1) {
+        return None;
+    }
+    let total = lane * participants.len();
+    let center = |index: usize| index * lane + lane / 2;
+    let mut rows = Vec::new();
+    let mut header = vec![' '; total];
+    for (index, id) in participants.iter().enumerate() {
+        let label = labels.get(id).unwrap_or(id);
+        let mut label: String = label.chars().take(lane.saturating_sub(1)).collect();
+        if label.width() + 1 < lane {
+            let pad = (lane - label.width()) / 2;
+            if pad > 0 {
+                label = format!("{}{}", " ".repeat(pad), label);
+            }
+        }
+        for (offset, ch) in label.chars().enumerate() {
+            let at = index * lane + offset;
+            if at < total {
+                header[at] = ch;
+            }
+        }
+    }
+    rows.push(header.into_iter().collect::<String>().trim_end().to_owned());
+    let lifeline = |rows: &mut Vec<String>| {
+        let mut line = vec![' '; total];
+        for index in 0..participants.len() {
+            line[center(index)] = '│';
+        }
+        rows.push(line.into_iter().collect::<String>().trim_end().to_owned());
+    };
+    lifeline(&mut rows);
+    for (from, to, text, dashed) in messages {
+        let from_at = participants.iter().position(|id| id == &from)?;
+        let to_at = participants.iter().position(|id| id == &to)?;
+        let a = center(from_at);
+        let b = center(to_at);
+        let mut line = vec![' '; total];
+        line[a] = '│';
+        line[b] = '│';
+        let (start, end) = if a < b { (a + 1, b) } else { (b, a) };
+        for cell in line.iter_mut().take(end).skip(start) {
+            *cell = if dashed { '┄' } else { '─' };
+        }
+        if a < b {
+            line[b] = '▶';
+        } else {
+            line[b] = '◀';
+        }
+        if !text.is_empty() && end.saturating_sub(start) > 4 {
+            let available = end.saturating_sub(start + 2);
+            let label: String = text.chars().take(available).collect();
+            let label_start = start + (end - start).saturating_sub(label.width()) / 2;
+            for (offset, ch) in label.chars().enumerate() {
+                if label_start + offset < end {
+                    line[label_start + offset] = ch;
+                }
+            }
+        }
+        rows.push(line.into_iter().collect::<String>().trim_end().to_owned());
+        lifeline(&mut rows);
+    }
+    Some(rows)
+}
+
 pub(super) fn flowchart(source: &str, width: usize) -> Option<Vec<String>> {
     if source.len() > MAX_SOURCE_LEN || source.lines().count() > MAX_LINES {
         return None;
@@ -273,6 +424,14 @@ impl<'a> Graph<'a> {
     }
 }
 
+fn clean_message(label: &str) -> Option<&str> {
+    if label.is_empty() {
+        Some(label)
+    } else {
+        clean(label)
+    }
+}
+
 fn clean(label: &str) -> Option<&str> {
     (!label.is_empty()
         && !label.contains(['[', ']', '{', '}', '"', '<', '>', '|'])
@@ -321,6 +480,26 @@ mod tests {
                 "        └─▶ Check (above)",
             ]
         );
+    }
+
+    #[test]
+    fn sequence_diagrams_draw_participants_and_messages() {
+        let source = "sequenceDiagram\n  participant A as Alice\n  participant B as Bob\n  A->>B: prove theorem\n  B-->>A: counterexample";
+        let rows = render(source, 64).unwrap();
+        assert!(rows[0].contains("Alice"), "{rows:?}");
+        assert!(rows[0].contains("Bob"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("prove theorem") && row.contains('▶')),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("counterexample") && row.contains('◀')),
+            "{rows:?}"
+        );
+        assert!(rows.iter().all(|row| row.width() <= 64));
+        assert!(render("sequenceDiagram\nA->>B\nB-->>A", 64).is_some());
     }
 
     #[test]

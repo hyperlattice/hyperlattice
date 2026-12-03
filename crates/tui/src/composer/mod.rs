@@ -146,6 +146,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("composer.queue", "Composer: queue a follow-up prompt"),
         (
+            "composer.research",
+            "Composer: research a topic with math and diagrams",
+        ),
+        (
             "composer.popQueued",
             "Composer: edit the last queued prompt",
         ),
@@ -835,6 +839,32 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     })];
                 }
                 return enqueue_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
+            }
+            "composer.research" => {
+                let topic = command
+                    .arg
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
+                if topic.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type a topic after /research.".into(),
+                    })];
+                }
+                let text = format!(
+                    "Research this topic rigorously: {topic}\n\nProduce a streamlined research brief. Use LaTeX for mathematical notation whenever it clarifies the result, and use Mermaid diagrams for important relationships, workflows, or architectures. Include key findings, evidence or citations when available, trade-offs, open questions, and concrete next steps."
+                );
+                if let Some(session) = command.target {
+                    return vec![submit(
+                        session,
+                        Prompt {
+                            text,
+                            attachments: Vec::new(),
+                            expand_shortcuts: true,
+                        },
+                    )];
+                }
+                return send_with_shortcuts(state, cx, text, true);
             }
             "composer.popQueued" => {
                 if let Some(session) = cx.active
@@ -1570,7 +1600,8 @@ fn preset_starts_turn(state: &State, cx: &UpdateCx, command: &Command) -> bool {
 
 fn command_starts_turn(command: &Command) -> bool {
     match command.id.as_str() {
-        "composer.slash" | "composer.steer" | "composer.plan" | "session.review" => command
+        "composer.slash" | "composer.steer" | "composer.plan" | "composer.research"
+        | "session.review" => command
             .arg
             .as_deref()
             .is_some_and(|arg| !arg.trim().is_empty()),
@@ -2669,6 +2700,7 @@ struct SlashEntry {
 fn slash_usage(name: &str) -> &'static str {
     match name {
         "side" | "steer" | "queue" => " <prompt>",
+        "research" => " <topic>",
         "grid" => " <count>",
         "compact" => " [instructions]",
         "review" => " [target]",
@@ -2740,6 +2772,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("presets", "composer.presets"),
     ("steer", "composer.steer"),
     ("queue", "composer.queue"),
+    ("research", "composer.research"),
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
@@ -3840,6 +3873,26 @@ mod tests {
             "unexpected effects: {effects:?}"
         );
         assert!(render(&state).contains("draft in the other chat"));
+    }
+
+    #[test]
+    fn research_slash_submits_a_structured_math_and_diagram_prompt() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        type_text(&mut state, "/research topological data analysis");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::Prompt { session: id, text, .. })
+                    if *id == session
+                        && text.contains("topological data analysis")
+                        && text.contains("LaTeX")
+                        && text.contains("Mermaid")
+            )),
+            "unexpected effects: {effects:?}"
+        );
     }
 
     #[test]

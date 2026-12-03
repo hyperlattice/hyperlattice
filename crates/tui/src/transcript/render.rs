@@ -283,7 +283,7 @@ fn cached_mermaid(state: &State, source: &str, width: usize) -> Option<Vec<Strin
     if let Some(cached) = state.mermaid_cache.borrow().get(&key) {
         return cached.as_ref().map(|rows| rows.as_ref().clone());
     }
-    let rendered = super::mermaid::flowchart(source, width).map(Rc::new);
+    let rendered = super::mermaid::render(source, width).map(Rc::new);
     let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
     let mut cache = state.mermaid_cache.borrow_mut();
     if cache.len() >= 512 {
