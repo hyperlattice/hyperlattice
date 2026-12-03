@@ -179,7 +179,13 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         .parent()
         .ok_or_else(|| std::io::Error::other("state file has no parent directory"))?;
     std::fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return std::fs::write(&path, text);
+        }
+        Err(error) => return Err(error),
+    };
     file.write_all(text.as_bytes())?;
     file.flush()?;
     file.persist(&path)
@@ -3690,6 +3696,21 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_state_writes_fall_back_when_the_directory_is_read_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.toml");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_atomic(&target, "new");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
     }
 }

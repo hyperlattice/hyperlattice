@@ -875,8 +875,14 @@ fn save_keybinding(
     let parent = path
         .parent()
         .ok_or_else(|| format!("Could not write {}: no parent directory", path.display()))?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|err| format!("Could not write {}: {err}", path.display()))?;
+    let mut file = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return std::fs::write(&path, existing)
+                .map_err(|err| format!("Could not write {}: {err}", path.display()));
+        }
+        Err(err) => return Err(format!("Could not write {}: {err}", path.display())),
+    };
     file.write_all(existing.as_bytes())
         .and_then(|()| file.flush())
         .map_err(|err| format!("Could not write {}: {err}", path.display()))?;
@@ -2808,5 +2814,20 @@ mod tests {
         let saved = std::fs::read_to_string(&target).unwrap();
         assert!(saved.contains("key = \"ctrl+x\""));
         assert!(saved.contains("command = \"app.quit\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keybinding_writes_fall_back_when_the_directory_is_read_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("keybindings.toml");
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = save_keybinding(&target, "ctrl+x", "app.quit", None, None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert!(std::fs::read_to_string(&target).unwrap().contains("ctrl+x"));
     }
 }
