@@ -2014,6 +2014,43 @@ mod tests {
     }
 
     #[test]
+    fn streamed_markdown_prefixes_match_full_rendering() {
+        let samples = [
+            "## Heading\n\npara",
+            "hello world\n\nnext",
+            "```rust\nfn main() {}\n```\n\nnext",
+            "```mermaid\nflowchart LR\nA --> B\n```\n\nnext",
+            "inline $e^{x}$ math\n\nnext",
+            "$$\n\\frac{a}{b}\n$$\n\nnext",
+            "- one\n- two\n\nnext",
+            "> quote\n\nnext",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\nnext",
+            "foot[^a]\n\n[^a]: note\n\nnext",
+        ];
+        for text in samples {
+            let state = State::default();
+            let transcript = Transcript::default();
+            let theme = Theme::dark();
+            let rows = |rows: &[Row]| {
+                rows.iter()
+                    .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                    .collect::<Vec<_>>()
+            };
+            for end in 1..=text.len() {
+                if !text.is_char_boundary(end) {
+                    continue;
+                }
+                let prefix = &text[..end];
+                assert_eq!(
+                    rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                    rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                    "{text:?} prefix {end}: {prefix:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cached_blocks_match_full_markdown_rendering() {
         let text = "## Heading\n\nInline math: $e^{x}$.\n\n$$\\frac{a}{b}$$\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nfinal paragraph";
         let state = State::default();
