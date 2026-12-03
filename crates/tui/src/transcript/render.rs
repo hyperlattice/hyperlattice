@@ -1009,7 +1009,7 @@ fn markdown(
     width: u16,
 ) -> Vec<(Line<'static>, Option<Rc<str>>)> {
     let original = text;
-    let (text, explicit) = math::delimit(original);
+    let (text, explicit, delimit_edits) = math::delimit(original);
     let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
     let mut styles = vec![base];
@@ -1085,7 +1085,8 @@ fn markdown(
         if table_state.is_some() {
             if matches!(event, Event::End(TagEnd::Table)) {
                 let table = table_state.take().expect("table state checked");
-                let source = text[table.source].to_owned();
+                let source =
+                    original[math::original_range(&delimit_edits, table.source.clone())].to_owned();
                 if let Some(rows) = table_lines(&table.rows, &table.alignments, width) {
                     lines.extend(block(rows, base, source));
                 } else {

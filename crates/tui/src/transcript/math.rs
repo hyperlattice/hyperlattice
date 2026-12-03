@@ -19,9 +19,35 @@ pub(super) fn looks_like_math(source: &str, next: Option<char>) -> bool {
         && (single_letter || source.contains(['\\', '^', '_', '{', '}', '=', '+', '<', '>', '(']))
 }
 
-pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>) {
+#[derive(Clone, Debug)]
+pub(super) struct DelimitEdit {
+    output_start: usize,
+    output_end: usize,
+    input_start: usize,
+    input_end: usize,
+}
+
+pub(super) fn original_range(edits: &[DelimitEdit], range: Range<usize>) -> Range<usize> {
+    fn position(edits: &[DelimitEdit], at: usize) -> usize {
+        let mut shift = 0isize;
+        for edit in edits {
+            if at < edit.output_start {
+                break;
+            }
+            if at <= edit.output_end {
+                return edit.input_start
+                    + (at - edit.output_start).min(edit.input_end - edit.input_start);
+            }
+            shift = edit.input_end as isize - edit.output_end as isize;
+        }
+        (at as isize + shift).max(0) as usize
+    }
+    position(edits, range.start)..position(edits, range.end)
+}
+
+pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>, Vec<DelimitEdit>) {
     if !text.contains("\\[") && !text.contains("\\(") && !text.contains("$$") {
-        return (Cow::Borrowed(text), Vec::new());
+        return (Cow::Borrowed(text), Vec::new(), Vec::new());
     }
     let code: Vec<Range<usize>> = Markdown::new(text)
         .into_offset_iter()
@@ -31,6 +57,7 @@ pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>) {
     let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
     let mut output = String::with_capacity(text.len());
     let mut explicit = Vec::new();
+    let mut edits = Vec::new();
     let mut at = 0;
     while let Some(next) = text[at..].chars().next() {
         let rest = &text[at..];
@@ -50,10 +77,17 @@ pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>) {
             if !blank && !inner.trim().is_empty() && !in_code(at + open.len() + length) {
                 let inner = inner.split_whitespace().collect::<Vec<_>>().join(" ");
                 let delimiter = if display { "$$" } else { "$" };
+                let output_start = output.len();
                 if !display {
-                    explicit.push(output.len());
+                    explicit.push(output_start);
                 }
                 output.push_str(&format!("{delimiter}{inner}{delimiter}"));
+                edits.push(DelimitEdit {
+                    output_start,
+                    output_end: output.len(),
+                    input_start: at,
+                    input_end: at + open.len() + length + close.len(),
+                });
                 at += open.len() + length + close.len();
                 continue;
             }
@@ -61,7 +95,7 @@ pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>) {
         output.push(next);
         at += next.len_utf8();
     }
-    (Cow::Owned(output), explicit)
+    (Cow::Owned(output), explicit, edits)
 }
 
 pub(super) fn render(source: &str, display: bool) -> Option<Vec<String>> {
