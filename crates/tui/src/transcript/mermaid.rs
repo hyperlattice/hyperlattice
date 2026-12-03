@@ -622,15 +622,7 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                 (index * (plot_width - 1)) / (count - 1)
             }
     };
-    let continuous_x = |index: usize| {
-        axis_x as f64
-            + 1.0
-            + if count == 1 {
-                plot_width as f64 / 2.0
-            } else {
-                index as f64 * (plot_width - 1) as f64 / (count - 1) as f64
-            }
-    };
+
     for canvas in canvases.iter_mut().take(height) {
         canvas.put_text(axis_x, "│");
     }
@@ -652,84 +644,93 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
         .filter(|plot| plot.kind == SeriesKind::Bar)
         .count();
     let mut bar_ordinal = 0;
-    for (series_index, plot) in series.iter().enumerate() {
-        match plot.kind {
-            SeriesKind::Bar => {
-                let mark = ["█", "▓", "▒", "░"][series_index % 4];
-                let slot = (plot_width / count).max(1);
-                let bar_width = (slot / (bar_count + 1)).max(1);
-                let group_width = bar_width * bar_count;
-                for (index, value) in plot.values.iter().enumerate() {
-                    let center = point_x(index);
-                    let first_x = center
-                        .saturating_sub(group_width / 2)
-                        .saturating_add(bar_ordinal * bar_width)
-                        .clamp(
-                            axis_x + 1,
-                            axis_x + plot_width + 1 - group_width.min(plot_width),
-                        );
-                    let value_level = level(*value);
-                    let (start, end) = if value_level <= zero_level {
-                        (value_level, zero_level)
-                    } else {
-                        (zero_level, value_level)
-                    };
-                    for level in start..=end {
-                        for x in first_x..first_x + bar_width {
-                            canvases[height - 1 - level].put_text(x, mark);
+    for series_kind in [SeriesKind::Bar, SeriesKind::Line] {
+        for (series_index, plot) in series
+            .iter()
+            .enumerate()
+            .filter(|(_, plot)| plot.kind == series_kind)
+        {
+            match plot.kind {
+                SeriesKind::Bar => {
+                    let mark = ["█", "▓", "▒", "░"][series_index % 4];
+                    let slot = (plot_width / count).max(1);
+                    let bar_width = (slot / (bar_count + 1)).max(1);
+                    let group_width = bar_width * bar_count;
+                    for (index, value) in plot.values.iter().enumerate() {
+                        let center = point_x(index);
+                        let first_x = center
+                            .saturating_sub(group_width / 2)
+                            .saturating_add(bar_ordinal * bar_width)
+                            .clamp(
+                                axis_x + 1,
+                                axis_x + plot_width + 1 - group_width.min(plot_width),
+                            );
+                        let value_level = level(*value);
+                        let (start, end) = if value_level <= zero_level {
+                            (value_level, zero_level)
+                        } else {
+                            (zero_level, value_level)
+                        };
+                        for level in start..=end {
+                            for x in first_x..first_x + bar_width {
+                                canvases[height - 1 - level].put_text(x, mark);
+                            }
                         }
                     }
+                    bar_ordinal += 1;
                 }
-                bar_ordinal += 1;
-            }
-            SeriesKind::Line => {
-                let mark = ["•", "○", "◆", "×"][series_index % 4];
-                let points: Vec<_> = plot
-                    .values
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        (index, continuous_x(index), row_position(*value), *value)
-                    })
-                    .collect();
-                for window in points.windows(2) {
-                    let [(_, x1, y1, _), (_, x2, y2, _)] = window else {
-                        continue;
-                    };
-                    let (mut dx, mut dy) = (x2 - x1, y2 - y1);
-                    let (mut x1, mut y1) = (*x1, *y1);
-                    let (mut start, mut end) = (0.0f64, 1.0f64);
-                    if dy != 0.0 {
-                        let top = (0.0 - y1) / dy;
-                        let bottom = ((height - 1) as f64 - y1) / dy;
-                        start = start.max(top.min(bottom));
-                        end = end.min(top.max(bottom));
-                    } else if !(0.0..=(height - 1) as f64).contains(&y1) {
-                        continue;
-                    }
-                    if start > end {
-                        continue;
-                    }
-                    x1 += dx * start;
-                    y1 += dy * start;
-                    dx *= end - start;
-                    dy *= end - start;
-                    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
-                    for step in 0..=steps {
-                        let fraction = step as f64 / steps as f64;
-                        let x = x1 + dx * fraction;
-                        let y = y1 + dy * fraction;
-                        if (0.0..=(height - 1) as f64).contains(&y)
-                            && (axis_x + 1..=axis_x + plot_width).contains(&(x.round() as usize))
-                        {
-                            canvases[y.round() as usize].put_text(x.round() as usize, "·");
+                SeriesKind::Line => {
+                    let mark = ["•", "○", "◆", "×"][series_index % 4];
+                    let points: Vec<_> = plot
+                        .values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            (index, point_x(index) as f64, row_position(*value), *value)
+                        })
+                        .collect();
+                    for window in points.windows(2) {
+                        let [(_, x1, y1, _), (_, x2, y2, _)] = window else {
+                            continue;
+                        };
+                        let (mut dx, mut dy) = (x2 - x1, y2 - y1);
+                        let (mut x1, mut y1) = (*x1, *y1);
+                        let (mut start, mut end) = (0.0f64, 1.0f64);
+                        if dy != 0.0 {
+                            let top = (0.0 - y1) / dy;
+                            let bottom = ((height - 1) as f64 - y1) / dy;
+                            start = start.max(top.min(bottom));
+                            end = end.min(top.max(bottom));
+                        } else if !(0.0..=(height - 1) as f64).contains(&y1) {
+                            continue;
+                        }
+                        if start > end {
+                            continue;
+                        }
+                        x1 += dx * start;
+                        y1 += dy * start;
+                        dx *= end - start;
+                        dy *= end - start;
+                        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+                        for step in 0..=steps {
+                            let fraction = step as f64 / steps as f64;
+                            let x = x1 + dx * fraction;
+                            let y = y1 + dy * fraction;
+                            let visible_y = y >= -1e-9 && y <= (height - 1) as f64 + 1e-9;
+                            if visible_y
+                                && (axis_x + 1..=axis_x + plot_width)
+                                    .contains(&(x.round() as usize))
+                            {
+                                let y = y.clamp(0.0, (height - 1) as f64).round() as usize;
+                                canvases[y].put_text(x.round() as usize, "·");
+                            }
                         }
                     }
-                }
-                if count <= plot_width {
-                    for (index, _, y, value) in points {
-                        if (y_min..=y_max).contains(&value) {
-                            canvases[y.round() as usize].put_text(point_x(index), mark);
+                    if count <= plot_width {
+                        for (index, _, y, value) in points {
+                            if (y_min..=y_max).contains(&value) {
+                                canvases[y.round() as usize].put_text(point_x(index), mark);
+                            }
                         }
                     }
                 }
@@ -1411,6 +1412,12 @@ mod tests {
         let source = format!("xychart\ny-axis 0 --> 100\nline [{}]", values.join(", "));
         let rows = render(&source, 32).unwrap();
         assert!(rows[1..7].iter().any(|row| row.contains('·')), "{rows:?}");
+    }
+
+    #[test]
+    fn xy_chart_lines_draw_over_bars_regardless_of_series_order() {
+        let rows = render("xychart\ny-axis 0 --> 100\nline [0, 100]\nbar [0, 100]", 48).unwrap();
+        assert!(rows.iter().any(|row| row.contains('•')), "{rows:?}");
     }
 
     #[test]
