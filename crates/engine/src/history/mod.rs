@@ -203,6 +203,9 @@ fn scan_key(stores: &Stores) -> String {
     if let Some((account, db)) = &stores.devin {
         text.push_str(&format!("devin:{}:{}\n", account.id, db.display()));
         files.push(db.clone());
+        let mut wal = db.as_os_str().to_os_string();
+        wal.push("-wal");
+        files.push(PathBuf::from(wal));
     }
     for path in &files {
         text.push_str(&fingerprint_file(path));
@@ -738,6 +741,21 @@ mod tests {
         drop(file);
         let updated = scan_cached(&stores, &cache);
         assert_eq!(updated[0].title, "updated question");
+    }
+
+    #[test]
+    fn devin_scan_keys_include_write_ahead_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        std::fs::write(&db, "main").unwrap();
+        let stores = Stores {
+            codex: Vec::new(),
+            claude: Vec::new(),
+            devin: Some((AccountRef::from_slot(AccountSlot::DevinMain), db.clone())),
+        };
+        let before = scan_key(&stores);
+        std::fs::write(dir.path().join("sessions.db-wal"), "committed chat").unwrap();
+        assert_ne!(scan_key(&stores), before);
     }
 
     #[test]
