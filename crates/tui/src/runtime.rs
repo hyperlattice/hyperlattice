@@ -1448,7 +1448,7 @@ async fn hand_off(
     }
 }
 
-fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Result<(), EngineEvent> {
+fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<EngineEvent> {
     match (current, next) {
         (
             EngineEvent::Agent {
@@ -1461,7 +1461,7 @@ fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Result<()
             },
         ) if session == &next_session => {
             text.push_str(&next_text);
-            Ok(())
+            None
         }
         (
             EngineEvent::Agent {
@@ -1474,9 +1474,9 @@ fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Result<()
             },
         ) if session == &next_session => {
             text.push_str(&next_text);
-            Ok(())
+            None
         }
-        (_, next) => Err(next),
+        (_, next) => Some(next),
     }
 }
 
@@ -1488,9 +1488,10 @@ async fn pump_engine(mut events: mpsc::UnboundedReceiver<EngineEvent>, actions: 
                 break;
             };
             if let Some(last) = batch.last_mut() {
-                match merge_engine_event(last, next) {
-                    Ok(()) => continue,
-                    Err(next) => batch.push(next),
+                if let Some(next) = merge_engine_event(last, next) {
+                    batch.push(next);
+                } else {
+                    continue;
                 }
             }
         }
@@ -2662,7 +2663,7 @@ mod tests {
             session,
             event: AgentEvent::TextDelta(" world".into()),
         };
-        assert!(merge_engine_event(&mut current, next).is_ok());
+        assert!(merge_engine_event(&mut current, next).is_none());
         let EngineEvent::Agent {
             event: AgentEvent::TextDelta(text),
             ..
@@ -2676,7 +2677,7 @@ mod tests {
             session,
             event: AgentEvent::ThoughtDelta("thinking".into()),
         };
-        assert!(merge_engine_event(&mut current, other).is_err());
+        assert!(merge_engine_event(&mut current, other).is_some());
     }
 
     fn git_ok(cwd: &Path, args: &[&str]) {
