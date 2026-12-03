@@ -296,7 +296,7 @@ pub struct AppState {
     focus_after_permission: Option<Focus>,
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
     context_alerts: HashMap<SessionId, u8>,
-    auto_verify: bool,
+    auto_verify: Option<PathBuf>,
 }
 
 macro_rules! cx {
@@ -385,7 +385,7 @@ impl AppState {
             },
             theme: self.theme_pref.clone(),
             chat_open: self.chat_open,
-            auto_verify: self.auto_verify,
+            auto_verify: self.auto_verify.clone(),
             ..Prefs::default()
         };
         sidebar::write_prefs(&self.sidebar, &mut prefs);
@@ -1473,8 +1473,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     };
     state.model.apply(event);
     if let Some(session) = auto_verify_session
-        && state.auto_verify
         && let Some(meta) = state.model.session(session)
+        && state
+            .auto_verify
+            .as_ref()
+            .is_some_and(|cwd| cwd == &meta.cwd)
         && state
             .model
             .transcripts
@@ -2113,24 +2116,36 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             let arg = command.arg.as_deref().map(str::trim).unwrap_or("");
             if let Some(mode) = arg.strip_prefix("auto") {
                 let mode = mode.trim();
-                state.auto_verify = match mode {
-                    "on" => true,
-                    "off" => false,
-                    "" => !state.auto_verify,
-                    _ => {
-                        return vec![notice(
-                            NoticeLevel::Warning,
-                            "Use /verify auto, /verify auto on, or /verify auto off.".to_owned(),
-                        )];
-                    }
+                if !matches!(mode, "" | "on" | "off") {
+                    return vec![notice(
+                        NoticeLevel::Warning,
+                        "Use /verify auto, /verify auto on, or /verify auto off.".to_owned(),
+                    )];
+                }
+                let Some(meta) = state.model.active_session() else {
+                    return vec![notice(
+                        NoticeLevel::Warning,
+                        "Open a project session before enabling automatic verification.".to_owned(),
+                    )];
                 };
+                let enabled = state
+                    .auto_verify
+                    .as_ref()
+                    .is_some_and(|cwd| cwd == &meta.cwd);
+                state.auto_verify = if mode == "off" || (mode.is_empty() && enabled) {
+                    None
+                } else {
+                    Some(meta.cwd.clone())
+                };
+                let enabled = state.auto_verify.is_some();
                 return vec![
                     Action::Effect(Effect::SavePrefs),
                     notice(
                         NoticeLevel::Info,
                         format!(
-                            "Automatic verification after editing turns is {}.",
-                            if state.auto_verify { "on" } else { "off" }
+                            "Automatic verification after editing turns is {} for {}.",
+                            if enabled { "on" } else { "off" },
+                            meta.cwd.display()
                         ),
                     ),
                 ];
@@ -4138,7 +4153,7 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::SavePrefs))
         );
-        assert!(state.prefs().auto_verify);
+        assert_eq!(state.prefs().auto_verify, Some(cwd.clone()));
 
         let effects = update(
             &mut state,
@@ -4180,6 +4195,47 @@ mod tests {
                     cwd: dir
                 } if *id == session && *dir == cwd
             )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn auto_verify_is_scoped_to_the_enabled_project() {
+        let mut state = booted(120, 30);
+        let meta = state.model.active_session().unwrap();
+        let cwd = meta.cwd.clone();
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto on")),
+        );
+        let other = state
+            .model
+            .sessions()
+            .find(|candidate| candidate.cwd != cwd)
+            .expect("fixture needs a session in another project");
+        let session = other.id;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Diff(hl_core::FileDiff {
+                    path: PathBuf::from("src/lib.rs"),
+                    old_text: None,
+                    new_text: "changed".into(),
+                }),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunVerification { .. })),
             "{effects:?}"
         );
     }

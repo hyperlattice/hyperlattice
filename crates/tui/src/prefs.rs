@@ -1,7 +1,7 @@
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preset {
@@ -31,7 +31,7 @@ pub struct Prefs {
     pub show_thinking: bool,
     pub verbose_transcript: bool,
     pub raw_output: bool,
-    pub auto_verify: bool,
+    pub auto_verify: Option<PathBuf>,
     pub scoped_models: Vec<String>,
     pub status_line: Option<Vec<String>>,
     pub presets: Vec<Preset>,
@@ -53,7 +53,7 @@ impl Default for Prefs {
             show_thinking: true,
             verbose_transcript: false,
             raw_output: false,
-            auto_verify: false,
+            auto_verify: None,
             scoped_models: Vec::new(),
             status_line: None,
             presets: Vec::new(),
@@ -99,7 +99,7 @@ mod tests {
             show_thinking: false,
             verbose_transcript: true,
             raw_output: true,
-            auto_verify: true,
+            auto_verify: Some(PathBuf::from("/project")),
             scoped_models: vec!["codex-large".into(), "claude-large".into()],
             status_line: Some(vec!["model".into(), "effort".into(), "context".into()]),
             presets: vec![Preset {
