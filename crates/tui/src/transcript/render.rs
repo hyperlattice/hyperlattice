@@ -1198,7 +1198,8 @@ fn markdown(
                     }
                     Event::InlineMath(source) => {
                         if let Some(cell) = &mut table.cell {
-                            let source_text = &text[range.clone()];
+                            let source_text =
+                                &original[math::original_range(&delimit_edits, range.clone())];
                             let rendered = (explicit.contains(&range.start)
                                 || math::looks_like_math(
                                     &source,
@@ -1374,10 +1375,10 @@ fn markdown(
                     Some(rows) => lines.extend(block(
                         rows.into_iter().map(|row| format!("  {row}")).collect(),
                         current,
-                        text[range].to_owned(),
+                        original[math::original_range(&delimit_edits, range.clone())].to_owned(),
                     )),
                     None => lines.extend(
-                        text[range]
+                        original[math::original_range(&delimit_edits, range.clone())]
                             .lines()
                             .map(|row| (Line::styled(row.to_owned(), current), None)),
                     ),
@@ -2087,6 +2088,13 @@ mod tests {
             .collect();
         assert_eq!(copies[0].as_deref(), Some("See $e^{x}$ here."));
         assert_eq!(copies[1].as_deref(), Some("$$\\frac{a}{b}$$"));
+        let multiline = markdown(
+            &State::default(),
+            "$$\n\\frac{a}{b}\n$$",
+            &Theme::dark(),
+            80,
+        );
+        assert_eq!(multiline[0].1.as_deref(), Some("$$\n\\frac{a}{b}\n$$"));
         assert_eq!(copies[2], copies[1]);
         assert_eq!(copies[3], copies[1]);
         assert_eq!(
