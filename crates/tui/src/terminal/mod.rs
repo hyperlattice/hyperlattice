@@ -573,6 +573,31 @@ fn terminal_hint() -> Action {
     Action::StatusNote("/terminal opens a regular terminal window".into())
 }
 
+fn close_pane_at(
+    state: &mut State,
+    tab_index: usize,
+    pane_index: usize,
+    actions: &mut Vec<Action>,
+) {
+    if tab_index >= state.tabs.len() || pane_index >= state.tabs[tab_index].panes.len() {
+        return;
+    }
+    let tab = &mut state.tabs[tab_index];
+    let pane = tab.panes.remove(pane_index);
+    actions.push(effect(Operation::Close(pane.id)));
+    if tab.panes.is_empty() {
+        state.tabs.remove(tab_index);
+        state.tab = state.tab.min(state.tabs.len().saturating_sub(1));
+        state.open = !state.tabs.is_empty();
+    } else {
+        if let Some(splits) = tab.splits.clone().without(pane.id) {
+            tab.splits = splits;
+        }
+        tab.active = tab.active.min(tab.panes.len() - 1);
+        tab.zoomed &= tab.panes.len() > 1;
+    }
+}
+
 fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
     let mut actions = Vec::new();
     match command.id.as_str() {
@@ -776,15 +801,22 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
         }
         "terminal.stopAll" => {
             let mut stopped = 0usize;
-            for tab in state.tabs.drain(..) {
-                for pane in tab.panes {
-                    actions.push(effect(Operation::Close(pane.id)));
+            for tab_index in (0..state.tabs.len()).rev() {
+                let shell_panes: Vec<usize> = state.tabs[tab_index]
+                    .panes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pane)| pane.kind == PaneKind::Shell)
+                    .map(|(index, _)| index)
+                    .collect();
+                for pane_index in shell_panes.into_iter().rev() {
+                    close_pane_at(state, tab_index, pane_index, &mut actions);
                     stopped += 1;
                 }
             }
-            state.tab = 0;
-            state.open = false;
-            actions.push(Action::Focus(Focus::Composer));
+            if state.tabs.is_empty() {
+                actions.push(Action::Focus(Focus::Composer));
+            }
             actions.push(Action::Notify(hl_core::Notice {
                 level: hl_core::NoticeLevel::Info,
                 text: if stopped == 0 {
@@ -986,20 +1018,9 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         "terminal.close" => {
-            if let Some(tab) = state.tabs.get_mut(state.tab) {
-                let pane = tab.panes.remove(tab.active);
-                actions.push(effect(Operation::Close(pane.id)));
-                if tab.panes.is_empty() {
-                    state.tabs.remove(state.tab);
-                    state.tab = state.tab.min(state.tabs.len().saturating_sub(1));
-                    state.open = !state.tabs.is_empty();
-                } else {
-                    if let Some(splits) = tab.splits.clone().without(pane.id) {
-                        tab.splits = splits;
-                    }
-                    tab.active = tab.active.min(tab.panes.len() - 1);
-                    tab.zoomed &= tab.panes.len() > 1;
-                }
+            if state.tabs.get(state.tab).is_some() {
+                let pane_index = state.tabs[state.tab].active;
+                close_pane_at(state, state.tab, pane_index, &mut actions);
             }
         }
         "terminal.selectTab" => {
@@ -1537,7 +1558,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Msg, Operation};
+    use super::{Msg, Operation, PaneId, PaneKind};
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
 
@@ -1719,6 +1740,49 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::CopyText(text) if text == &format!("copy me\n{wrapped}"))),
             "{effects:?}"
         );
+    }
+
+    #[test]
+    fn stop_all_closes_shells_but_keeps_chat_panes() {
+        let mut state = booted(120, 30);
+        let first = press(&mut state, "ctrl+alt+d");
+        let second = press(&mut state, "ctrl+alt+d");
+        let shells: Vec<PaneId> = first
+            .iter()
+            .chain(&second)
+            .filter_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shells.len(), 2, "{first:?} {second:?}");
+        press(&mut state, "ctrl+shift+d");
+        let chats = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .filter(|pane| pane.kind == PaneKind::Chat)
+            .count();
+        assert!(chats > 0);
+
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.stopAll")),
+        );
+        let closed: Vec<PaneId> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Terminal(Operation::Close(pane)) => Some(*pane),
+                _ => None,
+            })
+            .collect();
+        for shell in shells {
+            assert!(closed.contains(&shell), "{closed:?}");
+        }
+        assert_eq!(closed.len(), 2, "{closed:?}");
+        let tab = &state.terminal.tabs[state.terminal.tab];
+        assert_eq!(tab.panes.len(), chats);
+        assert!(tab.panes.iter().all(|pane| pane.kind == PaneKind::Chat));
+        assert!(state.terminal.open);
     }
 
     #[test]
