@@ -36,6 +36,7 @@ use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
 const MAX_BATCH: usize = 512;
+const MAX_TERMINAL_BATCH_BYTES: usize = 512 * 1024;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
@@ -218,6 +219,13 @@ fn input_driven(action: &Action) -> bool {
     matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
 }
 
+fn terminal_output_len(action: &Action) -> Option<usize> {
+    match action {
+        Action::Terminal(shell::Msg::Output { bytes, .. }) => Some(bytes.len()),
+        _ => None,
+    }
+}
+
 fn needs_redraw(state: &AppState, action: &Action) -> bool {
     match action {
         Action::Tick(now) => tick_needs_redraw(state, *now),
@@ -288,9 +296,17 @@ async fn event_loop(
         redraw |= needed;
         immediate_redraw |= needed && input_driven(&action);
         effects.extend(app::update(state, action));
+        let mut terminal_bytes = terminal_output_len(&action).unwrap_or(0);
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
                 Ok(action) => {
+                    if let Some(len) = terminal_output_len(&action) {
+                        if terminal_bytes >= MAX_TERMINAL_BATCH_BYTES {
+                            pending.push_front(action);
+                            break;
+                        }
+                        terminal_bytes += len;
+                    }
                     let needed = needs_redraw(state, &action);
                     redraw |= needed;
                     immediate_redraw |= needed && input_driven(&action);
