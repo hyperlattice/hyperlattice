@@ -15,9 +15,99 @@ use tokio::process::Child;
 use tokio::sync::mpsc;
 
 const STDERR_LINES: usize = 20;
+const MAX_STDERR_LINE_BYTES: usize = 4096;
 
 pub(crate) type BoxedReader = Pin<Box<dyn AsyncRead + Send>>;
 pub(crate) type BoxedWriter = Pin<Box<dyn AsyncWrite + Send>>;
+
+pub(crate) const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) struct RpcLines<R: AsyncRead + Unpin> {
+    reader: BufReader<R>,
+    pending: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> RpcLines<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            let (count, newline) = {
+                let available = self.reader.fill_buf().await?;
+                if available.is_empty() {
+                    if self.pending.is_empty() {
+                        return Ok(None);
+                    }
+                    let bytes = std::mem::take(&mut self.pending);
+                    return String::from_utf8(bytes).map(Some).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                    });
+                }
+                let newline = memchr::memchr(b'\n', available);
+                let count = newline.map_or(available.len(), |index| index + 1);
+                if self.pending.len() + count > MAX_RPC_LINE_BYTES + usize::from(newline.is_some())
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "agent protocol line exceeded the size limit",
+                    ));
+                }
+                self.pending.extend_from_slice(&available[..count]);
+                (count, newline.is_some())
+            };
+            self.reader.consume(count);
+            if newline {
+                let mut bytes = std::mem::take(&mut self.pending);
+                if bytes.ends_with(b"\n") {
+                    bytes.pop();
+                    if bytes.ends_with(b"\r") {
+                        bytes.pop();
+                    }
+                }
+                return String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+            }
+        }
+    }
+
+    async fn next_lossy_line(&mut self, limit: usize) -> std::io::Result<Option<String>> {
+        loop {
+            let (count, newline) = {
+                let available = self.reader.fill_buf().await?;
+                if available.is_empty() {
+                    if self.pending.is_empty() {
+                        return Ok(None);
+                    }
+                    let mut bytes = std::mem::take(&mut self.pending);
+                    if bytes.ends_with(b"\r") {
+                        bytes.pop();
+                    }
+                    return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+                }
+                let newline = memchr::memchr(b'\n', available);
+                let count = newline.map_or(available.len(), |index| index + 1);
+                let content = count - usize::from(newline.is_some());
+                let copy = content.min(limit.saturating_sub(self.pending.len()));
+                self.pending.extend_from_slice(&available[..copy]);
+                (count, newline.is_some())
+            };
+            self.reader.consume(count);
+            if newline {
+                let mut bytes = std::mem::take(&mut self.pending);
+                if bytes.ends_with(b"\r") {
+                    bytes.pop();
+                }
+                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+}
 
 pub(crate) struct Transport {
     pub reader: BoxedReader,
@@ -187,8 +277,8 @@ fn spawn_process(command: &AgentCommand, cwd: &Path, label: &str) -> Result<Tran
     if let Some(stderr) = child.stderr.take() {
         let capture = Arc::clone(&stderr_buf);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut lines = RpcLines::new(stderr);
+            while let Ok(Some(line)) = lines.next_lossy_line(MAX_STDERR_LINE_BYTES).await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -411,6 +501,57 @@ mod tests {
         assert_eq!(
             auto_approval(Some("bypass"), ToolKind::Edit, reject_only),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_lines_bound_oversized_records() {
+        let line = vec![b'x'; MAX_RPC_LINE_BYTES + 1];
+        let mut lines = RpcLines::new(line.as_slice());
+        let error = lines.next_line().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn rpc_lines_keep_partial_records_after_cancellation() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"abc").await.unwrap();
+        let mut lines = RpcLines::new(reader);
+        let interrupted = tokio::time::timeout(Duration::from_millis(10), lines.next_line()).await;
+        assert!(interrupted.is_err());
+        writer.write_all(b"def\n").await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("abcdef"));
+    }
+
+    #[tokio::test]
+    async fn rpc_lines_keep_normal_and_final_records() {
+        let input = b"first\r\nsecond";
+        let mut lines = RpcLines::new(&input[..]);
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("first"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("second"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn lossy_lines_truncate_oversized_records_and_continue() {
+        let mut input = vec![b'x'; MAX_STDERR_LINE_BYTES + 8];
+        input.extend_from_slice(b"\nnext\n");
+        let mut lines = RpcLines::new(&input[..]);
+        let first = lines
+            .next_lossy_line(MAX_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), MAX_STDERR_LINE_BYTES);
+        assert_eq!(
+            lines
+                .next_lossy_line(MAX_STDERR_LINE_BYTES)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("next")
         );
     }
 }

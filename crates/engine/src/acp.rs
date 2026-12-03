@@ -1,7 +1,7 @@
 use crate::agent::{
-    AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, SessionControl, SessionNotice,
-    auto_approval, cancel_startup, compact_prompt, fail_session, last_stderr, review_prompt,
-    startup_failed,
+    AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, RpcLines, SessionControl,
+    SessionNotice, auto_approval, cancel_startup, compact_prompt, fail_session, last_stderr,
+    review_prompt, startup_failed,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep, timeout};
@@ -133,7 +133,7 @@ struct AcpClient {
     session: SessionId,
     label: &'static str,
     account: AccountId,
-    lines: Lines<BufReader<BoxedReader>>,
+    lines: RpcLines<BoxedReader>,
     writer: BoxedWriter,
     stderr: Arc<Mutex<VecDeque<String>>>,
     _child: Option<Child>,
@@ -172,7 +172,7 @@ async fn connect_and_initialize(
         session: spec.session,
         label: spec.label,
         account: spec.account,
-        lines: BufReader::new(transport.reader).lines(),
+        lines: RpcLines::new(transport.reader),
         writer: transport.writer,
         stderr: transport.stderr,
         _child: transport._child,
