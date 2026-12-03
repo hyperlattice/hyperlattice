@@ -10,6 +10,7 @@ use crate::picker::{self, Purpose};
 use crate::prefs::Prefs;
 use crate::theme::{Role, Theme};
 use crate::{paths, ui};
+use hashbrown::HashMap;
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
     PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
@@ -21,7 +22,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

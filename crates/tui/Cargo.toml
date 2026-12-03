@@ -16,6 +16,7 @@ eyre.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
+hashbrown.workspace = true
 hl-core.workspace = true
 hl-engine.workspace = true
 image.workspace = true
