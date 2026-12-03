@@ -575,18 +575,25 @@ fn search_normalized(text: &str) -> String {
     text.to_lowercase().replace('ς', "σ")
 }
 
-fn logical_contents(screen: &vt100::Screen) -> String {
-    let (rows, cols) = screen.size();
-    let clipped_rows: Vec<String> = screen.rows(0, cols).collect();
+fn row_contents(screen: &vt100::Screen, row: u16, cols: u16) -> String {
     let mut contents = String::new();
-    for (index, row) in clipped_rows.iter().enumerate() {
-        contents.push_str(row);
-        if index + 1 < usize::from(rows) {
-            let row = index as u16;
-            let clipped = screen.cell(row, cols).is_some();
-            if !(screen.row_wrapped(row) && !clipped) {
-                contents.push('\n');
+    let mut previous_wide = false;
+    let mut previous_col = 0;
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if previous_wide {
+            previous_wide = false;
+            continue;
+        }
+        previous_wide = cell.is_wide();
+        if cell.has_contents() {
+            for _ in previous_col..col {
+                contents.push(' ');
             }
+            contents.push_str(cell.contents());
+            previous_col = col + if cell.is_wide() { 2 } else { 1 };
         }
     }
     contents
@@ -598,17 +605,52 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
         return false;
     }
     let screen = parser.screen_mut();
+    let (rows, cols) = screen.size();
     let original = screen.scrollback();
     screen.set_scrollback(usize::MAX);
     let furthest = screen.scrollback();
-    for offset in original.min(furthest)..=furthest {
-        screen.set_scrollback(offset);
-        if search_normalized(&logical_contents(screen)).contains(&needle) {
-            return true;
-        }
+    let bottom = rows.saturating_sub(1);
+    let mut matched_row = None;
+    let mut logical = String::new();
+    let mut physical_index = 0;
+    let mut scan_row =
+        |row: String, joined: bool, physical_index: usize, matched_row: &mut Option<usize>| {
+            logical.push_str(&row);
+            if !joined {
+                if search_normalized(&logical).contains(&needle) {
+                    *matched_row = Some(physical_index);
+                }
+                logical.clear();
+            }
+        };
+    for index in 0..rows {
+        let clipped = screen.cell(index, cols).is_some();
+        scan_row(
+            row_contents(screen, index, cols),
+            screen.row_wrapped(index) && !clipped,
+            physical_index,
+            &mut matched_row,
+        );
+        physical_index += 1;
     }
-    screen.set_scrollback(original);
-    false
+    for offset in (0..furthest).rev() {
+        screen.set_scrollback(offset);
+        let clipped = screen.cell(bottom, cols).is_some();
+        scan_row(
+            row_contents(screen, bottom, cols),
+            screen.row_wrapped(bottom) && !clipped,
+            physical_index,
+            &mut matched_row,
+        );
+        physical_index += 1;
+    }
+    if let Some(row) = matched_row {
+        screen.set_scrollback(furthest.saturating_sub(row));
+        true
+    } else {
+        screen.set_scrollback(original);
+        false
+    }
 }
 
 fn terminal_hint() -> Action {
