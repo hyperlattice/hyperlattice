@@ -11,7 +11,6 @@ workspace = true
 [dependencies]
 arboard.workspace = true
 chrono.workspace = true
-clap.workspace = true
 color-eyre.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
