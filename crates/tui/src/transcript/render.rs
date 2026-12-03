@@ -635,6 +635,9 @@ fn memoized<K: PartialEq, V: Clone>(
 }
 
 fn math_rows(source: &str, display: bool) -> Option<Vec<String>> {
+    if source.len() > math::MAX_SOURCE_LEN {
+        return None;
+    }
     thread_local! {
         static CACHE: MemoCache<(String, bool)> =
             const { RefCell::new(Vec::new()) };
@@ -648,6 +651,9 @@ fn math_rows(source: &str, display: bool) -> Option<Vec<String>> {
 }
 
 fn flowchart_rows(source: &str, width: usize) -> Option<Vec<String>> {
+    if source.len() > super::mermaid::MAX_SOURCE_LEN {
+        return None;
+    }
     thread_local! {
         static CACHE: MemoCache<(String, usize)> =
             const { RefCell::new(Vec::new()) };
