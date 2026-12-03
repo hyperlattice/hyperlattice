@@ -48,13 +48,13 @@ matrices and radicals over several rows, and fall back to one line when they are
 `$...$` text that does not look like math, such as `$5/$10`, stays as typed. Expressions with unsupported notation
 stay visible as LaTeX source.
 
-Assistant replies can also draw simple Mermaid diagrams. Use a Markdown fence labeled `mermaid` and start
-with `flowchart LR`, `flowchart TD`, `flowchart TB` or `sequenceDiagram`. Connect flowchart node IDs with `-->`,
-label edges with `-->|text|` or `-- text -->`, and add node labels in `[]`, `()` or `{}`. A diagram made of
-straight chains is drawn as boxes, and horizontal chains stack vertically in narrow panes. A diagram with branches
-or merges is drawn as a tree, and a node that is reached again is marked `(above)`. Sequence diagrams draw
-participants, lifelines and `->`, `->>`, `-->` or `-->>` messages. Styling lines are ignored, and other
-unsupported diagrams appear as source. To see an example, open the `tui-plan` chat in the fake engine.
+Assistant replies can also draw Mermaid diagrams. Use a Markdown fence labeled `mermaid` and start with
+`flowchart LR`, `flowchart TD`, `flowchart TB`, `sequenceDiagram`, `stateDiagram`, `pie`, `mindmap`, or
+`xychart-beta`. Connect flowchart node IDs with `-->`, label edges with `-->|text|` or `-- text -->`, and add
+node labels in `[]`, `()` or `{}`. Straight chains are drawn as boxes, branching graphs as trees, sequence
+diagrams as participant lanes, state machines as transition graphs, pie slices as fitted bar charts, mindmaps as
+Unicode trees, and XY charts as vertical or horizontal terminal plots. Styling lines are ignored, and unsupported
+or malformed diagrams stay visible as source. To see an example, open the `tui-plan` chat in the fake engine.
 
 Markdown tables in assistant replies render as aligned terminal grids. Wide cells shrink with an ellipsis to fit
 the pane, alignment markers are respected, inline math inside cells renders as math, and copying a grid copies the
@@ -121,7 +121,7 @@ The bottom row inside the prompt box shows the model, reasoning effort and speed
 
 `Ctrl+T` opens a split on the right half of the window. The top right corner of the header says so, and clicking that hint does the same. Each new pane is a Hyperlattice chat with only its conversation and prompt. Type in an empty pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
 
-Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `Ctrl+Alt+D`, the **+ Shell** button or `/terminal` opens a shell instead. Drag a divider between panes to resize them. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
+Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `Ctrl+Alt+D`, the **+ Shell** button or `/terminal` opens a shell instead. Drag a divider between panes to resize them. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Alt+Shift+F` searches shell scrollback, `Ctrl+Shift+C` copies the visible shell text, and `Ctrl+Shift+K` clears the focused shell buffer. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
 
 ## Review Git changes
 
