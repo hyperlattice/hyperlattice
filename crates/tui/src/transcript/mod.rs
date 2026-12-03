@@ -291,6 +291,14 @@ impl Transcript {
             }
         }
         self.items.truncate(end);
+        self.verification_status = self.items.iter().rev().find_map(|item| match item {
+            Item::Shell {
+                exit_code,
+                verification: true,
+                ..
+            } => Some(matches!(exit_code, Some(0))),
+            _ => None,
+        });
         self.revision += 1;
     }
 
