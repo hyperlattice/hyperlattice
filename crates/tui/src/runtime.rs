@@ -46,6 +46,7 @@ const MAX_BATCH: usize = 512;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
+const TERMINAL_OUTPUT_QUEUE: usize = 64;
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -160,14 +161,17 @@ pub async fn run(
     tokio::spawn(pump_ticks(actions.clone()));
 
     let (input, input_control) = mpsc::unbounded_channel();
+    let (terminal_output, mut terminal_inbox) = mpsc::channel(TERMINAL_OUTPUT_QUEUE);
     let app = event_loop(
         &mut terminal,
         &mut state,
         &mut inbox,
+        &mut terminal_inbox,
         Channels {
             actions: &actions,
             engine: &engine.commands,
             input: &input,
+            terminal_output: &terminal_output,
         },
         &paths,
         color_depth,
@@ -202,6 +206,7 @@ struct Channels<'a> {
     actions: &'a ActionSender,
     engine: &'a mpsc::UnboundedSender<EngineCommand>,
     input: &'a mpsc::UnboundedSender<InputControl>,
+    terminal_output: &'a mpsc::Sender<Action>,
 }
 
 fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
@@ -238,6 +243,7 @@ async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut AppState,
     inbox: &mut mpsc::UnboundedReceiver<Action>,
+    terminal_inbox: &mut mpsc::Receiver<Action>,
     channels: Channels<'_>,
     paths: &Paths,
     color_depth: ColorDepth,
@@ -246,6 +252,7 @@ async fn event_loop(
         actions,
         engine,
         input,
+        terminal_output,
     } = channels;
     let mut shells = HashMap::<shell::PaneId, ShellProcess>::new();
     let mut redraw = true;
@@ -288,7 +295,11 @@ async fn event_loop(
         let action = if let Some(action) = pending.pop_front() {
             action
         } else {
-            let Some(action) = inbox.recv().await else {
+            let action = tokio::select! {
+                action = inbox.recv() => action,
+                action = terminal_inbox.recv() => action,
+            };
+            let Some(action) = action else {
                 return Ok(());
             };
             action
@@ -330,7 +341,9 @@ async fn event_loop(
                     });
                     result.err()
                 }
-                Effect::Terminal(operation) => shell_operation(&mut shells, actions, operation),
+                Effect::Terminal(operation) => {
+                    shell_operation(&mut shells, actions, terminal_output, operation)
+                }
                 Effect::Review(request) => {
                     let actions = actions.clone();
                     tokio::task::spawn_blocking(move || {
@@ -582,6 +595,7 @@ fn open_shell(
     cwd: Option<&Path>,
     size: PtySize,
     actions: &ActionSender,
+    output: mpsc::Sender<Action>,
 ) -> Result<ShellProcess, String> {
     let pty = native_pty_system()
         .openpty(size)
@@ -608,13 +622,12 @@ fn open_shell(
     drop(pty.slave);
     let killer = child.clone_killer();
 
-    let output = actions.clone();
     std::thread::spawn(move || {
         let mut bytes = [0; 8192];
         while let Ok(count) = reader.read(&mut bytes) {
             if count == 0
                 || output
-                    .send(Action::Terminal(shell::Msg::Output {
+                    .blocking_send(Action::Terminal(shell::Msg::Output {
                         pane,
                         bytes: bytes[..count].to_vec(),
                     }))
@@ -651,6 +664,7 @@ fn open_shell(
 fn shell_operation(
     shells: &mut HashMap<shell::PaneId, ShellProcess>,
     actions: &ActionSender,
+    terminal_output: &mpsc::Sender<Action>,
     operation: shell::Operation,
 ) -> Option<String> {
     match operation {
@@ -659,7 +673,13 @@ fn shell_operation(
             cwd,
             rows,
             cols,
-        } => match open_shell(pane, cwd.as_deref(), pty_size(rows, cols), actions) {
+        } => match open_shell(
+            pane,
+            cwd.as_deref(),
+            pty_size(rows, cols),
+            actions,
+            terminal_output.clone(),
+        ) {
             Ok(process) => {
                 shells.insert(pane, process);
                 None
