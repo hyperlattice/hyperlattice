@@ -28,10 +28,10 @@ fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> V
     rows
 }
 
-fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
-    let mut blocks = Vec::new();
-    let mut start = 0;
+fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
+    let mut ends = Vec::new();
     let mut offset = 0;
+    let mut stable_len = 0;
     let mut fence = None::<(u8, usize)>;
     let mut display_math = false;
     for line in text.split_inclusive('\n') {
@@ -84,12 +84,23 @@ fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
         }
         offset = end;
         if line.ends_with('\n') && fence.is_none() && !display_math && content.trim().is_empty() {
-            blocks.push(&text[start..end]);
-            start = end;
+            ends.push(end);
+            stable_len = end;
         }
     }
-    if start < text.len() {
-        blocks.push(&text[start..]);
+    if ends.last().copied() != Some(text.len()) && !text.is_empty() {
+        ends.push(text.len());
+    }
+    Some((ends, stable_len))
+}
+
+fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
+    let (ends, _) = scan_markdown_blocks(text)?;
+    let mut start = 0;
+    let mut blocks = Vec::new();
+    for end in ends {
+        blocks.push(&text[start..end]);
+        start = end;
     }
     Some(blocks)
 }
@@ -150,14 +161,6 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
     rows
 }
 
-fn ends_in_blank_line(block: &str) -> bool {
-    block.ends_with('\n')
-        && block
-            .split_inclusive('\n')
-            .next_back()
-            .is_some_and(|line| line.trim().is_empty())
-}
-
 fn markdown_append_rows(
     state: &State,
     text: &str,
@@ -165,16 +168,14 @@ fn markdown_append_rows(
     width: u16,
     previous: Option<super::MarkdownEntry>,
 ) -> (Vec<Row>, usize, usize) {
-    let Some(blocks) = safe_markdown_blocks(text) else {
+    let scan_start = previous
+        .as_ref()
+        .filter(|entry| text.starts_with(entry.source.as_ref()))
+        .map_or(0, |entry| entry.stable_len);
+    let Some((_, suffix_stable_len)) = scan_markdown_blocks(&text[scan_start..]) else {
         return (markdown_item_rows(state, text, theme, width), 0, 0);
     };
-    let stable_len = blocks.last().map_or(0, |last| {
-        if ends_in_blank_line(last) {
-            text.len()
-        } else {
-            text.len() - last.len()
-        }
-    });
+    let stable_len = scan_start + suffix_stable_len;
     let mut rows =
         if let Some(entry) = previous.filter(|entry| text.starts_with(entry.source.as_ref())) {
             let previous_stable = entry.stable_len.min(stable_len);

@@ -3,9 +3,9 @@ use hyperlattice::testing::{booted, empty, render};
 use hyperlattice::transcript::Transcript;
 use std::time::Instant;
 
-fn rich_markdown() -> String {
+fn rich_markdown(sections: usize) -> String {
     let mut text = String::new();
-    for index in 0..18 {
+    for index in 0..sections {
         text.push_str(&format!(
             "## Section {index}\n\nInline math: $\\alpha_i^2$, $e^{{-x}}$ and $x \\in \\mathbb{{R}}$.\n\n$$\\sigma = \\sqrt{{\\frac{{1}}{{N}} \\sum_{{i=1}}^{{N}} (x_i - \\mu)^2}}$$\n\n```rust\nfn section_{index}() {{\n    let values = (0..120).map(|index| index * 2).collect::<Vec<_>>();\n    println!(\"{{values:?}}\");\n}}\n```\n\n```mermaid\nflowchart LR\n    A[Input] --> B[Model]\n    B --> C[Output]\n```\n\n"
         ));
@@ -165,6 +165,10 @@ fn main() {
         .nth(1)
         .and_then(|value| value.parse().ok())
         .unwrap_or(20);
+    let sections = std::env::args()
+        .nth(2)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(18);
     let mut state = booted(120, 40);
     let tui_plan = state
         .model
@@ -174,7 +178,7 @@ fn main() {
     state.model.active = tui_plan;
     let active = state.model.active.expect("tui-plan exists");
     let mut transcript = Transcript::default();
-    let markdown = rich_markdown();
+    let markdown = rich_markdown(sections);
     transcript.apply(&AgentEvent::UserMessage("render a rich transcript".into()));
     transcript.apply(&AgentEvent::TextDelta(markdown.clone()));
     state.model.transcripts.insert(active, transcript);
