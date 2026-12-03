@@ -791,6 +791,15 @@ impl Client {
     }
 
     fn stream_notification(&mut self, method: &str, params: &StreamParams<'_>) -> bool {
+        if !matches!(
+            method,
+            "item/agentMessage/delta"
+                | "item/reasoning/summaryTextDelta"
+                | "item/reasoning/textDelta"
+                | "item/commandExecution/outputDelta"
+        ) {
+            return false;
+        }
         if params
             .thread_id
             .as_deref()
