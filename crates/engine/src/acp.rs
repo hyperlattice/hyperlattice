@@ -1449,7 +1449,7 @@ fn stream_content_text(content: StreamContent) -> Option<String> {
             for part in parts {
                 text.push_str(&part);
             }
-            Some(text)
+            (!text.is_empty()).then_some(text)
         }
     }
 }
