@@ -577,18 +577,13 @@ fn search_normalized(text: &str) -> String {
 fn logical_contents(screen: &vt100::Screen) -> String {
     let (rows, cols) = screen.size();
     let clipped_rows: Vec<String> = screen.rows(0, cols).collect();
-    let full_rows: Vec<String> = screen.rows(0, u16::MAX).collect();
     let mut contents = String::new();
     for (index, row) in clipped_rows.iter().enumerate() {
         contents.push_str(row);
         if index + 1 < usize::from(rows) {
-            let wrapped = !screen
-                .contents_between(index as u16, 0, index as u16 + 1, 0)
-                .ends_with('\n');
-            let current_width = full_rows
-                .get(index)
-                .is_some_and(|full| full.width() == usize::from(cols));
-            if !(wrapped && current_width) {
+            let row = index as u16;
+            let clipped = screen.cell(row, cols).is_some();
+            if !(screen.row_wrapped(row) && !clipped) {
                 contents.push('\n');
             }
         }
@@ -1829,6 +1824,18 @@ mod tests {
         assert!(!search_scrollback(&mut parser, "abcdefghijK"));
         assert!(!search_scrollback(&mut parser, "eK"));
         assert!(!search_scrollback(&mut parser, "fghijK"));
+    }
+
+    #[test]
+    fn scrollback_search_preserves_wrapped_text_after_widening() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 5, 20, Replies::default());
+        let mut output = String::from("abcdeX\r\n");
+        for index in 0..10 {
+            output.push_str(&format!(" filler{index}\r\n"));
+        }
+        parser.process(output.as_bytes());
+        parser.screen_mut().set_size(3, 10);
+        assert!(search_scrollback(&mut parser, "abcdeX"));
     }
 
     #[test]
