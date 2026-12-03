@@ -52,17 +52,6 @@ struct AssistantRowsKey {
     theme: Theme,
 }
 
-struct RowsQuery<'a> {
-    width: u16,
-    theme: &'a Theme,
-    verbose: bool,
-    show_thinking: bool,
-    cleared_from: usize,
-    expanded: &'a HashSet<Fold>,
-    banner: &'a render::Banner,
-    thinking_frame: Option<i64>,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct RowsKey {
     revision: u64,
@@ -206,26 +195,12 @@ impl Transcript {
         rows
     }
 
-    fn find_rows(&self, query: RowsQuery<'_>) -> Option<SharedRows> {
+    fn find_rows(&self, query: &RowsKey) -> Option<SharedRows> {
         self.render_cache
             .0
             .borrow()
             .iter()
-            .find(|(key, _)| {
-                key.revision == self.revision
-                    && key.width == query.width
-                    && key.theme == *query.theme
-                    && key.verbose == query.verbose
-                    && key.show_thinking == query.show_thinking
-                    && key.cleared_from == query.cleared_from
-                    && key.expanded.len() == query.expanded.len()
-                    && key
-                        .expanded
-                        .iter()
-                        .all(|fold| query.expanded.contains(fold))
-                    && key.banner == *query.banner
-                    && key.thinking_frame == query.thinking_frame
-            })
+            .find(|(key, _)| key == query)
             .map(|(_, rows)| Rc::clone(rows))
     }
 
@@ -1137,18 +1112,6 @@ fn all_rows(
             width,
         ));
     };
-    if let Some(rows) = transcript.find_rows(RowsQuery {
-        width,
-        theme,
-        verbose: state.verbose,
-        show_thinking: state.show_thinking,
-        cleared_from: state.cleared_from,
-        expanded: &state.expanded,
-        banner: &banner,
-        thinking_frame,
-    }) {
-        return rows;
-    }
     let mut expanded: Vec<Fold> = state.expanded.iter().copied().collect();
     expanded.sort_unstable();
     let key = RowsKey {
@@ -1162,6 +1125,9 @@ fn all_rows(
         banner: banner.clone(),
         thinking_frame,
     };
+    if let Some(rows) = transcript.find_rows(&key) {
+        return rows;
+    }
     let rows = Rc::new(build_rows(
         state,
         Some(transcript),
