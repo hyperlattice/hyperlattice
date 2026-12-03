@@ -11,6 +11,49 @@ use hl_core::{
     ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamEnvelope<'a> {
+    #[serde(borrow)]
+    method: Option<Cow<'a, str>>,
+    params: Option<StreamParams<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamParams<'a> {
+    update: Option<StreamUpdate<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamUpdate<'a> {
+    session_update: Option<Cow<'a, str>>,
+    content: Option<StreamContent>,
+    text: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StreamContent {
+    Text(String),
+    Object(StreamContentObject),
+    Array(Vec<StreamContentObject>),
+}
+
+#[derive(serde::Deserialize)]
+struct StreamContentObject {
+    text: Option<String>,
+    uri: Option<String>,
+    resource: Option<StreamResource>,
+}
+
+#[derive(serde::Deserialize)]
+struct StreamResource {
+    text: Option<String>,
+}
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -351,6 +394,13 @@ async fn run_connected(
                     if trimmed.is_empty() {
                         continue;
                     }
+                    if let Ok(envelope) = serde_json::from_str::<StreamEnvelope<'_>>(trimmed)
+                        && envelope.method.as_deref() == Some("session/update")
+                        && let Some(params) = envelope.params
+                        && client.stream_update(params, false)
+                    {
+                        continue;
+                    }
                     let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
                         continue;
                     };
@@ -514,6 +564,13 @@ impl AcpClient {
                 })?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(envelope) = serde_json::from_str::<StreamEnvelope<'_>>(trimmed)
+                && envelope.method.as_deref() == Some("session/update")
+                && let Some(params) = envelope.params
+                && self.stream_update(params, suppress_replay)
+            {
                 continue;
             }
             let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
@@ -946,6 +1003,34 @@ impl AcpClient {
         Ok(())
     }
 
+    fn stream_update(&mut self, params: StreamParams<'_>, suppress_replay: bool) -> bool {
+        let Some(update) = params.update else {
+            return false;
+        };
+        let Some(kind) = update.session_update.as_deref() else {
+            return false;
+        };
+        if suppress_replay && matches!(kind, "agent_message_chunk" | "agent_thought_chunk") {
+            return true;
+        }
+        let text = update
+            .content
+            .and_then(stream_content_text)
+            .or(update.text)
+            .filter(|text| !text.is_empty());
+        match (kind, text) {
+            ("agent_message_chunk", Some(text)) => {
+                self.emit_agent(AgentEvent::TextDelta(text));
+            }
+            ("agent_thought_chunk", Some(text)) => {
+                self.emit_agent(AgentEvent::ThoughtDelta(text));
+            }
+            ("agent_message_chunk" | "agent_thought_chunk", None) => {}
+            _ => return false,
+        }
+        true
+    }
+
     fn handle_session_update(&mut self, params: &Value, suppress_replay: bool) {
         let update = params.get("update").unwrap_or(params);
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
@@ -1348,6 +1433,29 @@ fn parse_permission_kind(kind: Option<&str>) -> PermissionKind {
         Some("reject_always") => PermissionKind::RejectAlways,
         _ => PermissionKind::AllowOnce,
     }
+}
+
+fn stream_content_text(content: StreamContent) -> Option<String> {
+    match content {
+        StreamContent::Text(text) => Some(text),
+        StreamContent::Object(object) => stream_object_text(object),
+        StreamContent::Array(parts) => {
+            let mut parts = parts.into_iter().filter_map(stream_object_text);
+            let first = parts.next()?;
+            let mut text = first;
+            for part in parts {
+                text.push_str(&part);
+            }
+            Some(text)
+        }
+    }
+}
+
+fn stream_object_text(object: StreamContentObject) -> Option<String> {
+    object
+        .text
+        .or_else(|| object.resource.and_then(|resource| resource.text))
+        .or(object.uri)
 }
 
 fn extract_chunk_text(update: &Value) -> Option<String> {
