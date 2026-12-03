@@ -13,7 +13,7 @@ use crate::{paths, ui};
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
     PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -591,10 +591,13 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             }
             let edited = match item {
                 Item::Diff(_) => true,
-                Item::Tool(call) => call
-                    .content
-                    .iter()
-                    .any(|part| matches!(part, ToolContent::Diff(_))),
+                Item::Tool(call) => {
+                    call.status != ToolStatus::Failed
+                        && call
+                            .content
+                            .iter()
+                            .any(|part| matches!(part, ToolContent::Diff(_)))
+                }
                 _ => false,
             };
             if edited {

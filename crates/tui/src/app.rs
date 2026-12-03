@@ -4249,6 +4249,59 @@ mod tests {
     }
 
     #[test]
+    fn auto_verify_ignores_a_failed_edit_tool() {
+        let mut state = booted(120, 30);
+        let meta = state.model.active_session().unwrap();
+        let session = meta.id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto on")),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::ToolCall(hl_core::ToolCall {
+                    id: hl_core::ToolCallId::new("edit"),
+                    kind: hl_core::ToolKind::Edit,
+                    title: "Edit src/lib.rs".into(),
+                    status: hl_core::ToolStatus::InProgress,
+                    content: vec![hl_core::ToolContent::Diff(hl_core::FileDiff {
+                        path: PathBuf::from("src/lib.rs"),
+                        old_text: None,
+                        new_text: "changed".into(),
+                    })],
+                }),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                    id: hl_core::ToolCallId::new("edit"),
+                    status: Some(hl_core::ToolStatus::Failed),
+                    title: None,
+                    content: None,
+                }),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunVerification { .. })),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn unarchive_restores_a_hidden_session() {
         let mut state = booted(120, 30);
         let target = state.model.sessions().next().unwrap().id;
