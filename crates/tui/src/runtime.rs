@@ -234,6 +234,8 @@ fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>)
     let needed = needs_redraw(state, &action);
     if needed || !matches!(action, Action::Tick(_)) {
         effects.extend(app::update(state, action));
+    } else if let Action::Tick(now) = action {
+        state.model.now = now;
     }
     needed
 }
@@ -2491,7 +2493,7 @@ mod tests {
             Action::Tick(now + Duration::milliseconds(200)),
             &mut effects
         ));
-        assert_eq!(state.model.now, now);
+        assert_eq!(state.model.now, now + Duration::milliseconds(200));
         assert!(effects.is_empty());
         assert!(apply_action(
             &mut state,
