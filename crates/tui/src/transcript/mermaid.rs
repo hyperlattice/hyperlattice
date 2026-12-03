@@ -671,22 +671,36 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
             }
             SeriesKind::Line => {
                 let mark = ["•", "○", "◆", "×"][series_index % 4];
-                if count > 1 {
-                    for x in axis_x + 1..=axis_x + plot_width {
-                        let position =
-                            (x - axis_x - 1) as f64 * (count - 1) as f64 / (plot_width - 1) as f64;
-                        let lower = (position.floor() as usize).min(count - 2);
-                        let upper = lower + 1;
-                        let fraction = position - lower as f64;
-                        let value = plot.values[lower]
-                            + (plot.values[upper] - plot.values[lower]) * fraction;
-                        let y = height - 1 - level(value);
-                        canvases[y].put_text(x, "·");
+                let points: Vec<_> = plot
+                    .values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| (point_x(index), height - 1 - level(*value)))
+                    .collect();
+                for window in points.windows(2) {
+                    let [(x1, y1), (x2, y2)] = window else {
+                        continue;
+                    };
+                    if x1 == x2 {
+                        for canvas in canvases
+                            .iter_mut()
+                            .take((*y1).max(*y2) + 1)
+                            .skip((*y1).min(*y2))
+                        {
+                            canvas.put_text(*x1, "·");
+                        }
+                    } else {
+                        for x in *x1..=*x2 {
+                            let ratio = (x - *x1) as f64 / (*x2 - *x1) as f64;
+                            let y =
+                                (*y1 as f64 + (*y2 as f64 - *y1 as f64) * ratio).round() as usize;
+                            canvases[y].put_text(x, "·");
+                        }
                     }
                 }
                 if count <= plot_width {
-                    for (index, value) in plot.values.iter().enumerate() {
-                        canvases[height - 1 - level(*value)].put_text(point_x(index), mark);
+                    for (x, y) in points {
+                        canvases[y].put_text(x, mark);
                     }
                 }
             }
@@ -1333,6 +1347,16 @@ mod tests {
         assert!(labels.contains('c'), "{labels:?}");
         assert!(labels.matches('c').count() < 20, "{labels:?}");
         assert!(rows.iter().all(|row| row.width() <= 32), "{rows:?}");
+    }
+
+    #[test]
+    fn dense_xy_charts_preserve_peaks_inside_a_plot_column() {
+        let mut values = vec![0; 40];
+        values[1] = 100;
+        let values: Vec<String> = values.into_iter().map(|value| value.to_string()).collect();
+        let source = format!("xychart\ny-axis 0 --> 100\nline [{}]", values.join(", "));
+        let rows = render(&source, 32).unwrap();
+        assert!(rows[0].contains('·'), "{rows:?}");
     }
 
     #[test]
