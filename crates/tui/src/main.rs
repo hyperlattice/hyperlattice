@@ -1,8 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use color_eyre::{
-    Result,
-    eyre::{bail, eyre},
-};
+use eyre::{Result, bail, eyre};
 use hl_core::{LoginMethod, ProviderId};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -77,7 +74,6 @@ enum CliCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    color_eyre::install()?;
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
     if let Some(CliCommand::Login {
