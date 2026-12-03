@@ -71,15 +71,31 @@ impl Prefs {
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let text = toml::to_string(self).map_err(io::Error::other)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            file.write_all(text.as_bytes())?;
-            file.persist(path).map_err(|error| error.error)?;
-            Ok(())
-        } else {
-            Err(io::Error::other("Preference path has no parent"))
+        let base_parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Preference path has no parent"))?;
+        let mut destination = path.to_path_buf();
+        if let Ok(target) = std::fs::read_link(path) {
+            destination = if target.is_absolute() {
+                target
+            } else {
+                base_parent.join(target)
+            };
         }
+        if let Ok(canonical) = std::fs::canonicalize(&destination) {
+            destination = canonical;
+        }
+        let parent = destination
+            .parent()
+            .ok_or_else(|| io::Error::other("Preference path has no parent"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(&destination).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
     }
 }
 
