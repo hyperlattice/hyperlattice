@@ -1008,7 +1008,8 @@ fn markdown(
     theme: &Theme,
     width: u16,
 ) -> Vec<(Line<'static>, Option<Rc<str>>)> {
-    let (text, explicit) = math::delimit(text);
+    let original = text;
+    let (text, explicit) = math::delimit(original);
     let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
     let mut styles = vec![base];
@@ -1106,11 +1107,40 @@ fn markdown(
                     }
                     Event::InlineMath(source) => {
                         if let Some(cell) = &mut table.cell {
-                            if let Some(rows) = cached_math(state, &source, false) {
+                            let source_text = &text[range.clone()];
+                            let rendered = (explicit.contains(&range.start)
+                                || math::looks_like_math(
+                                    &source,
+                                    text[range.end..].chars().next(),
+                                ))
+                            .then(|| cached_math(state, &source, false))
+                            .flatten();
+                            if let Some(rows) = rendered {
                                 cell.push_str(&rows.join(" "));
                             } else {
-                                cell.push_str(&format!("${source}$"));
+                                cell.push_str(source_text);
                             }
+                        }
+                    }
+                    Event::DisplayMath(source) => {
+                        if let Some(cell) = &mut table.cell {
+                            if let Some(rows) = cached_math(state, &source, true)
+                                .or_else(|| cached_math(state, &source, false))
+                            {
+                                cell.push_str(&rows.join(" "));
+                            } else {
+                                cell.push_str(&text[range.clone()]);
+                            }
+                        }
+                    }
+                    Event::Html(html) | Event::InlineHtml(html) => {
+                        if html
+                            .trim_start_matches('<')
+                            .trim_end_matches(['/', '>'])
+                            .eq_ignore_ascii_case("br")
+                            && let Some(cell) = &mut table.cell
+                        {
+                            cell.push(' ');
                         }
                     }
                     Event::SoftBreak | Event::HardBreak => {
@@ -1552,6 +1582,34 @@ mod tests {
     fn markdown_tables_render_inline_math() {
         let lines = rendered("| Value |\n|---|\n| $e^x$ |", 30);
         assert!(lines.iter().any(|line| line.contains("eˣ")), "{lines:?}");
+    }
+
+    #[test]
+    fn markdown_tables_keep_prices_display_math_and_breaks() {
+        let lines = rendered(
+            "| Price | Work |\n|---|---|\n| $5/$10 | $$x^2$$<br>done |",
+            60,
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("$5/$10")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("x²") && line.contains("done")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_copy_original_latex_delimiters() {
+        let reply = "| Value |\n|---|\n| \\(x\\) |";
+        let copies: Vec<Option<String>> = markdown(&State::default(), reply, &Theme::dark(), 60)
+            .into_iter()
+            .map(|(_, copy)| copy.map(|copy| copy.to_string()))
+            .collect();
+        assert!(copies.iter().any(|copy| copy.as_deref() == Some(reply)));
     }
 
     #[test]
