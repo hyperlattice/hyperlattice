@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SHAPES: [(&str, &str); 8] = [
     ("((", "))"),
@@ -16,6 +16,52 @@ pub(super) const MAX_SOURCE_LEN: usize = 32 * 1024;
 const MAX_LINES: usize = 500;
 const MAX_NODES: usize = 200;
 const MAX_EDGES: usize = 400;
+
+fn fit_width(text: &str, width: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|ch| {
+            let cells = UnicodeWidthChar::width(*ch).unwrap_or(0);
+            if used + cells <= width {
+                used += cells;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+fn put_cell(line: &mut [Option<char>], at: usize, ch: char) {
+    let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    if width == 0 || at + width > line.len() {
+        return;
+    }
+    line[at] = Some(ch);
+    for continuation in 1..width {
+        line[at + continuation] = None;
+    }
+}
+
+fn write_cells(line: &mut [Option<char>], start: usize, text: &str) {
+    let mut at = start;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width == 0 || at >= line.len() {
+            continue;
+        }
+        put_cell(line, at, ch);
+        at += width;
+    }
+}
+
+fn canvas_text(line: Vec<Option<char>>) -> String {
+    line.into_iter()
+        .flatten()
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
 
 pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
     if source
@@ -126,30 +172,25 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
     let total = lane * participants.len();
     let center = |index: usize| index * lane + lane / 2;
     let mut rows = Vec::new();
-    let mut header = vec![' '; total];
+    let mut header = vec![Some(' '); total];
     for (index, id) in participants.iter().enumerate() {
         let label = labels.get(id).unwrap_or(id);
-        let mut label: String = label.chars().take(lane.saturating_sub(1)).collect();
+        let mut label = fit_width(label, lane.saturating_sub(1));
         if label.width() + 1 < lane {
             let pad = (lane - label.width()) / 2;
             if pad > 0 {
                 label = format!("{}{}", " ".repeat(pad), label);
             }
         }
-        for (offset, ch) in label.chars().enumerate() {
-            let at = index * lane + offset;
-            if at < total {
-                header[at] = ch;
-            }
-        }
+        write_cells(&mut header, index * lane, &label);
     }
-    rows.push(header.into_iter().collect::<String>().trim_end().to_owned());
+    rows.push(canvas_text(header));
     let lifeline = |rows: &mut Vec<String>| {
-        let mut line = vec![' '; total];
+        let mut line = vec![Some(' '); total];
         for index in 0..participants.len() {
-            line[center(index)] = '│';
+            put_cell(&mut line, center(index), '│');
         }
-        rows.push(line.into_iter().collect::<String>().trim_end().to_owned());
+        rows.push(canvas_text(line));
     };
     lifeline(&mut rows);
     for (from, to, text, dashed) in messages {
@@ -157,29 +198,25 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
         let to_at = participants.iter().position(|id| id == &to)?;
         let a = center(from_at);
         let b = center(to_at);
-        let mut line = vec![' '; total];
-        line[a] = '│';
-        line[b] = '│';
+        let mut line = vec![Some(' '); total];
+        put_cell(&mut line, a, '│');
+        put_cell(&mut line, b, '│');
         let (start, end) = if a < b { (a + 1, b) } else { (b, a) };
         for cell in line.iter_mut().take(end).skip(start) {
-            *cell = if dashed { '┄' } else { '─' };
+            *cell = Some(if dashed { '┄' } else { '─' });
         }
         if a < b {
-            line[b] = '▶';
+            put_cell(&mut line, b, '▶');
         } else {
-            line[b] = '◀';
+            put_cell(&mut line, b, '◀');
         }
         if !text.is_empty() && end.saturating_sub(start) > 4 {
             let available = end.saturating_sub(start + 2);
-            let label: String = text.chars().take(available).collect();
+            let label = fit_width(&text, available);
             let label_start = start + (end - start).saturating_sub(label.width()) / 2;
-            for (offset, ch) in label.chars().enumerate() {
-                if label_start + offset < end {
-                    line[label_start + offset] = ch;
-                }
-            }
+            write_cells(&mut line, label_start, &label);
         }
-        rows.push(line.into_iter().collect::<String>().trim_end().to_owned());
+        rows.push(canvas_text(line));
         lifeline(&mut rows);
     }
     Some(rows)
@@ -459,6 +496,15 @@ fn clean(label: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_unicode_sequence_text_stays_within_the_requested_width() {
+        let source = "sequenceDiagram\nparticipant A as 界界界\nparticipant B as Beta\nA->>B: テスト送信\nB-->>A: 完了";
+        let rows = sequence(source, 24).unwrap();
+        assert!(rows.iter().all(|row| row.width() <= 24));
+        assert!(rows.iter().any(|row| row.contains("界界")));
+        assert!(rows.iter().any(|row| row.contains("テスト")));
+    }
 
     #[test]
     fn narrow_flowcharts_stack_nodes_and_resolve_labels_from_later_statements() {
