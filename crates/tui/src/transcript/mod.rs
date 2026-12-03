@@ -887,10 +887,10 @@ impl MarkdownCache {
     }
 }
 
-type MathCache = HashMap<(String, bool), Option<Rc<Vec<String>>>>;
-type MermaidCache = HashMap<(String, usize), Option<Rc<Vec<String>>>>;
-type CodeCache = HashMap<(String, String, Theme), Rc<Vec<ratatui::text::Line<'static>>>>;
-type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, Rc<Vec<render::Row>>)>>;
+type MathCache = HashMap<(String, bool), (usize, Option<Rc<Vec<String>>>)>;
+type MermaidCache = HashMap<(String, usize), (usize, Option<Rc<Vec<String>>>)>;
+type CodeCache = HashMap<(String, String, Theme), (usize, Rc<Vec<ratatui::text::Line<'static>>>)>;
+type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, usize, Rc<Vec<render::Row>>)>>;
 
 #[derive(Clone, Debug)]
 pub struct State {

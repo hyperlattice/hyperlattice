@@ -5,6 +5,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagE
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
+use std::collections::HashMap;
 use std::rc::Rc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -14,6 +15,58 @@ pub(super) struct Row {
     pub fold: Option<Fold>,
     pub user_marker: bool,
     pub copy: Option<Rc<str>>,
+}
+
+const CACHE_ENTRIES: usize = 256;
+const CACHE_MEMORY_LIMIT: usize = 4 * 1024 * 1024;
+const CACHE_ENTRY_MEMORY_LIMIT: usize = CACHE_MEMORY_LIMIT / 4;
+
+fn trim_cache<K: Clone + Eq + std::hash::Hash, V>(
+    cache: &mut HashMap<K, V>,
+    cost: impl Fn(&K, &V) -> usize,
+) {
+    let mut total: usize = cache.iter().map(|(key, value)| cost(key, value)).sum();
+    while cache.len() > CACHE_ENTRIES || total > CACHE_MEMORY_LIMIT {
+        let Some(key) = cache.keys().next().cloned() else {
+            break;
+        };
+        if let Some(value) = cache.remove(&key) {
+            total = total.saturating_sub(cost(&key, &value));
+        }
+    }
+}
+
+fn line_cost(line: &Line<'static>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| span.content.len() + 48)
+        .sum::<usize>()
+        + 32
+}
+
+fn rows_cost(rows: &[Row]) -> usize {
+    rows.iter()
+        .map(|row| line_cost(&row.line) + row.copy.as_ref().map_or(0, |copy| copy.len()) + 48)
+        .sum()
+}
+
+fn lines_cost(lines: &[Line<'static>]) -> usize {
+    lines.iter().map(line_cost).sum()
+}
+
+fn strings_cost(rows: &[String]) -> usize {
+    rows.iter().map(|row| row.len() + 24).sum()
+}
+
+fn theme_cost(theme: &Theme) -> usize {
+    std::mem::size_of::<Theme>()
+        + theme.name.len()
+        + Role::ALL.len() * std::mem::size_of::<ratatui::style::Color>()
+        + 32
+}
+
+fn cached_entry(cost: usize) -> bool {
+    cost <= CACHE_ENTRY_MEMORY_LIMIT
 }
 
 fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
@@ -127,23 +180,28 @@ fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -
         .and_then(|variants| {
             variants
                 .iter()
-                .find(|(cached_theme, cached_width, _)| {
+                .find(|(cached_theme, cached_width, _, _)| {
                     cached_theme == theme && *cached_width == width
                 })
-                .map(|(_, _, rows)| Rc::clone(rows))
+                .map(|(_, _, _, rows)| Rc::clone(rows))
         })
     {
         return cached;
     }
     let rows = Rc::new(markdown_item_rows(state, text, theme, width));
-    let mut cache = state.markdown_block_cache.borrow_mut();
-    if cache.len() >= 512 {
-        cache.clear();
+    let cost = rows_cost(&rows) + theme_cost(theme) + 32;
+    if cached_entry(text.len() + cost) {
+        let mut cache = state.markdown_block_cache.borrow_mut();
+        cache.entry(text.to_owned()).or_default().push((
+            theme.clone(),
+            width,
+            cost,
+            Rc::clone(&rows),
+        ));
+        trim_cache(&mut cache, |text, variants| {
+            text.len() + variants.iter().map(|(_, _, cost, _)| *cost).sum::<usize>()
+        });
     }
-    cache
-        .entry(text.to_owned())
-        .or_default()
-        .push((theme.clone(), width, Rc::clone(&rows)));
     rows
 }
 
@@ -262,16 +320,17 @@ fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>
         return None;
     }
     let key = (source.to_owned(), display);
-    if let Some(cached) = state.math_cache.borrow().get(&key) {
+    if let Some((_, cached)) = state.math_cache.borrow().get(&key) {
         return cached.as_ref().map(|rows| rows.as_ref().clone());
     }
     let rendered = math::render(source, display).map(Rc::new);
     let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
-    let mut cache = state.math_cache.borrow_mut();
-    if cache.len() >= 512 {
-        cache.clear();
+    let cost = source.len() + rendered.as_ref().map_or(0, |rows| strings_cost(rows));
+    if cached_entry(cost) {
+        let mut cache = state.math_cache.borrow_mut();
+        cache.insert(key, (cost, rendered));
+        trim_cache(&mut cache, |_, (cost, _)| *cost);
     }
-    cache.insert(key, rendered);
     result
 }
 
@@ -280,16 +339,17 @@ fn cached_mermaid(state: &State, source: &str, width: usize) -> Option<Vec<Strin
         return None;
     }
     let key = (source.to_owned(), width);
-    if let Some(cached) = state.mermaid_cache.borrow().get(&key) {
+    if let Some((_, cached)) = state.mermaid_cache.borrow().get(&key) {
         return cached.as_ref().map(|rows| rows.as_ref().clone());
     }
     let rendered = super::mermaid::render(source, width).map(Rc::new);
     let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
-    let mut cache = state.mermaid_cache.borrow_mut();
-    if cache.len() >= 512 {
-        cache.clear();
+    let cost = source.len() + rendered.as_ref().map_or(0, |rows| strings_cost(rows));
+    if cached_entry(cost) {
+        let mut cache = state.mermaid_cache.borrow_mut();
+        cache.insert(key, (cost, rendered));
+        trim_cache(&mut cache, |_, (cost, _)| *cost);
     }
-    cache.insert(key, rendered);
     result
 }
 
@@ -300,15 +360,16 @@ fn cached_code(
     theme: &Theme,
 ) -> Rc<Vec<Line<'static>>> {
     let key = (content.to_owned(), language.to_owned(), theme.clone());
-    if let Some(cached) = state.code_cache.borrow().get(&key) {
+    if let Some((_, cached)) = state.code_cache.borrow().get(&key) {
         return Rc::clone(cached);
     }
     let rendered = Rc::new(code_lines(content, language, theme));
-    let mut cache = state.code_cache.borrow_mut();
-    if cache.len() >= 512 {
-        cache.clear();
+    let cost = content.len() + language.len() + theme_cost(theme) + lines_cost(&rendered);
+    if cached_entry(cost) {
+        let mut cache = state.code_cache.borrow_mut();
+        cache.insert(key, (cost, Rc::clone(&rendered)));
+        trim_cache(&mut cache, |_, (cost, _)| *cost);
     }
-    cache.insert(key, Rc::clone(&rendered));
     rendered
 }
 
@@ -1590,6 +1651,18 @@ fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_caches_evict_by_bytes() {
+        let mut cache = HashMap::new();
+        for index in 0..40 {
+            cache.insert(index, "x".repeat(256 * 1024));
+            trim_cache(&mut cache, |_, value| value.len());
+        }
+        let total: usize = cache.values().map(String::len).sum();
+        assert!(total <= CACHE_MEMORY_LIMIT, "{total}");
+        assert!(cache.len() < 40);
+    }
 
     fn rendered(text: &str, width: u16) -> Vec<String> {
         markdown(&State::default(), text, &Theme::dark(), width)
