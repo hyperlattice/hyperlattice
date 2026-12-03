@@ -181,6 +181,15 @@ async fn run_cli_login(
     } else {
         LoginMethod::Browser
     };
+    let provider = if profiles.by_slug(&target).is_some() {
+        None
+    } else if let Some(provider) = ProviderId::parse(&target) {
+        Some(provider)
+    } else {
+        bail!(
+            "Unknown account or provider \"{target}\". Pass a provider (claude, codex, devin) or an existing slug (e.g. codex-alt)."
+        );
+    };
     let key = if method == LoginMethod::Token {
         Some(cli_api_key(api_key)?)
     } else {
@@ -188,7 +197,7 @@ async fn run_cli_login(
     };
     let record = if let Some(existing) = profiles.by_slug(&target).cloned() {
         existing
-    } else if let Some(provider) = ProviderId::parse(&target) {
+    } else if let Some(provider) = provider {
         let label = label.unwrap_or_else(|| profiles.suggest_label(provider));
         let checked_folder = if method == LoginMethod::Folder {
             let path = folder
