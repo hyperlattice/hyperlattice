@@ -374,7 +374,11 @@ async fn event_loop(
                     });
                     None
                 }
-                Effect::RunVerification { session, cwd } => {
+                Effect::RunVerification {
+                    session,
+                    cwd,
+                    automatic,
+                } => {
                     let actions = actions.clone();
                     tokio::task::spawn_blocking(move || {
                         let script = discover_scripts(Some(&cwd))
@@ -396,7 +400,7 @@ async fn event_loop(
                                 local_only: false,
                                 verification: true,
                             });
-                        } else {
+                        } else if !automatic {
                             let _ = actions.send(Action::Command(crate::commands::Command::new(
                                 "inspector.scripts",
                             )));

@@ -188,6 +188,7 @@ pub enum Effect {
     RunVerification {
         session: SessionId,
         cwd: PathBuf,
+        automatic: bool,
     },
     EditInExternalEditor {
         initial: String,
@@ -1487,6 +1488,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         follow_ups.push(Action::Effect(Effect::RunVerification {
             session,
             cwd: meta.cwd.clone(),
+            automatic: true,
         }));
     }
     if is_snapshot && state.model.active.is_none() {
@@ -2154,6 +2156,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 vec![Action::Effect(Effect::RunVerification {
                     session: meta.id,
                     cwd: meta.cwd.clone(),
+                    automatic: false,
                 })]
             })
         }
@@ -4134,7 +4137,11 @@ mod tests {
         let cwd = meta.cwd.clone();
         assert_eq!(
             update(&mut state, Action::Command(Command::new("session.verify"))),
-            vec![Effect::RunVerification { session, cwd }]
+            vec![Effect::RunVerification {
+                session,
+                cwd,
+                automatic: false
+            }]
         );
     }
 
@@ -4192,7 +4199,8 @@ mod tests {
                 effect,
                 Effect::RunVerification {
                     session: id,
-                    cwd: dir
+                    cwd: dir,
+                    automatic: true
                 } if *id == session && *dir == cwd
             )),
             "{effects:?}"
