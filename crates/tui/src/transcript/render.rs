@@ -459,7 +459,7 @@ fn prewarm_assistant_rows(
     width: u16,
     skip: usize,
     stable_items: usize,
-) {
+) -> HashMap<usize, super::MarkdownEntry> {
     let jobs: Vec<(usize, &str)> = transcript.items[skip..]
         .iter()
         .enumerate()
@@ -481,7 +481,7 @@ fn prewarm_assistant_rows(
         })
         .collect();
     if jobs.len() < 2 || jobs.iter().map(|(_, text)| text.len()).sum::<usize>() < 96 * 1024 {
-        return;
+        return HashMap::new();
     }
     let rendered: Vec<(usize, Vec<Row>, usize, usize)> = jobs
         .par_iter()
@@ -492,24 +492,25 @@ fn prewarm_assistant_rows(
             (*index, rows, stable_len, stable_rows)
         })
         .collect();
-    let mut cache = state.markdown_cache.borrow_mut();
-    for (index, rows, stable_len, stable_rows) in rendered {
-        let text = match &transcript.items[index] {
-            Item::Assistant(text) => text.as_str(),
-            _ => continue,
-        };
-        cache.insert(
-            (transcript.generation, index),
-            super::MarkdownEntry {
-                theme: theme.clone(),
-                width,
-                source: Arc::from(text),
-                rows: Arc::new(rows),
-                stable_len,
-                stable_rows,
-            },
-        );
-    }
+    rendered
+        .into_iter()
+        .filter_map(|(index, rows, stable_len, stable_rows)| {
+            let Item::Assistant(text) = &transcript.items[index] else {
+                return None;
+            };
+            Some((
+                index,
+                super::MarkdownEntry {
+                    theme: theme.clone(),
+                    width,
+                    source: Arc::from(text.as_str()),
+                    rows: Arc::new(rows),
+                    stable_len,
+                    stable_rows,
+                },
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn rows(
@@ -525,7 +526,7 @@ pub(super) fn rows(
         .cleared_from
         .min(transcript.items.len())
         .max(start_item);
-    prewarm_assistant_rows(state, transcript, theme, width, skip, stable_items);
+    let prewarmed = prewarm_assistant_rows(state, transcript, theme, width, skip, stable_items);
     let mut items = transcript.items[skip..]
         .iter()
         .enumerate()
@@ -584,19 +585,23 @@ pub(super) fn rows(
                     }
                 }
                 Item::Assistant(text) => {
-                    rows.extend(
-                        markdown_rows(
-                            state,
-                            transcript,
-                            index,
-                            text,
-                            theme,
-                            width,
-                            index + 1 == transcript.items.len() && index >= stable_items,
-                        )
-                        .iter()
-                        .cloned(),
-                    );
+                    if let Some(entry) = prewarmed.get(&index) {
+                        rows.extend(entry.rows.iter().cloned());
+                    } else {
+                        rows.extend(
+                            markdown_rows(
+                                state,
+                                transcript,
+                                index,
+                                text,
+                                theme,
+                                width,
+                                index + 1 == transcript.items.len() && index >= stable_items,
+                            )
+                            .iter()
+                            .cloned(),
+                        );
+                    }
                 }
                 Item::Thought(text) => {
                     if !state.show_thinking && !state.verbose {
@@ -742,6 +747,12 @@ pub(super) fn rows(
             }
         }
         rows.push(blank());
+    }
+    if !prewarmed.is_empty() {
+        let mut cache = state.markdown_cache.borrow_mut();
+        for (index, entry) in prewarmed {
+            cache.insert((transcript.generation, index), entry);
+        }
     }
     let stable_rows = stable_rows.unwrap_or(if stable_items >= transcript.items.len() {
         rows.len()
