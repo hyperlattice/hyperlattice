@@ -820,6 +820,29 @@ fn shell_operation(
     }
 }
 
+fn atomic_write_path(path: &Path) -> PathBuf {
+    let mut resolved = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(metadata) = std::fs::symlink_metadata(&resolved) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&resolved) else {
+            break;
+        };
+        resolved = if target.is_absolute() {
+            target
+        } else {
+            resolved
+                .parent()
+                .map_or_else(|| target.clone(), |parent| parent.join(&target))
+        };
+    }
+    resolved
+}
+
 fn save_keybinding(
     path: &Path,
     key: &str,
@@ -848,6 +871,7 @@ fn save_keybinding(
     if let Some(when) = when {
         existing.push_str(&format!("when = {:?}\n", when));
     }
+    let path = atomic_write_path(path);
     let parent = path
         .parent()
         .ok_or_else(|| format!("Could not write {}: no parent directory", path.display()))?;
@@ -856,7 +880,7 @@ fn save_keybinding(
     file.write_all(existing.as_bytes())
         .and_then(|()| file.flush())
         .map_err(|err| format!("Could not write {}: {err}", path.display()))?;
-    file.persist(path)
+    file.persist(&path)
         .map_err(|err| format!("Could not write {}: {err}", path.display()))?;
     Ok(())
 }
@@ -2764,5 +2788,25 @@ mod tests {
             finished |= matches!(action, Action::WorktreeFinished { .. });
         }
         assert!(!finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keybinding_writes_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.toml");
+        let link = dir.path().join("keybindings.toml");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        save_keybinding(&link, "ctrl+x", "app.quit", None, None).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(saved.contains("key = \"ctrl+x\""));
+        assert!(saved.contains("command = \"app.quit\""));
     }
 }

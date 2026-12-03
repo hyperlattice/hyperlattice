@@ -148,9 +148,33 @@ struct Live {
     events: mpsc::UnboundedSender<EngineEvent>,
 }
 
+fn atomic_write_path(path: &Path) -> PathBuf {
+    let mut resolved = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(metadata) = std::fs::symlink_metadata(&resolved) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&resolved) else {
+            break;
+        };
+        resolved = if target.is_absolute() {
+            target
+        } else {
+            resolved
+                .parent()
+                .map_or_else(|| target.clone(), |parent| parent.join(&target))
+        };
+    }
+    resolved
+}
+
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
+    let path = atomic_write_path(path);
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("state file has no parent directory"))?;
@@ -158,7 +182,7 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(text.as_bytes())?;
     file.flush()?;
-    file.persist(path)
+    file.persist(&path)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     Ok(())
 }
@@ -3649,5 +3673,23 @@ mod tests {
             }
         };
         assert_eq!(removed, added.id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_state_writes_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.toml");
+        let link = dir.path().join("linked.toml");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_atomic(&link, "new").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
     }
 }
