@@ -30,7 +30,10 @@ pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
         pie(source, width)
     } else if kind == "mindmap" {
         mindmap(source, width)
-    } else if kind == "xychart" || kind == "xychart-beta" || kind == "xychart horizontal" {
+    } else if matches!(
+        kind,
+        "xychart" | "xychart-beta" | "xychart horizontal" | "xychart-beta horizontal"
+    ) {
         xychart(source, width)
     } else if matches!(kind, "stateDiagram" | "stateDiagram-v2") {
         state(source).and_then(|source| flowchart(&source, width))
@@ -1615,6 +1618,7 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains('○')), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("100")), "{rows:?}");
         assert!(rows.iter().all(|row| row.width() <= 56), "{rows:?}");
+        assert!(render("xychart-beta horizontal\nline [1]", 48).is_some());
     }
 
     #[test]
