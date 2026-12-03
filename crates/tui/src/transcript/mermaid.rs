@@ -609,6 +609,10 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
         let ratio = (value.clamp(y_min, y_max) - y_min) / (y_max - y_min);
         (ratio * (height - 1) as f64).round() as usize
     };
+    let row_position = |value: f64| {
+        let ratio = (value - y_min) / (y_max - y_min);
+        (height - 1) as f64 - ratio * (height - 1) as f64
+    };
     let point_x = |index: usize| {
         axis_x
             + 1
@@ -675,32 +679,35 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                     .values
                     .iter()
                     .enumerate()
-                    .map(|(index, value)| (point_x(index), height - 1 - level(*value)))
+                    .map(|(index, value)| (point_x(index), row_position(*value), *value))
                     .collect();
                 for window in points.windows(2) {
-                    let [(x1, y1), (x2, y2)] = window else {
+                    let [(x1, y1, _), (x2, y2, _)] = window else {
                         continue;
                     };
                     if x1 == x2 {
-                        for canvas in canvases
-                            .iter_mut()
-                            .take((*y1).max(*y2) + 1)
-                            .skip((*y1).min(*y2))
-                        {
-                            canvas.put_text(*x1, "·");
+                        let low = (*y1).min(*y2).max(0.0).ceil() as usize;
+                        let high = (*y1).max(*y2).min((height - 1) as f64).floor();
+                        if high >= low as f64 {
+                            for canvas in canvases.iter_mut().take(high as usize + 1).skip(low) {
+                                canvas.put_text(*x1, "·");
+                            }
                         }
                     } else {
                         for x in *x1..=*x2 {
                             let ratio = (x - *x1) as f64 / (*x2 - *x1) as f64;
-                            let y =
-                                (*y1 as f64 + (*y2 as f64 - *y1 as f64) * ratio).round() as usize;
-                            canvases[y].put_text(x, "·");
+                            let y = *y1 + (*y2 - *y1) * ratio;
+                            if (0.0..=(height - 1) as f64).contains(&y) {
+                                canvases[y.round() as usize].put_text(x, "·");
+                            }
                         }
                     }
                 }
                 if count <= plot_width {
-                    for (x, y) in points {
-                        canvases[y].put_text(x, mark);
+                    for (x, y, value) in points {
+                        if (y_min..=y_max).contains(&value) {
+                            canvases[y.round() as usize].put_text(x, mark);
+                        }
                     }
                 }
             }
@@ -1357,6 +1364,19 @@ mod tests {
         let source = format!("xychart\ny-axis 0 --> 100\nline [{}]", values.join(", "));
         let rows = render(&source, 32).unwrap();
         assert!(rows[0].contains('·'), "{rows:?}");
+    }
+
+    #[test]
+    fn xy_chart_lines_enter_axis_limits_at_the_interpolated_crossing() {
+        let rows = render("xychart\ny-axis 0 --> 100\nline [-100, 50]", 48).unwrap();
+        assert!(rows[7].matches('·').count() <= 2, "{rows:?}");
+        assert_eq!(
+            rows.iter()
+                .flat_map(|row| row.chars())
+                .filter(|ch| *ch == '•')
+                .count(),
+            1
+        );
     }
 
     #[test]
