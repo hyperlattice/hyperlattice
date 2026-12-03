@@ -250,6 +250,7 @@ async fn event_loop(
     let mut redraw = true;
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
+    let mut deferred_terminal = VecDeque::new();
     let mut immediate_redraw = false;
     loop {
         let size = terminal.size()?;
@@ -287,10 +288,19 @@ async fn event_loop(
         let action = if let Some(action) = pending.pop_front() {
             action
         } else {
-            let Some(action) = inbox.recv().await else {
-                return Ok(());
-            };
-            action
+            match inbox.try_recv() {
+                Ok(action) => action,
+                Err(_) => {
+                    if let Some(action) = deferred_terminal.pop_front() {
+                        action
+                    } else {
+                        let Some(action) = inbox.recv().await else {
+                            return Ok(());
+                        };
+                        action
+                    }
+                }
+            }
         };
         let mut terminal_bytes = terminal_output_len(&action).unwrap_or(0);
         let needed = needs_redraw(state, &action);
@@ -301,9 +311,9 @@ async fn event_loop(
             match inbox.try_recv() {
                 Ok(action) => {
                     if let Some(len) = terminal_output_len(&action) {
-                        if terminal_bytes >= MAX_TERMINAL_BATCH_BYTES {
-                            pending.push_front(action);
-                            break;
+                        if terminal_bytes + len > MAX_TERMINAL_BATCH_BYTES {
+                            deferred_terminal.push_back(action);
+                            continue;
                         }
                         terminal_bytes += len;
                     }
