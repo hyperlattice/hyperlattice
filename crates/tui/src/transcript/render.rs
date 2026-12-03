@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use similar::TextDiff;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -16,7 +17,7 @@ pub(super) struct Row {
     pub line: Line<'static>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
-    pub copy: Option<Rc<str>>,
+    pub copy: Option<Arc<str>>,
 }
 
 pub(super) fn assistant_rows(text: &str, theme: &Theme, width: u16) -> Vec<Rc<Row>> {
@@ -33,6 +34,7 @@ pub(super) fn rows(
     theme: &Theme,
     width: u16,
 ) -> Vec<Rc<Row>> {
+    transcript.prewarm_assistant_rows(theme, width);
     let mut rows = Vec::new();
     let skip = state.cleared_from.min(transcript.items.len());
     let mut items = transcript.items.iter().enumerate().skip(skip).peekable();
@@ -391,7 +393,7 @@ fn push_copy(
     line: Line<'static>,
     fold: Option<Fold>,
     width: u16,
-    copy: Option<Rc<str>>,
+    copy: Option<Arc<str>>,
 ) {
     let width = usize::from(width.max(1));
     if line.width() <= width {
@@ -658,7 +660,7 @@ fn flowchart_rows(source: &str, width: usize) -> Option<Vec<String>> {
     })
 }
 
-fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option<Rc<str>>)> {
+fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option<Arc<str>>)> {
     let (text, explicit) = math::delimit(text);
     let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
@@ -680,15 +682,15 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                             .map_or(span.content.as_ref(), |(_, source)| source.as_str())
                     })
                     .collect();
-                Rc::from(text)
+                Arc::from(text)
             });
             raw.clear();
             lines.push((Line::from(std::mem::take(line)), copy));
         };
     let block = |rows: Vec<String>, style: Style, source: String| {
-        let source: Rc<str> = Rc::from(source);
+        let source: Arc<str> = Arc::from(source);
         rows.into_iter()
-            .map(move |row| (Line::styled(row, style), Some(Rc::clone(&source))))
+            .map(move |row| (Line::styled(row, style), Some(Arc::clone(&source))))
     };
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {

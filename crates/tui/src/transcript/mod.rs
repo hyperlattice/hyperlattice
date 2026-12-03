@@ -170,6 +170,81 @@ impl Transcript {
         self.render_cache.0.borrow_mut().clear();
     }
 
+    fn prewarm_assistant_rows(&self, theme: &Theme, width: u16) {
+        let jobs: Vec<(usize, &str)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                Item::Assistant(text)
+                    if index + 1 < self.items.len()
+                        && text.len() >= 4 * 1024
+                        && !self.assistant_cache.0.borrow().iter().any(|(key, _)| {
+                            key.item == index
+                                && key.epoch == self.item_epoch
+                                && key.width == width
+                                && key.theme == *theme
+                        }) =>
+                {
+                    Some((index, text.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        if jobs.len() < 2 {
+            return;
+        }
+        let workers = jobs.len().min(
+            std::thread::available_parallelism()
+                .map(std::num::NonZero::get)
+                .unwrap_or(1),
+        );
+        let groups: Vec<Vec<(usize, &str)>> = (0..workers)
+            .map(|worker| jobs.iter().copied().skip(worker).step_by(workers).collect())
+            .collect();
+        let rendered: Vec<(usize, Vec<render::Row>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .iter()
+                .map(|group| {
+                    scope.spawn(move || {
+                        group
+                            .iter()
+                            .map(|(index, text)| {
+                                let rows = render::assistant_rows(text, theme, width)
+                                    .into_iter()
+                                    .map(|row| {
+                                        Rc::try_unwrap(row).unwrap_or_else(|row| (*row).clone())
+                                    })
+                                    .collect();
+                                (*index, rows)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("assistant row worker"))
+                .collect()
+        });
+        let mut cache = self.assistant_cache.0.borrow_mut();
+        for (item, rows) in rendered {
+            if cache.len() >= 128 {
+                cache.remove(0);
+            }
+            let rows = Rc::new(rows.into_iter().map(Rc::new).collect());
+            cache.push((
+                AssistantRowsKey {
+                    item,
+                    epoch: self.item_epoch,
+                    width,
+                    theme: theme.clone(),
+                },
+                rows,
+            ));
+        }
+    }
+
     fn assistant_rows(
         &self,
         item: usize,
@@ -880,10 +955,10 @@ impl Selection {
 fn selected_text(rows: &[Rc<render::Row>], selection: Selection) -> String {
     let (start, end) = selection.span();
     let mut parts: Vec<String> = Vec::new();
-    let mut last: Option<&std::rc::Rc<str>> = None;
+    let mut last: Option<&std::sync::Arc<str>> = None;
     for (index, row) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
         if let Some(copy) = &row.copy {
-            if !last.is_some_and(|last| std::rc::Rc::ptr_eq(last, copy)) {
+            if !last.is_some_and(|last| std::sync::Arc::ptr_eq(last, copy)) {
                 parts.push(copy.to_string());
             }
             last = Some(copy);
