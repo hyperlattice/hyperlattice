@@ -610,26 +610,32 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     screen.set_scrollback(usize::MAX);
     let furthest = screen.scrollback();
     let bottom = rows.saturating_sub(1);
-    let mut matched_row = None;
-    let mut logical = String::new();
+    let start_offset = original.min(furthest);
+    let cutoff = furthest.saturating_sub(start_offset) + usize::from(rows.saturating_sub(1));
+    let mut normalized = String::new();
+    let mut row_positions = Vec::with_capacity(usize::from(rows) + furthest);
     let mut physical_index = 0;
-    let mut scan_row =
-        |row: String, joined: bool, physical_index: usize, matched_row: &mut Option<usize>| {
-            logical.push_str(&row);
-            if !joined {
-                if search_normalized(&logical).contains(&needle) {
-                    *matched_row = Some(physical_index);
-                }
-                logical.clear();
-            }
-        };
+    let scan_row = |screen: &vt100::Screen,
+                    row: u16,
+                    joined: bool,
+                    normalized: &mut String,
+                    row_positions: &mut Vec<(usize, usize)>,
+                    physical_index: usize| {
+        row_positions.push((normalized.len(), physical_index));
+        normalized.push_str(&search_normalized(&row_contents(screen, row, cols)));
+        if !joined {
+            normalized.push('\n');
+        }
+    };
     for index in 0..rows {
         let clipped = screen.cell(index, cols).is_some();
         scan_row(
-            row_contents(screen, index, cols),
+            screen,
+            index,
             screen.row_wrapped(index) && !clipped,
+            &mut normalized,
+            &mut row_positions,
             physical_index,
-            &mut matched_row,
         );
         physical_index += 1;
     }
@@ -637,15 +643,28 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
         screen.set_scrollback(offset);
         let clipped = screen.cell(bottom, cols).is_some();
         scan_row(
-            row_contents(screen, bottom, cols),
+            screen,
+            bottom,
             screen.row_wrapped(bottom) && !clipped,
+            &mut normalized,
+            &mut row_positions,
             physical_index,
-            &mut matched_row,
         );
         physical_index += 1;
     }
+    let mut matched_row = None;
+    for (start, _) in normalized.match_indices(&needle) {
+        let position = row_positions.partition_point(|(position, _)| *position <= start);
+        if let Some((_, row)) = position
+            .checked_sub(1)
+            .and_then(|index| row_positions.get(index))
+            && *row <= cutoff
+        {
+            matched_row = Some(*row);
+        }
+    }
     if let Some(row) = matched_row {
-        screen.set_scrollback(furthest.saturating_sub(row));
+        screen.set_scrollback(start_offset.max(furthest.saturating_sub(row)));
         true
     } else {
         screen.set_scrollback(original);
@@ -1847,6 +1866,40 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
         parser.process(b"12345678needle\r\n");
         assert!(search_scrollback(&mut parser, "needle"));
+    }
+
+    #[test]
+    fn scrollback_search_keeps_matches_inside_wrapped_output_visible() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 200, Replies::default());
+        parser.process(b"needleaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+        for _ in 0..20 {
+            parser.process(b"filler\r\n");
+        }
+        assert!(search_scrollback(&mut parser, "needle"));
+        assert!(
+            parser
+                .screen()
+                .rows(0, 10)
+                .any(|row| row.contains("needle"))
+        );
+    }
+
+    #[test]
+    fn scrollback_search_from_an_old_viewport_does_not_jump_to_newer_output() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 40, 200, Replies::default());
+        parser.process(b"needle-old\r\n");
+        for _ in 0..30 {
+            parser.process(b"filler\r\n");
+        }
+        parser.process(b"needle-new\r\n");
+        for _ in 0..30 {
+            parser.process(b"filler\r\n");
+        }
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert!(search_scrollback(&mut parser, "needle"));
+        let visible = parser.screen().rows(0, 40).collect::<Vec<_>>().join("\n");
+        assert!(visible.contains("needle-old"), "{visible}");
+        assert!(!visible.contains("needle-new"), "{visible}");
     }
 
     #[test]
