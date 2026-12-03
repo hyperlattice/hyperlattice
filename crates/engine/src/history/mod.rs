@@ -708,14 +708,24 @@ fn user_text(text: &str) -> Option<String> {
 fn text_of(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| match part {
-                Value::String(text) => Some(text.as_str()),
-                _ => part["text"].as_str(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            let mut first = true;
+            for part in parts {
+                let text = match part {
+                    Value::String(text) => Some(text.as_str()),
+                    _ => part["text"].as_str(),
+                };
+                if let Some(text) = text {
+                    if !first {
+                        out.push('\n');
+                    }
+                    first = false;
+                    out.push_str(text);
+                }
+            }
+            out
+        }
         _ => String::new(),
     }
 }
@@ -738,12 +748,57 @@ fn tool_kind(name: &str) -> ToolKind {
     }
 }
 
-fn tool_title(name: &str, input: &Value) -> String {
-    let input = match input {
-        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| input.clone()),
-        other => other.clone(),
-    };
-    let detail = [
+#[derive(Default, serde::Deserialize)]
+struct ToolInput {
+    command: Option<Value>,
+    cmd: Option<Value>,
+    file_path: Option<Value>,
+    path: Option<Value>,
+    pattern: Option<Value>,
+    query: Option<Value>,
+    url: Option<Value>,
+    skill: Option<Value>,
+}
+
+impl ToolInput {
+    fn detail(self) -> Option<String> {
+        [
+            self.command,
+            self.cmd,
+            self.file_path,
+            self.path,
+            self.pattern,
+            self.query,
+            self.url,
+            self.skill,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|value| value_text(&value))
+    }
+}
+
+fn value_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            let mut first = true;
+            for text in parts.iter().filter_map(Value::as_str) {
+                if !first {
+                    out.push(' ');
+                }
+                first = false;
+                out.push_str(text);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn value_detail(input: &Value) -> Option<String> {
+    [
         "command",
         "cmd",
         "file_path",
@@ -754,18 +809,21 @@ fn tool_title(name: &str, input: &Value) -> String {
         "skill",
     ]
     .iter()
-    .find_map(|key| match &input[*key] {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(parts) => Some(
-            parts
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        _ => None,
-    })
-    .or_else(|| input.as_str().map(str::to_owned));
+    .find_map(|key| value_text(&input[*key]))
+    .or_else(|| input.as_str().map(str::to_owned))
+}
+
+fn tool_title(name: &str, input: &Value) -> String {
+    let detail = match input {
+        Value::String(text) => match serde_json::from_str::<ToolInput>(text) {
+            Ok(parsed) => parsed.detail(),
+            Err(_) => match serde_json::from_str::<Value>(text) {
+                Ok(parsed) => value_detail(&parsed),
+                Err(_) => value_detail(input),
+            },
+        },
+        other => value_detail(other),
+    };
     let line = detail.as_deref().and_then(|detail| {
         detail
             .lines()
@@ -1090,6 +1148,33 @@ mod tests {
         let values = tail_values(&path, &["\"marker\""]).unwrap().unwrap();
         let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
         assert_eq!(indexes, [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn tool_titles_read_object_and_encoded_arguments() {
+        assert_eq!(
+            tool_title(
+                "shell",
+                &serde_json::json!({"command":"echo hi","extra":"ignored"})
+            ),
+            "shell  echo hi"
+        );
+        let encoded = serde_json::to_string(
+            &serde_json::json!({"command":["echo","hi"],"extra":"x".repeat(2048)}),
+        )
+        .unwrap();
+        assert_eq!(
+            tool_title("shell", &Value::String(encoded)),
+            "shell  echo hi"
+        );
+        assert_eq!(
+            tool_title("shell", &Value::String("not json".into())),
+            "shell  not json"
+        );
+        assert_eq!(
+            tool_title("shell", &Value::String("\"inner\"".into())),
+            "shell  inner"
+        );
     }
 
     #[test]
