@@ -376,6 +376,22 @@ impl<T: Copy + Eq> Splits<T> {
         }
     }
 
+    fn min_length(&self, axis: SplitAxis) -> u16 {
+        match self {
+            Self::Pane(_) => 1,
+            Self::Pair {
+                axis: split_axis,
+                first,
+                second,
+                ..
+            } if *split_axis == axis => first
+                .min_length(axis)
+                .saturating_add(1)
+                .saturating_add(second.min_length(axis)),
+            Self::Pair { first, second, .. } => first.min_length(axis).max(second.min_length(axis)),
+        }
+    }
+
     pub(crate) fn resize_terminal(
         &mut self,
         area: Rect,
@@ -430,7 +446,14 @@ impl<T: Copy + Eq> Splits<T> {
                         SplitAxis::Columns => column.saturating_sub(area.x),
                         SplitAxis::Rows => row.saturating_sub(area.y),
                     };
-                    let first_size = offset.clamp(1, available - 1);
+                    let min_first = first.min_length(*axis);
+                    let min_second = second.min_length(*axis);
+                    let first_size =
+                        if u32::from(min_first) + u32::from(min_second) <= u32::from(available) {
+                            offset.clamp(min_first, available - min_second)
+                        } else {
+                            offset.clamp(1, available - 1)
+                        };
                     *first_weight = first_size;
                     *second_weight = available - first_size;
                     return true;
@@ -496,6 +519,11 @@ fn split_areas(
     let first = u16::try_from((u32::from(available) * u32::from(first_weight)).div_ceil(total))
         .unwrap_or(available)
         .min(available);
+    let first = if available >= 2 {
+        first.clamp(1, available - 1)
+    } else {
+        first
+    };
     let second = available - first;
     let slice = |start, size| match axis {
         SplitAxis::Columns => Rect::new(area.x + start, area.y, size, area.height),
@@ -535,11 +563,7 @@ pub(crate) fn terminal_regions<T: Copy + Eq>(
         let mut next = 0;
         splits.place(content, &mut regions, &mut next);
     }
-    if !regions
-        .panes
-        .iter()
-        .any(|(id, rect)| *id == active && !rect.is_empty())
-    {
+    if !regions.panes.iter().any(|(id, _)| *id == active) {
         regions.panes = vec![(active, content)];
         regions.dividers.clear();
     }
@@ -751,6 +775,24 @@ mod tests {
             .unwrap();
         assert_eq!(first.width, 45);
         assert_eq!(second.width, 15);
+    }
+
+    #[test]
+    fn dragging_a_divider_keeps_nested_panes_visible() {
+        let mut splits = Splits::Pane(1u8);
+        splits.split(1, 2, SplitAxis::Columns);
+        splits.split(2, 3, SplitAxis::Columns);
+        let area = Rect::new(0, 0, 20, 21);
+        assert!(splits.resize_terminal(area, false, 0, 19, 10));
+
+        let regions = terminal_regions(area, &splits, 3, false, false);
+        assert_eq!(regions.dividers.len(), 2);
+        assert_eq!(regions.panes.len(), 3);
+        assert!(
+            regions.panes.iter().all(|(_, rect)| !rect.is_empty()),
+            "{:?}",
+            regions.panes
+        );
     }
 
     #[test]
