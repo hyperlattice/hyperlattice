@@ -1166,6 +1166,12 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         "terminal.clear" => {
+            if !state.open {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Open a shell terminal before clearing it.".into(),
+                })];
+            }
             let pane_count = state.tabs.get(state.tab).map_or(1, |tab| tab.panes.len());
             if let Some(parser) = state.active().and_then(|pane| pane.parser.as_mut()) {
                 let (rows, cols) = parser.screen().size();
@@ -2116,6 +2122,38 @@ mod tests {
             .expect("shell parser missing");
         assert!(parser.screen().application_cursor());
         assert!(parser.screen().bracketed_paste());
+    }
+
+    #[test]
+    fn clearing_a_closed_terminal_leaves_its_output_alone() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: b"keep me".to_vec(),
+            }),
+        );
+        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.clear")),
+        );
+        press(&mut state, "ctrl+t");
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(text) if text.contains("keep me"))),
+            "{effects:?}"
+        );
     }
 
     #[test]
