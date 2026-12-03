@@ -10,6 +10,8 @@ use hl_core::{
     SessionId, SessionSetting, SessionStatus, SlashCommand, StopReason, TokenUsage, ToolCall,
     ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
@@ -44,11 +46,49 @@ enum StreamContent {
     Array(Vec<StreamContentObject>),
 }
 
-#[derive(serde::Deserialize)]
 struct StreamContentObject {
     text: Option<String>,
     uri: Option<String>,
     resource: Option<StreamResource>,
+}
+
+impl<'de> serde::Deserialize<'de> for StreamContentObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ObjectVisitor;
+
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = StreamContentObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a content object")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                #[derive(serde::Deserialize)]
+                struct Fields {
+                    text: Option<String>,
+                    uri: Option<String>,
+                    resource: Option<StreamResource>,
+                }
+
+                let fields =
+                    <Fields as serde::Deserialize>::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(StreamContentObject {
+                    text: fields.text,
+                    uri: fields.uri,
+                    resource: fields.resource,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
 }
 
 #[derive(serde::Deserialize)]
