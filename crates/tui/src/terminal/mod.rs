@@ -581,11 +581,7 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     let furthest = screen.scrollback();
     for offset in original.min(furthest)..=furthest {
         screen.set_scrollback(offset);
-        let (_, cols) = screen.size();
-        if screen
-            .rows(0, cols)
-            .any(|row| row.to_lowercase().contains(&needle))
-        {
+        if screen.contents().to_lowercase().contains(&needle) {
             return true;
         }
     }
@@ -1632,7 +1628,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Msg, Operation, PaneId, PaneKind};
+    use super::{Msg, Operation, PaneId, PaneKind, Replies, search_scrollback};
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
 
@@ -1779,6 +1775,13 @@ mod tests {
             .as_ref()
             .map(|parser| parser.screen().scrollback());
         assert!(offset.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn scrollback_search_matches_wrapped_text() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        parser.process(b"12345678needle\r\n");
+        assert!(search_scrollback(&mut parser, "needle"));
     }
 
     #[test]
