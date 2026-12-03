@@ -35,11 +35,16 @@ fn state(source: &str) -> Option<String> {
     if source.contains("__hl_start") || source.contains("__hl_end") {
         return None;
     }
-    let uses_start = source.lines().any(|line| {
+    let lines: Vec<_> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("%%"))
+        .collect();
+    let uses_start = lines.iter().any(|line| {
         line.split_once("-->")
             .is_some_and(|(from, _)| from.trim() == "[*]")
     });
-    let uses_end = source.lines().any(|line| {
+    let uses_end = lines.iter().any(|line| {
         line.split_once("-->")
             .is_some_and(|(_, to)| to.split(':').next().is_some_and(|to| to.trim() == "[*]"))
     });
@@ -51,11 +56,8 @@ fn state(source: &str) -> Option<String> {
         flowchart.push_str("__hl_end[*]\n");
     }
     let mut transitions = 0;
-    for line in source
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("%%"))
-    {
+    let mut descriptions = HashSet::new();
+    for line in lines {
         if matches!(line, "stateDiagram" | "stateDiagram-v2") {
             continue;
         }
@@ -76,10 +78,16 @@ fn state(source: &str) -> Option<String> {
             continue;
         }
         let Some((from, rest)) = line.split_once("-->") else {
+            if line.starts_with("accTitle:") || line.starts_with("accDescr:") {
+                continue;
+            }
             if let Some((id, label)) = line.split_once(':')
                 && !id.trim().is_empty()
                 && !label.trim().is_empty()
             {
+                if !descriptions.insert(id.trim()) {
+                    return None;
+                }
                 flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
                 continue;
             }
@@ -618,6 +626,28 @@ mod tests {
             "{rows:?}"
         );
         assert!(rows.iter().any(|row| row.contains("Archived")), "{rows:?}");
+    }
+
+    #[test]
+    fn comments_metadata_and_duplicate_descriptions_do_not_create_states() {
+        let rows = render(
+            "stateDiagram-v2\naccTitle: workflow\n[*] --> Draft\n%% Draft --> [*]",
+            72,
+        )
+        .unwrap();
+        assert!(!rows.iter().any(|row| row.contains("workflow")), "{rows:?}");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("│ * │")).count(),
+            1,
+            "{rows:?}"
+        );
+        assert!(
+            render(
+                "stateDiagram-v2\nDraft: one\nDraft: two\nDraft --> Review",
+                72
+            )
+            .is_none()
+        );
     }
 
     #[test]
