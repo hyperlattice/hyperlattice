@@ -85,7 +85,30 @@ fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
     let (delimited, _, edits) = math::delimit(text);
     let scan_text = delimited.as_ref();
     if scan_text.lines().any(|line| {
-        let trimmed = line.trim_start();
+        let mut trimmed = line.trim_start();
+        loop {
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                trimmed = rest.trim_start();
+            } else if ["- ", "+ ", "* "]
+                .iter()
+                .any(|marker| trimmed.starts_with(marker))
+            {
+                trimmed = trimmed[2..].trim_start();
+            } else {
+                let digits = trimmed
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                let marker = digits > 0
+                    && trimmed[digits..].starts_with(['.', ')'])
+                    && trimmed[digits + 1..].starts_with(char::is_whitespace);
+                if marker {
+                    trimmed = trimmed[digits + 1..].trim_start();
+                } else {
+                    break;
+                }
+            }
+        }
         trimmed.starts_with('[') && trimmed.contains("]:")
     }) {
         return None;
@@ -1831,16 +1854,6 @@ mod tests {
     }
 
     #[test]
-    fn trailing_blank_lines_do_not_stabilize_open_blocks() {
-        for text in ["```rust\nfn main() {}\n\n", "1. one\n\n"] {
-            assert_eq!(
-                scan_markdown_blocks(text).map(|(_, stable)| stable),
-                Some(0)
-            );
-        }
-    }
-
-    #[test]
     fn streamed_bracket_math_matches_full_rendering() {
         let text = "before\n\n\\[\n- x + y\n\\]\n\nafter";
         let state = State::default();
@@ -1857,6 +1870,16 @@ mod tests {
                 rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
                 rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                 "prefix {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_blank_lines_do_not_stabilize_open_blocks() {
+        for text in ["```rust\nfn main() {}\n\n", "1. one\n\n"] {
+            assert_eq!(
+                scan_markdown_blocks(text).map(|(_, stable)| stable),
+                Some(0)
             );
         }
     }
@@ -1887,10 +1910,13 @@ mod tests {
 
     #[test]
     fn reference_links_disable_block_splitting() {
-        assert_eq!(
-            safe_markdown_blocks("[site][docs]\n\n[docs]: https://example.com\n"),
-            None
-        );
+        for text in [
+            "[site][docs]\n\n[docs]: https://example.com\n",
+            "[site][docs]\n\n> [docs]: https://example.com\n",
+            "[site][docs]\n\n- [docs]: https://example.com\n",
+        ] {
+            assert_eq!(safe_markdown_blocks(text), None);
+        }
     }
 
     #[test]
