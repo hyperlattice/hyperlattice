@@ -1286,7 +1286,7 @@ mod tests {
         .unwrap();
         assert_eq!(rows[0], "Revenue");
         assert!(rows.iter().any(|row| row.contains('█')), "{rows:?}");
-        assert!(rows.iter().any(|row| row.contains('•')), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains('○')), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("100")), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("Q1")), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("Booked")), "{rows:?}");
