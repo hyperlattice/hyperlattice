@@ -688,13 +688,32 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                     .values
                     .iter()
                     .enumerate()
-                    .map(|(index, value)| (continuous_x(index), row_position(*value), *value))
+                    .map(|(index, value)| {
+                        (index, continuous_x(index), row_position(*value), *value)
+                    })
                     .collect();
                 for window in points.windows(2) {
-                    let [(x1, y1, _), (x2, y2, _)] = window else {
+                    let [(_, x1, y1, _), (_, x2, y2, _)] = window else {
                         continue;
                     };
-                    let (dx, dy) = (x2 - x1, y2 - y1);
+                    let (mut dx, mut dy) = (x2 - x1, y2 - y1);
+                    let (mut x1, mut y1) = (*x1, *y1);
+                    let (mut start, mut end) = (0.0f64, 1.0f64);
+                    if dy != 0.0 {
+                        let top = (0.0 - y1) / dy;
+                        let bottom = ((height - 1) as f64 - y1) / dy;
+                        start = start.max(top.min(bottom));
+                        end = end.min(top.max(bottom));
+                    } else if !(0.0..=(height - 1) as f64).contains(&y1) {
+                        continue;
+                    }
+                    if start > end {
+                        continue;
+                    }
+                    x1 += dx * start;
+                    y1 += dy * start;
+                    dx *= end - start;
+                    dy *= end - start;
                     let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
                     for step in 0..=steps {
                         let fraction = step as f64 / steps as f64;
@@ -708,9 +727,9 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                     }
                 }
                 if count <= plot_width {
-                    for (x, y, value) in points {
+                    for (index, _, y, value) in points {
                         if (y_min..=y_max).contains(&value) {
-                            canvases[y.round() as usize].put_text(x.round() as usize, mark);
+                            canvases[y.round() as usize].put_text(point_x(index), mark);
                         }
                     }
                 }
@@ -1373,7 +1392,7 @@ mod tests {
     #[test]
     fn xy_chart_lines_enter_axis_limits_at_the_interpolated_crossing() {
         let rows = render("xychart\ny-axis 0 --> 100\nline [-100, 50]", 48).unwrap();
-        assert!(rows[7].matches('·').count() <= 2, "{rows:?}");
+        assert!(!rows[7].chars().take(20).any(|ch| ch == '·'), "{rows:?}");
         assert_eq!(
             rows.iter()
                 .flat_map(|row| row.chars())
