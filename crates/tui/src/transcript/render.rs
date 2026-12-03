@@ -1088,6 +1088,9 @@ fn markdown(
             continue;
         }
         if let Event::Start(Tag::Table(alignments)) = &event {
+            if !line.is_empty() {
+                finish_line(&mut lines, &mut line, &mut raw);
+            }
             table_state = Some(TableState {
                 alignments: alignments.clone(),
                 rows: Vec::new(),
@@ -1257,7 +1260,9 @@ fn markdown(
             Event::End(TagEnd::List(_)) => {
                 lists.pop();
             }
-            Event::End(TagEnd::Paragraph | TagEnd::Item) if !line.is_empty() => {
+            Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::FootnoteDefinition)
+                if !line.is_empty() =>
+            {
                 finish_line(&mut lines, &mut line, &mut raw);
             }
             Event::Text(text) | Event::InlineHtml(text) | Event::Html(text) => {
@@ -1649,6 +1654,23 @@ mod tests {
             lines.iter().any(|line| line.contains("measured[^method]")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn markdown_footnote_tables_keep_their_label_first() {
+        let lines = rendered(
+            "Conclusion.\n\n[^data]:\n\n    | Col |\n    | --- |\n    | value |",
+            72,
+        );
+        let label = lines
+            .iter()
+            .position(|line| line.contains("[data]"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        let table = lines
+            .iter()
+            .position(|line| line.contains("value"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(label < table, "{lines:?}");
     }
 
     #[test]
