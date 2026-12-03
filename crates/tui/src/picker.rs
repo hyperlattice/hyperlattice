@@ -180,7 +180,7 @@ impl Open {
             input,
             filtered: Vec::new(),
         };
-        open.refilter();
+        open.refilter(false);
         open
     }
 
@@ -191,15 +191,27 @@ impl Open {
         }
     }
 
-    fn refilter(&mut self) {
+    fn refilter(&mut self, narrowed: bool) {
         let query = self.input.to_lowercase();
-        self.filtered = self
-            .source_items()
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
-            .map(|(index, _)| index)
-            .collect();
+        if narrowed && !query.is_empty() {
+            let items = match &self.spec.kind {
+                Kind::List(items) | Kind::Search { items, .. } => items.as_slice(),
+                Kind::Input { .. } => &[],
+            };
+            self.filtered.retain(|index| {
+                items
+                    .get(*index)
+                    .is_some_and(|item| item.lower_label.contains(&query))
+            });
+        } else {
+            self.filtered = self
+                .source_items()
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
+                .map(|(index, _)| index)
+                .collect();
+        }
     }
 
     fn len(&self) -> usize {
@@ -212,10 +224,10 @@ impl Open {
             .and_then(|source| self.source_items().get(*source))
     }
 
-    fn edit_input(&mut self, edit: impl FnOnce(&mut String)) {
+    fn edit_input(&mut self, narrowed: bool, edit: impl FnOnce(&mut String)) {
         edit(&mut self.input);
         self.selected = 0;
-        self.refilter();
+        self.refilter(narrowed);
     }
 
     fn input_row(&self) -> bool {
@@ -282,7 +294,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             if let Some(open) = &mut state.open
                 && open.input_row()
             {
-                open.edit_input(|input| input.extend(text.chars().filter(|c| !c.is_control())));
+                open.edit_input(true, |input| {
+                    input.extend(text.chars().filter(|c| !c.is_control()))
+                });
             }
         }
         Msg::Mouse(mouse) => {
@@ -351,11 +365,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Char('u'))
                     if key.modifiers == KeyModifiers::CONTROL =>
                 {
-                    open.edit_input(String::clear);
+                    open.edit_input(false, String::clear);
                 }
                 (_, KeyCode::Enter) => return pick(state),
                 (Kind::Input { .. } | Kind::Search { .. }, KeyCode::Backspace) => {
-                    open.edit_input(|input| {
+                    open.edit_input(false, |input| {
                         input.pop();
                     });
                 }
@@ -364,7 +378,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    open.edit_input(|input| input.push(c));
+                    open.edit_input(true, |input| input.push(c));
                 }
                 _ => {}
             }
@@ -449,7 +463,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::{Item, Kind, Purpose, Spec};
     use crate::app::{Action, Effect, update};
-    use crate::testing::{empty, press, render};
+    use crate::testing::{empty, press, render, type_text};
     use hl_core::EngineCommand;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -488,5 +502,37 @@ mod tests {
                 root: "path-19".into()
             })]
         );
+    }
+
+    #[test]
+    fn search_narrows_and_widens_without_losing_matches() {
+        let mut state = empty(80, 10);
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose".into(),
+                kind: Kind::Search {
+                    items: vec![
+                        Item::new("apple", "apple"),
+                        Item::new("application", "application"),
+                        Item::new("banana", "banana"),
+                    ],
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+        type_text(&mut state, "appl");
+        let screen = render(&state);
+        assert!(screen.contains("apple"));
+        assert!(screen.contains("application"));
+        assert!(!screen.contains("banana"));
+        for _ in 0..3 {
+            press(&mut state, "backspace");
+        }
+        let screen = render(&state);
+        assert!(screen.contains("apple"));
+        assert!(screen.contains("application"));
+        assert!(screen.contains("banana"));
     }
 }
