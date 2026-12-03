@@ -2669,6 +2669,7 @@ struct SlashEntry {
 fn slash_usage(name: &str) -> &'static str {
     match name {
         "side" | "steer" | "queue" => " <prompt>",
+        "grid" => " <count>",
         "compact" => " [instructions]",
         "review" => " [target]",
         "goal" => " <text>",

@@ -1,8 +1,8 @@
 use crate::app::{Action, ActionSender, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::layout::{
-    Direction, Layout, SplitAxis, Splits, TerminalDock, terminal_neighbor, terminal_regions,
-    terminal_tabs,
+    Direction, Layout, MIN_RIGHT_TERMINAL_WIDTH, MIN_SIDE_CHAT_WIDTH, SplitAxis, Splits,
+    TerminalDock, terminal_neighbor, terminal_regions, terminal_tabs,
 };
 use crate::picker::{Item, Kind, Purpose, Spec};
 use crate::prefs::Prefs;
@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_width::UnicodeWidthStr;
 
-const MAX_SPLITS: usize = 9;
+const HARD_MAX_SPLITS: usize = 128;
+const MIN_PANE_WIDTH: u16 = 17;
+const MIN_PANE_HEIGHT: u16 = 5;
 const SCROLLBACK: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -368,6 +370,70 @@ fn has_left_border(dock: TerminalDock, chat_shown: bool) -> bool {
     dock == TerminalDock::Right && chat_shown
 }
 
+fn estimated_terminal_area(state: &State, cx: &UpdateCx) -> Rect {
+    if state.open
+        && let Some(area) = cx.layout.terminal
+    {
+        return area;
+    }
+    let workspace_x = cx.layout.header.x;
+    let workspace_width = cx.layout.header.width;
+    let body_y = cx.layout.header.bottom();
+    let body_height = cx
+        .layout
+        .area
+        .height
+        .saturating_sub(cx.layout.header.height);
+    if cx.layout.chat_shown && workspace_width >= MIN_SIDE_CHAT_WIDTH + MIN_RIGHT_TERMINAL_WIDTH {
+        let chat_width = state.side_chat_width.unwrap_or(workspace_width / 2).clamp(
+            MIN_SIDE_CHAT_WIDTH,
+            workspace_width - MIN_RIGHT_TERMINAL_WIDTH,
+        );
+        Rect::new(
+            workspace_x + chat_width,
+            body_y,
+            workspace_width - chat_width,
+            body_height,
+        )
+    } else {
+        let terminal_height = 12.min(body_height / 2);
+        Rect::new(
+            workspace_x,
+            body_y + body_height - terminal_height,
+            workspace_width,
+            terminal_height,
+        )
+    }
+}
+
+fn grid_dimensions(area: Rect) -> (usize, usize) {
+    let width = area.width.saturating_sub(1);
+    let height = area.height.saturating_sub(1);
+    let columns = (usize::from(width) + 1) / (usize::from(MIN_PANE_WIDTH) + 1);
+    let rows = (usize::from(height) + 1) / (usize::from(MIN_PANE_HEIGHT) + 1);
+    (columns.max(1), rows.max(1))
+}
+
+fn pane_capacity(area: Rect) -> usize {
+    let (columns, rows) = grid_dimensions(area);
+    (columns * rows).min(HARD_MAX_SPLITS)
+}
+
+fn fitted_grid_columns(count: usize, area: Rect) -> usize {
+    let (max_columns, max_rows) = grid_dimensions(area);
+    let root = count.isqrt();
+    let balanced = if root * root == count { root } else { root + 1 };
+    let mut columns = balanced.clamp(1, max_columns);
+    while count.div_ceil(columns) > max_rows && columns < max_columns {
+        columns += 1;
+    }
+    columns
+}
+
+fn split_capacity(state: &State, cx: &UpdateCx) -> usize {
+    pane_capacity(estimated_terminal_area(state, cx))
+}
+
 fn sync_layout(
     state: &mut State,
     area: Option<Rect>,
@@ -430,7 +496,8 @@ fn sync_layout(
 }
 
 fn arrange_grid(state: &mut State, count: usize, cx: &UpdateCx) {
-    let target = count.clamp(1, MAX_SPLITS);
+    let area = estimated_terminal_area(state, cx);
+    let target = count.clamp(1, pane_capacity(area));
     state.open = true;
     if state.tabs.is_empty() {
         state.add_tab(cx, PaneKind::Chat);
@@ -450,7 +517,7 @@ fn arrange_grid(state: &mut State, count: usize, cx: &UpdateCx) {
     }
     tab.active = tab.active.min(tab.panes.len() - 1);
     let ids: Vec<PaneId> = tab.panes.iter().map(|pane| pane.id).collect();
-    if let Some(splits) = Splits::grid(&ids) {
+    if let Some(splits) = Splits::grid_with_columns(&ids, fitted_grid_columns(ids.len(), area)) {
         tab.splits = splits;
     }
     tab.zoomed = false;
@@ -519,6 +586,8 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                             ("3", "3 chats · one tall, two stacked"),
                             ("6", "6 chats · 3 by 2"),
                             ("9", "9 chats · 3 by 3"),
+                            ("12", "12 chats · dense grid"),
+                            ("16", "16 chats · dense grid"),
                         ]
                         .into_iter()
                         .map(|(count, label)| Item::new(count, label))
@@ -619,7 +688,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     active: 0,
                     zoomed: false,
                 });
-            } else if state.tabs[state.tab].panes.len() < MAX_SPLITS {
+            } else if state.tabs[state.tab].panes.len() < split_capacity(state, cx) {
                 let mut pane = state.pane(cx, PaneKind::Shell);
                 pane.label = label;
                 pane.pending_input = cmd;
@@ -634,7 +703,10 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             } else {
                 actions.push(Action::Notify(Notice {
                     level: NoticeLevel::Warning,
-                    text: format!("Maximum of {MAX_SPLITS} panes reached in this tab."),
+                    text: format!(
+                        "Maximum of {} panes that fit this terminal reached in this tab.",
+                        split_capacity(state, cx)
+                    ),
                 }));
             }
             actions.push(Action::Effect(Effect::SavePrefs));
@@ -741,8 +813,8 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 .into_iter()
                 .find(|(id, _)| *id == active)
                 .is_some_and(|(_, pane_area)| match axis {
-                    SplitAxis::Columns => pane_area.width >= 17,
-                    SplitAxis::Rows => pane_area.height >= 5,
+                    SplitAxis::Columns => pane_area.width >= MIN_PANE_WIDTH,
+                    SplitAxis::Rows => pane_area.height >= MIN_PANE_HEIGHT,
                 })
             };
             let mut created = false;
@@ -750,7 +822,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 state.add_tab(cx, kind);
                 created = true;
             } else if let Some(tab) = state.tabs.get(state.tab)
-                && tab.panes.len() < MAX_SPLITS
+                && tab.panes.len() < split_capacity(state, cx)
                 && fits(tab)
             {
                 let cwd = tab.panes[tab.active].cwd.clone();
@@ -1435,6 +1507,23 @@ mod tests {
                 bytes: b"x".to_vec()
             })]
         );
+    }
+
+    #[test]
+    fn dense_grids_fit_the_available_terminal_space() {
+        let area = ratatui::layout::Rect::new(0, 0, 64, 32);
+        assert_eq!(super::pane_capacity(area), 15);
+        assert_eq!(super::fitted_grid_columns(12, area), 3);
+
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg("terminal.grid", "12")),
+        );
+        let tab = &state.terminal.tabs[state.terminal.tab];
+        assert_eq!(tab.panes.len(), 12);
+        let screen = render(&state);
+        assert!(screen.contains("[12] New chat"), "{screen}");
     }
 
     #[test]
