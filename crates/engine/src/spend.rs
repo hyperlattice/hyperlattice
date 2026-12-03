@@ -1,6 +1,7 @@
 use crate::history::Stores;
 use chrono::{DateTime, Utc};
 use hl_core::{AccountId, TokenSpend};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -39,16 +40,16 @@ struct CodexTokens {
 
 #[derive(serde::Deserialize)]
 struct ClaudeMessage {
-    id: Option<String>,
+    id: Option<Value>,
     usage: Option<ClaudeUsage>,
 }
 
 #[derive(serde::Deserialize)]
 struct ClaudeUsage {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cache_creation_input_tokens: Option<u64>,
-    cache_read_input_tokens: Option<u64>,
+    input_tokens: Option<Value>,
+    output_tokens: Option<Value>,
+    cache_creation_input_tokens: Option<Value>,
+    cache_read_input_tokens: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -150,11 +151,21 @@ impl Tally {
                 let Some(usage) = message.usage else {
                     return;
                 };
-                let tokens = usage.input_tokens.unwrap_or(0)
-                    + usage.output_tokens.unwrap_or(0)
-                    + usage.cache_creation_input_tokens.unwrap_or(0)
-                    + usage.cache_read_input_tokens.unwrap_or(0);
-                let id = message.id.unwrap_or_default();
+                let tokens: u64 = [
+                    &usage.input_tokens,
+                    &usage.output_tokens,
+                    &usage.cache_creation_input_tokens,
+                    &usage.cache_read_input_tokens,
+                ]
+                .iter()
+                .filter_map(|value| value.as_ref().and_then(Value::as_u64))
+                .sum();
+                let id = message
+                    .id
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 match &mut self.last_message {
                     Some((last, counted)) if !id.is_empty() && last == &id => {
                         let extra = tokens.saturating_sub(*counted);
@@ -459,6 +470,18 @@ mod tests {
                 week: 1_800
             }
         );
+    }
+
+    #[test]
+    fn malformed_claude_usage_fields_do_not_drop_valid_tokens() {
+        let now = Utc::now();
+        let mut tally = Tally::default();
+        let line = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"id\":123,\"usage\":{{\"input_tokens\":10,\"cache_read_input_tokens\":\"bad\",\"output_tokens\":5}}}}}}\n",
+            now.to_rfc3339()
+        );
+        tally.record(&line, Format::Claude);
+        assert_eq!(tally.spent, vec![(now.timestamp(), 15)]);
     }
 
     #[test]
