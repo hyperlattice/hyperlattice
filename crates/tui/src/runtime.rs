@@ -887,6 +887,102 @@ fn git_review(request: &review::Request) -> Result<review::Reply, String> {
     }
 }
 
+struct CappedOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+}
+
+fn capped_pipe(
+    mut pipe: impl Read + Send + 'static,
+    limit: usize,
+) -> thread::JoinHandle<io::Result<(Vec<u8>, bool)>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return Ok((bytes, truncated)),
+                Ok(count) => {
+                    let room = limit.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..count.min(room)]);
+                    truncated |= count > room;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+}
+
+fn capped_output(
+    command: &mut std::process::Command,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> io::Result<CappedOutput> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| capped_pipe(pipe, stderr_limit));
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("child stdout was unavailable"))?;
+    let mut stdout_bytes = Vec::new();
+    let mut stdout_truncated = false;
+    let mut chunk = [0; 8192];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                let room = stdout_limit.saturating_sub(stdout_bytes.len());
+                stdout_bytes.extend_from_slice(&chunk[..count.min(room)]);
+                if count > room {
+                    stdout_truncated = true;
+                    let _ = child.kill();
+                    break;
+                }
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    }
+    let status = child.wait()?;
+    let (stderr, _) = match stderr {
+        Some(task) => task
+            .join()
+            .map_err(|_| io::Error::other("stderr reader panicked"))??,
+        None => (Vec::new(), false),
+    };
+    Ok(CappedOutput {
+        status,
+        stdout: stdout_bytes,
+        stderr,
+        stdout_truncated,
+    })
+}
+
+fn capped_git_error(output: &CappedOutput) -> String {
+    let error = String::from_utf8_lossy(&output.stderr);
+    error
+        .lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .map_or_else(
+            || format!("Git exited with {}.", output.status),
+            str::to_owned,
+        )
+}
+
 fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
     let untracked = file.status == *b"??";
     let mut sections = Vec::new();
@@ -908,13 +1004,19 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
             args.push(previous.as_os_str().to_owned());
         }
         args.push(file.path.as_os_str().to_owned());
-        let output = git_command(cwd)
-            .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"])
-            .args(args)
-            .output()
-            .map_err(|error| format!("Could not read the patch: {error}"))?;
-        if !(output.status.success() || untracked && output.status.code() == Some(1)) {
-            return Err(git_error(&output));
+        let output = capped_output(
+            git_command(cwd)
+                .args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"])
+                .args(args),
+            256 * 1024,
+            64 * 1024,
+        )
+        .map_err(|error| format!("Could not read the patch: {error}"))?;
+        if !(output.status.success()
+            || untracked && output.status.code() == Some(1)
+            || output.stdout_truncated)
+        {
+            return Err(capped_git_error(&output));
         }
         if !output.stdout.is_empty() {
             let label = if untracked {
@@ -938,7 +1040,7 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
                 }
                 text.push('\n');
             }
-            if lines.next().is_some() || output.stdout.len() > 256 * 1024 {
+            if lines.next().is_some() || output.stdout_truncated {
                 text.push_str("\nPatch truncated.\n");
             }
             sections.push(text);
@@ -2160,6 +2262,28 @@ mod tests {
         git_ok(&root, &["add", "README.md"]);
         git_ok(&root, &["commit", "-m", "initial"]);
         (dir, root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_untracked_patches_are_truncated() {
+        let (_dir, root) = repo();
+        let long = "x".repeat(1000);
+        let text = (0..300)
+            .map(|_| long.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.join("big.txt"), text).unwrap();
+        let patch = git_patch(
+            &root,
+            &review::Change {
+                status: *b"??",
+                path: PathBuf::from("big.txt"),
+                previous: None,
+            },
+        )
+        .unwrap();
+        assert!(patch.contains("Patch truncated."), "{patch}");
     }
 
     #[test]
