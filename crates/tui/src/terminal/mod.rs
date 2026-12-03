@@ -593,7 +593,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::OpenPicker(Spec {
                     title: "Split the right side into how many chats? Type any count.".into(),
                     kind: Kind::Input {
-                        initial: "4".into(),
+                        initial: String::new(),
                     },
                     purpose: Purpose::Module {
                         owner: "terminal",
@@ -1540,6 +1540,7 @@ mod tests {
         let mut state = booted(160, 34);
         press(&mut state, "ctrl+shift+g");
         assert!(render(&state).contains("Type any count"));
+        type_text(&mut state, "4");
         let effects = press(&mut state, "enter");
         assert!(
             !effects
