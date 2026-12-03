@@ -1225,7 +1225,9 @@ fn run_inline_shell_bounded(
     }
     #[cfg(unix)]
     cmd.process_group(0);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => return (format!("Could not run command: {err}"), None),
@@ -1992,6 +1994,17 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(output.contains("command timed out"));
         assert_eq!(exit_code, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_shell_stdin_is_eof_instead_of_the_tui_terminal() {
+        let started = std::time::Instant::now();
+        let (output, exit_code) =
+            run_inline_shell_bounded(Path::new("."), "cat", std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(!output.contains("timed out"));
+        assert_eq!(exit_code, Some(0));
     }
 
     #[cfg(unix)]
