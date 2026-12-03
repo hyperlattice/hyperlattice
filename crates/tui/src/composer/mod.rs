@@ -1970,15 +1970,7 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
     Vec::new()
 }
 
-fn placeholder(
-    model: &Model,
-    active: Option<SessionId>,
-    width: u16,
-    terminal_open: bool,
-) -> String {
-    if terminal_open {
-        return "/terminal opens a regular terminal window".into();
-    }
+fn placeholder(model: &Model, active: Option<SessionId>, width: u16) -> String {
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return "Type to start a new chat".into();
     };
@@ -2081,12 +2073,7 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     input.set_cursor_line_style(input.style());
     input.set_selection_style(cx.theme.pair(Role::SelectionFg, Role::SelectionBg));
     if state.attachments.is_empty() {
-        input.set_placeholder_text(placeholder(
-            cx.model,
-            cx.active,
-            editor.width,
-            cx.layout.terminal.is_some(),
-        ));
+        input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
     }
     (&input).render(editor, buf);

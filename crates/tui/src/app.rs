@@ -101,6 +101,7 @@ pub enum Action {
         session: SessionId,
     },
     OpenPicker(picker::Spec),
+    StatusNote(String),
     Picked {
         purpose: Purpose,
         value: String,
@@ -982,6 +983,18 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::Effect(Effect::Engine(
                 EngineCommand::DeleteSession { session },
             ))]
+        }
+        Action::StatusNote(note) => {
+            let Some(session) = state.model.active else {
+                return Vec::new();
+            };
+            state
+                .model
+                .transcripts
+                .entry(session)
+                .or_default()
+                .apply(&AgentEvent::StatusNote(note));
+            vec![Action::Transcript(transcript::Msg::Follow)]
         }
         Action::OpenPicker(spec) => {
             picker::update(&mut state.picker, picker::Msg::Open(spec), &cx!(state))
