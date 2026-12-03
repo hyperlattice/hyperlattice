@@ -423,6 +423,16 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> Option<Vec<Block>> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.command_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn command_inner(&mut self) -> Option<Vec<Block>> {
         let name = self.name();
         let text = |text: &str| Some(vec![Block::text(text)]);
         if let Some(symbol) = symbol(name) {
@@ -1142,6 +1152,8 @@ mod tests {
             accented = format!(r"\hat{{{accented}}}");
         }
         assert!(inline(&accented).is_none());
+        let chained = format!("{}a", r"\hat ".repeat(MAX_DEPTH));
+        assert!(inline(&chained).is_none());
         assert!(inline(&"x".repeat(MAX_SOURCE_LEN + 1)).is_none());
     }
 
