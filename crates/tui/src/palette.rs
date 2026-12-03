@@ -146,7 +146,11 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
         let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
         let rank = score(&entry.label)
             .or_else(|| score(&entry.command.id))
-            .or_else(|| score(&format!("{} {}", entry.detail, entry.label)))?;
+            .or_else(|| {
+                (!entry.detail.is_empty())
+                    .then(|| score(&format!("{} {}", entry.detail, entry.label)))
+                    .flatten()
+            })?;
         Some((index, rank))
     };
     let mut matches: Vec<(usize, u32)> = if base.len() >= 512 {
