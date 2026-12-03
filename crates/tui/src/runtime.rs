@@ -43,6 +43,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
+const SIZE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_IMPORT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DISCOVERY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BATCH: usize = 512;
@@ -229,6 +230,14 @@ fn tick_needs_redraw(state: &AppState, now: chrono::DateTime<Utc>) -> bool {
         && frame(now) != frame(state.model.now)
 }
 
+fn apply_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> bool {
+    let needed = needs_redraw(state, &action);
+    if needed || !matches!(action, Action::Tick(_)) {
+        effects.extend(app::update(state, action));
+    }
+    needed
+}
+
 fn input_driven(action: &Action) -> bool {
     matches!(action, Action::Key(_) | Action::Mouse(_) | Action::Paste(_))
 }
@@ -258,13 +267,17 @@ async fn event_loop(
     let mut last_draw = None::<Instant>;
     let mut pending = VecDeque::new();
     let mut immediate_redraw = false;
+    let mut last_size_check = Instant::now();
     loop {
-        let size = terminal.size()?;
-        let resized = (size.width, size.height) != state.size;
-        let mut effects = if resized {
-            redraw = true;
-            immediate_redraw = true;
-            app::update(state, Action::Resize(size.width, size.height))
+        let mut effects = if last_size_check.elapsed() >= SIZE_CHECK_INTERVAL {
+            last_size_check = Instant::now();
+            let size = terminal.size()?;
+            if (size.width, size.height) != state.size {
+                redraw = true;
+                app::update(state, Action::Resize(size.width, size.height))
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -299,19 +312,19 @@ async fn event_loop(
             };
             action
         };
-        let needed = needs_redraw(state, &action);
-        redraw |= needed;
-        immediate_redraw |= needed && input_driven(&action);
+        let input_action = input_driven(&action);
         retire_shell_action(&mut shells, &action);
-        effects.extend(app::update(state, action));
+        let needed = apply_action(state, action, &mut effects);
+        redraw |= needed;
+        immediate_redraw |= needed && input_action;
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
                 Ok(action) => {
-                    let needed = needs_redraw(state, &action);
-                    redraw |= needed;
-                    immediate_redraw |= needed && input_driven(&action);
+                    let input_action = input_driven(&action);
                     retire_shell_action(&mut shells, &action);
-                    effects.extend(app::update(state, action));
+                    let needed = apply_action(state, action, &mut effects);
+                    redraw |= needed;
+                    immediate_redraw |= needed && input_action;
                 }
                 Err(_) => break,
             }
@@ -2462,6 +2475,30 @@ mod tests {
             &state,
             &Action::Tick(now + Duration::minutes(1))
         ));
+    }
+
+    #[test]
+    fn insignificant_idle_ticks_are_not_applied() {
+        let mut state = testing::booted(80, 24);
+        for status in state.model.status.values_mut() {
+            *status = hl_core::SessionStatus::Idle;
+        }
+        let now = testing::now();
+        state.model.now = now;
+        let mut effects = Vec::new();
+        assert!(!apply_action(
+            &mut state,
+            Action::Tick(now + Duration::milliseconds(200)),
+            &mut effects
+        ));
+        assert_eq!(state.model.now, now);
+        assert!(effects.is_empty());
+        assert!(apply_action(
+            &mut state,
+            Action::Tick(now + Duration::minutes(1)),
+            &mut effects
+        ));
+        assert_eq!(state.model.now, now + Duration::minutes(1));
     }
 
     #[test]
