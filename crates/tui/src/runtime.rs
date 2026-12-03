@@ -8,7 +8,7 @@ use crate::theme::{ColorDepth, Theme};
 use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
 use chrono::Utc;
 use eyre::Result;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use hl_core::{EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId};
 use hl_engine::EngineHandle;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
