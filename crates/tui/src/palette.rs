@@ -259,19 +259,21 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
                 .or_else(|| entry.search.as_deref().and_then(score))?;
             Some((rank, entry.order))
         };
-        matches = if base.len() >= 512 {
-            base.indices
+        matches = if entries.len() >= 512 {
+            entries
+                .as_slice()
                 .par_iter()
                 .map_init(
                     || (Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new()),
-                    |(matcher, chars), index| score(&base.entries[*index], matcher, chars),
+                    |(matcher, chars), entry| score(entry, matcher, chars),
                 )
                 .flatten()
                 .collect()
         } else {
             let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
             let mut chars = Vec::new();
-            base.iter()
+            entries
+                .iter()
                 .filter_map(|entry| score(entry, &mut matcher, &mut chars))
                 .collect()
         };
