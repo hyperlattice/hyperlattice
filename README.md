@@ -121,7 +121,7 @@ The bottom row inside the prompt box shows the model, reasoning effort and speed
 
 `Ctrl+T` opens a split on the right half of the window. The top right corner of the header says so, and clicking that hint does the same. Each new pane is a Hyperlattice chat with only its conversation and prompt. Type in an empty pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
 
-Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `Ctrl+Alt+D`, the **+ Shell** button or `/shell` opens a shell instead. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
+Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `Ctrl+Alt+D`, the **+ Shell** button or `/terminal` opens a shell instead. Drag a divider between panes to resize them. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
 
 ## Review Git changes
 

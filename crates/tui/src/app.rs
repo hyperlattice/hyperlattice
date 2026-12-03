@@ -4449,6 +4449,65 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_pane_divider_resizes_neighboring_panes() {
+        let mut state = booted(150, 32);
+        press(&mut state, "ctrl+t");
+        press(&mut state, "ctrl+alt+d");
+        let before = terminal::panes(&state.terminal, &state.layout);
+        assert_eq!(before.len(), 2);
+        let first = before
+            .iter()
+            .min_by_key(|pane| pane.area.x)
+            .expect("left pane");
+        let second = before
+            .iter()
+            .max_by_key(|pane| pane.area.x)
+            .expect("right pane");
+        let first_width = first.area.width;
+        let second_width = second.area.width;
+        let divider_x = first.area.right();
+        let terminal = state.layout.terminal.unwrap();
+        let mouse = |kind, column| {
+            Action::Mouse(MouseEvent {
+                kind,
+                column,
+                row: terminal.y + 5,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let left = ratatui::crossterm::event::MouseButton::Left;
+
+        update(&mut state, mouse(MouseEventKind::Down(left), divider_x));
+        update(
+            &mut state,
+            mouse(MouseEventKind::Drag(left), divider_x + 10),
+        );
+        let after = terminal::panes(&state.terminal, &state.layout);
+        let resized_first = after
+            .iter()
+            .min_by_key(|pane| pane.area.x)
+            .expect("left pane");
+        let resized_second = after
+            .iter()
+            .max_by_key(|pane| pane.area.x)
+            .expect("right pane");
+        assert_eq!(resized_first.area.width, first_width + 10);
+        assert_eq!(resized_second.area.width, second_width - 10);
+        update(&mut state, mouse(MouseEventKind::Up(left), divider_x + 10));
+        update(&mut state, mouse(MouseEventKind::Drag(left), divider_x));
+        let settled = terminal::panes(&state.terminal, &state.layout);
+        assert_eq!(
+            settled
+                .iter()
+                .min_by_key(|pane| pane.area.x)
+                .expect("left pane")
+                .area
+                .width,
+            first_width + 10
+        );
+    }
+
+    #[test]
     fn typing_in_an_empty_pane_starts_a_chat_there_and_a_shell_is_one_key_away() {
         let mut state = booted(150, 32);
         let workspace = state.model.active.unwrap();
