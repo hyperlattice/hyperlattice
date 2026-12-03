@@ -133,83 +133,89 @@ fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> V
 }
 
 fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
+    let (delimited, _, edits) = math::delimit(text);
+    let scan_text = delimited.as_ref();
+    if scan_text.lines().any(|line| {
+        let mut trimmed = line.trim_start();
+        loop {
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                trimmed = rest.trim_start();
+            } else if ["- ", "+ ", "* "]
+                .iter()
+                .any(|marker| trimmed.starts_with(marker))
+            {
+                trimmed = trimmed[2..].trim_start();
+            } else {
+                let digits = trimmed
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                let marker = digits > 0
+                    && trimmed[digits..].starts_with(['.', ')'])
+                    && trimmed[digits + 1..].starts_with(char::is_whitespace);
+                if marker {
+                    trimmed = trimmed[digits + 1..].trim_start();
+                } else {
+                    break;
+                }
+            }
+        }
+        trimmed.starts_with('[') && trimmed.contains("]:")
+    }) {
+        return None;
+    }
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES;
     let mut ends = Vec::new();
-    let mut offset = 0;
     let mut stable_len = 0;
-    let mut fence = None::<(u8, usize)>;
-    let mut display_math = false;
-    for line in text.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\r', '\n']);
-        let trimmed = content.trim_start();
-        let end = offset + line.len();
-        if fence.is_none() && !content.trim().is_empty() {
-            let html = |prefix: &str| {
-                trimmed.len() >= prefix.len()
-                    && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-            };
-            if html("<pre")
-                || html("<script")
-                || html("<style")
-                || html("<textarea")
-                || html("<!--")
-                || html("<?")
-                || html("<!")
-            {
-                return None;
-            }
-            if content.starts_with("    ")
-                || trimmed.starts_with('>')
-                || trimmed.starts_with("- ")
-                || trimmed.starts_with("* ")
-                || trimmed.starts_with("+ ")
-                || trimmed
-                    .split_once(['.', ')'])
-                    .is_some_and(|(number, rest)| {
-                        !number.is_empty()
-                            && number.bytes().all(|digit| digit.is_ascii_digit())
-                            && rest.starts_with(' ')
-                    })
-                || (trimmed.starts_with('[') && trimmed.contains("]:"))
-            {
-                return None;
-            }
-            if trimmed.starts_with("$$") && trimmed != "$$" && !trimmed.ends_with("$$") {
-                display_math = true;
-            }
+    let mut depth = 0usize;
+    let blank_line_end = |text: &str, start: usize| {
+        let line = text.get(start..)?.split_inclusive('\n').next()?;
+        (line.ends_with('\n') && line.trim().is_empty()).then_some(start + line.len())
+    };
+    let blank_after = |text: &str, mut end: usize| {
+        let mut blank = false;
+        while let Some(next) = blank_line_end(text, end) {
+            blank = true;
+            end = next;
         }
-        let fence_marker = trimmed
-            .as_bytes()
-            .first()
-            .filter(|marker| **marker == b'`' || **marker == b'~')
-            .map(|marker| {
-                (
-                    *marker,
-                    trimmed.bytes().take_while(|byte| byte == marker).count(),
-                )
-            })
-            .filter(|(_, count)| *count >= 3);
-        if let Some((marker, count)) = fence_marker {
-            if fence.is_none() {
-                fence = Some((marker, count));
-            } else if fence.is_some_and(|(open_marker, open_count)| {
-                marker == open_marker && count >= open_count
-            }) && trimmed[count..].trim().is_empty()
-            {
-                fence = None;
+        blank.then_some(end)
+    };
+    let ends_in_blank = |end: usize| {
+        text.get(..end)
+            .and_then(|prefix| prefix.split_inclusive('\n').next_back())
+            .is_some_and(|line| line.trim().is_empty())
+    };
+    for (event, range) in Parser::new_ext(scan_text, options).into_offset_iter() {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let end = math::original_range(&edits, range).end.min(text.len());
+                    if ends.last().copied() != Some(end) {
+                        ends.push(end);
+                    }
+                    if let Some(extended) = blank_after(text, end) {
+                        if let Some(last) = ends.last_mut() {
+                            *last = extended;
+                        }
+                        stable_len = stable_len.max(extended);
+                    } else if end < text.len() && ends_in_blank(end) {
+                        stable_len = stable_len.max(end);
+                    }
+                }
             }
-        } else if fence.is_none() && trimmed == "$$" {
-            display_math = !display_math;
-        }
-        offset = end;
-        if line.ends_with('\n') && fence.is_none() && !display_math && content.trim().is_empty() {
-            ends.push(end);
-            stable_len = end;
+            _ => {}
         }
     }
     if ends.last().copied() != Some(text.len()) && !text.is_empty() {
         ends.push(text.len());
     }
-    Some((ends, stable_len))
+    Some((ends, stable_len.min(text.len())))
 }
 
 fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
@@ -1248,7 +1254,8 @@ fn markdown(
                     }
                     Event::InlineMath(source) => {
                         if let Some(cell) = &mut table.cell {
-                            let source_text = &text[range.clone()];
+                            let source_text =
+                                &original[math::original_range(&delimit_edits, range.clone())];
                             let rendered = (explicit.contains(&range.start)
                                 || math::looks_like_math(
                                     &source,
@@ -1424,10 +1431,10 @@ fn markdown(
                     Some(rows) => lines.extend(block(
                         rows.into_iter().map(|row| format!("  {row}")).collect(),
                         current,
-                        text[range].to_owned(),
+                        original[math::original_range(&delimit_edits, range.clone())].to_owned(),
                     )),
                     None => lines.extend(
-                        text[range]
+                        original[math::original_range(&delimit_edits, range.clone())]
                             .lines()
                             .map(|row| (Line::styled(row.to_owned(), current), None)),
                     ),
@@ -1893,6 +1900,82 @@ mod tests {
     }
 
     #[test]
+    fn streamed_rich_markdown_matches_full_rendering() {
+        let text = "## Heading\n\nA paragraph with **bold** text.\n\n```rust\nfn main() {}\n```\n\n- one\n- two\n\n> quote\ncontinuation\n\nfinal paragraph";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            if !text.is_char_boundary(end) {
+                continue;
+            }
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_inline_math_after_a_heading_matches_full_rendering() {
+        let text = "## Heading\n\\(x - 1\\) continues\n\nafter";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_bracket_math_matches_full_rendering() {
+        let text = "before\n\n\\[\n- x + y\n\\]\n\nafter";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_blank_lines_do_not_stabilize_open_blocks() {
+        for text in ["```rust\nfn main() {}\n\n", "1. one\n\n"] {
+            assert_eq!(
+                scan_markdown_blocks(text).map(|(_, stable)| stable),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
     fn cached_blocks_match_full_markdown_rendering() {
         let text = "## Heading\n\nInline math: $e^{x}$.\n\n$$\\frac{a}{b}$$\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nfinal paragraph";
         let state = State::default();
@@ -1908,19 +1991,23 @@ mod tests {
     }
 
     #[test]
-    fn html_blocks_disable_block_splitting() {
+    fn html_blocks_stay_atomic() {
         assert_eq!(
-            safe_markdown_blocks("<pre>\n$$a/b$$\n\nmore\n</pre>\n"),
-            None
+            safe_markdown_blocks("<pre>\n$$a/b$$\n\nmore\n</pre>\n\nafter")
+                .map(|blocks| blocks.len()),
+            Some(2)
         );
     }
 
     #[test]
     fn reference_links_disable_block_splitting() {
-        assert_eq!(
-            safe_markdown_blocks("[site][docs]\n\n[docs]: https://example.com\n"),
-            None
-        );
+        for text in [
+            "[site][docs]\n\n[docs]: https://example.com\n",
+            "[site][docs]\n\n> [docs]: https://example.com\n",
+            "[site][docs]\n\n- [docs]: https://example.com\n",
+        ] {
+            assert_eq!(safe_markdown_blocks(text), None);
+        }
     }
 
     #[test]
@@ -2070,6 +2157,13 @@ mod tests {
             .collect();
         assert_eq!(copies[0].as_deref(), Some("See $e^{x}$ here."));
         assert_eq!(copies[1].as_deref(), Some("$$\\frac{a}{b}$$"));
+        let multiline = markdown(
+            &State::default(),
+            "$$\n\\frac{a}{b}\n$$",
+            &Theme::dark(),
+            80,
+        );
+        assert_eq!(multiline[0].1.as_deref(), Some("$$\n\\frac{a}{b}\n$$"));
         assert_eq!(copies[2], copies[1]);
         assert_eq!(copies[3], copies[1]);
         assert_eq!(
