@@ -255,6 +255,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectTab", "Terminal: select a tab by number"),
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
+        ("terminal.copy", "Terminal: copy visible terminal text"),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
             "terminal.stopAll",
@@ -468,18 +469,20 @@ fn sync_layout(
             continue;
         };
         let content = pane_content(pane.kind, pane_count, zoomed, place);
-        if content.is_empty() || pane.ended || pane.kind == PaneKind::Chat {
+        if content.is_empty() || pane.kind == PaneKind::Chat {
             continue;
         }
         let (rows, cols) = (content.height, content.width);
         if let Some(parser) = &mut pane.parser {
             if parser.screen().size() != (rows, cols) {
                 parser.screen_mut().set_size(rows, cols);
-                actions.push(effect(Operation::Resize {
-                    pane: pane.id,
-                    rows,
-                    cols,
-                }));
+                if !pane.ended {
+                    actions.push(effect(Operation::Resize {
+                        pane: pane.id,
+                        rows,
+                        cols,
+                    }));
+                }
             }
         } else {
             pane.parser = Some(vt100::Parser::new_with_callbacks(
@@ -936,6 +939,25 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                         text: "That background terminal is no longer running.".into(),
                     }));
                 }
+            }
+        }
+        "terminal.copy" => {
+            let text = if state.open {
+                state
+                    .active()
+                    .and_then(|pane| pane.parser.as_ref())
+                    .map(|parser| parser.screen().contents())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if text.trim().is_empty() {
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "The focused terminal has no visible text to copy.".into(),
+                }));
+            } else {
+                actions.push(Action::Effect(Effect::CopyText(text)));
             }
         }
         "terminal.close" => {
@@ -1577,6 +1599,66 @@ mod tests {
                 pane: right,
                 bytes: b"x".to_vec()
             })]
+        );
+    }
+
+    #[test]
+    fn exited_shells_still_track_the_visible_pane_size() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let before = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().size());
+        update(&mut state, Action::Terminal(Msg::Exited(pane)));
+        update(&mut state, Action::Resize(60, 30));
+        let after = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().size());
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn copying_a_shell_copies_its_visible_text() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: b"copy me".to_vec(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(text) if text.contains("copy me"))),
+            "{effects:?}"
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.close")),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
         );
     }
 
