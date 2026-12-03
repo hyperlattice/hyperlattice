@@ -34,9 +34,9 @@ pub(super) fn rows(
     theme: &Theme,
     width: u16,
 ) -> Vec<Rc<Row>> {
-    transcript.prewarm_assistant_rows(theme, width);
-    let mut rows = Vec::new();
     let skip = state.cleared_from.min(transcript.items.len());
+    transcript.prewarm_assistant_rows(theme, width, skip);
+    let mut rows = Vec::new();
     let mut items = transcript.items.iter().enumerate().skip(skip).peekable();
     while let Some((index, item)) = items.next() {
         if is_work(item) {

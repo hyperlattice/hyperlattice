@@ -170,11 +170,12 @@ impl Transcript {
         self.render_cache.0.borrow_mut().clear();
     }
 
-    fn prewarm_assistant_rows(&self, theme: &Theme, width: u16) {
+    fn prewarm_assistant_rows(&self, theme: &Theme, width: u16, skip: usize) {
         let jobs: Vec<(usize, &str)> = self
             .items
             .iter()
             .enumerate()
+            .skip(skip)
             .filter_map(|(index, item)| match item {
                 Item::Assistant(text)
                     if index + 1 < self.items.len()
