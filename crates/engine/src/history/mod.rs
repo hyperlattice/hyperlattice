@@ -22,6 +22,7 @@ const LOAD_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(test)]
 const LOAD_TAIL_BYTES: u64 = 512 * 1024;
 const LOAD_TAIL_RECORDS: usize = MAX_EVENTS + MAX_EVENTS / 2;
+const MAX_HISTORY_LINE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(test))]
 const TAIL_CHUNK: usize = 256 * 1024;
 #[cfg(test)]
@@ -311,22 +312,49 @@ fn modified(path: &Path) -> Option<DateTime<Utc>> {
         .map(DateTime::<Utc>::from)
 }
 
+fn capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<(usize, bool)> {
+    line.clear();
+    let mut consumed = 0;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((consumed, false));
+        }
+        let newline = memchr::memchr(b'\n', buffer);
+        let count = newline.map_or(buffer.len(), |index| index + 1);
+        let room = (MAX_HISTORY_LINE_BYTES + 1).saturating_sub(line.len());
+        line.extend_from_slice(&buffer[..count.min(room)]);
+        consumed += count;
+        reader.consume(count);
+        if newline.is_some() {
+            return Ok((consumed, true));
+        }
+    }
+}
+
 fn lines(
     path: &Path,
     markers: &'static [&'static str],
 ) -> Result<impl Iterator<Item = Value>, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut reader = BufReader::new(file);
-    let mut line = String::new();
+    let mut bytes = Vec::new();
     Ok(std::iter::from_fn(move || {
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(count) if count > 0 => {}
-                _ => return None,
+            let Ok((_, complete)) = capped_line(&mut reader, &mut bytes) else {
+                return None;
+            };
+            if !complete && bytes.is_empty() {
+                return None;
             }
+            if bytes.len() > MAX_HISTORY_LINE_BYTES {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
             if markers.iter().any(|marker| line.contains(marker))
-                && let Ok(entry) = serde_json::from_str(&line)
+                && let Ok(entry) = serde_json::from_str(line)
             {
                 return Some(entry);
             }
@@ -646,6 +674,17 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_history_lines_are_skipped() {
+        let mut data = vec![b'x'; MAX_HISTORY_LINE_BYTES + 8];
+        data.extend_from_slice(b"\n{\"response_item\":{}}\n");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), data).unwrap();
+        let mut entries = lines(file.path(), &["\"response_item\""]).unwrap();
+        assert!(entries.next().is_some());
+        assert!(entries.next().is_none());
+    }
 
     #[test]
     fn a_tail_without_a_turn_start_is_not_enough() {
