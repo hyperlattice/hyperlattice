@@ -39,6 +39,20 @@ fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
         let trimmed = content.trim_start();
         let end = offset + line.len();
         if fence.is_none() && !content.trim().is_empty() {
+            let html = |prefix: &str| {
+                trimmed.len() >= prefix.len()
+                    && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+            };
+            if html("<pre")
+                || html("<script")
+                || html("<style")
+                || html("<textarea")
+                || html("<!--")
+                || html("<?")
+                || html("<!")
+            {
+                return None;
+            }
             if content.starts_with("    ")
                 || trimmed.starts_with('>')
                 || trimmed.starts_with("- ")
@@ -1358,6 +1372,14 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(rows(&blocked), rows(&direct));
+    }
+
+    #[test]
+    fn html_blocks_disable_block_splitting() {
+        assert_eq!(
+            safe_markdown_blocks("<pre>\n$$a/b$$\n\nmore\n</pre>\n"),
+            None
+        );
     }
 
     #[test]
