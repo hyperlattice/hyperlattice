@@ -1196,6 +1196,13 @@ fn truncate_text(text: &mut String, limit: usize) {
 }
 
 fn kill_inline_shell(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", pid.as_str(), "/T", "/F"])
+            .status();
+    }
     #[cfg(unix)]
     if let Some(pid) = i32::try_from(child.id())
         .ok()
