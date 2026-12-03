@@ -747,6 +747,26 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                     .account(session.account)
                     .map(|account| account.badge())
                     .unwrap_or_default();
+                if area.width > 18
+                    && let Some(passed) = cx
+                        .model
+                        .transcripts
+                        .get(&session.id)
+                        .and_then(|transcript| transcript.latest_verification_status())
+                {
+                    let (mark, role) = if passed {
+                        ('✓', Role::Success)
+                    } else {
+                        ('×', Role::Error)
+                    };
+                    buf.set_stringn(
+                        area.right() - 11,
+                        y,
+                        mark.to_string(),
+                        1,
+                        style.fg(theme.color(role)),
+                    );
+                }
                 if state.pinned.contains(&session.id) && area.width > 12 {
                     buf.set_stringn(
                         area.right() - 10,
@@ -916,6 +936,34 @@ mod tests {
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+    #[test]
+    fn verification_results_show_a_session_badge() {
+        let mut state = booted(120, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.active.unwrap();
+        let title = state.model.session(session).unwrap().title.clone();
+        let row = |state: &_| {
+            render(state)
+                .lines()
+                .find(|line| line.starts_with("    ") && line.trim_start().starts_with(&title))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(!row(&state).contains('✓'));
+        crate::app::update(
+            &mut state,
+            Action::ShellCompleted {
+                session,
+                command: "cargo test --workspace".into(),
+                output: "ok".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: true,
+            },
+        );
+        assert!(row(&state).contains('✓'));
+    }
 
     #[test]
     fn sidebar_rows_refresh_after_session_upserts() {

@@ -188,6 +188,7 @@ pub enum Effect {
     RunVerification {
         session: SessionId,
         cwd: PathBuf,
+        automatic: bool,
     },
     EditInExternalEditor {
         initial: String,
@@ -296,6 +297,7 @@ pub struct AppState {
     focus_after_permission: Option<Focus>,
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
     context_alerts: HashMap<SessionId, u8>,
+    auto_verify: Vec<PathBuf>,
 }
 
 macro_rules! cx {
@@ -369,6 +371,7 @@ impl AppState {
             focus_after_permission: None,
             last_prompts: std::collections::HashMap::new(),
             context_alerts: HashMap::new(),
+            auto_verify: options.prefs.auto_verify,
         };
         state.relayout();
         state
@@ -383,6 +386,7 @@ impl AppState {
             },
             theme: self.theme_pref.clone(),
             chat_open: self.chat_open,
+            auto_verify: self.auto_verify.clone(),
             ..Prefs::default()
         };
         sidebar::write_prefs(&self.sidebar, &mut prefs);
@@ -1058,6 +1062,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             transcript::apply_prefs(&mut state.transcript, &prefs);
             terminal::apply_prefs(&mut state.terminal, &prefs);
             state.chat_open = prefs.chat_open;
+            state.auto_verify = prefs.auto_verify;
             vec![notice(
                 NoticeLevel::Success,
                 "Reloaded keybindings, theme, and preferences.",
@@ -1460,7 +1465,29 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         _ => {}
     }
     let is_snapshot = matches!(event, EngineEvent::Snapshot(_));
+    let auto_verify_session = match &event {
+        EngineEvent::Agent {
+            session,
+            event: AgentEvent::TurnEnded(StopReason::EndTurn),
+        } => Some(*session),
+        _ => None,
+    };
     state.model.apply(event);
+    if let Some(session) = auto_verify_session
+        && let Some(meta) = state.model.session(session)
+        && state.auto_verify.iter().any(|cwd| cwd == &meta.cwd)
+        && state
+            .model
+            .transcripts
+            .get(&session)
+            .is_some_and(|transcript| transcript.edited_since_last_turn_end())
+    {
+        follow_ups.push(Action::Effect(Effect::RunVerification {
+            session,
+            cwd: meta.cwd.clone(),
+            automatic: true,
+        }));
+    }
     if is_snapshot && state.model.active.is_none() {
         match state
             .model
@@ -2084,12 +2111,55 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ReviewTarget { session },
             })]
         }),
-        "session.verify" => command_session_meta(state, &command).map(|meta| {
-            vec![Action::Effect(Effect::RunVerification {
-                session: meta.id,
-                cwd: meta.cwd.clone(),
-            })]
-        }),
+        "session.verify" => {
+            let arg = command.arg.as_deref().map(str::trim).unwrap_or("");
+            if let Some(mode) = arg.strip_prefix("auto") {
+                let mode = mode.trim();
+                if !matches!(mode, "" | "on" | "off") {
+                    return vec![notice(
+                        NoticeLevel::Warning,
+                        "Use /verify auto, /verify auto on, or /verify auto off.".to_owned(),
+                    )];
+                }
+                let Some(meta) = state.model.active_session() else {
+                    return vec![notice(
+                        NoticeLevel::Warning,
+                        "Open a project session before enabling automatic verification.".to_owned(),
+                    )];
+                };
+                let enabled = state
+                    .auto_verify
+                    .iter()
+                    .any(|cwd| cwd == &meta.cwd);
+                if mode == "off" || (mode.is_empty() && enabled) {
+                    state.auto_verify.retain(|cwd| cwd != &meta.cwd);
+                } else if !enabled {
+                    state.auto_verify.push(meta.cwd.clone());
+                }
+                let enabled = state
+                    .auto_verify
+                    .iter()
+                    .any(|cwd| cwd == &meta.cwd);
+                return vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notice(
+                        NoticeLevel::Info,
+                        format!(
+                            "Automatic verification after editing turns is {} for {}.",
+                            if enabled { "on" } else { "off" },
+                            meta.cwd.display()
+                        ),
+                    ),
+                ];
+            }
+            command_session_meta(state, &command).map(|meta| {
+                vec![Action::Effect(Effect::RunVerification {
+                    session: meta.id,
+                    cwd: meta.cwd.clone(),
+                    automatic: false,
+                })]
+            })
+        }
         "session.fixVerify" => command_session(state, &command).map(|session| {
             let Some(transcript) = state.model.transcripts.get(&session) else {
                 return vec![notice(
@@ -4067,7 +4137,190 @@ mod tests {
         let cwd = meta.cwd.clone();
         assert_eq!(
             update(&mut state, Action::Command(Command::new("session.verify"))),
-            vec![Effect::RunVerification { session, cwd }]
+            vec![Effect::RunVerification {
+                session,
+                cwd,
+                automatic: false
+            }]
+        );
+    }
+
+    #[test]
+    fn auto_verify_runs_only_after_an_editing_turn() {
+        let mut state = booted(120, 30);
+        let meta = state.model.active_session().unwrap();
+        let session = meta.id;
+        let cwd = meta.cwd.clone();
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto on")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SavePrefs))
+        );
+        assert_eq!(state.prefs().auto_verify, vec![cwd.clone()]);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunVerification { .. })),
+            "{effects:?}"
+        );
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Diff(hl_core::FileDiff {
+                    path: PathBuf::from("src/lib.rs"),
+                    old_text: None,
+                    new_text: "changed".into(),
+                }),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RunVerification {
+                    session: id,
+                    cwd: dir,
+                    automatic: true
+                } if *id == session && *dir == cwd
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn auto_verify_is_scoped_to_the_enabled_project() {
+        let mut state = booted(120, 30);
+        let meta = state.model.active_session().unwrap();
+        let cwd = meta.cwd.clone();
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto on")),
+        );
+        let other = state
+            .model
+            .sessions()
+            .find(|candidate| candidate.cwd != cwd)
+            .expect("fixture needs a session in another project");
+        let session = other.id;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::Diff(hl_core::FileDiff {
+                    path: PathBuf::from("src/lib.rs"),
+                    old_text: None,
+                    new_text: "changed".into(),
+                }),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunVerification { .. })),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn auto_verify_off_only_applies_to_the_active_project() {
+        let mut state = booted(120, 30);
+        let meta = state.model.active_session().unwrap();
+        let cwd = meta.cwd.clone();
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto on")),
+        );
+        let other = state
+            .model
+            .sessions()
+            .find(|candidate| candidate.cwd != cwd)
+            .expect("fixture needs a session in another project")
+            .id;
+        state.model.active = Some(other);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto off")),
+        );
+        assert!(state.auto_verify.contains(&cwd));
+    }
+
+    #[test]
+    fn auto_verify_ignores_a_failed_edit_tool() {
+        let mut state = booted(120, 30);
+        let meta = state.model.active_session().unwrap();
+        let session = meta.id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto on")),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::ToolCall(hl_core::ToolCall {
+                    id: hl_core::ToolCallId::new("edit"),
+                    kind: hl_core::ToolKind::Edit,
+                    title: "Edit src/lib.rs".into(),
+                    status: hl_core::ToolStatus::InProgress,
+                    content: vec![hl_core::ToolContent::Diff(hl_core::FileDiff {
+                        path: PathBuf::from("src/lib.rs"),
+                        old_text: None,
+                        new_text: "changed".into(),
+                    })],
+                }),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                    id: hl_core::ToolCallId::new("edit"),
+                    status: Some(hl_core::ToolStatus::Failed),
+                    title: None,
+                    content: None,
+                }),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::TurnEnded(StopReason::EndTurn),
+            }),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunVerification { .. })),
+            "{effects:?}"
         );
     }
 
