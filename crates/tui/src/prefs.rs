@@ -75,15 +75,15 @@ impl Prefs {
             .parent()
             .ok_or_else(|| io::Error::other("Preference path has no parent"))?;
         let mut destination = path.to_path_buf();
-        if let Ok(target) = std::fs::read_link(path) {
+        for _ in 0..40 {
+            let Ok(target) = std::fs::read_link(&destination) else {
+                break;
+            };
             destination = if target.is_absolute() {
                 target
             } else {
-                base_parent.join(target)
+                destination.parent().unwrap_or(base_parent).join(target)
             };
-        }
-        if let Ok(canonical) = std::fs::canonicalize(&destination) {
-            destination = canonical;
         }
         let parent = destination
             .parent()
