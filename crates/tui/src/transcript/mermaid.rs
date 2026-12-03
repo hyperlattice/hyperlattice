@@ -45,6 +45,23 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
         if line == "sequenceDiagram" || line.starts_with("%%") {
             continue;
         }
+        if line.split_whitespace().next().is_some_and(|keyword| {
+            matches!(
+                keyword,
+                "alt"
+                    | "else"
+                    | "end"
+                    | "loop"
+                    | "opt"
+                    | "par"
+                    | "and"
+                    | "critical"
+                    | "break"
+                    | "rect"
+            )
+        }) {
+            return None;
+        }
         if let Some(rest) = line
             .strip_prefix("participant ")
             .or_else(|| line.strip_prefix("actor "))
@@ -480,6 +497,13 @@ mod tests {
                 "        └─▶ Check (above)",
             ]
         );
+    }
+
+    #[test]
+    fn unsupported_sequence_control_flow_falls_back() {
+        let source =
+            "sequenceDiagram\nA->>B: try\nalt success\nB-->>A: yes\nelse failure\nB-->>A: no\nend";
+        assert!(render(source, 72).is_none());
     }
 
     #[test]
