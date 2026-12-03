@@ -12,8 +12,15 @@ const SHAPES: [(&str, &str); 8] = [
     ("{", "}"),
 ];
 const STYLING: [&str; 5] = ["classDef ", "class ", "style ", "linkStyle ", "click "];
+pub(super) const MAX_SOURCE_LEN: usize = 32 * 1024;
+const MAX_LINES: usize = 500;
+const MAX_NODES: usize = 200;
+const MAX_EDGES: usize = 400;
 
 pub(super) fn flowchart(source: &str, width: usize) -> Option<Vec<String>> {
+    if source.len() > MAX_SOURCE_LEN || source.lines().count() > MAX_LINES {
+        return None;
+    }
     let mut statements = source
         .lines()
         .map(str::trim)
@@ -81,6 +88,9 @@ impl<'a> Graph<'a> {
             if let Some(from) = previous
                 && !self.edges.contains(&(from, id, label))
             {
+                if self.edges.len() >= MAX_EDGES {
+                    return None;
+                }
                 self.edges.push((from, id, label));
             }
             previous = Some(id);
@@ -109,6 +119,9 @@ impl<'a> Graph<'a> {
             return None;
         }
         if !self.nodes.contains(&id) {
+            if self.nodes.len() >= MAX_NODES {
+                return None;
+            }
             self.nodes.push(id);
         }
         if let Some(label) = label {
@@ -308,6 +321,16 @@ mod tests {
                 "        └─▶ Check (above)",
             ]
         );
+    }
+
+    #[test]
+    fn oversized_flowcharts_fall_back_to_source() {
+        let mut source = "flowchart LR\n".to_owned();
+        for index in 0..=MAX_NODES {
+            source.push_str(&format!("  n{index} --> n{}\n", index + 1));
+        }
+        assert!(flowchart(&source, 80).is_none());
+        assert!(flowchart(&"a".repeat(MAX_SOURCE_LEN + 1), 80).is_none());
     }
 
     #[test]

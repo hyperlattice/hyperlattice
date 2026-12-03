@@ -7,6 +7,10 @@ const SUP_PLAIN: &str = "0123456789+-−=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMN
 const SUP: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵅᵝᵞᵟᵋᶿᶥᶲᶲᵡ°′";
 const SUB_PLAIN: &str = "0123456789+-−=(),aehijklmnoprstuvxβγρϕφχ";
 const SUB: &str = "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎,ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓᵦᵧᵨᵩᵩᵪ";
+pub(super) const MAX_SOURCE_LEN: usize = 4096;
+const MAX_DEPTH: usize = 32;
+const MAX_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_MARKED_LEN: usize = 512;
 
 pub(super) fn looks_like_math(source: &str, next: Option<char>) -> bool {
     let mut chars = source.chars();
@@ -61,6 +65,9 @@ pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>) {
 }
 
 pub(super) fn render(source: &str, display: bool) -> Option<Vec<String>> {
+    if source.len() > MAX_SOURCE_LEN {
+        return None;
+    }
     let blocks = split_rows(source)
         .into_iter()
         .map(|row| match row.as_slice() {
@@ -74,6 +81,9 @@ pub(super) fn render(source: &str, display: bool) -> Option<Vec<String>> {
         let rows: Vec<String> = blocks.iter().map(Block::flat).collect();
         vec![rows.join("; ")]
     };
+    if lines.iter().map(|line| line.len() + 1).sum::<usize>() > MAX_OUTPUT_BYTES {
+        return None;
+    }
     Some(
         lines
             .iter()
@@ -83,9 +93,17 @@ pub(super) fn render(source: &str, display: bool) -> Option<Vec<String>> {
 }
 
 fn parse(source: &str, display: bool) -> Option<Block> {
+    parse_with_depth(source, display, 0)
+}
+
+fn parse_with_depth(source: &str, display: bool, depth: usize) -> Option<Block> {
+    if source.len() > MAX_SOURCE_LEN {
+        return None;
+    }
     Parser {
         rest: source,
         display,
+        depth,
     }
     .expr(Stop::End)
 }
@@ -260,6 +278,7 @@ enum Stop {
 struct Parser<'a> {
     rest: &'a str,
     display: bool,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -318,6 +337,16 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self, stop: Stop) -> Option<Block> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.expr_inner(stop);
+        self.depth -= 1;
+        result
+    }
+
+    fn expr_inner(&mut self, stop: Stop) -> Option<Block> {
         let mut parts = Vec::new();
         let mut space = false;
         loop {
@@ -394,6 +423,16 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> Option<Vec<Block>> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.command_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn command_inner(&mut self) -> Option<Vec<Block>> {
         let name = self.name();
         let text = |text: &str| Some(vec![Block::text(text)]);
         if let Some(symbol) = symbol(name) {
@@ -466,6 +505,9 @@ impl<'a> Parser<'a> {
                     _ => '\u{306}',
                 };
                 let body = self.inline_argument()?;
+                if body.chars().count() > MAX_MARKED_LEN {
+                    return None;
+                }
                 text(
                     &body
                         .chars()
@@ -535,7 +577,7 @@ impl<'a> Parser<'a> {
             Some(rest) => {
                 let (index, rest) = rest.split_once(']')?;
                 self.rest = rest;
-                Some(parse(index, false)?.flat())
+                Some(parse_with_depth(index, false, self.depth)?.flat())
             }
             None => None,
         };
@@ -601,6 +643,7 @@ impl<'a> Parser<'a> {
             let mut spec = Parser {
                 rest: body,
                 display: false,
+                depth: self.depth,
             };
             spec.raw_group()?;
             body = spec.rest;
@@ -628,7 +671,7 @@ impl<'a> Parser<'a> {
             .map(|cells| {
                 cells
                     .into_iter()
-                    .map(|cell| parse(cell, self.display))
+                    .map(|cell| parse_with_depth(cell, self.display, self.depth))
                     .collect::<Option<Vec<_>>>()
             })
             .collect::<Option<Vec<_>>>()?;
@@ -1095,6 +1138,23 @@ mod tests {
             display(r"\sqrt{\frac{1}{N}}"),
             ["    ___", "   ╱ 1", "  ╱ ───", "╲╱   N"]
         );
+    }
+
+    #[test]
+    fn oversized_or_deeply_nested_math_falls_back() {
+        let mut nested = "a".to_owned();
+        for _ in 0..MAX_DEPTH {
+            nested = format!(r"\frac{{{nested}}}{{b}}");
+        }
+        assert!(inline(&nested).is_none());
+        let mut accented = "a".to_owned();
+        for _ in 0..20 {
+            accented = format!(r"\hat{{{accented}}}");
+        }
+        assert!(inline(&accented).is_none());
+        let chained = format!("{}a", r"\hat ".repeat(MAX_DEPTH));
+        assert!(inline(&chained).is_none());
+        assert!(inline(&"x".repeat(MAX_SOURCE_LEN + 1)).is_none());
     }
 
     #[test]

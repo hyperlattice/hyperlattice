@@ -258,6 +258,9 @@ fn markdown_rows(
 }
 
 fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>> {
+    if source.len() > math::MAX_SOURCE_LEN {
+        return None;
+    }
     let key = (source.to_owned(), display);
     if let Some(cached) = state.math_cache.borrow().get(&key) {
         return cached.as_ref().map(|rows| rows.as_ref().clone());
@@ -273,6 +276,9 @@ fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>
 }
 
 fn cached_mermaid(state: &State, source: &str, width: usize) -> Option<Vec<String>> {
+    if source.len() > super::mermaid::MAX_SOURCE_LEN {
+        return None;
+    }
     let key = (source.to_owned(), width);
     if let Some(cached) = state.mermaid_cache.borrow().get(&key) {
         return cached.as_ref().map(|rows| rows.as_ref().clone());
