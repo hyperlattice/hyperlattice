@@ -182,8 +182,8 @@ fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -
         return cached;
     }
     let rows = Rc::new(markdown_item_rows(state, text, theme, width));
-    let cost = text.len() + rows_cost(&rows);
-    if cached_entry(cost) {
+    let cost = rows_cost(&rows);
+    if cached_entry(text.len() + cost) {
         let mut cache = state.markdown_block_cache.borrow_mut();
         cache.entry(text.to_owned()).or_default().push((
             theme.clone(),
@@ -191,8 +191,8 @@ fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -
             cost,
             Rc::clone(&rows),
         ));
-        trim_cache(&mut cache, |_, variants| {
-            variants.iter().map(|(_, _, cost, _)| *cost).sum::<usize>()
+        trim_cache(&mut cache, |text, variants| {
+            text.len() + variants.iter().map(|(_, _, cost, _)| *cost).sum::<usize>()
         });
     }
     rows
