@@ -255,6 +255,137 @@ impl Transcript {
         }
     }
 
+    pub fn apply_owned(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::ToolCall(call) => {
+                self.revision += 1;
+                match self.tool_mut(&call.id) {
+                    Some(existing) => *existing = call,
+                    None => self.items.push(Item::Tool(call)),
+                }
+            }
+            AgentEvent::ToolUpdate(update) => {
+                self.revision += 1;
+                if let Some(call) = self.tool_mut(&update.id) {
+                    if let Some(status) = update.status {
+                        call.status = status;
+                    }
+                    if let Some(title) = update.title {
+                        call.title = title;
+                    }
+                    if let Some(content) = update.content {
+                        call.content = content;
+                    }
+                }
+            }
+            AgentEvent::Diff(diff) => {
+                self.revision += 1;
+                self.items.push(Item::Diff(diff));
+            }
+            AgentEvent::Plan(plan) => {
+                self.revision += 1;
+                let turn_start = self
+                    .items
+                    .iter()
+                    .rposition(|item| matches!(item, Item::User(_)))
+                    .map_or(0, |index| index + 1);
+                match self.items[turn_start..]
+                    .iter_mut()
+                    .find(|item| matches!(item, Item::Plan(_)))
+                {
+                    Some(existing) => *existing = Item::Plan(plan),
+                    None => self.items.push(Item::Plan(plan)),
+                }
+            }
+            AgentEvent::PlanProposal(proposal) => {
+                self.revision += 1;
+                self.items.push(Item::PlanProposal(PlanProposalItem {
+                    proposal,
+                    decision: None,
+                }));
+            }
+            AgentEvent::PermissionRequest {
+                id,
+                tool_call,
+                title,
+                options,
+            } => {
+                self.revision += 1;
+                self.items.push(Item::Permission(PermissionPrompt {
+                    id,
+                    tool_call,
+                    title,
+                    options,
+                    answer: None,
+                }));
+            }
+            AgentEvent::QuestionRequest {
+                id,
+                title,
+                questions,
+            } => {
+                self.revision += 1;
+                self.items.push(Item::Question(QuestionPrompt {
+                    id,
+                    title,
+                    questions,
+                    answers: None,
+                }));
+            }
+            AgentEvent::SubagentUpdate(info) => {
+                self.revision += 1;
+                match self.subagent_mut(&info.id) {
+                    Some(existing) => *existing = info,
+                    None => self.items.push(Item::Subagent(info)),
+                }
+            }
+            AgentEvent::ReviewResult(result) => {
+                self.revision += 1;
+                self.items.push(Item::Review(result));
+            }
+            AgentEvent::Compacted {
+                summary,
+                before_tokens,
+                after_tokens,
+            } => {
+                self.revision += 1;
+                self.items.push(Item::Compacted {
+                    summary,
+                    before_tokens,
+                    after_tokens,
+                });
+            }
+            AgentEvent::ShellOutput {
+                command,
+                output,
+                exit_code,
+                local_only,
+                verification,
+            } => {
+                self.revision += 1;
+                if verification {
+                    self.verification_status = Some(matches!(exit_code, Some(0)));
+                }
+                self.items.push(Item::Shell {
+                    command,
+                    output,
+                    exit_code,
+                    local_only,
+                    verification,
+                });
+            }
+            AgentEvent::StatusNote(note) => {
+                self.revision += 1;
+                self.items.push(Item::StatusNote(note));
+            }
+            AgentEvent::Error(error) => {
+                self.revision += 1;
+                self.items.push(Item::Error(error));
+            }
+            other => self.apply(&other),
+        }
+    }
+
     pub fn push_user(&mut self, text: &str) {
         self.revision += 1;
         self.items.push(Item::User(text.to_owned()));
@@ -2053,6 +2184,43 @@ mod tests {
             transcript.apply(event);
         }
         transcript
+    }
+
+    #[test]
+    fn owned_application_matches_borrowed_application() {
+        let id = hl_core::ToolCallId::new("tool");
+        let events = vec![
+            AgentEvent::ToolCall(hl_core::ToolCall {
+                id: id.clone(),
+                kind: hl_core::ToolKind::Execute,
+                title: "command".into(),
+                status: hl_core::ToolStatus::InProgress,
+                content: Vec::new(),
+            }),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id,
+                status: Some(hl_core::ToolStatus::Completed),
+                title: Some("finished".into()),
+                content: Some(vec![hl_core::ToolContent::Text("output".into())]),
+            }),
+            AgentEvent::ShellOutput {
+                command: "echo hi".into(),
+                output: "hi".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: true,
+            },
+            AgentEvent::StatusNote("note".into()),
+        ];
+        let mut borrowed = Transcript::default();
+        for event in &events {
+            borrowed.apply(event);
+        }
+        let mut owned = Transcript::default();
+        for event in events {
+            owned.apply_owned(event);
+        }
+        assert_eq!(owned, borrowed);
     }
 
     #[test]
