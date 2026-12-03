@@ -84,12 +84,8 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
         return Arc::clone(matches);
     }
 
-    let (entries, narrowed) = if let Some((entries, query, matches)) = cached {
-        let narrowed = (!query.is_empty()
-            && state.query.len() > query.len()
-            && state.query.starts_with(&query))
-        .then_some(matches);
-        (entries, narrowed)
+    let entries = if let Some((entries, _, _)) = cached {
+        entries
     } else {
         let commands = registry
             .specs()
@@ -136,7 +132,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
             .chain(sessions)
             .chain(settings)
             .collect();
-        (Arc::new(entries.into_iter().map(Arc::new).collect()), None)
+        Arc::new(entries.into_iter().map(Arc::new).collect())
     };
     if state.query.trim().is_empty() {
         *state.entries.borrow_mut() = Some(EntryCache {
@@ -150,7 +146,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
     }
 
     let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
-    let base = narrowed.as_ref().unwrap_or(&entries);
+    let base = &entries;
     let score = |(index, entry): (usize, &Entry), matcher: &mut Matcher, chars: &mut Vec<char>| {
         let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
         let rank = score(&entry.label)
@@ -348,6 +344,27 @@ mod tests {
     use crate::commands::Registry;
     use crate::testing::{booted, press, render, type_text};
     use std::collections::HashSet;
+
+    #[test]
+    fn an_extended_query_matches_a_fresh_query() {
+        let state = booted(100, 30);
+        let registry = Registry::builtin();
+        let mut typed = State::default();
+        typed.query = "!git".into();
+        let _ = matches(&typed, &registry, &state.model);
+        typed.query = "!github".into();
+        let typed: Vec<_> = matches(&typed, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        let mut fresh = State::default();
+        fresh.query = "!github".into();
+        let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        assert_eq!(typed, fresh);
+    }
 
     #[test]
     fn every_palette_entry_is_a_distinct_action_with_a_distinct_label() {
