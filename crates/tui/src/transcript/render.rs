@@ -4,18 +4,19 @@ use hl_core::{FileDiff, PlanStatus, ToolContent, ToolKind, ToolStatus};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use rayon::prelude::*;
 use similar::TextDiff;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug)]
 pub(super) struct Row {
-    pub line: Rc<Line<'static>>,
+    pub line: Arc<Line<'static>>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
-    pub copy: Option<Rc<str>>,
+    pub copy: Option<Arc<str>>,
 }
 
 const CACHE_ENTRIES: usize = 256;
@@ -25,7 +26,7 @@ const STREAMING_MARKDOWN_LAG_BYTES: usize = 2 * 1024;
 const STREAMING_MARKDOWN_MIN_UPDATE: usize = 128;
 const STREAMING_MARKDOWN_MAX_UPDATE: usize = 4 * 1024;
 
-type MarkdownBlockVariant = (Theme, u16, usize, u64, Rc<Vec<Row>>);
+type MarkdownBlockVariant = (Theme, u16, usize, u64, Arc<Vec<Row>>);
 
 static NEXT_CACHE_TICK: AtomicU64 = AtomicU64::new(1);
 
@@ -232,7 +233,7 @@ fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
     Some(blocks)
 }
 
-fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -> Rc<Vec<Row>> {
+fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -> Arc<Vec<Row>> {
     if let Some(cached) = state
         .markdown_block_cache
         .borrow_mut()
@@ -245,13 +246,13 @@ fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -
                 })
                 .map(|(_, _, _, tick, rows)| {
                     *tick = cache_tick();
-                    Rc::clone(rows)
+                    Arc::clone(rows)
                 })
         })
     {
         return cached;
     }
-    let rows = Rc::new(markdown_item_rows(state, text, theme, width));
+    let rows = Arc::new(markdown_item_rows(state, text, theme, width));
     let cost = rows_cost(&rows) + theme_cost(theme) + 32;
     if cached_entry(text.len() + cost) {
         let mut cache = state.markdown_block_cache.borrow_mut();
@@ -260,7 +261,7 @@ fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -
             width,
             cost,
             cache_tick(),
-            Rc::clone(&rows),
+            Arc::clone(&rows),
         ));
         trim_markdown_block_cache(&mut cache);
     }
@@ -273,7 +274,7 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
     };
     let mut rows = Vec::new();
     for block in blocks {
-        let mut identities: Vec<(*const u8, Rc<str>)> = Vec::new();
+        let mut identities: Vec<(*const u8, Arc<str>)> = Vec::new();
         for cached in cached_markdown_block(state, block, theme, width).iter() {
             let mut row = cached.clone();
             if let Some(copy) = row.copy.clone() {
@@ -281,10 +282,10 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
                 let identity = identities
                     .iter()
                     .find(|(cached_pointer, _)| *cached_pointer == pointer)
-                    .map(|(_, identity)| Rc::clone(identity))
+                    .map(|(_, identity)| Arc::clone(identity))
                     .unwrap_or_else(|| {
-                        let identity = Rc::from(copy.as_ref());
-                        identities.push((pointer, Rc::clone(&identity)));
+                        let identity = Arc::from(copy.as_ref());
+                        identities.push((pointer, Arc::clone(&identity)));
                         identity
                     });
                 row.copy = Some(identity);
@@ -311,7 +312,7 @@ fn markdown_append_rows(
     let mut rows = if let Some(entry) = previous {
         let previous_stable = entry.stable_len.min(stable_len);
         let stable_rows = entry.stable_rows;
-        let mut rows = match Rc::try_unwrap(entry.rows) {
+        let mut rows = match Arc::try_unwrap(entry.rows) {
             Ok(mut rows) => {
                 rows.truncate(stable_rows);
                 rows
@@ -350,7 +351,7 @@ fn markdown_rows(
     theme: &Theme,
     width: u16,
     streaming: bool,
-) -> Rc<Vec<Row>> {
+) -> Arc<Vec<Row>> {
     let key = (transcript.generation, index);
     if let Some(rows) = state
         .markdown_cache
@@ -375,14 +376,14 @@ fn markdown_rows(
     }
     let previous = state.markdown_cache.borrow_mut().take(key, theme, width);
     let (rows, stable_len, stable_rows) = markdown_append_rows(state, text, theme, width, previous);
-    let rows = Rc::new(rows);
+    let rows = Arc::new(rows);
     state.markdown_cache.borrow_mut().insert(
         key,
         super::MarkdownEntry {
             theme: theme.clone(),
             width,
-            source: Rc::from(text),
-            rows: Rc::clone(&rows),
+            source: Arc::from(text),
+            rows: Arc::clone(&rows),
             stable_len,
             stable_rows,
         },
@@ -399,7 +400,7 @@ fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>
         *tick = cache_tick();
         return cached.as_ref().map(|rows| rows.as_ref().clone());
     }
-    let rendered = math::render(source, display).map(Rc::new);
+    let rendered = math::render(source, display).map(Arc::new);
     let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
     let cost = source.len() + rendered.as_ref().map_or(0, |rows| strings_cost(rows));
     if cached_entry(cost) {
@@ -419,7 +420,7 @@ fn cached_mermaid(state: &State, source: &str, width: usize) -> Option<Vec<Strin
         *tick = cache_tick();
         return cached.as_ref().map(|rows| rows.as_ref().clone());
     }
-    let rendered = super::mermaid::render(source, width).map(Rc::new);
+    let rendered = super::mermaid::render(source, width).map(Arc::new);
     let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
     let cost = source.len() + rendered.as_ref().map_or(0, |rows| strings_cost(rows));
     if cached_entry(cost) {
@@ -435,20 +436,80 @@ fn cached_code(
     content: &str,
     language: &str,
     theme: &Theme,
-) -> Rc<Vec<Line<'static>>> {
+) -> Arc<Vec<Line<'static>>> {
     let key = (content.to_owned(), language.to_owned(), theme.clone());
     if let Some((_, tick, cached)) = state.code_cache.borrow_mut().get_mut(&key) {
         *tick = cache_tick();
-        return Rc::clone(cached);
+        return Arc::clone(cached);
     }
-    let rendered = Rc::new(code_lines(content, language, theme));
+    let rendered = Arc::new(code_lines(content, language, theme));
     let cost = content.len() + language.len() + theme_cost(theme) + lines_cost(&rendered);
     if cached_entry(cost) {
         let mut cache = state.code_cache.borrow_mut();
-        cache.insert(key, (cost, cache_tick(), Rc::clone(&rendered)));
+        cache.insert(key, (cost, cache_tick(), Arc::clone(&rendered)));
         trim_timed_cache(&mut cache);
     }
     rendered
+}
+
+fn prewarm_assistant_rows(
+    state: &State,
+    transcript: &Transcript,
+    theme: &Theme,
+    width: u16,
+    skip: usize,
+    stable_items: usize,
+) {
+    let jobs: Vec<(usize, &str)> = transcript.items[skip..]
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, item)| {
+            let index = skip + offset;
+            let Item::Assistant(text) = item else {
+                return None;
+            };
+            let streaming = index + 1 == transcript.items.len() && index >= stable_items;
+            if streaming || text.len() < 4 * 1024 {
+                return None;
+            }
+            let cached = state
+                .markdown_cache
+                .borrow_mut()
+                .lookup((transcript.generation, index), theme, width)
+                .is_some_and(|entry| entry.source.as_ref() == text);
+            (!cached).then_some((index, text.as_str()))
+        })
+        .collect();
+    if jobs.len() < 2 || jobs.iter().map(|(_, text)| text.len()).sum::<usize>() < 96 * 1024 {
+        return;
+    }
+    let rendered: Vec<(usize, Vec<Row>, usize, usize)> = jobs
+        .par_iter()
+        .map(|(index, text)| {
+            let worker = State::default();
+            let (rows, stable_len, stable_rows) =
+                markdown_append_rows(&worker, text, theme, width, None);
+            (*index, rows, stable_len, stable_rows)
+        })
+        .collect();
+    let mut cache = state.markdown_cache.borrow_mut();
+    for (index, rows, stable_len, stable_rows) in rendered {
+        let text = match &transcript.items[index] {
+            Item::Assistant(text) => text.as_str(),
+            _ => continue,
+        };
+        cache.insert(
+            (transcript.generation, index),
+            super::MarkdownEntry {
+                theme: theme.clone(),
+                width,
+                source: Arc::from(text),
+                rows: Arc::new(rows),
+                stable_len,
+                stable_rows,
+            },
+        );
+    }
 }
 
 pub(super) fn rows(
@@ -464,6 +525,7 @@ pub(super) fn rows(
         .cleared_from
         .min(transcript.items.len())
         .max(start_item);
+    prewarm_assistant_rows(state, transcript, theme, width, skip, stable_items);
     let mut items = transcript.items[skip..]
         .iter()
         .enumerate()
@@ -814,7 +876,7 @@ pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
 
 fn blank() -> Row {
     Row {
-        line: Rc::new(Line::default()),
+        line: Arc::new(Line::default()),
         fold: None,
         user_marker: false,
         copy: None,
@@ -831,7 +893,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
     let width = usize::from(width.max(1));
     if line.width() <= width {
         rows.push(Row {
-            line: Rc::new(line),
+            line: Arc::new(line),
             fold,
             user_marker: false,
             copy: None,
@@ -872,7 +934,7 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
             }
         }
         rows.push(Row {
-            line: Rc::new(Line::from(spans).style(line.style)),
+            line: Arc::new(Line::from(spans).style(line.style)),
             fold,
             user_marker: false,
             copy: None,
@@ -1168,7 +1230,7 @@ fn markdown(
     text: &str,
     theme: &Theme,
     width: u16,
-) -> Vec<(Line<'static>, Option<Rc<str>>)> {
+) -> Vec<(Line<'static>, Option<Arc<str>>)> {
     let original = text;
     let (text, explicit, delimit_edits) = math::delimit(original);
     let text = text.as_ref();
@@ -1192,15 +1254,15 @@ fn markdown(
                             .map_or(span.content.as_ref(), |(_, source)| source.as_str())
                     })
                     .collect();
-                Rc::from(text)
+                Arc::from(text)
             });
             raw.clear();
             lines.push((Line::from(std::mem::take(line)), copy));
         };
     let block = |rows: Vec<String>, style: Style, source: String| {
-        let source: Rc<str> = Rc::from(source);
+        let source: Arc<str> = Arc::from(source);
         rows.into_iter()
-            .map(move |row| (Line::styled(row, style), Some(Rc::clone(&source))))
+            .map(move |row| (Line::styled(row, style), Some(Arc::clone(&source))))
     };
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -2171,12 +2233,12 @@ mod tests {
         let block = "```mermaid\nflowchart LR\nA --> B\n```";
         let text = format!("{block}\n\n{block}");
         let rows = markdown_block_rows(&State::default(), &text, &Theme::dark(), 80);
-        let copies: Vec<Rc<str>> = rows.iter().filter_map(|row| row.copy.clone()).collect();
+        let copies: Vec<Arc<str>> = rows.iter().filter_map(|row| row.copy.clone()).collect();
         let first = copies.first().expect("mermaid rows copy their source");
         assert!(
             copies
                 .iter()
-                .any(|copy| !Rc::ptr_eq(copy, first) && copy.as_ref() == first.as_ref())
+                .any(|copy| !Arc::ptr_eq(copy, first) && copy.as_ref() == first.as_ref())
         );
     }
 
@@ -2310,8 +2372,8 @@ mod tests {
                 crate::transcript::MarkdownEntry {
                     theme: Theme::dark(),
                     width: 80,
-                    source: Rc::from("x".repeat(300_000)),
-                    rows: Rc::new(Vec::new()),
+                    source: Arc::from("x".repeat(300_000)),
+                    rows: Arc::new(Vec::new()),
                     stable_len: 0,
                     stable_rows: 0,
                 },

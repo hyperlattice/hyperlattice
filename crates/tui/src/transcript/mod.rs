@@ -23,7 +23,7 @@ use ratatui::layout::Rect;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug)]
@@ -858,7 +858,7 @@ struct RowsKey {
 #[derive(Clone, Debug)]
 struct RowsCache {
     key: RowsKey,
-    rows: Rc<Vec<render::Row>>,
+    rows: Arc<Vec<render::Row>>,
     stable_items: usize,
     stable_rows: usize,
 }
@@ -867,8 +867,8 @@ struct RowsCache {
 pub(super) struct MarkdownEntry {
     theme: Theme,
     width: u16,
-    source: Rc<str>,
-    rows: Rc<Vec<render::Row>>,
+    source: Arc<str>,
+    rows: Arc<Vec<render::Row>>,
     stable_len: usize,
     stable_rows: usize,
 }
@@ -937,11 +937,11 @@ impl MarkdownCache {
     }
 }
 
-type MathCache = HashMap<(String, bool), (usize, u64, Option<Rc<Vec<String>>>)>;
-type MermaidCache = HashMap<(String, usize), (usize, u64, Option<Rc<Vec<String>>>)>;
+type MathCache = HashMap<(String, bool), (usize, u64, Option<Arc<Vec<String>>>)>;
+type MermaidCache = HashMap<(String, usize), (usize, u64, Option<Arc<Vec<String>>>)>;
 type CodeCache =
-    HashMap<(String, String, Theme), (usize, u64, Rc<Vec<ratatui::text::Line<'static>>>)>;
-type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, usize, u64, Rc<Vec<render::Row>>)>>;
+    HashMap<(String, String, Theme), (usize, u64, Arc<Vec<ratatui::text::Line<'static>>>)>;
+type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, usize, u64, Arc<Vec<render::Row>>)>>;
 
 #[derive(Clone, Debug)]
 pub struct State {
@@ -995,10 +995,10 @@ impl Selection {
 fn selected_text(rows: &Rows, selection: Selection) -> String {
     let (start, end) = selection.span();
     let mut parts: Vec<String> = Vec::new();
-    let mut last: Option<&std::rc::Rc<str>> = None;
+    let mut last: Option<&std::sync::Arc<str>> = None;
     for (index, row) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
         if let Some(copy) = &row.copy {
-            if !last.is_some_and(|last| std::rc::Rc::ptr_eq(last, copy)) {
+            if !last.is_some_and(|last| std::sync::Arc::ptr_eq(last, copy)) {
                 parts.push(copy.to_string());
             }
             last = Some(copy);
@@ -1201,7 +1201,7 @@ fn rendered_rows(
     active: Option<hl_core::SessionId>,
     theme: &Theme,
     width: u16,
-) -> Rc<Vec<render::Row>> {
+) -> Arc<Vec<render::Row>> {
     if let Some(rows) = state
         .rows_cache
         .borrow()
@@ -1217,7 +1217,7 @@ fn rendered_rows(
                 && cache.key.show_thinking == state.show_thinking
                 && cache.key.cleared_from == state.cleared_from
         })
-        .map(|cache| Rc::clone(&cache.rows))
+        .map(|cache| Arc::clone(&cache.rows))
     {
         return rows;
     }
@@ -1252,7 +1252,7 @@ fn rendered_rows(
             && cache.stable_items <= stable_items
     }) {
         start_item = cache.stable_items;
-        initial = match Rc::try_unwrap(cache.rows) {
+        initial = match Arc::try_unwrap(cache.rows) {
             Ok(mut rows) => {
                 rows.truncate(cache.stable_rows);
                 rows
@@ -1269,10 +1269,10 @@ fn rendered_rows(
         initial,
         stable_items,
     );
-    let rows = Rc::new(rendered);
+    let rows = Arc::new(rendered);
     *state.rows_cache.borrow_mut() = Some(RowsCache {
         key,
-        rows: Rc::clone(&rows),
+        rows: Arc::clone(&rows),
         stable_items,
         stable_rows,
     });
@@ -1281,7 +1281,7 @@ fn rendered_rows(
 
 struct Rows {
     prefix: Vec<render::Row>,
-    middle: Rc<Vec<render::Row>>,
+    middle: Arc<Vec<render::Row>>,
     suffix: Vec<render::Row>,
 }
 
@@ -1336,7 +1336,7 @@ fn all_rows(
     }
     Rows {
         prefix,
-        middle: middle.unwrap_or_else(|| Rc::new(Vec::new())),
+        middle: middle.unwrap_or_else(|| Arc::new(Vec::new())),
         suffix,
     }
 }
