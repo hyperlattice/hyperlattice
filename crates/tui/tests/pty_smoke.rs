@@ -230,6 +230,11 @@ fn the_binary_edits_prompts_resumes_sessions_runs_a_shell_and_quits() {
         #[cfg(not(windows))]
         screen.send(b"\x1b[100;7u");
         screen.wait_for("] Shell 3")?;
+        #[cfg(not(windows))]
+        {
+            screen.send(b"yes x | head -c 262144; echo FLOOD_DONE\r");
+            screen.wait_for("FLOOD_DONE")?;
+        }
         screen.send(&[0x17]);
         screen.wait_until("the second shell closes", |text| !text.contains("Shell 3"))?;
         #[cfg(windows)]
