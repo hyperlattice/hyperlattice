@@ -10,6 +10,7 @@ const SUB: &str = "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎,ₐₑₕᵢ
 pub(super) const MAX_SOURCE_LEN: usize = 4096;
 const MAX_DEPTH: usize = 32;
 const MAX_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_MARKED_LEN: usize = 512;
 
 pub(super) fn looks_like_math(source: &str, next: Option<char>) -> bool {
     let mut chars = source.chars();
@@ -494,6 +495,9 @@ impl<'a> Parser<'a> {
                     _ => '\u{306}',
                 };
                 let body = self.inline_argument()?;
+                if body.chars().count() > MAX_MARKED_LEN {
+                    return None;
+                }
                 text(
                     &body
                         .chars()
@@ -1133,6 +1137,11 @@ mod tests {
             nested = format!(r"\frac{{{nested}}}{{b}}");
         }
         assert!(inline(&nested).is_none());
+        let mut accented = "a".to_owned();
+        for _ in 0..20 {
+            accented = format!(r"\hat{{{accented}}}");
+        }
+        assert!(inline(&accented).is_none());
         assert!(inline(&"x".repeat(MAX_SOURCE_LEN + 1)).is_none());
     }
 
