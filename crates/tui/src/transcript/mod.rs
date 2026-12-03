@@ -483,10 +483,6 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         out
     }
 
-    pub fn to_jsonl(&self, title: &str) -> String {
-        self.to_jsonl_with_cwd(title, None)
-    }
-
     pub fn to_jsonl_with_cwd(&self, title: &str, cwd: Option<&std::path::Path>) -> String {
         let mut lines = Vec::new();
         lines.push(

@@ -98,14 +98,6 @@ impl Registry {
     pub fn get(&self, id: &str) -> Option<&CommandSpec> {
         self.specs.iter().find(|spec| spec.id == id)
     }
-
-    pub fn register(&mut self, spec: CommandSpec) {
-        self.revision += 1;
-        match self.specs.iter_mut().find(|known| known.id == spec.id) {
-            Some(known) => *known = spec,
-            None => self.specs.push(spec),
-        }
-    }
 }
 
 #[cfg(test)]
