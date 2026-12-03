@@ -1157,6 +1157,18 @@ fn run_inline_shell(cwd: &Path, command: &str) -> (String, Option<i32>) {
     }
 }
 
+fn write_prompt_file(path: &Path, initial: &str) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(initial.as_bytes())
+}
+
 async fn edit_in_external_editor(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     input: &mpsc::UnboundedSender<InputControl>,
@@ -1164,7 +1176,7 @@ async fn edit_in_external_editor(
 ) -> Result<Option<String>, String> {
     let path =
         std::env::temp_dir().join(format!("hyperlattice-prompt-{}.md", uuid::Uuid::new_v4()));
-    std::fs::write(&path, initial)
+    write_prompt_file(&path, initial)
         .map_err(|err| format!("Could not create temp prompt file: {err}"))?;
     let editor = std::env::var_os("VISUAL")
         .filter(|value| !value.is_empty())
@@ -1804,6 +1816,20 @@ mod tests {
     use super::*;
     use crate::testing;
     use chrono::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn external_prompt_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prompt.md");
+        write_prompt_file(&path, "draft").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
+    }
 
     #[test]
     fn idle_ticks_within_the_same_minute_do_not_redraw() {
