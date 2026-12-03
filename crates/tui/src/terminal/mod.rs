@@ -76,7 +76,6 @@ pub enum Operation {
     },
     Acknowledge {
         pane: PaneId,
-        consumed: usize,
         bytes: Vec<u8>,
     },
     Close(PaneId),
@@ -1321,11 +1320,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let consumed = len.min(bytes.len());
                 parser.process(&bytes[..consumed]);
                 let replies = std::mem::take(&mut parser.callbacks_mut().0);
-                let mut actions = vec![effect(Operation::Acknowledge {
-                    pane,
-                    consumed,
-                    bytes,
-                })];
+                let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
                         pane,
@@ -1780,7 +1775,6 @@ mod tests {
             update(&mut state, output(b"abc\x1b[6")),
             vec![Effect::Terminal(Operation::Acknowledge {
                 pane,
-                consumed: 6,
                 bytes: b"abc\x1b[6".to_vec(),
             })]
         );
@@ -1789,7 +1783,6 @@ mod tests {
             vec![
                 Effect::Terminal(Operation::Acknowledge {
                     pane,
-                    consumed: 1,
                     bytes: b"n".to_vec(),
                 }),
                 Effect::Terminal(Operation::Write {
