@@ -44,6 +44,7 @@ use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
 const MAX_IMPORT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DISCOVERY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BATCH: usize = 512;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2032,6 +2033,20 @@ fn load_inspector(
     }
 }
 
+fn read_discovery_file(path: &Path) -> io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_DISCOVERY_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DISCOVERY_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "discovery file exceeded the size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 fn discover_skills(cwd: Option<&Path>) -> Vec<inspector::SkillEntry> {
     let mut dirs_to_scan = Vec::new();
     if let Some(dir) = cwd {
@@ -2061,7 +2076,7 @@ fn discover_skills(cwd: Option<&Path>) -> Vec<inspector::SkillEntry> {
             {
                 continue;
             }
-            let description = std::fs::read_to_string(&skill_file)
+            let description = read_discovery_file(&skill_file)
                 .ok()
                 .and_then(|text| {
                     text.lines()
@@ -2113,7 +2128,7 @@ fn discover_memory(cwd: Option<&Path>) -> Vec<inspector::MemoryEntry> {
     }
     let mut entries = Vec::new();
     for (label, path) in candidates {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_discovery_file(&path) else {
             continue;
         };
         let preview = text
@@ -2152,7 +2167,7 @@ fn settings_files(cwd: Option<&Path>) -> Vec<(String, PathBuf)> {
 fn discover_hooks(cwd: Option<&Path>) -> Vec<inspector::HookEntry> {
     let mut hooks = Vec::new();
     for (source, path) in settings_files(cwd) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_discovery_file(&path) else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -2202,7 +2217,7 @@ fn discover_hooks(cwd: Option<&Path>) -> Vec<inspector::HookEntry> {
 fn discover_plugins(cwd: Option<&Path>) -> Vec<inspector::PluginEntry> {
     let mut plugins = Vec::new();
     for (source, path) in settings_files(cwd) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_discovery_file(&path) else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -2242,7 +2257,7 @@ fn discover_plugins(cwd: Option<&Path>) -> Vec<inspector::PluginEntry> {
 fn discover_permissions(cwd: Option<&Path>) -> Vec<String> {
     let mut rules = Vec::new();
     for (source, path) in settings_files(cwd) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = read_discovery_file(&path) else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -2317,7 +2332,7 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
         return Vec::new();
     };
     let mut scripts = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(dir.join(".hyperlattice.toml"))
+    if let Ok(text) = read_discovery_file(&dir.join(".hyperlattice.toml"))
         && let Ok(table) = text.parse::<toml::Table>()
         && let Some(map) = table.get("scripts").and_then(|v| v.as_table())
     {
@@ -2346,7 +2361,7 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
             }
         }
     }
-    if let Ok(text) = std::fs::read_to_string(dir.join("package.json"))
+    if let Ok(text) = read_discovery_file(&dir.join("package.json"))
         && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
         && let Some(map) = value.get("scripts").and_then(|v| v.as_object())
     {
@@ -2379,7 +2394,7 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
             }
         }
     }
-    if let Ok(text) = std::fs::read_to_string(dir.join("Makefile")) {
+    if let Ok(text) = read_discovery_file(&dir.join("Makefile")) {
         for line in text.lines() {
             if let Some((target, _)) = line.split_once(':')
                 && !target.starts_with('.')
@@ -2674,6 +2689,21 @@ mod tests {
                 .and_then(|script| script.timeout_secs),
             Some(120)
         );
+    }
+
+    #[test]
+    fn discovery_skips_oversized_project_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut package = br#"{"scripts":{"verify":"npm test"}}"#.to_vec();
+        package.resize(MAX_DISCOVERY_FILE_BYTES as usize + 8, b' ');
+        std::fs::write(dir.path().join("package.json"), package).unwrap();
+        std::fs::write(
+            dir.path().join("Makefile"),
+            vec![b'x'; MAX_DISCOVERY_FILE_BYTES as usize + 8],
+        )
+        .unwrap();
+        let scripts = discover_scripts(Some(dir.path()));
+        assert!(scripts.is_empty());
     }
 
     #[test]
