@@ -10,6 +10,7 @@ use std::thread;
 const RECENT_SECONDS: i64 = 5 * 3600;
 const WEEK_SECONDS: i64 = 7 * 24 * 3600;
 const READ_BUFFER: usize = 64 * 1024;
+const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -53,18 +54,13 @@ impl Tally {
         let start = self.offset;
         let marker = format.marker();
         let mut line = Vec::new();
-        loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(count) if count > 0 && line.ends_with(b"\n") => {
-                    self.offset += count as u64;
-                    if let Ok(text) = std::str::from_utf8(&line)
-                        && text.contains(marker)
-                    {
-                        self.record(text, format);
-                    }
-                }
-                _ => break,
+        while let Ok((count, true)) = read_capped_line(&mut reader, &mut line) {
+            self.offset += count as u64;
+            if line.len() <= MAX_LOG_LINE_BYTES
+                && let Ok(text) = std::str::from_utf8(&line)
+                && text.contains(marker)
+            {
+                self.record(text, format);
             }
         }
         self.offset != start
@@ -130,6 +126,29 @@ impl Tally {
         };
         if tokens > 0 {
             self.spent.push((at, tokens));
+        }
+    }
+}
+
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> std::io::Result<(usize, bool)> {
+    line.clear();
+    let mut consumed = 0;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((consumed, false));
+        }
+        let newline = memchr::memchr(b'\n', buffer);
+        let count = newline.map_or(buffer.len(), |index| index + 1);
+        let room = (MAX_LOG_LINE_BYTES + 1).saturating_sub(line.len());
+        line.extend_from_slice(&buffer[..count.min(room)]);
+        consumed += count;
+        reader.consume(count);
+        if newline.is_some() {
+            return Ok((consumed, true));
         }
     }
 }
@@ -447,6 +466,29 @@ mod tests {
         ledger.files.insert(stale.clone(), Tally::default());
         ledger.tally(&stores, now);
         assert!(!ledger.files.contains_key(&stale));
+    }
+
+    #[test]
+    fn oversized_log_lines_are_skipped_without_buffering_the_rest() {
+        let mut data = vec![b'x'; MAX_LOG_LINE_BYTES + 32];
+        data.extend_from_slice(b"\n");
+        let mut line = Vec::new();
+        let mut reader = BufReader::new(data.as_slice());
+        let (count, complete) = read_capped_line(&mut reader, &mut line).unwrap();
+        assert_eq!(count, MAX_LOG_LINE_BYTES + 33);
+        assert!(complete);
+        assert_eq!(line.len(), MAX_LOG_LINE_BYTES + 1);
+
+        let mut data = vec![b'x'; MAX_LOG_LINE_BYTES + 32];
+        data.extend_from_slice(b"\n");
+        data.extend(codex_line(Utc::now(), 500).into_bytes());
+        let len = data.len() as u64;
+        let path = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(path.path(), data).unwrap();
+        let mut tally = Tally::default();
+        assert!(tally.read(path.path(), None, Format::Codex));
+        assert_eq!(tally.spent.len(), 1);
+        assert_eq!(tally.offset, len);
     }
 
     #[test]
