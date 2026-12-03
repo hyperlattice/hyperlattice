@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Debug)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    verification_status: Option<bool>,
     generation: u64,
     revision: u64,
 }
@@ -39,6 +40,7 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            verification_status: None,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             revision: 0,
         }
@@ -235,13 +237,18 @@ impl Transcript {
                 exit_code,
                 local_only,
                 verification,
-            } => self.items.push(Item::Shell {
-                command: command.clone(),
-                output: output.clone(),
-                exit_code: *exit_code,
-                local_only: *local_only,
-                verification: *verification,
-            }),
+            } => {
+                if *verification {
+                    self.verification_status = Some(matches!(exit_code, Some(0)));
+                }
+                self.items.push(Item::Shell {
+                    command: command.clone(),
+                    output: output.clone(),
+                    exit_code: *exit_code,
+                    local_only: *local_only,
+                    verification: *verification,
+                });
+            }
             AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
             AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
             AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
@@ -284,6 +291,14 @@ impl Transcript {
             }
         }
         self.items.truncate(end);
+        self.verification_status = self.items.iter().rev().find_map(|item| match item {
+            Item::Shell {
+                exit_code,
+                verification: true,
+                ..
+            } => Some(matches!(exit_code, Some(0))),
+            _ => None,
+        });
         self.revision += 1;
     }
 
@@ -608,14 +623,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn latest_verification_status(&self) -> Option<bool> {
-        self.items.iter().rev().find_map(|item| match item {
-            Item::Shell {
-                exit_code,
-                verification: true,
-                ..
-            } => Some(matches!(exit_code, Some(0))),
-            _ => None,
-        })
+        self.verification_status
     }
 
     pub fn latest_verification_failure(&self) -> Option<(&str, &str)> {
