@@ -24,6 +24,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
 const OPTIONS_FILE: &str = "agent-options.json";
+const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -293,6 +294,23 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     history::project_id(a) == history::project_id(b)
 }
 
+fn read_project_config(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PROJECT_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROJECT_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "project configuration exceeded the size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(cwd.join(".hyperlattice/commands"))
         .map(|entries| {
@@ -319,7 +337,7 @@ fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
             if !metadata.file_type().is_file() {
                 return None;
             }
-            let text = std::fs::read_to_string(path).ok()?.replace("\r\n", "\n");
+            let text = read_project_config(&path).ok()?.replace("\r\n", "\n");
             let mut description = "Project prompt".to_owned();
             let mut body = text.as_str();
             if let Some(rest) = text.strip_prefix("---\n") {
@@ -2307,7 +2325,7 @@ fn expand_home_path(text: &str) -> PathBuf {
 fn read_mcp_servers(provider: ProviderId, cwd: Option<&Path>) -> Vec<McpServerStatus> {
     let mut servers = Vec::new();
     let mut push_json_file = |path: &Path| {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(text) = read_project_config(path) else {
             return;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -2349,7 +2367,7 @@ fn read_mcp_servers(provider: ProviderId, cwd: Option<&Path>) -> Vec<McpServerSt
                 push_json_file(&home.join(".claude").join("settings.json"));
             }
             ProviderId::Codex => {
-                if let Ok(text) = std::fs::read_to_string(home.join(".codex").join("config.toml"))
+                if let Ok(text) = read_project_config(&home.join(".codex").join("config.toml"))
                     && let Ok(table) = text.parse::<toml::Table>()
                     && let Some(mcp) = table.get("mcp_servers").and_then(|v| v.as_table())
                 {
@@ -3712,5 +3730,30 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         result.unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+    }
+
+    #[test]
+    fn oversized_project_prompts_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join(".hyperlattice/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("small.md"), "small prompt").unwrap();
+        std::fs::write(
+            commands.join("big.md"),
+            vec![b'x'; MAX_PROJECT_CONFIG_BYTES as usize + 8],
+        )
+        .unwrap();
+        let prompts = prompt_commands(dir.path());
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].name, "small");
+    }
+
+    #[test]
+    fn oversized_project_mcp_configs_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = br#"{"mcpServers":{"big":{"command":"big"}}}"#.to_vec();
+        config.resize(MAX_PROJECT_CONFIG_BYTES as usize + 8, b' ');
+        std::fs::write(dir.path().join(".mcp.json"), config).unwrap();
+        assert!(read_mcp_servers(ProviderId::Claude, Some(dir.path())).is_empty());
     }
 }
