@@ -349,16 +349,20 @@ mod tests {
     fn an_extended_query_matches_a_fresh_query() {
         let state = booted(100, 30);
         let registry = Registry::builtin();
-        let mut typed = State::default();
-        typed.query = "!git".into();
+        let mut typed = State {
+            query: "!git".into(),
+            ..State::default()
+        };
         let _ = matches(&typed, &registry, &state.model);
         typed.query = "!github".into();
         let typed: Vec<_> = matches(&typed, &registry, &state.model)
             .iter()
             .map(|entry| (entry.label.clone(), entry.command.clone()))
             .collect();
-        let mut fresh = State::default();
-        fresh.query = "!github".into();
+        let fresh = State {
+            query: "!github".into(),
+            ..State::default()
+        };
         let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
             .iter()
             .map(|entry| (entry.label.clone(), entry.command.clone()))
