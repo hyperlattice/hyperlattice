@@ -482,12 +482,18 @@ impl Model {
     }
 
     pub fn sessions_of(&self, project: ProjectId) -> Vec<&SessionMeta> {
-        let mut sessions: Vec<&SessionMeta> = self
-            .sessions()
-            .filter(|session| session.project == project && !session.archived)
-            .collect();
-        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.title.cmp(&b.title)));
-        sessions
+        let order = self.session_order();
+        order
+            .groups
+            .iter()
+            .find(|(candidate, _)| self.projects[*candidate].id == project)
+            .map(|(_, sessions)| {
+                sessions
+                    .iter()
+                    .map(|&index| &self.sessions[index])
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn session_order(&self) -> Rc<SessionOrder> {
