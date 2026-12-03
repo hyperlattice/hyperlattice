@@ -56,7 +56,7 @@ pub(super) fn original_range(edits: &[DelimitEdit], range: Range<usize>) -> Rang
 }
 
 pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>, Vec<DelimitEdit>) {
-    if !text.contains("\\[") && !text.contains("\\(") && !text.contains("$$") {
+    if !text.contains("\\[") && !text.contains("\\(") {
         return (Cow::Borrowed(text), Vec::new(), Vec::new());
     }
     let code: Vec<Range<usize>> = Markdown::new(text)
@@ -71,13 +71,9 @@ pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>, Vec<DelimitEdit>
     let mut at = 0;
     while let Some(next) = text[at..].chars().next() {
         let rest = &text[at..];
-        let pair = [
-            ("\\[", "\\]", true),
-            ("$$", "$$", true),
-            ("\\(", "\\)", false),
-        ]
-        .into_iter()
-        .find(|(open, _, _)| rest.starts_with(open));
+        let pair = [("\\[", "\\]", true), ("\\(", "\\)", false)]
+            .into_iter()
+            .find(|(open, _, _)| rest.starts_with(open));
         if let Some((open, close, display)) = pair
             && !in_code(at)
             && let Some(length) = rest[open.len()..].find(close)
@@ -1213,7 +1209,7 @@ mod tests {
         let delimited = |text| delimit(text).0.into_owned();
         assert_eq!(delimited("a \\(x^2\\) b"), "a $x^2$ b");
         assert_eq!(delimited("\\[\nx\n- y\n\\]"), "$$x - y$$");
-        assert_eq!(delimited("$$\na \\\\\n-b\n$$"), "$$a \\\\ -b$$");
+        assert_eq!(delimited("$$\na \\\\\n-b\n$$"), "$$\na \\\\\n-b\n$$");
         assert_eq!(delimited("`\\(x\\)` \\(y\\)"), "`\\(x\\)` $y$");
         assert_eq!(delimited("```\n\\[x\\]\n```"), "```\n\\[x\\]\n```");
         assert_eq!(delimited("still \\[streaming"), "still \\[streaming");
