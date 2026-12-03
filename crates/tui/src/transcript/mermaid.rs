@@ -519,6 +519,7 @@ fn xychart_horizontal(
         let fitted = fit_text(label, label_width);
         canvases[index * stride].put_text(label_width - terminal_width(&fitted), &fitted);
     }
+    let mut line_markers = Vec::new();
     for series_kind in [SeriesKind::Bar, SeriesKind::Line] {
         let mut bar_ordinal = 0;
         for (series_index, plot) in series
@@ -601,12 +602,15 @@ fn xychart_horizontal(
                     }
                     for (x, y, value) in points {
                         if (y_min..=y_max).contains(&value) {
-                            canvases[y.round() as usize].put_text(x.round() as usize, mark);
+                            line_markers.push((y.round() as usize, x.round() as usize, mark));
                         }
                     }
                 }
             }
         }
+    }
+    for (row, column, mark) in line_markers {
+        canvases[row].put_text(column, mark);
     }
     let mut ticks = Vec::new();
     for (fraction, value, middle) in [
@@ -1658,6 +1662,17 @@ mod tests {
         .unwrap();
         assert!(rows[2].contains("10000"), "{rows:?}");
         assert!(rows.iter().all(|row| row.width() <= 32), "{rows:?}");
+    }
+
+    #[test]
+    fn horizontal_xy_chart_markers_draw_over_all_connectors() {
+        let rows = render(
+            "xychart horizontal\ny-axis 0 --> 100\nline [100, 0]\nline [90, 10]",
+            36,
+        )
+        .unwrap();
+        assert!(rows.iter().any(|row| row.contains('•')), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains('○')), "{rows:?}");
     }
 
     #[test]
