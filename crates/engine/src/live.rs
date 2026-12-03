@@ -281,7 +281,9 @@ async fn run(
         steered: HashSet::new(),
         agent_notices,
         connector,
-        ledger: std::sync::Arc::default(),
+        ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
+            &options.data.join("token-spend.json"),
+        ))),
         spend: HashMap::new(),
         tasks: JoinSet::new(),
         next_ticket: 0,
@@ -1564,6 +1566,7 @@ impl Live {
     fn tally(&mut self) {
         let stores = self.stores(None);
         let ledger = std::sync::Arc::clone(&self.ledger);
+        let cache = self.data.join("token-spend.json");
         self.tasks.spawn(async move {
             let spend = tokio::task::spawn_blocking(move || {
                 let mut ledger = ledger.lock().unwrap_or_else(|poisoned| {
@@ -1571,7 +1574,11 @@ impl Live {
                     *ledger = spend::Ledger::default();
                     ledger
                 });
-                ledger.tally(&stores, Utc::now())
+                let (spend, changed) = ledger.tally(&stores, Utc::now());
+                if changed {
+                    ledger.save(&cache);
+                }
+                spend
             })
             .await
             .unwrap_or_default();
