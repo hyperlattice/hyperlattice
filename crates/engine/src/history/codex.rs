@@ -1,19 +1,39 @@
 use super::{
-    AccountRef, Builder, Found, Source, lines, modified, parallel_filter_map, scan_header,
-    tail_values, text_of, title_from, user_text,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, lines,
+    parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
 };
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found> {
+pub(super) fn scan(
+    account: &AccountRef,
+    home: &Path,
+    limit: usize,
+    cache: Option<&HeaderScanCache>,
+) -> Vec<Found> {
     let names = thread_names(home);
     let mut files = Vec::new();
     collect(&home.join("sessions"), 0, &mut files);
     files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     files.truncate(limit);
     parallel_filter_map(&files, |path| {
-        let (id, cwd, first) = header(path)?;
+        let fingerprint = FileFingerprint::at(path)?;
+        let (id, cwd, first) = cache
+            .and_then(|cache| cache.codex(path, fingerprint))
+            .or_else(|| {
+                let parsed = header(path)?;
+                if let Some(cache) = cache {
+                    cache.insert_codex(
+                        path,
+                        fingerprint,
+                        &parsed.0,
+                        &parsed.1,
+                        parsed.2.as_deref(),
+                    );
+                }
+                Some(parsed)
+            })?;
         Some(Found {
             account: account.clone(),
             title: names
@@ -23,7 +43,7 @@ pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found
                 .unwrap_or_else(|| "Codex session".into()),
             native_id: id,
             cwd,
-            updated_at: modified(path)?,
+            updated_at: fingerprint.time(),
             source: Source::Codex(path.clone()),
         })
     })
@@ -244,6 +264,7 @@ mod tests {
             &AccountRef::from_slot(hl_core::AccountSlot::CodexAlt),
             home.path(),
             10,
+            None,
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Add retry");
