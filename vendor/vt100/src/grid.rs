@@ -603,6 +603,9 @@ impl Grid {
         }
         let region_len = bottom - top + 1;
         let count = usize::from(count).min(region_len);
+        if count == 0 {
+            return;
+        }
         self.rows[top..=bottom].rotate_right(count);
         for index in top..top + count {
             self.rows[index].clear(crate::attrs::Attrs::default());
