@@ -28,21 +28,27 @@ pub(super) struct DelimitEdit {
 }
 
 pub(super) fn original_range(edits: &[DelimitEdit], range: Range<usize>) -> Range<usize> {
-    fn position(edits: &[DelimitEdit], at: usize) -> usize {
+    fn position(edits: &[DelimitEdit], at: usize, end: bool) -> usize {
         let mut shift = 0isize;
         for edit in edits {
             if at < edit.output_start {
                 break;
             }
-            if at <= edit.output_end {
-                return edit.input_start
-                    + (at - edit.output_start).min(edit.input_end - edit.input_start);
+            if at < edit.output_end {
+                return if end {
+                    edit.input_end
+                } else {
+                    edit.input_start
+                };
+            }
+            if at == edit.output_end {
+                return edit.input_end;
             }
             shift = edit.input_end as isize - edit.output_end as isize;
         }
         (at as isize + shift).max(0) as usize
     }
-    position(edits, range.start)..position(edits, range.end)
+    position(edits, range.start, false)..position(edits, range.end, true)
 }
 
 pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>, Vec<DelimitEdit>) {

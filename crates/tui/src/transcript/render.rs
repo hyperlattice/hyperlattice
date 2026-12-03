@@ -1617,7 +1617,7 @@ mod tests {
 
     #[test]
     fn markdown_tables_copy_original_latex_delimiters() {
-        let reply = "| Value |\n|---|\n| \\(α\\) |";
+        let reply = "| Value |\n|---|\n| \\(α\\)";
         let copies: Vec<Option<String>> = markdown(&State::default(), reply, &Theme::dark(), 60)
             .into_iter()
             .map(|(_, copy)| copy.map(|copy| copy.to_string()))
