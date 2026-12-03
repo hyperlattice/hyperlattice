@@ -55,6 +55,10 @@ horizontal chains stack vertically in narrow panes. A diagram with branches or m
 node that is reached again is marked `(above)`. Styling lines are ignored, and other unsupported diagrams appear as
 source. To see an example, open the `tui-plan` chat in the fake engine.
 
+Markdown tables in assistant replies render as aligned terminal grids. Wide cells shrink with an ellipsis to fit
+the pane, alignment markers are respected, inline math inside cells renders as math, and copying a grid copies the
+original Markdown table.
+
 ## Controls
 
 | Input | Action |
