@@ -851,12 +851,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned()),
                     )
                 };
-                if topic.is_empty() {
+                let Some(topic) = topic.filter(|topic| !topic.is_empty()) else {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "Type a topic after /research.".into(),
                     })];
-                }
+                };
                 let text = format!(
                     "Research this topic rigorously: {topic}\n\nProduce a streamlined research brief. Use LaTeX for mathematical notation whenever it clarifies the result, and use Mermaid diagrams for important relationships, workflows, or architectures. Include key findings, evidence or citations when available, trade-offs, open questions, and concrete next steps."
                 );
