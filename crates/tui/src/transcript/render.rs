@@ -182,37 +182,34 @@ fn markdown_append_rows(
     width: u16,
     previous: Option<super::MarkdownEntry>,
 ) -> (Vec<Row>, usize, usize) {
-    let scan_start = previous
-        .as_ref()
-        .filter(|entry| text.starts_with(entry.source.as_ref()))
-        .map_or(0, |entry| entry.stable_len);
+    let previous = previous.filter(|entry| text.starts_with(entry.source.as_ref()));
+    let scan_start = previous.as_ref().map_or(0, |entry| entry.stable_len);
     let Some((_, suffix_stable_len)) = scan_markdown_blocks(&text[scan_start..]) else {
         return (markdown_item_rows(state, text, theme, width), 0, 0);
     };
     let stable_len = scan_start + suffix_stable_len;
-    let mut rows =
-        if let Some(entry) = previous.filter(|entry| text.starts_with(entry.source.as_ref())) {
-            let previous_stable = entry.stable_len.min(stable_len);
-            let stable_rows = entry.stable_rows;
-            let mut rows = match Rc::try_unwrap(entry.rows) {
-                Ok(mut rows) => {
-                    rows.truncate(stable_rows);
-                    rows
-                }
-                Err(rows) => rows.iter().take(stable_rows).cloned().collect(),
-            };
-            if stable_len > previous_stable {
-                rows.extend(markdown_block_rows(
-                    state,
-                    &text[previous_stable..stable_len],
-                    theme,
-                    width,
-                ));
+    let mut rows = if let Some(entry) = previous {
+        let previous_stable = entry.stable_len.min(stable_len);
+        let stable_rows = entry.stable_rows;
+        let mut rows = match Rc::try_unwrap(entry.rows) {
+            Ok(mut rows) => {
+                rows.truncate(stable_rows);
+                rows
             }
-            rows
-        } else {
-            markdown_block_rows(state, &text[..stable_len], theme, width)
+            Err(rows) => rows.iter().take(stable_rows).cloned().collect(),
         };
+        if stable_len > previous_stable {
+            rows.extend(markdown_block_rows(
+                state,
+                &text[previous_stable..stable_len],
+                theme,
+                width,
+            ));
+        }
+        rows
+    } else {
+        markdown_block_rows(state, &text[..stable_len], theme, width)
+    };
     let stable_rows = rows.len();
     if stable_len < text.len() {
         rows.extend(markdown_block_rows(

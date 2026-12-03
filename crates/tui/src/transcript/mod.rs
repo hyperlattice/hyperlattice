@@ -1100,6 +1100,25 @@ fn rendered_rows(
     theme: &Theme,
     width: u16,
 ) -> Rc<Vec<render::Row>> {
+    if let Some(rows) = state
+        .rows_cache
+        .borrow()
+        .as_ref()
+        .filter(|cache| {
+            cache.key.session == active
+                && cache.key.generation == transcript.generation
+                && cache.key.revision == transcript.revision
+                && cache.key.width == width
+                && cache.key.theme == *theme
+                && cache.key.expanded == state.expanded
+                && cache.key.verbose == state.verbose
+                && cache.key.show_thinking == state.show_thinking
+                && cache.key.cleared_from == state.cleared_from
+        })
+        .map(|cache| Rc::clone(&cache.rows))
+    {
+        return rows;
+    }
     let key = RowsKey {
         session: active,
         generation: transcript.generation,
@@ -1111,15 +1130,6 @@ fn rendered_rows(
         show_thinking: state.show_thinking,
         cleared_from: state.cleared_from,
     };
-    if let Some(rows) = state
-        .rows_cache
-        .borrow()
-        .as_ref()
-        .filter(|cache| cache.key == key)
-        .map(|cache| Rc::clone(&cache.rows))
-    {
-        return rows;
-    }
     let stable_items = transcript
         .items
         .iter()
