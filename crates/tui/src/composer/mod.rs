@@ -905,19 +905,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             else {
                 return Vec::new();
             };
-            return bar(
-                state,
-                cx.model,
-                cx.active,
-                cx.focus,
-                area,
-                cx.layout.terminal.is_some(),
-            )
-            .into_iter()
-            .find(|chip| chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column))
-            .map(|chip| Action::Command(Command::new(chip.command)))
-            .into_iter()
-            .collect();
+            return bar(state, cx.model, cx.active, cx.focus, area)
+                .into_iter()
+                .find(|chip| {
+                    chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column)
+                })
+                .map(|chip| Action::Command(Command::new(chip.command)))
+                .into_iter()
+                .collect();
         }
         Msg::Picked { tag, value }
             if tag == "mention"
@@ -1975,7 +1970,15 @@ fn handle_vim_normal(state: &mut State, key: KeyEvent, cx: &UpdateCx) -> Vec<Act
     Vec::new()
 }
 
-fn placeholder(model: &Model, active: Option<SessionId>, width: u16) -> String {
+fn placeholder(
+    model: &Model,
+    active: Option<SessionId>,
+    width: u16,
+    terminal_open: bool,
+) -> String {
+    if terminal_open {
+        return "/terminal opens a regular terminal window".into();
+    }
     let Some(session) = active.and_then(|id| model.session(id)) else {
         return "Type to start a new chat".into();
     };
@@ -2078,16 +2081,19 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     input.set_cursor_line_style(input.style());
     input.set_selection_style(cx.theme.pair(Role::SelectionFg, Role::SelectionBg));
     if state.attachments.is_empty() {
-        input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
+        input.set_placeholder_text(placeholder(
+            cx.model,
+            cx.active,
+            editor.width,
+            cx.layout.terminal.is_some(),
+        ));
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
     }
     (&input).render(editor, buf);
 }
 
 const NEWLINE_HINT: &str = "Alt+Enter new line";
-const TERMINAL_HINT_LABEL: &str = "/terminal opens a regular terminal window";
 const HINT: &str = "hint";
-const TERMINAL_HINT: &str = "terminalHint";
 const STATUS: &str = "status";
 const SEPARATOR: &str = " · ";
 
@@ -2096,14 +2102,7 @@ fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     }
     let theme = cx.theme;
-    let chips = bar(
-        state,
-        cx.model,
-        cx.active,
-        cx.focus,
-        area,
-        cx.layout.terminal.is_some(),
-    );
+    let chips = bar(state, cx.model, cx.active, cx.focus, area);
     for pair in chips.windows(2) {
         if pair[0].left && pair[1].left {
             buf.set_stringn(
@@ -2119,7 +2118,7 @@ fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let role = match chip.command {
             "composer.account" | "composer.model" => Role::FooterText,
             STATUS => Role::Accent,
-            HINT | TERMINAL_HINT | "inspector.context" => Role::TextFaint,
+            HINT | "inspector.context" => Role::TextFaint,
             _ => Role::TextMuted,
         };
         buf.set_stringn(
@@ -2186,11 +2185,11 @@ struct Chip {
 
 impl Chip {
     fn clickable(&self) -> bool {
-        self.command != HINT && self.command != TERMINAL_HINT && self.command != STATUS
+        self.command != HINT && self.command != STATUS
     }
 }
 
-const CHIP_DROP_ORDER: [&str; 14] = [
+const CHIP_DROP_ORDER: [&str; 13] = [
     "usage.open",
     "session.goal",
     "session.pwd",
@@ -2204,7 +2203,6 @@ const CHIP_DROP_ORDER: [&str; 14] = [
     "composer.effort",
     STATUS,
     "composer.model",
-    TERMINAL_HINT,
 ];
 
 fn bar(
@@ -2213,7 +2211,6 @@ fn bar(
     active: Option<SessionId>,
     focus: Focus,
     area: Rect,
-    terminal_open: bool,
 ) -> Vec<Chip> {
     let entry = |label: String, command: &'static str, left: bool| {
         let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
@@ -2232,9 +2229,6 @@ fn bar(
     let status = bar_status(state, model, active, focus);
     if !status.is_empty() {
         present.push(entry(status, STATUS, false));
-    }
-    if terminal_open {
-        present.push(entry(TERMINAL_HINT_LABEL.to_owned(), TERMINAL_HINT, false));
     }
     present.push(entry(NEWLINE_HINT.to_owned(), HINT, false));
     let gap = |chip: &Chip| {
