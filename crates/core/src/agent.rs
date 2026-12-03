@@ -90,12 +90,15 @@ pub enum ToolStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolContent {
     Text(String),
-    Diff(FileDiff),
-    Terminal {
-        command: String,
-        output: String,
-        exit_code: Option<i32>,
-    },
+    Diff(Box<FileDiff>),
+    Terminal(Box<TerminalOutput>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalOutput {
+    pub command: String,
+    pub output: String,
+    pub exit_code: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

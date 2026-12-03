@@ -1,7 +1,8 @@
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, PermissionKind, PermissionOption, PlanDecision, PlanItem,
     PlanProposal, PlanStatus, ProviderError, QuestionOption, RequestId, ReviewTarget, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    SubagentInfo, TerminalOutput, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus,
+    ToolUpdate,
 };
 use std::path::PathBuf;
 
@@ -141,11 +142,11 @@ pub fn turn_events(prompt: &str, turn: u32) -> Vec<AgentEvent> {
             kind: ToolKind::Edit,
             title: "Edit src/auth.rs".into(),
             status: ToolStatus::Completed,
-            content: vec![ToolContent::Diff(FileDiff {
+            content: vec![ToolContent::Diff(Box::new(FileDiff {
                 path: PathBuf::from("src/auth.rs"),
                 old_text: Some(OLD_AUTH.into()),
                 new_text: NEW_AUTH.into(),
-            })],
+            }))],
         }),
         AgentEvent::Diff(FileDiff {
             path: PathBuf::from("src/retry.rs"),
@@ -209,11 +210,11 @@ pub fn after_permission(allowed: bool, turn: u32) -> Vec<AgentEvent> {
                 id: tool_id(turn, "test"),
                 status: Some(ToolStatus::Completed),
                 title: None,
-                content: Some(vec![ToolContent::Terminal {
+                content: Some(vec![ToolContent::Terminal(Box::new(TerminalOutput {
                     command: "cargo test".into(),
                     output: TEST_OUTPUT.into(),
                     exit_code: Some(0),
-                }]),
+                }))]),
             }),
             plan([PlanStatus::Completed; 3]),
         ]);

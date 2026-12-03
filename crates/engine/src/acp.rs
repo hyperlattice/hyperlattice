@@ -7,8 +7,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hl_core::{
     AccountId, AgentEvent, Attachment, EngineEvent, FileDiff, ModeInfo, ModelInfo, PermissionKind,
     PermissionOption, PlanDecision, PlanItem, PlanProposal, PlanStatus, ProviderError, RequestId,
-    SessionId, SessionSetting, SessionStatus, SlashCommand, StopReason, TokenUsage, ToolCall,
-    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    SessionId, SessionSetting, SessionStatus, SlashCommand, StopReason, TerminalOutput, TokenUsage,
+    ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1423,11 +1423,11 @@ fn parse_tool_content(update: &Value) -> Vec<ToolContent> {
                         .get("oldText")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    out.push(ToolContent::Diff(FileDiff {
+                    out.push(ToolContent::Diff(Box::new(FileDiff {
                         path: PathBuf::from(path),
                         old_text,
                         new_text: new_text.to_owned(),
-                    }));
+                    })));
                 }
             }
             Some("terminal") => {
@@ -1446,11 +1446,11 @@ fn parse_tool_content(update: &Value) -> Vec<ToolContent> {
                         .get("exitCode")
                         .and_then(Value::as_i64)
                         .and_then(|code| i32::try_from(code).ok());
-                    out.push(ToolContent::Terminal {
+                    out.push(ToolContent::Terminal(Box::new(TerminalOutput {
                         command,
                         output,
                         exit_code,
-                    });
+                    })));
                 } else if let Some(tid) = item.get("terminalId").and_then(Value::as_str) {
                     out.push(ToolContent::Text(format!("Terminal {tid}")));
                 }
