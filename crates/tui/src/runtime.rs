@@ -292,11 +292,11 @@ async fn event_loop(
             };
             action
         };
+        let mut terminal_bytes = terminal_output_len(&action).unwrap_or(0);
         let needed = needs_redraw(state, &action);
         redraw |= needed;
         immediate_redraw |= needed && input_driven(&action);
         effects.extend(app::update(state, action));
-        let mut terminal_bytes = terminal_output_len(&action).unwrap_or(0);
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
                 Ok(action) => {
