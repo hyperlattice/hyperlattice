@@ -28,6 +28,8 @@ pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
         sequence(source, width)
     } else if kind == "pie" || kind.starts_with("pie ") {
         pie(source, width)
+    } else if kind == "mindmap" {
+        mindmap(source, width)
     } else if matches!(kind, "stateDiagram" | "stateDiagram-v2") {
         state(source).and_then(|source| flowchart(&source, width))
     } else {
@@ -337,6 +339,110 @@ fn pie(source: &str, width: usize) -> Option<Vec<String>> {
         rows.push(format!("{label}{padding} {bar} {data}"));
     }
     Some(rows)
+}
+
+fn mindmap(source: &str, width: usize) -> Option<Vec<String>> {
+    if source.len() > MAX_SOURCE_LEN || source.lines().count() > MAX_LINES {
+        return None;
+    }
+    let header = source
+        .lines()
+        .position(|line| !line.trim().is_empty())
+        .filter(|&line| {
+            source
+                .lines()
+                .nth(line)
+                .is_some_and(|line| line.trim() == "mindmap")
+        })?;
+    let mut entries = Vec::new();
+    let mut indents: Vec<usize> = Vec::new();
+    for line in source.lines().skip(header + 1) {
+        if line.trim().is_empty() || line.trim_start().starts_with("%%") {
+            continue;
+        }
+        if line.contains("::") || line.contains('\t') {
+            return None;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let depth = indents.partition_point(|&known| known < indent);
+        indents.truncate(depth);
+        indents.push(indent);
+        if entries
+            .last()
+            .is_some_and(|&(previous, _)| depth > previous + 1)
+        {
+            return None;
+        }
+        if entries.len() >= MAX_NODES {
+            return None;
+        }
+        entries.push((depth, mindmap_label(line.trim())?));
+    }
+    if entries.len() < 2
+        || entries.first()?.0 != 0
+        || entries.iter().skip(1).any(|&(depth, _)| depth == 0)
+    {
+        return None;
+    }
+    let has_more = |index: usize, depth: usize| {
+        entries[index + 1..]
+            .iter()
+            .take_while(|&&(later, _)| later >= depth)
+            .any(|&(later, _)| later == depth)
+    };
+    let mut rows = Vec::new();
+    for (index, &(depth, label)) in entries.iter().enumerate() {
+        let mut prefix = String::new();
+        for ancestor in 1..depth {
+            prefix.push_str(if has_more(index, ancestor) {
+                "│  "
+            } else {
+                "   "
+            });
+        }
+        if depth > 0 {
+            prefix.push_str(if has_more(index, depth) {
+                "├─ "
+            } else {
+                "└─ "
+            });
+        }
+        let available = width.saturating_sub(terminal_width(&prefix));
+        if available == 0 {
+            return None;
+        }
+        rows.push(format!("{prefix}{}", fit_text(label, available)));
+    }
+    Some(rows)
+}
+
+fn mindmap_label(token: &str) -> Option<&str> {
+    let token = token
+        .strip_prefix("root")
+        .filter(|rest| rest.starts_with(['[', '(', '{']))
+        .unwrap_or(token);
+    let shaped = SHAPES
+        .iter()
+        .find_map(|(open, close)| token.strip_prefix(open)?.strip_suffix(close));
+    let label = if let Some(label) = shaped {
+        label
+    } else if let Some(at) = token.find(['[', '(', '{']) {
+        let (id, shape) = token.split_at(at);
+        if !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return None;
+        }
+        SHAPES
+            .iter()
+            .find_map(|(open, close)| shape.strip_prefix(open)?.strip_suffix(close))?
+    } else {
+        token
+    }
+    .trim();
+    let label = label
+        .strip_prefix('"')
+        .and_then(|label| label.strip_suffix('"'))
+        .unwrap_or(label);
+    clean(label)
 }
 
 fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
@@ -772,6 +878,34 @@ mod tests {
         assert!(render("pie showData title Pets\n\"Q1: Sales\" : 20", 48).is_some());
         assert!(render("pie title bad\ttab\n\"x\" : 1", 48).is_none());
         assert!(render("pie\ntitle bad\ttab\n\"x\" : 1", 48).is_none());
+    }
+
+    #[test]
+    fn mindmaps_render_indented_trees() {
+        let rows = render(
+            "mindmap\n  root((Research))\n    Methods\n      Experiments\n      Proofs\n    Results",
+            48,
+        )
+        .unwrap();
+        assert_eq!(rows[0], "Research");
+        assert!(
+            rows.iter().any(|row| row.contains("├─ Methods")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("└─ Results")),
+            "{rows:?}"
+        );
+        assert!(render("mindmap\n  only", 48).is_none());
+        assert_eq!(
+            render("\nmindmap\n  root cause analysis\n      child", 48).unwrap()[0],
+            "root cause analysis"
+        );
+        assert_eq!(
+            render("mindmap\n  root((R))\n      four-space-child", 48).unwrap()[1].trim(),
+            "└─ four-space-child"
+        );
+        assert_eq!(render("mindmap\n  root\n    child", 48).unwrap()[0], "root");
     }
 
     #[test]
