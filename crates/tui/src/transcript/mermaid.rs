@@ -32,7 +32,24 @@ pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
 }
 
 fn state(source: &str) -> Option<String> {
+    if source.contains("__hl_start") || source.contains("__hl_end") {
+        return None;
+    }
+    let uses_start = source.lines().any(|line| {
+        line.split_once("-->")
+            .is_some_and(|(from, _)| from.trim() == "[*]")
+    });
+    let uses_end = source.lines().any(|line| {
+        line.split_once("-->")
+            .is_some_and(|(_, to)| to.split(':').next().is_some_and(|to| to.trim() == "[*]"))
+    });
     let mut flowchart = "flowchart LR\n".to_owned();
+    if uses_start {
+        flowchart.push_str("__hl_start[*]\n");
+    }
+    if uses_end {
+        flowchart.push_str("__hl_end[*]\n");
+    }
     let mut transitions = 0;
     for line in source
         .lines()
@@ -42,6 +59,9 @@ fn state(source: &str) -> Option<String> {
         if matches!(line, "stateDiagram" | "stateDiagram-v2") {
             continue;
         }
+        if line.contains(['{', '}']) || line.contains("<<") {
+            return None;
+        }
         if let Some(rest) = line.strip_prefix("state ") {
             if let Some((label, id)) = rest
                 .strip_prefix('"')
@@ -50,10 +70,19 @@ fn state(source: &str) -> Option<String> {
                 flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
             } else if let Some((id, label)) = rest.split_once(" as ") {
                 flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
+            } else {
+                flowchart.push_str(&format!("{}\n", rest.trim()));
             }
             continue;
         }
         let Some((from, rest)) = line.split_once("-->") else {
+            if let Some((id, label)) = line.split_once(':')
+                && !id.trim().is_empty()
+                && !label.trim().is_empty()
+            {
+                flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
+                continue;
+            }
             if line.split_whitespace().next().is_some_and(|keyword| {
                 matches!(
                     keyword,
@@ -62,12 +91,16 @@ fn state(source: &str) -> Option<String> {
             }) {
                 return None;
             }
+            if line.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                flowchart.push_str(line);
+                flowchart.push('\n');
+            }
             continue;
         };
         let endpoint = |endpoint: &str, start: bool| {
             let endpoint = endpoint.trim();
             if endpoint == "[*]" {
-                if start { "start" } else { "end" }.to_owned()
+                if start { "__hl_start" } else { "__hl_end" }.to_owned()
             } else {
                 endpoint.to_owned()
             }
@@ -563,6 +596,28 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("Draft")), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("submit")), "{rows:?}");
         assert!(rows.iter().all(|row| row.width() <= 72), "{rows:?}");
+    }
+
+    #[test]
+    fn unsupported_state_constructs_and_marker_collisions_fall_back() {
+        assert!(render("stateDiagram-v2\nstate Working {\nA --> B\n}", 72).is_none());
+        assert!(render("stateDiagram-v2\nstate Decide <<choice>>\nA --> Decide", 72).is_none());
+        assert!(render("stateDiagram-v2\n[*] --> start\nstart --> [*]", 72).is_some());
+        assert!(render("stateDiagram-v2\n[*] --> __hl_start", 72).is_none());
+    }
+
+    #[test]
+    fn standalone_states_and_descriptions_are_preserved() {
+        let rows = render(
+            "stateDiagram-v2\nDraft: editing text\nDraft --> Review: submit\nArchived",
+            72,
+        )
+        .unwrap();
+        assert!(
+            rows.iter().any(|row| row.contains("editing text")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("Archived")), "{rows:?}");
     }
 
     #[test]
