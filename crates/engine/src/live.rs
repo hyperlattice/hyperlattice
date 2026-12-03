@@ -148,6 +148,51 @@ struct Live {
     events: mpsc::UnboundedSender<EngineEvent>,
 }
 
+fn atomic_write_path(path: &Path) -> PathBuf {
+    let mut resolved = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(metadata) = std::fs::symlink_metadata(&resolved) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&resolved) else {
+            break;
+        };
+        resolved = if target.is_absolute() {
+            target
+        } else {
+            resolved
+                .parent()
+                .map_or_else(|| target.clone(), |parent| parent.join(&target))
+        };
+    }
+    resolved
+}
+
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let path = atomic_write_path(path);
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("state file has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return std::fs::write(&path, text);
+        }
+        Err(error) => return Err(error),
+    };
+    file.write_all(text.as_bytes())?;
+    file.flush()?;
+    file.persist(&path)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
 fn capabilities(provider: ProviderId) -> Capabilities {
     let models = |names: &[&str]| {
         names
@@ -1476,7 +1521,7 @@ impl Live {
         if let Ok(text) = serde_json::to_string_pretty(&saved)
             && std::fs::create_dir_all(&self.profiles.data).is_ok()
         {
-            let _ = std::fs::write(self.profiles.data.join(OPTIONS_FILE), text);
+            let _ = write_atomic(&self.profiles.data.join(OPTIONS_FILE), &text);
         }
     }
 
@@ -1551,7 +1596,7 @@ impl Live {
                     {
                         self.owners.insert(native_id, record.slug.clone());
                         if let Ok(text) = toml::to_string(&self.owners) {
-                            let _ = std::fs::write(self.profiles.data.join(OWNERS_FILE), text);
+                            let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
                         }
                     }
                 }
@@ -1852,7 +1897,7 @@ impl Live {
             self.owners
                 .insert(item.native_id.clone(), target_ref.slug.clone());
             if let Ok(text) = toml::to_string(&self.owners) {
-                let _ = std::fs::write(self.profiles.data.join(OWNERS_FILE), text);
+                let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
             }
             item.account = target_ref;
         }
@@ -3634,5 +3679,38 @@ mod tests {
             }
         };
         assert_eq!(removed, added.id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_state_writes_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.toml");
+        let link = dir.path().join("linked.toml");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_atomic(&link, "new").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_state_writes_fall_back_when_the_directory_is_read_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.toml");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_atomic(&target, "new");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
     }
 }
