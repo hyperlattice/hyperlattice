@@ -258,72 +258,99 @@ pub(crate) enum Direction {
 #[derive(Clone)]
 pub(crate) enum Splits<T> {
     Pane(T),
-    Pair(SplitAxis, Box<Self>, Box<Self>),
+    Pair {
+        axis: SplitAxis,
+        first: Box<Self>,
+        second: Box<Self>,
+        first_weight: u16,
+        second_weight: u16,
+    },
 }
 
 impl<T: Copy + Eq> Splits<T> {
+    fn pair(
+        axis: SplitAxis,
+        first: Self,
+        second: Self,
+        first_weight: u16,
+        second_weight: u16,
+    ) -> Self {
+        Self::Pair {
+            axis,
+            first: Box::new(first),
+            second: Box::new(second),
+            first_weight,
+            second_weight,
+        }
+    }
+
     pub(crate) fn grid(panes: &[T]) -> Option<Self> {
-        fn chain<T: Copy>(items: &[T], axis: SplitAxis) -> Option<Splits<T>> {
+        let root = panes.len().isqrt();
+        let columns = if root * root == panes.len() {
+            root
+        } else {
+            root + 1
+        };
+        Self::grid_with_columns(panes, columns)
+    }
+
+    pub(crate) fn grid_with_columns(panes: &[T], columns: usize) -> Option<Self> {
+        fn chain<T: Copy + Eq>(items: &[T], axis: SplitAxis) -> Option<Splits<T>> {
             match items {
                 [] => None,
                 [only] => Some(Splits::Pane(*only)),
                 _ => {
                     let mid = items.len().div_ceil(2);
-                    Some(Splits::Pair(
+                    Some(Splits::pair(
                         axis,
-                        Box::new(chain(&items[..mid], axis)?),
-                        Box::new(chain(&items[mid..], axis)?),
+                        chain(&items[..mid], axis)?,
+                        chain(&items[mid..], axis)?,
+                        mid as u16,
+                        (items.len() - mid) as u16,
                     ))
                 }
             }
+        }
+        fn rows<T: Copy + Eq>(items: &[T], columns: usize) -> Option<Splits<T>> {
+            if items.len() <= columns {
+                return chain(items, SplitAxis::Columns);
+            }
+            let rest = &items[columns..];
+            Some(Splits::pair(
+                SplitAxis::Rows,
+                chain(&items[..columns], SplitAxis::Columns)?,
+                rows(rest, columns)?,
+                1,
+                rest.len().div_ceil(columns) as u16,
+            ))
         }
         match panes.len() {
             0 => None,
             1 => Some(Self::Pane(panes[0])),
             2 => chain(panes, SplitAxis::Columns),
-            3 => Some(Self::Pair(
+            3 => Some(Self::pair(
                 SplitAxis::Columns,
-                Box::new(Self::Pane(panes[0])),
-                Box::new(Self::Pair(
+                Self::Pane(panes[0]),
+                Self::pair(
                     SplitAxis::Rows,
-                    Box::new(Self::Pane(panes[1])),
-                    Box::new(Self::Pane(panes[2])),
-                )),
+                    Self::Pane(panes[1]),
+                    Self::Pane(panes[2]),
+                    1,
+                    1,
+                ),
+                1,
+                1,
             )),
-            4..=6 => {
-                let top = panes.len().div_ceil(2);
-                Some(Self::Pair(
-                    SplitAxis::Rows,
-                    Box::new(chain(&panes[..top], SplitAxis::Columns)?),
-                    Box::new(chain(&panes[top..], SplitAxis::Columns)?),
-                ))
-            }
-            _ => {
-                let row1 = panes.len().div_ceil(3);
-                let rem = panes.len() - row1;
-                let row2 = rem.div_ceil(2);
-                let r1 = chain(&panes[..row1], SplitAxis::Columns)?;
-                let r2 = chain(&panes[row1..row1 + row2], SplitAxis::Columns)?;
-                let r3 = chain(&panes[row1 + row2..], SplitAxis::Columns)?;
-                Some(Self::Pair(
-                    SplitAxis::Rows,
-                    Box::new(r1),
-                    Box::new(Self::Pair(SplitAxis::Rows, Box::new(r2), Box::new(r3))),
-                ))
-            }
+            _ => rows(panes, columns.max(1)),
         }
     }
 
     pub(crate) fn split(&mut self, active: T, new: T, axis: SplitAxis) {
         match self {
             Self::Pane(id) if *id == active => {
-                *self = Self::Pair(
-                    axis,
-                    Box::new(Self::Pane(active)),
-                    Box::new(Self::Pane(new)),
-                );
+                *self = Self::pair(axis, Self::Pane(active), Self::Pane(new), 1, 1);
             }
-            Self::Pair(_, first, second) => {
+            Self::Pair { first, second, .. } => {
                 first.split(active, new, axis);
                 second.split(active, new, axis);
             }
@@ -334,22 +361,33 @@ impl<T: Copy + Eq> Splits<T> {
     pub(crate) fn without(self, closed: T) -> Option<Self> {
         match self {
             Self::Pane(id) => (id != closed).then_some(Self::Pane(id)),
-            Self::Pair(axis, first, second) => {
-                match (first.without(closed), second.without(closed)) {
-                    (Some(first), Some(second)) => {
-                        Some(Self::Pair(axis, Box::new(first), Box::new(second)))
-                    }
-                    (remaining, None) | (None, remaining) => remaining,
+            Self::Pair {
+                axis,
+                first,
+                second,
+                first_weight,
+                second_weight,
+            } => match (first.without(closed), second.without(closed)) {
+                (Some(first), Some(second)) => {
+                    Some(Self::pair(axis, first, second, first_weight, second_weight))
                 }
-            }
+                (remaining, None) | (None, remaining) => remaining,
+            },
         }
     }
 
     fn place(&self, area: Rect, regions: &mut TerminalRegions<T>) {
         match self {
             Self::Pane(id) => regions.panes.push((*id, area)),
-            Self::Pair(axis, first, second) => {
-                let (first_area, divider, second_area) = split_areas(area, *axis);
+            Self::Pair {
+                axis,
+                first,
+                second,
+                first_weight,
+                second_weight,
+            } => {
+                let (first_area, divider, second_area) =
+                    split_areas(area, *axis, *first_weight, *second_weight);
                 regions.dividers.push((*axis, divider));
                 first.place(first_area, regions);
                 second.place(second_area, regions);
@@ -363,14 +401,23 @@ pub(crate) struct TerminalRegions<T> {
     pub dividers: Vec<(SplitAxis, Rect)>,
 }
 
-fn split_areas(area: Rect, axis: SplitAxis) -> (Rect, Rect, Rect) {
+fn split_areas(
+    area: Rect,
+    axis: SplitAxis,
+    first_weight: u16,
+    second_weight: u16,
+) -> (Rect, Rect, Rect) {
     let length = match axis {
         SplitAxis::Columns => area.width,
         SplitAxis::Rows => area.height,
     };
     let gap = u16::from(length >= 3);
-    let first = (length - gap).div_ceil(2);
-    let second = length - gap - first;
+    let available = length - gap;
+    let total = u32::from(first_weight + second_weight);
+    let first = u16::try_from((u32::from(available) * u32::from(first_weight)).div_ceil(total))
+        .unwrap_or(available)
+        .min(available);
+    let second = available - first;
     let slice = |start, size| match axis {
         SplitAxis::Columns => Rect::new(area.x + start, area.y, size, area.height),
         SplitAxis::Rows => Rect::new(area.x, area.y + start, area.width, size),

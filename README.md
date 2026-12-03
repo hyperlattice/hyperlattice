@@ -73,7 +73,7 @@ source. To see an example, open the `tui-plan` chat in the fake engine.
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
 | `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |
 | `Ctrl+T` | Open or close the split screen |
-| `Ctrl+Shift+G` | Split the right side into a grid of chats |
+| `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space |
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
