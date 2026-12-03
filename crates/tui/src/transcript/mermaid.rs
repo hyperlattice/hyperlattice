@@ -239,13 +239,25 @@ fn pie(source: &str, width: usize) -> Option<Vec<String>> {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("%%"));
     let first = lines.next()?;
-    let rest = first.strip_prefix("pie")?.trim_start();
-    let mut show_data = rest == "showData";
+    let mut rest = first.strip_prefix("pie")?.trim_start();
+    let mut show_data = false;
+    if let Some(after) = rest.strip_prefix("showData")
+        && (after.is_empty() || after.starts_with(char::is_whitespace))
+    {
+        show_data = true;
+        rest = after.trim_start();
+    }
     let mut title = rest
         .strip_prefix("title")
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .map(str::to_owned);
+    if title
+        .as_deref()
+        .is_some_and(|title| title.chars().any(char::is_control))
+    {
+        return None;
+    }
     if !rest.is_empty() && title.is_none() && !show_data {
         return None;
     }
@@ -263,13 +275,15 @@ fn pie(source: &str, width: usize) -> Option<Vec<String>> {
             title = Some(rest.to_owned());
             continue;
         }
-        let (label, value) = line.split_once(':')?;
-        let label = label.trim();
-        let label = label
-            .strip_prefix('"')
-            .and_then(|label| label.strip_suffix('"'))
-            .unwrap_or(label);
-        let label = clean(label)?;
+        let (label, value) = if let Some(quoted) = line.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            let label = &quoted[..end];
+            let value = quoted[end + 1..].trim_start().strip_prefix(':')?;
+            (label, value)
+        } else {
+            line.split_once(':')?
+        };
+        let label = clean(label.trim())?;
         let value = value.trim();
         let amount: f64 = value.parse().ok()?;
         if !amount.is_finite() || amount < 0.0 || entries.len() >= MAX_NODES {
@@ -755,6 +769,8 @@ mod tests {
         );
         assert!(rows.iter().all(|row| row.width() <= 48), "{rows:?}");
         assert!(render("pie\n\"negative\" : -1", 48).is_none());
+        assert!(render("pie showData title Pets\n\"Q1: Sales\" : 20", 48).is_some());
+        assert!(render("pie title bad\ttab\n\"x\" : 1", 48).is_none());
     }
 
     #[test]
