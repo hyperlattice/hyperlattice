@@ -28,8 +28,13 @@ use ratatui::crossterm::terminal::{
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Read, Stdout, Write, stdout};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
@@ -37,6 +42,8 @@ use tokio::time::{Instant, timeout};
 const TICK: Duration = Duration::from_millis(200);
 const MAX_BATCH: usize = 512;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1125,6 +1132,85 @@ async fn pump_ticks(actions: ActionSender) {
 }
 
 fn run_inline_shell(cwd: &Path, command: &str) -> (String, Option<i32>) {
+    run_inline_shell_bounded(cwd, command, INLINE_SHELL_TIMEOUT)
+}
+
+struct OutputCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+struct PipeCapture {
+    output: Arc<Mutex<OutputCapture>>,
+    done: Arc<AtomicBool>,
+}
+
+fn capture_output(pipe: impl Read + Send + 'static) -> PipeCapture {
+    let capture = Arc::new(Mutex::new(OutputCapture {
+        bytes: Vec::new(),
+        truncated: false,
+    }));
+    let done = Arc::new(AtomicBool::new(false));
+    let writer = Arc::clone(&capture);
+    let finished = Arc::clone(&done);
+    thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut chunk = [0; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if let Ok(mut capture) = writer.lock() {
+                        let room = INLINE_SHELL_OUTPUT_LIMIT.saturating_sub(capture.bytes.len());
+                        capture.bytes.extend_from_slice(&chunk[..count.min(room)]);
+                        capture.truncated |= count > room;
+                    }
+                }
+            }
+        }
+        finished.store(true, Ordering::SeqCst);
+    });
+    PipeCapture {
+        output: capture,
+        done,
+    }
+}
+
+fn captured_text(capture: &Arc<Mutex<OutputCapture>>) -> (String, bool) {
+    let capture = capture.lock().unwrap();
+    (
+        String::from_utf8_lossy(&capture.bytes).into_owned(),
+        capture.truncated,
+    )
+}
+
+fn truncate_text(text: &mut String, limit: usize) {
+    if text.len() <= limit {
+        return;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+fn kill_inline_shell(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
+fn run_inline_shell_bounded(
+    cwd: &Path,
+    command: &str,
+    time_limit: Duration,
+) -> (String, Option<i32>) {
     let mut cmd = if cfg!(windows) {
         let mut c = std::process::Command::new("cmd");
         c.args(["/C", command]);
@@ -1137,24 +1223,75 @@ fn run_inline_shell(cwd: &Path, command: &str) -> (String, Option<i32>) {
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     }
-    match cmd.output() {
-        Ok(output) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            let err = String::from_utf8_lossy(&output.stderr);
-            if !err.is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&err);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return (format!("Could not run command: {err}"), None),
+    };
+    let stdout_capture = child.stdout.take().map(capture_output);
+    let stderr_capture = child.stderr.take().map(capture_output);
+    let started = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() >= time_limit => {
+                timed_out = true;
+                kill_inline_shell(&mut child);
+                break child.wait().ok();
             }
-            if text.len() > 64 * 1024 {
-                text.truncate(64 * 1024);
-                text.push_str("\n… output truncated");
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(err) => {
+                kill_inline_shell(&mut child);
+                let _ = child.wait();
+                return (format!("Could not run command: {err}"), None);
             }
-            (text, output.status.code())
         }
-        Err(err) => (format!("Could not run command: {err}"), None),
+    };
+    let drain_started = std::time::Instant::now();
+    loop {
+        let stdout_done = stdout_capture
+            .as_ref()
+            .map(|capture| capture.done.load(Ordering::SeqCst))
+            .unwrap_or(true);
+        let stderr_done = stderr_capture
+            .as_ref()
+            .map(|capture| capture.done.load(Ordering::SeqCst))
+            .unwrap_or(true);
+        if (stdout_done && stderr_done) || drain_started.elapsed() >= Duration::from_millis(100) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
     }
+    let (out, out_truncated) = stdout_capture
+        .as_ref()
+        .map(|capture| captured_text(&capture.output))
+        .unwrap_or_default();
+    let (err, err_truncated) = stderr_capture
+        .as_ref()
+        .map(|capture| captured_text(&capture.output))
+        .unwrap_or_default();
+    let mut text = out;
+    if !err.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&err);
+    }
+    let truncated = out_truncated || err_truncated || text.len() > INLINE_SHELL_OUTPUT_LIMIT;
+    if truncated {
+        truncate_text(&mut text, INLINE_SHELL_OUTPUT_LIMIT);
+        text.push_str("\n… output truncated");
+    }
+    if timed_out {
+        text.push_str(&format!(
+            "\n… command timed out after {}s",
+            time_limit.as_secs_f64().ceil() as u64
+        ));
+    }
+    (text, status.and_then(|status| status.code()))
 }
 
 async fn edit_in_external_editor(
@@ -1841,6 +1978,51 @@ mod tests {
             &state,
             &Action::Tick(now + Duration::milliseconds(400))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_shell_times_out_instead_of_hanging() {
+        let started = std::time::Instant::now();
+        let (output, exit_code) = run_inline_shell_bounded(
+            Path::new("."),
+            "sleep 5",
+            std::time::Duration::from_millis(50),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(output.contains("command timed out"));
+        assert_eq!(exit_code, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_shell_timeout_kills_its_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        run_inline_shell_bounded(
+            Path::new("."),
+            &command,
+            std::time::Duration::from_millis(50),
+        );
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        let status = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .unwrap();
+        assert!(!status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_shell_caps_output_before_the_command_finishes() {
+        let (output, _) = run_inline_shell_bounded(
+            Path::new("."),
+            "yes hyperlattice-output-test | head -c 200000",
+            std::time::Duration::from_secs(5),
+        );
+        assert!(output.contains("output truncated"));
+        assert!(output.len() < INLINE_SHELL_OUTPUT_LIMIT + 128);
     }
 
     use hl_core::SessionId;

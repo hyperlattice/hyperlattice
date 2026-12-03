@@ -778,6 +778,7 @@ dependencies = [
  "ratatui",
  "ratatui-textarea",
  "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "similar",
