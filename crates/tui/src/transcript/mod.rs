@@ -1927,9 +1927,11 @@ fn set_line(buf: &mut Buffer, x: u16, y: u16, line: &ratatui::text::Line<'_>, ma
         let content = span.content.as_ref();
         let room = buf.area.right().saturating_sub(x).min(remaining_width);
         let count = content.len().min(usize::from(room));
-        if content.as_bytes()[..count]
-            .iter()
-            .all(|&byte| (b' '..=b'~').contains(&byte))
+        let boundary = count == content.len() || content.as_bytes()[count].is_ascii();
+        if boundary
+            && content.as_bytes()[..count]
+                .iter()
+                .all(|&byte| (b' '..=b'~').contains(&byte))
         {
             for &byte in &content.as_bytes()[..count] {
                 let cell = &mut buf[(x, y)];
@@ -2090,6 +2092,17 @@ mod tests {
         ])
         .style(theme.fg(Role::TextMuted));
         let area = Rect::new(0, 0, 14, 1);
+        let mut expected = Buffer::empty(area);
+        let mut actual = Buffer::empty(area);
+        expected.set_line(0, 0, &line, area.width);
+        set_line(&mut actual, 0, 0, &line, area.width);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn optimized_line_drawing_preserves_truncated_graphemes() {
+        let line = ratatui::text::Line::from("e\u{301}");
+        let area = Rect::new(0, 0, 1, 1);
         let mut expected = Buffer::empty(area);
         let mut actual = Buffer::empty(area);
         expected.set_line(0, 0, &line, area.width);
