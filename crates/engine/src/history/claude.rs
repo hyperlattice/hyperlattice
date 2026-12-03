@@ -31,7 +31,7 @@ pub(super) fn scan(
         })
         .filter_map(|path| Some((FileFingerprint::at(&path)?, path)))
         .collect();
-    files.sort_by_key(|file| std::cmp::Reverse(file.0.modified));
+    files.sort_by_key(|file| std::cmp::Reverse(file.0.modified_key()));
     files.truncate(limit);
     parallel_filter_map(&files, |(fingerprint, path)| {
         let (cwd, title) = cache

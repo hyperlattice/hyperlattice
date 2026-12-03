@@ -173,30 +173,34 @@ pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileFingerprint {
     len: u64,
-    modified: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
 }
 
 impl FileFingerprint {
     fn at(path: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(path).ok()?;
-        let modified = metadata
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos()
-            .try_into()
-            .ok()?;
+        let modified = metadata.modified().ok()?;
+        let nanos = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+        let secs = nanos.div_euclid(1_000_000_000);
+        let subsec_nanos = nanos.rem_euclid(1_000_000_000) as u32;
         Some(Self {
             len: metadata.len(),
-            modified,
+            modified_secs: secs.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            modified_nanos: subsec_nanos,
         })
     }
 
+    fn modified_key(self) -> (i64, u32) {
+        (self.modified_secs, self.modified_nanos)
+    }
+
     fn time(self) -> DateTime<Utc> {
-        DateTime::<Utc>::from(
-            std::time::UNIX_EPOCH + std::time::Duration::from_nanos(self.modified),
-        )
+        DateTime::from_timestamp(self.modified_secs, self.modified_nanos)
+            .unwrap_or_else(|| DateTime::<Utc>::from(std::time::UNIX_EPOCH))
     }
 }
 
@@ -446,10 +450,11 @@ fn fingerprint_file(path: &Path) -> String {
         return format!("missing:{}\n", path.display());
     };
     format!(
-        "file:{}:{}:{}\n",
+        "file:{}:{}:{}:{}\n",
         path.display(),
         fingerprint.len,
-        fingerprint.modified
+        fingerprint.modified_secs,
+        fingerprint.modified_nanos
     )
 }
 
@@ -1012,6 +1017,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan_cached(&stores, &cache)[0].title, "Renamed chat");
+    }
+
+    #[test]
+    fn scans_include_logs_modified_before_the_unix_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join("rollout-2026-01-01T00-00-00.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"session_meta","payload":{"id":"s0","cwd":"/code/api"}}
+"#,
+        )
+        .unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH - std::time::Duration::new(60, 500_000_000))
+            .unwrap();
+        drop(file);
+        let stores = Stores {
+            codex: vec![(
+                AccountRef::from_slot(AccountSlot::CodexMain),
+                dir.path().to_path_buf(),
+            )],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let found = scan(&stores);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].updated_at.timestamp(), -61);
+        assert_eq!(found[0].updated_at.timestamp_subsec_nanos(), 500_000_000);
     }
 
     #[test]
