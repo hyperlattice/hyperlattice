@@ -1058,7 +1058,8 @@ fn markdown(
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH
-        | Options::ENABLE_TABLES;
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         if let Some((language, content)) = &mut code {
             match event {
@@ -1087,6 +1088,9 @@ fn markdown(
             continue;
         }
         if let Event::Start(Tag::Table(alignments)) = &event {
+            if !line.is_empty() {
+                finish_line(&mut lines, &mut line, &mut raw);
+            }
             table_state = Some(TableState {
                 alignments: alignments.clone(),
                 rows: Vec::new(),
@@ -1118,6 +1122,11 @@ fn markdown(
                     Event::Text(text) | Event::Code(text) => {
                         if let Some(cell) = &mut table.cell {
                             cell.push_str(&text);
+                        }
+                    }
+                    Event::FootnoteReference(label) => {
+                        if let Some(cell) = &mut table.cell {
+                            cell.push_str(&format!("[^{label}]"));
                         }
                     }
                     Event::InlineMath(source) => {
@@ -1202,6 +1211,15 @@ fn markdown(
                 line.push(Span::styled("│ ", quote));
                 styles.push(quote);
             }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                if !line.is_empty() {
+                    finish_line(&mut lines, &mut line, &mut raw);
+                }
+                line.push(Span::styled(
+                    format!("[{label}] "),
+                    theme.fg(Role::MarkdownLink),
+                ));
+            }
             Event::End(TagEnd::Heading(_)) => {
                 styles.pop();
                 finish_line(&mut lines, &mut line, &mut raw);
@@ -1242,7 +1260,9 @@ fn markdown(
             Event::End(TagEnd::List(_)) => {
                 lists.pop();
             }
-            Event::End(TagEnd::Paragraph | TagEnd::Item) if !line.is_empty() => {
+            Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::FootnoteDefinition)
+                if !line.is_empty() =>
+            {
                 finish_line(&mut lines, &mut line, &mut raw);
             }
             Event::Text(text) | Event::InlineHtml(text) | Event::Html(text) => {
@@ -1296,6 +1316,10 @@ fn markdown(
                     ),
                 }
             }
+            Event::FootnoteReference(label) => line.push(Span::styled(
+                format!("[^{label}]"),
+                theme.fg(Role::MarkdownLink),
+            )),
             Event::Code(text) => line.push(Span::styled(
                 text.into_string(),
                 current.patch(theme.pair(Role::MarkdownCode, Role::MarkdownCodeBg)),
@@ -1616,6 +1640,53 @@ mod tests {
             lines
                 .iter()
                 .any(|line| line.contains("x²") && line.contains("done")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_keep_footnote_references() {
+        let lines = rendered(
+            "| Value |\n|---|\n| measured[^method] |\n\n[^method]: Repeated terminal runs.",
+            72,
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("measured[^method]")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_footnote_tables_keep_their_label_first() {
+        let lines = rendered(
+            "Conclusion.\n\n[^data]:\n\n    | Col |\n    | --- |\n    | value |",
+            72,
+        );
+        let label = lines
+            .iter()
+            .position(|line| line.contains("[data]"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        let table = lines
+            .iter()
+            .position(|line| line.contains("value"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(label < table, "{lines:?}");
+    }
+
+    #[test]
+    fn markdown_footnotes_render_references_and_definitions() {
+        let lines = rendered(
+            "Research conclusion.[^method]\n\n[^method]: Measured against repeated terminal runs.",
+            72,
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("[^method]")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("[method] Measured against repeated terminal runs.")),
             "{lines:?}"
         );
     }
