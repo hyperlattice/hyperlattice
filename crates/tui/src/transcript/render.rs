@@ -128,7 +128,7 @@ fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
                             *last = extended;
                         }
                         stable_len = stable_len.max(extended);
-                    } else if ends_in_blank(end) {
+                    } else if end < text.len() && ends_in_blank(end) {
                         stable_len = stable_len.max(end);
                     }
                 }
@@ -1824,6 +1824,16 @@ mod tests {
                 rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
                 rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                 "prefix {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_blank_lines_do_not_stabilize_open_blocks() {
+        for text in ["```rust\nfn main() {}\n\n", "1. one\n\n"] {
+            assert_eq!(
+                scan_markdown_blocks(text).map(|(_, stable)| stable),
+                Some(0)
             );
         }
     }
