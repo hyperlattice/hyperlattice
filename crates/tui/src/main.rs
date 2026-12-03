@@ -100,13 +100,6 @@ async fn main() -> Result<()> {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
     }
     let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-    let (log_writer, _log_guard) = tracing_appender::non_blocking(
-        tracing_appender::rolling::never(&paths.data, "hyperlattice.log"),
-    );
-    tracing_subscriber::fmt()
-        .with_writer(log_writer)
-        .with_ansi(false)
-        .init();
     runtime::install_panic_hook();
 
     let launch = launch_dir(std::env::current_dir().ok());

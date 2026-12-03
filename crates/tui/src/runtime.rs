@@ -535,7 +535,6 @@ async fn event_loop(
                 }
             };
             if let Some(text) = failure {
-                tracing::warn!("{text}");
                 let _ = actions.send(Action::Notify(Notice {
                     level: NoticeLevel::Error,
                     text,
