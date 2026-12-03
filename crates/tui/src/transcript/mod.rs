@@ -47,7 +47,8 @@ impl PartialEq for AssistantRowCache {
 
 #[derive(Clone, Debug, PartialEq)]
 struct AssistantRowsKey {
-    text: String,
+    item: usize,
+    epoch: u64,
     width: u16,
     theme: Theme,
 }
@@ -69,6 +70,7 @@ struct RowsKey {
 pub struct Transcript {
     pub items: Vec<Item>,
     revision: u64,
+    item_epoch: u64,
     render_cache: RowCache,
     assistant_cache: AssistantRowCache,
 }
@@ -168,21 +170,29 @@ impl Transcript {
         self.render_cache.0.borrow_mut().clear();
     }
 
-    fn assistant_rows(&self, text: &str, finalized: bool, theme: &Theme, width: u16) -> SharedRows {
+    fn assistant_rows(
+        &self,
+        item: usize,
+        text: &str,
+        finalized: bool,
+        theme: &Theme,
+        width: u16,
+    ) -> SharedRows {
         if finalized
-            && let Some((_, rows)) = self
-                .assistant_cache
-                .0
-                .borrow()
-                .iter()
-                .find(|(key, _)| key.text == text && key.width == width && key.theme == *theme)
+            && let Some((_, rows)) = self.assistant_cache.0.borrow().iter().find(|(key, _)| {
+                key.item == item
+                    && key.epoch == self.item_epoch
+                    && key.width == width
+                    && key.theme == *theme
+            })
         {
             return Rc::clone(rows);
         }
         let rows = Rc::new(render::assistant_rows(text, theme, width));
         if finalized {
             let key = AssistantRowsKey {
-                text: text.to_owned(),
+                item,
+                epoch: self.item_epoch,
                 width,
                 theme: theme.clone(),
             };
@@ -341,6 +351,7 @@ impl Transcript {
 
     pub fn truncate_to_turn(&mut self, turn: usize) {
         self.bump();
+        self.item_epoch += 1;
         let mut seen = 0;
         let mut end = self.items.len();
         for (index, item) in self.items.iter().enumerate() {
@@ -1101,7 +1112,13 @@ fn all_rows(
     let transcript = active.and_then(|id| model.transcripts.get(&id));
     let thinking_frame = active
         .filter(|id| model.status_of(*id) == SessionStatus::Running)
-        .map(|_| model.now.timestamp_millis().div_euclid(THINKING_FRAME_MS));
+        .map(|_| {
+            model
+                .now
+                .timestamp_millis()
+                .div_euclid(THINKING_FRAME_MS)
+                .rem_euclid(3)
+        });
     let Some(transcript) = transcript else {
         return Rc::new(build_rows(
             state,
@@ -1860,6 +1877,38 @@ mod tests {
             transcript.items,
             vec![Item::Assistant("Hello there".into())]
         );
+    }
+
+    #[test]
+    fn reverted_assistant_rows_do_not_reuse_prior_text() {
+        let mut transcript = replay(&[
+            AgentEvent::UserMessage("first prompt".into()),
+            AgentEvent::TextDelta("first answer".into()),
+            AgentEvent::TurnEnded(StopReason::EndTurn),
+        ]);
+        let state = State::default();
+        let theme = Theme::dark();
+        let text = |transcript: &Transcript| {
+            render::rows(&state, transcript, &theme, 80)
+                .iter()
+                .map(|row| row.line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text(&transcript).contains("first answer"));
+
+        transcript.truncate_to_turn(0);
+        for event in [
+            AgentEvent::UserMessage("second prompt".into()),
+            AgentEvent::TextDelta("second answer".into()),
+            AgentEvent::TurnEnded(StopReason::EndTurn),
+        ] {
+            transcript.apply(&event);
+        }
+
+        let rendered = text(&transcript);
+        assert!(rendered.contains("second answer"));
+        assert!(!rendered.contains("first answer"));
     }
 
     #[test]

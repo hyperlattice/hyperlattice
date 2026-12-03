@@ -90,7 +90,7 @@ pub(super) fn rows(
                     let finalized = index + 1 < transcript.items.len();
                     rows.extend(
                         transcript
-                            .assistant_rows(text, finalized, theme, width)
+                            .assistant_rows(index, text, finalized, theme, width)
                             .iter()
                             .cloned(),
                     );
