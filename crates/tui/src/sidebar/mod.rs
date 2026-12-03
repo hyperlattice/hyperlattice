@@ -27,6 +27,7 @@ pub struct State {
     by_account: bool,
     shape_revision: u64,
     rows_cache: RefCell<Option<RowsCache>>,
+    cursor_cache: RefCell<Option<CursorCache>>,
 }
 
 impl Default for State {
@@ -42,6 +43,7 @@ impl Default for State {
             by_account: false,
             shape_revision: 0,
             rows_cache: RefCell::new(None),
+            cursor_cache: RefCell::new(None),
         }
     }
 }
@@ -51,6 +53,14 @@ struct RowsCache {
     model_revision: (u64, u64),
     shape_revision: u64,
     rows: Rc<Vec<Row>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CursorCache {
+    model_revision: (u64, u64),
+    shape_revision: u64,
+    cursor: Row,
+    index: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -243,11 +253,30 @@ fn row_command(row: Row) -> Action {
     }
 }
 
-fn cursor(state: &State, rows: &[Row]) -> usize {
-    state
+fn cursor(state: &State, model: &Model, rows: &[Row]) -> usize {
+    let model_revision = model.sidebar_revisions();
+    let shape_revision = state.shape_revision;
+    if let Some(cursor) = state.cursor
+        && let Some(cache) = *state.cursor_cache.borrow()
+        && cache.model_revision == model_revision
+        && cache.shape_revision == shape_revision
+        && cache.cursor == cursor
+    {
+        return cache.index.min(rows.len().saturating_sub(1));
+    }
+    let index = state
         .cursor
         .and_then(|cursor| rows.iter().position(|&row| row == cursor))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if let Some(cursor) = state.cursor {
+        *state.cursor_cache.borrow_mut() = Some(CursorCache {
+            model_revision,
+            shape_revision,
+            cursor,
+            index,
+        });
+    }
+    index
 }
 
 fn first_visible(cursor: usize, height: u16) -> usize {
@@ -395,7 +424,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         return actions;
     }
     let rows = rows(state, cx.model);
-    let selected = cursor(state, &rows);
+    let selected = cursor(state, cx.model, &rows);
     match msg {
         Msg::Command(command) => match command.id.as_str() {
             "sidebar.toggle" if cx.layout.sidebar_can_open => {
@@ -654,7 +683,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     let area = content(area);
     let rows = rows(state, cx.model);
-    let selected = cursor(state, &rows);
+    let selected = cursor(state, cx.model, &rows);
     let first = first_visible(selected, tree.height);
     let width = usize::from(area.width);
     for (y, (index, row)) in
