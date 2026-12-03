@@ -1,7 +1,6 @@
 use crate::history::Stores;
 use chrono::{DateTime, Utc};
 use hl_core::{AccountId, TokenSpend};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -11,6 +10,46 @@ const RECENT_SECONDS: i64 = 5 * 3600;
 const WEEK_SECONDS: i64 = 7 * 24 * 3600;
 const READ_BUFFER: usize = 64 * 1024;
 const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct SpendLine {
+    timestamp: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    payload: Option<CodexPayload>,
+    message: Option<ClaudeMessage>,
+}
+
+#[derive(serde::Deserialize)]
+struct CodexPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    info: Option<CodexInfo>,
+}
+
+#[derive(serde::Deserialize)]
+struct CodexInfo {
+    total_token_usage: Option<CodexTokens>,
+}
+
+#[derive(serde::Deserialize)]
+struct CodexTokens {
+    total_tokens: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeMessage {
+    id: Option<String>,
+    usage: Option<ClaudeUsage>,
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+}
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -67,11 +106,12 @@ impl Tally {
     }
 
     fn record(&mut self, line: &str, format: Format) {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+        let Ok(entry) = serde_json::from_str::<SpendLine>(line) else {
             return;
         };
-        let Some(at) = entry["timestamp"]
-            .as_str()
+        let Some(at) = entry
+            .timestamp
+            .as_deref()
             .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
             .map(|time| time.timestamp())
         else {
@@ -79,11 +119,16 @@ impl Tally {
         };
         let tokens = match format {
             Format::Codex => {
-                let payload = &entry["payload"];
-                if payload["type"] != "token_count" {
+                let Some(payload) = entry.payload else {
+                    return;
+                };
+                if payload.kind.as_deref() != Some("token_count") {
                     return;
                 }
-                let Some(total) = payload["info"]["total_token_usage"]["total_tokens"].as_u64()
+                let Some(total) = payload
+                    .info
+                    .and_then(|info| info.total_token_usage)
+                    .and_then(|usage| usage.total_tokens)
                 else {
                     return;
                 };
@@ -96,29 +141,28 @@ impl Tally {
                 spent
             }
             Format::Claude => {
-                if entry["type"] != "assistant" {
+                if entry.kind.as_deref() != Some("assistant") {
                     return;
                 }
-                let message = &entry["message"];
-                let usage = &message["usage"];
-                let tokens: u64 = [
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                ]
-                .iter()
-                .filter_map(|key| usage[*key].as_u64())
-                .sum();
-                let id = message["id"].as_str().unwrap_or_default();
+                let Some(message) = entry.message else {
+                    return;
+                };
+                let Some(usage) = message.usage else {
+                    return;
+                };
+                let tokens = usage.input_tokens.unwrap_or(0)
+                    + usage.output_tokens.unwrap_or(0)
+                    + usage.cache_creation_input_tokens.unwrap_or(0)
+                    + usage.cache_read_input_tokens.unwrap_or(0);
+                let id = message.id.unwrap_or_default();
                 match &mut self.last_message {
-                    Some((last, counted)) if !id.is_empty() && last == id => {
+                    Some((last, counted)) if !id.is_empty() && last == &id => {
                         let extra = tokens.saturating_sub(*counted);
                         *counted = (*counted).max(tokens);
                         extra
                     }
                     last => {
-                        *last = Some((id.to_owned(), tokens));
+                        *last = Some((id, tokens));
                         tokens
                     }
                 }
@@ -164,6 +208,12 @@ struct SavedLedger {
     files: HashMap<PathBuf, Tally>,
 }
 
+#[derive(serde::Serialize)]
+struct SavedLedgerRef<'a> {
+    version: u32,
+    files: &'a HashMap<PathBuf, Tally>,
+}
+
 impl Ledger {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
@@ -181,9 +231,9 @@ impl Ledger {
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
-        let saved = SavedLedger {
+        let saved = SavedLedgerRef {
             version: 1,
-            files: self.files.clone(),
+            files: &self.files,
         };
         let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
             return;
