@@ -12,6 +12,7 @@ use futures_util::StreamExt;
 use hl_core::{EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId};
 use hl_engine::EngineHandle;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use process_wrap::std::ChildWrapper;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
@@ -1195,14 +1196,21 @@ fn truncate_text(text: &mut String, limit: usize) {
     text.truncate(end);
 }
 
-fn kill_inline_shell(child: &mut std::process::Child) {
+fn spawn_inline_shell(mut cmd: std::process::Command) -> io::Result<Box<dyn ChildWrapper>> {
     #[cfg(windows)]
     {
-        let pid = child.id().to_string();
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", pid.as_str(), "/T", "/F"])
-            .status();
+        let mut wrapped = process_wrap::std::CommandWrap::from(cmd);
+        wrapped.wrap(process_wrap::std::JobObject);
+        wrapped.spawn()
     }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()
+            .map(|child| Box::new(child) as Box<dyn ChildWrapper>)
+    }
+}
+
+fn kill_inline_shell(child: &mut dyn ChildWrapper) {
     #[cfg(unix)]
     if let Some(pid) = i32::try_from(child.id())
         .ok()
@@ -1210,7 +1218,7 @@ fn kill_inline_shell(child: &mut std::process::Child) {
     {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
-    let _ = child.kill();
+    let _ = child.start_kill();
 }
 
 fn run_inline_shell_bounded(
@@ -1235,12 +1243,12 @@ fn run_inline_shell_bounded(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_inline_shell(cmd) {
         Ok(child) => child,
         Err(err) => return (format!("Could not run command: {err}"), None),
     };
-    let stdout_capture = child.stdout.take().map(capture_output);
-    let stderr_capture = child.stderr.take().map(capture_output);
+    let stdout_capture = child.stdout().take().map(capture_output);
+    let stderr_capture = child.stderr().take().map(capture_output);
     let started = std::time::Instant::now();
     let mut timed_out = false;
     let mut status = None;
@@ -1261,7 +1269,7 @@ fn run_inline_shell_bounded(
                 Ok(Some(done)) => status = Some(done),
                 Ok(None) => {}
                 Err(err) => {
-                    kill_inline_shell(&mut child);
+                    kill_inline_shell(child.as_mut());
                     let _ = child.wait();
                     return (format!("Could not run command: {err}"), None);
                 }
@@ -1272,7 +1280,7 @@ fn run_inline_shell_bounded(
         }
         if started.elapsed() >= time_limit {
             timed_out = true;
-            kill_inline_shell(&mut child);
+            kill_inline_shell(child.as_mut());
             if let Ok(done) = child.wait() {
                 status = Some(done);
             }

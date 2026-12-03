@@ -21,6 +21,7 @@ hl-engine.workspace = true
 image.workspace = true
 nucleo-matcher.workspace = true
 portable-pty.workspace = true
+process-wrap.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
 ratatui-textarea.workspace = true
