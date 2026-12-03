@@ -31,6 +31,7 @@ pub struct Prefs {
     pub show_thinking: bool,
     pub verbose_transcript: bool,
     pub raw_output: bool,
+    pub auto_verify: bool,
     pub scoped_models: Vec<String>,
     pub status_line: Option<Vec<String>>,
     pub presets: Vec<Preset>,
@@ -52,6 +53,7 @@ impl Default for Prefs {
             show_thinking: true,
             verbose_transcript: false,
             raw_output: false,
+            auto_verify: false,
             scoped_models: Vec::new(),
             status_line: None,
             presets: Vec::new(),
@@ -97,6 +99,7 @@ mod tests {
             show_thinking: false,
             verbose_transcript: true,
             raw_output: true,
+            auto_verify: true,
             scoped_models: vec!["codex-large".into(), "claude-large".into()],
             status_line: Some(vec!["model".into(), "effort".into(), "context".into()]),
             presets: vec![Preset {

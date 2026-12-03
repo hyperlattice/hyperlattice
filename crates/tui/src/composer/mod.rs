@@ -2710,6 +2710,7 @@ fn slash_usage(name: &str) -> &'static str {
         "grid" => " <count>",
         "compact" => " [instructions]",
         "review" => " [target]",
+        "verify" => " [auto]",
         "goal" => " <text>",
         "cd" | "mention" | "add-dir" => " <path>",
         "rename" => " [title]",

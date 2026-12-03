@@ -576,6 +576,45 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         })
     }
 
+    pub fn edited_since_last_turn_end(&self) -> bool {
+        let mut current_end = false;
+        for item in self.items.iter().rev() {
+            if matches!(item, Item::TurnEnd(_)) {
+                if current_end {
+                    break;
+                }
+                current_end = true;
+                continue;
+            }
+            if !current_end {
+                continue;
+            }
+            let edited = match item {
+                Item::Diff(_) => true,
+                Item::Tool(call) => call
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, ToolContent::Diff(_))),
+                _ => false,
+            };
+            if edited {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn latest_verification_status(&self) -> Option<bool> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Shell {
+                exit_code,
+                verification: true,
+                ..
+            } => Some(matches!(exit_code, Some(0))),
+            _ => None,
+        })
+    }
+
     pub fn latest_verification_failure(&self) -> Option<(&str, &str)> {
         self.items.iter().rev().find_map(|item| match item {
             Item::Shell {
