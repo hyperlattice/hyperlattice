@@ -1,5 +1,7 @@
 use hl_core::{AgentEvent, EngineEvent, StopReason};
-use hyperlattice::testing::{booted, render};
+use hyperlattice::testing::booted;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use std::time::Instant;
 
 fn varied_markdown(markdown: &str, index: usize) -> String {
@@ -44,11 +46,18 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(60);
     let markdown = include_str!("transcript_bench_fixture.md");
-    let mut state = make_state(markdown, 3);
+    let repeats = std::env::args()
+        .nth(2)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let mut state = make_state(markdown, repeats);
     let session = state.model.active.expect("active session");
     let text = repeated_markdown(markdown, 12, 9900);
     let chunk_len = text.len().div_ceil(chunks);
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test terminal");
     let start = Instant::now();
+    let mut apply_elapsed = std::time::Duration::ZERO;
+    let mut render_elapsed = std::time::Duration::ZERO;
     let mut frames = 0;
     let mut offset = 0;
     while offset < text.len() {
@@ -56,21 +65,29 @@ fn main() {
         while !text.is_char_boundary(end) {
             end += 1;
         }
+        let apply_start = Instant::now();
         state
             .model
             .transcripts
             .get_mut(&session)
             .expect("transcript")
             .apply(&AgentEvent::TextDelta(text[offset..end].to_owned()));
-        let _ = render(&state);
+        apply_elapsed += apply_start.elapsed();
+        let render_start = Instant::now();
+        terminal
+            .draw(|frame| hyperlattice::app::view(&state, frame))
+            .expect("frame draws");
+        render_elapsed += render_start.elapsed();
         frames += 1;
         offset = end;
     }
     let elapsed = start.elapsed();
     println!(
-        "stream_bytes={} frames={frames} total_ms={:.3} avg_ms={:.3}",
+        "stream_bytes={} frames={frames} total_ms={:.3} avg_ms={:.3} apply_ms={:.3} render_ms={:.3}",
         text.len(),
         elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_secs_f64() * 1000.0 / frames as f64
+        elapsed.as_secs_f64() * 1000.0 / frames as f64,
+        apply_elapsed.as_secs_f64() * 1000.0,
+        render_elapsed.as_secs_f64() * 1000.0
     );
 }
