@@ -535,6 +535,12 @@ impl Screen {
         self.grid().visible_cell(crate::grid::Pos { row, col })
     }
 
+    /// Returns the cells in a visible row.
+    #[must_use]
+    pub fn row_cells(&self, row: u16) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
+        self.grid().visible_row(row).map(crate::row::Row::cells)
+    }
+
     /// Returns whether the text in row `row` should wrap to the next line.
     #[must_use]
     pub fn row_wrapped(&self, row: u16) -> bool {
