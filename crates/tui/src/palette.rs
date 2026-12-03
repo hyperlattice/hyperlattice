@@ -95,6 +95,7 @@ struct EntryCache {
     sessions: u64,
     entries: Arc<Vec<Arc<Entry>>>,
     query: String,
+    fuzzy: bool,
     matches: MatchList,
 }
 
@@ -143,17 +144,18 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
             (
                 Arc::clone(&cache.entries),
                 cache.query.clone(),
+                cache.fuzzy,
                 cache.matches.clone(),
             )
         })
     });
-    if let Some((_, query, matches)) = cached.as_ref()
+    if let Some((_, query, _, matches)) = cached.as_ref()
         && query == &state.query
     {
         return matches.clone();
     }
 
-    let (entries, previous_query, previous_matches) = if let Some(cached) = cached {
+    let (entries, previous_query, previous_fuzzy, previous_matches) = if let Some(cached) = cached {
         cached
     } else {
         let commands = registry
@@ -212,7 +214,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
             .collect();
         let entries = Arc::new(entries);
         let matches = MatchList::new(Arc::clone(&entries), Vec::new());
-        (entries, String::new(), matches)
+        (entries, String::new(), true, matches)
     };
     if state.query.trim().is_empty() {
         *state.entries.borrow_mut() = Some(EntryCache {
@@ -220,6 +222,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
             sessions: session_revision,
             entries: Arc::clone(&entries),
             query: state.query.clone(),
+            fuzzy: true,
             matches: MatchList::new(Arc::clone(&entries), (0..entries.len()).collect()),
         });
         return MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
@@ -251,7 +254,9 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     } else {
         Vec::new()
     };
+    let mut fuzzy = false;
     if matches.is_empty() {
+        fuzzy = true;
         let score = |entry: &Arc<Entry>, matcher: &mut Matcher, chars: &mut Vec<char>| {
             let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
             let rank = score(&entry.label)
@@ -259,20 +264,27 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
                 .or_else(|| entry.search.as_deref().and_then(score))?;
             Some((rank, entry.order))
         };
-        matches = if entries.len() >= 512 {
-            entries
-                .as_slice()
+        let fuzzy_identity;
+        let fuzzy_base = if incremental && previous_fuzzy {
+            base
+        } else {
+            fuzzy_identity = MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
+            &fuzzy_identity
+        };
+        matches = if fuzzy_base.len() >= 512 {
+            fuzzy_base
+                .indices
                 .par_iter()
                 .map_init(
                     || (Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new()),
-                    |(matcher, chars), entry| score(entry, matcher, chars),
+                    |(matcher, chars), index| score(&fuzzy_base.entries[*index], matcher, chars),
                 )
                 .flatten()
                 .collect()
         } else {
             let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
             let mut chars = Vec::new();
-            entries
+            fuzzy_base
                 .iter()
                 .filter_map(|entry| score(entry, &mut matcher, &mut chars))
                 .collect()
@@ -288,6 +300,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         sessions: session_revision,
         entries,
         query: state.query.clone(),
+        fuzzy,
         matches: matches.clone(),
     });
     matches
@@ -471,6 +484,32 @@ mod tests {
             .iter()
             .map(|entry| (entry.label.clone(), entry.command.clone()))
             .collect();
+        assert_eq!(typed, fresh);
+    }
+
+    #[test]
+    fn direct_then_fuzzy_extension_matches_a_fresh_query() {
+        let state = booted(100, 30);
+        let registry = Registry::builtin();
+        let mut typed = State {
+            query: " & a".into(),
+            ..State::default()
+        };
+        let _ = matches(&typed, &registry, &state.model);
+        typed.query = " & ae".into();
+        let typed: Vec<_> = matches(&typed, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        let fresh = State {
+            query: " & ae".into(),
+            ..State::default()
+        };
+        let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        assert!(!fresh.is_empty());
         assert_eq!(typed, fresh);
     }
 
