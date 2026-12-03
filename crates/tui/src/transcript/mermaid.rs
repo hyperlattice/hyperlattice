@@ -18,16 +18,72 @@ const MAX_NODES: usize = 200;
 const MAX_EDGES: usize = 400;
 
 pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
-    if source
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .is_some_and(|line| line == "sequenceDiagram")
-    {
+    let Some(kind) = source.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return None;
+    };
+    if kind == "sequenceDiagram" {
         sequence(source, width)
+    } else if matches!(kind, "stateDiagram" | "stateDiagram-v2") {
+        state(source).and_then(|source| flowchart(&source, width))
     } else {
         flowchart(source, width)
     }
+}
+
+fn state(source: &str) -> Option<String> {
+    let mut flowchart = "flowchart LR\n".to_owned();
+    let mut transitions = 0;
+    for line in source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("%%"))
+    {
+        if matches!(line, "stateDiagram" | "stateDiagram-v2") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("state ") {
+            if let Some((label, id)) = rest
+                .strip_prefix('"')
+                .and_then(|rest| rest.split_once("\" as "))
+            {
+                flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
+            } else if let Some((id, label)) = rest.split_once(" as ") {
+                flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
+            }
+            continue;
+        }
+        let Some((from, rest)) = line.split_once("-->") else {
+            if line.split_whitespace().next().is_some_and(|keyword| {
+                matches!(
+                    keyword,
+                    "direction" | "note" | "end" | "choice" | "fork" | "join"
+                )
+            }) {
+                return None;
+            }
+            continue;
+        };
+        let endpoint = |endpoint: &str, start: bool| {
+            let endpoint = endpoint.trim();
+            if endpoint == "[*]" {
+                if start { "start" } else { "end" }.to_owned()
+            } else {
+                endpoint.to_owned()
+            }
+        };
+        let (to, label) = rest
+            .split_once(':')
+            .map_or((rest.trim(), ""), |(to, label)| (to.trim(), label.trim()));
+        let from = endpoint(from, true);
+        let to = endpoint(to, false);
+        if label.is_empty() {
+            flowchart.push_str(&format!("{from} --> {to}\n"));
+        } else {
+            flowchart.push_str(&format!("{from} -- {label} --> {to}\n"));
+        }
+        transitions += 1;
+    }
+    (transitions > 0).then_some(flowchart)
 }
 
 fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
@@ -497,6 +553,15 @@ mod tests {
                 "        └─▶ Check (above)",
             ]
         );
+    }
+
+    #[test]
+    fn state_diagrams_draw_transitions_and_labels() {
+        let source = "stateDiagram-v2\n  [*] --> Draft\n  Draft --> Review: submit\n  Review --> [*]: approve";
+        let rows = render(source, 72).unwrap();
+        assert!(rows.iter().any(|row| row.contains("Draft")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("submit")), "{rows:?}");
+        assert!(rows.iter().all(|row| row.width() <= 72), "{rows:?}");
     }
 
     #[test]
