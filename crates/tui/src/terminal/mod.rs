@@ -1170,12 +1170,20 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             if let Some(parser) = state.active().and_then(|pane| pane.parser.as_mut()) {
                 let (rows, cols) = parser.screen().size();
                 let (cursor_row, cursor_col) = parser.screen().cursor_position();
+                let application_cursor = parser.screen().application_cursor();
+                let bracketed_paste = parser.screen().bracketed_paste();
                 let mut cleared = vt100::Parser::new_with_callbacks(
                     rows,
                     cols,
                     scrollback_for_panes(pane_count),
                     Replies::default(),
                 );
+                if application_cursor {
+                    cleared.process(b"\x1b[?1h");
+                }
+                if bracketed_paste {
+                    cleared.process(b"\x1b[?2004h");
+                }
                 cleared.process(format!("\x1b[{};{}H", cursor_row + 1, cursor_col + 1).as_bytes());
                 *parser = cleared;
             }
@@ -2080,6 +2088,34 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::CopyText(_))),
             "{effects:?}"
         );
+    }
+
+    #[test]
+    fn clearing_a_shell_preserves_terminal_input_modes() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.clear")),
+        );
+        let parser = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .expect("shell parser missing");
+        assert!(parser.screen().application_cursor());
+        assert!(parser.screen().bracketed_paste());
     }
 
     #[test]
