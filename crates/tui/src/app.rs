@@ -297,7 +297,7 @@ pub struct AppState {
     focus_after_permission: Option<Focus>,
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
     context_alerts: HashMap<SessionId, u8>,
-    auto_verify: Option<PathBuf>,
+    auto_verify: Vec<PathBuf>,
 }
 
 macro_rules! cx {
@@ -1475,10 +1475,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     state.model.apply(event);
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
-        && state
-            .auto_verify
-            .as_ref()
-            .is_some_and(|cwd| cwd == &meta.cwd)
+        && state.auto_verify.iter().any(|cwd| cwd == &meta.cwd)
         && state
             .model
             .transcripts
@@ -2132,14 +2129,17 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 };
                 let enabled = state
                     .auto_verify
-                    .as_ref()
-                    .is_some_and(|cwd| cwd == &meta.cwd);
-                state.auto_verify = if mode == "off" || (mode.is_empty() && enabled) {
-                    None
-                } else {
-                    Some(meta.cwd.clone())
-                };
-                let enabled = state.auto_verify.is_some();
+                    .iter()
+                    .any(|cwd| cwd == &meta.cwd);
+                if mode == "off" || (mode.is_empty() && enabled) {
+                    state.auto_verify.retain(|cwd| cwd != &meta.cwd);
+                } else if !enabled {
+                    state.auto_verify.push(meta.cwd.clone());
+                }
+                let enabled = state
+                    .auto_verify
+                    .iter()
+                    .any(|cwd| cwd == &meta.cwd);
                 return vec![
                     Action::Effect(Effect::SavePrefs),
                     notice(
@@ -4160,7 +4160,7 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::SavePrefs))
         );
-        assert_eq!(state.prefs().auto_verify, Some(cwd.clone()));
+        assert_eq!(state.prefs().auto_verify, vec![cwd.clone()]);
 
         let effects = update(
             &mut state,
@@ -4246,6 +4246,29 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::RunVerification { .. })),
             "{effects:?}"
         );
+    }
+
+    #[test]
+    fn auto_verify_off_only_applies_to_the_active_project() {
+        let mut state = booted(120, 30);
+        let meta = state.model.active_session().unwrap();
+        let cwd = meta.cwd.clone();
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto on")),
+        );
+        let other = state
+            .model
+            .sessions()
+            .find(|candidate| candidate.cwd != cwd)
+            .expect("fixture needs a session in another project")
+            .id;
+        state.model.active = Some(other);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.verify", "auto off")),
+        );
+        assert!(state.auto_verify.contains(&cwd));
     }
 
     #[test]
