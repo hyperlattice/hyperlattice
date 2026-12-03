@@ -48,12 +48,13 @@ matrices and radicals over several rows, and fall back to one line when they are
 `$...$` text that does not look like math, such as `$5/$10`, stays as typed. Expressions with unsupported notation
 stay visible as LaTeX source.
 
-Assistant replies can also draw simple Mermaid flowcharts. Use a Markdown fence labeled `mermaid` and start
-with `flowchart LR`, `flowchart TD` or `flowchart TB`. Connect node IDs with `-->`, label edges with `-->|text|` or
-`-- text -->`, and add node labels in `[]`, `()` or `{}`. A diagram made of straight chains is drawn as boxes, and
-horizontal chains stack vertically in narrow panes. A diagram with branches or merges is drawn as a tree, and a
-node that is reached again is marked `(above)`. Styling lines are ignored, and other unsupported diagrams appear as
-source. To see an example, open the `tui-plan` chat in the fake engine.
+Assistant replies can also draw simple Mermaid diagrams. Use a Markdown fence labeled `mermaid` and start
+with `flowchart LR`, `flowchart TD`, `flowchart TB` or `sequenceDiagram`. Connect flowchart node IDs with `-->`,
+label edges with `-->|text|` or `-- text -->`, and add node labels in `[]`, `()` or `{}`. A diagram made of
+straight chains is drawn as boxes, and horizontal chains stack vertically in narrow panes. A diagram with branches
+or merges is drawn as a tree, and a node that is reached again is marked `(above)`. Sequence diagrams draw
+participants, lifelines and `->`, `->>`, `-->` or `-->>` messages. Styling lines are ignored, and other
+unsupported diagrams appear as source. To see an example, open the `tui-plan` chat in the fake engine.
 
 ## Controls
 
@@ -76,6 +77,7 @@ source. To see an example, open the `tui-plan` chat in the fake engine.
 | `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space |
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
+| `/research <topic>` | Ask for a research brief using LaTeX and diagrams where useful |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
 | `F6` and `Shift+F6` | Move focus between the chats list, the main chat and each split pane |
 | `Esc` in the chats list or history | Go back to the prompt |

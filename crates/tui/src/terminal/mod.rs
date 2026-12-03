@@ -4,7 +4,7 @@ use crate::layout::{
     Direction, Layout, MIN_RIGHT_TERMINAL_WIDTH, MIN_SIDE_CHAT_WIDTH, SplitAxis, Splits,
     TerminalDock, terminal_neighbor, terminal_regions, terminal_tabs,
 };
-use crate::picker::{Item, Kind, Purpose, Spec};
+use crate::picker::{Kind, Purpose, Spec};
 use crate::prefs::Prefs;
 use crate::{theme::Role, ui};
 use hl_core::{Notice, NoticeLevel, SessionId};
@@ -18,10 +18,10 @@ use std::path::PathBuf;
 use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_width::UnicodeWidthStr;
 
-const HARD_MAX_SPLITS: usize = 128;
 const MIN_PANE_WIDTH: u16 = 17;
 const MIN_PANE_HEIGHT: u16 = 5;
 const SCROLLBACK: usize = 2000;
+const SCROLLBACK_BUDGET: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PaneId(u64);
@@ -406,6 +406,10 @@ fn estimated_terminal_area(state: &State, cx: &UpdateCx) -> Rect {
     }
 }
 
+fn scrollback_for_panes(pane_count: usize) -> usize {
+    (SCROLLBACK_BUDGET / pane_count.max(1)).clamp(100, SCROLLBACK)
+}
+
 fn grid_dimensions(area: Rect) -> (usize, usize) {
     let width = area.width.saturating_sub(1);
     let height = area.height.saturating_sub(1);
@@ -416,7 +420,7 @@ fn grid_dimensions(area: Rect) -> (usize, usize) {
 
 fn pane_capacity(area: Rect) -> usize {
     let (columns, rows) = grid_dimensions(area);
-    (columns * rows).min(HARD_MAX_SPLITS)
+    columns * rows
 }
 
 fn fitted_grid_columns(count: usize, area: Rect) -> usize {
@@ -475,7 +479,7 @@ fn sync_layout(
             pane.parser = Some(vt100::Parser::new_with_callbacks(
                 rows,
                 cols,
-                SCROLLBACK,
+                scrollback_for_panes(pane_count),
                 Replies::default(),
             ));
             actions.push(effect(Operation::Spawn {
@@ -569,30 +573,28 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             state.open = !state.open;
             if state.open && state.tabs.is_empty() {
                 state.add_tab(cx, PaneKind::Chat);
+                actions.push(terminal_hint());
             }
         }
         "terminal.grid" => {
-            let Some(count) = command
+            let parsed = command
                 .arg
                 .as_deref()
-                .and_then(|arg| arg.trim().parse::<usize>().ok())
-            else {
+                .map(str::trim)
+                .filter(|arg| !arg.is_empty())
+                .map(str::parse::<usize>);
+            if let Some(Err(_)) = parsed {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Use a positive chat count, for example /grid 6.".into(),
+                })];
+            }
+            let Some(count) = parsed.transpose().ok().flatten() else {
                 return vec![Action::OpenPicker(Spec {
-                    title: "Split the right side into how many chats?".into(),
-                    kind: Kind::List(
-                        [
-                            ("4", "4 chats · 2 by 2"),
-                            ("2", "2 chats · side by side"),
-                            ("3", "3 chats · one tall, two stacked"),
-                            ("6", "6 chats · 3 by 2"),
-                            ("9", "9 chats · 3 by 3"),
-                            ("12", "12 chats · dense grid"),
-                            ("16", "16 chats · dense grid"),
-                        ]
-                        .into_iter()
-                        .map(|(count, label)| Item::new(count, label))
-                        .collect(),
-                    ),
+                    title: "Split the right side into how many chats? Type any count.".into(),
+                    kind: Kind::Input {
+                        initial: String::new(),
+                    },
                     purpose: Purpose::Module {
                         owner: "terminal",
                         tag: "grid".into(),
@@ -600,6 +602,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 })];
             };
             arrange_grid(state, count, cx);
+            actions.push(terminal_hint());
             actions.push(Action::Effect(Effect::SavePrefs));
             let panes = state.tabs[state.tab].panes.len();
             actions.push(Action::Notify(Notice {
@@ -762,9 +765,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             };
             state.open = true;
             state.add_tab(cx, kind);
-            if kind == PaneKind::Shell {
-                actions.push(terminal_hint());
-            }
+            actions.push(terminal_hint());
         }
         "terminal.stopAll" => {
             let mut stopped = 0usize;
@@ -835,7 +836,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 tab.zoomed = false;
                 created = true;
             }
-            if created && kind == PaneKind::Shell {
+            if created {
                 actions.push(terminal_hint());
             }
             state.open = true;
@@ -1427,7 +1428,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::{Msg, Operation};
     use crate::app::{Action, Effect, update};
-    use crate::testing::{booted, press, render};
+    use crate::testing::{booted, press, render, type_text};
 
     #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
@@ -1510,6 +1511,14 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_is_budgeted_across_dense_terminal_grids() {
+        assert_eq!(super::scrollback_for_panes(1), super::SCROLLBACK);
+        assert_eq!(super::scrollback_for_panes(8), super::SCROLLBACK);
+        assert_eq!(super::scrollback_for_panes(32), 512);
+        assert_eq!(super::scrollback_for_panes(1024), 100);
+    }
+
+    #[test]
     fn dense_grids_fit_the_available_terminal_space() {
         let area = ratatui::layout::Rect::new(0, 0, 64, 32);
         assert_eq!(super::pane_capacity(area), 15);
@@ -1530,7 +1539,8 @@ mod tests {
     fn the_grid_opens_hyperlattice_panes_and_sync_input_reaches_only_shells() {
         let mut state = booted(160, 34);
         press(&mut state, "ctrl+shift+g");
-        assert!(render(&state).contains("4 chats · 2 by 2"));
+        assert!(render(&state).contains("Type any count"));
+        type_text(&mut state, "4");
         let effects = press(&mut state, "enter");
         assert!(
             !effects
