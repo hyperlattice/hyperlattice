@@ -118,6 +118,7 @@ enum Job {
 }
 
 struct Live {
+    data: PathBuf,
     profiles: Profiles,
     usage: HashMap<AccountId, AccountState>,
     capabilities: HashMap<AccountId, Capabilities>,
@@ -266,6 +267,7 @@ async fn run(
         .collect();
     load_options(&options.data, &mut initial_capabilities);
     let mut live = Live {
+        data: options.data.clone(),
         profiles,
         usage: HashMap::new(),
         capabilities: initial_capabilities,
@@ -290,7 +292,8 @@ async fn run(
         live.recover_devin_swap();
     }
     let stores = live.stores(None);
-    let found = tokio::task::spawn_blocking(move || history::scan(&stores))
+    let cache = options.data.join("history-scan");
+    let found = tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
         .await
         .unwrap_or_default();
     let workspace = options
@@ -1548,8 +1551,9 @@ impl Live {
 
     fn rescan(&mut self, account: AccountId, after: Option<(SessionId, DateTime<Utc>)>) {
         let stores = self.stores(Some(account));
+        let cache = self.data.join("history-scan");
         self.tasks.spawn(async move {
-            let found = tokio::task::spawn_blocking(move || history::scan(&stores))
+            let found = tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
                 .await
                 .unwrap_or_default();
             Job::Rescan { found, after }
