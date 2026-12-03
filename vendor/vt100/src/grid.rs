@@ -569,6 +569,7 @@ impl Grid {
             } else {
                 removed
             };
+            blank.resize(self.size.cols, crate::Cell::new());
             blank.clear(crate::attrs::Attrs::default());
             self.rows.insert(usize::from(self.scroll_bottom), blank);
             if self.scrollback_len > 0 && !self.scroll_region_active() && self.scrollback_offset > 0
