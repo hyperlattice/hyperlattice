@@ -10,8 +10,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, LoginMethod,
     McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch, Notice, NoticeLevel, Project,
-    ProjectId, ProviderId, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionSetting,
-    SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
+    ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig, SessionGoal, SessionId,
+    SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -110,6 +110,7 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, Result<Vec<AgentEvent>, String>),
+    PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
         found: Vec<Found>,
         after: Option<(SessionId, DateTime<Utc>)>,
@@ -117,7 +118,13 @@ enum Job {
     Spend(Vec<(AccountId, TokenSpend)>),
 }
 
+struct PendingRevert {
+    thread_id: String,
+    turn: usize,
+}
+
 struct Live {
+    data: PathBuf,
     profiles: Profiles,
     usage: HashMap<AccountId, AccountState>,
     capabilities: HashMap<AccountId, Capabilities>,
@@ -129,6 +136,8 @@ struct Live {
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     steered: HashSet<SessionId>,
+    reverting: HashMap<SessionId, PendingRevert>,
+    superseded: HashMap<(AccountId, String), SessionId>,
     agent_notices: mpsc::UnboundedSender<SessionNotice>,
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
@@ -170,7 +179,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
     match provider {
         ProviderId::Claude => Capabilities {
             fork: true,
-            revert: true,
+            revert: false,
             steer: true,
             compact: true,
             review: true,
@@ -239,6 +248,67 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     history::project_id(a) == history::project_id(b)
 }
 
+fn prompt_commands(cwd: &Path) -> Vec<PromptCommand> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(cwd.join(".hyperlattice/commands"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_str()?.to_owned();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return None;
+            }
+            let metadata = std::fs::symlink_metadata(&path).ok()?;
+            if !metadata.file_type().is_file() {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?.replace("\r\n", "\n");
+            let mut description = "Project prompt".to_owned();
+            let mut body = text.as_str();
+            if let Some(rest) = text.strip_prefix("---\n") {
+                let mut end = None;
+                let mut offset = 0;
+                for line in rest.lines() {
+                    if line == "---" {
+                        end = Some(offset);
+                        break;
+                    }
+                    offset += line.len() + 1;
+                }
+                if let Some(end) = end {
+                    for line in rest[..end].lines() {
+                        if let Some(value) = line.strip_prefix("description:") {
+                            let value = value.trim().trim_matches('"').trim_matches('\'');
+                            if !value.is_empty() {
+                                description = value.to_owned();
+                            }
+                        }
+                    }
+                    body = rest[end + 3..].trim_start();
+                }
+            }
+            let prompt = body.trim().to_owned();
+            (!prompt.is_empty()).then_some(PromptCommand {
+                name,
+                description,
+                prompt,
+            })
+        })
+        .collect()
+}
+
 fn first_line_title(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     Some(match line.char_indices().nth(80) {
@@ -266,6 +336,7 @@ async fn run(
         .collect();
     load_options(&options.data, &mut initial_capabilities);
     let mut live = Live {
+        data: options.data.clone(),
         profiles,
         usage: HashMap::new(),
         capabilities: initial_capabilities,
@@ -277,9 +348,13 @@ async fn run(
         launches: HashMap::new(),
         agents: HashMap::new(),
         steered: HashSet::new(),
+        reverting: HashMap::new(),
+        superseded: HashMap::new(),
         agent_notices,
         connector,
-        ledger: std::sync::Arc::default(),
+        ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
+            &options.data.join("token-spend.json"),
+        ))),
         spend: HashMap::new(),
         tasks: JoinSet::new(),
         next_ticket: 0,
@@ -290,7 +365,8 @@ async fn run(
         live.recover_devin_swap();
     }
     let stores = live.stores(None);
-    let found = tokio::task::spawn_blocking(move || history::scan(&stores))
+    let cache = options.data.join("history-scan");
+    let found = tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
         .await
         .unwrap_or_default();
     let workspace = options
@@ -298,7 +374,7 @@ async fn run(
         .as_deref()
         .map(|dir| live.project_for(dir));
     for item in found {
-        live.insert(item);
+        live.insert(item, true);
     }
     let mut sessions: Vec<SessionMeta> = live
         .sessions
@@ -456,7 +532,7 @@ impl Live {
         id
     }
 
-    fn insert(&mut self, mut found: Found) -> (SessionMeta, bool, bool) {
+    fn insert(&mut self, mut found: Found, honor_superseded: bool) -> (SessionMeta, bool, bool) {
         if let Some(owner) = self
             .owners
             .get(&found.native_id)
@@ -468,6 +544,14 @@ impl Live {
                 provider: owner.provider,
                 slug: owner.slug.clone(),
             };
+        }
+        if honor_superseded
+            && let Some(replacement) = self
+                .superseded
+                .get(&(found.account.id, found.native_id.clone()))
+            && let Some(entry) = self.sessions.get(replacement)
+        {
+            return (entry.meta.clone(), false, false);
         }
         let id = self
             .sessions
@@ -512,7 +596,7 @@ impl Live {
     }
 
     fn upsert(&mut self, found: Found) {
-        let (meta, new_project, changed) = self.insert(found);
+        let (meta, new_project, changed) = self.insert(found, true);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
@@ -593,6 +677,7 @@ impl Live {
                 );
                 let id = meta.id;
                 self.emit(EngineEvent::SessionUpserted(meta));
+                self.emit_prompt_commands(id);
                 self.start_agent(id, true);
             }
             EngineCommand::CreateWorktreeSession {
@@ -644,6 +729,7 @@ impl Live {
                         );
                         let id = meta.id;
                         self.emit(EngineEvent::SessionUpserted(meta));
+                        self.emit_prompt_commands(id);
                         self.start_agent(id, true);
                     }
                     Ok(output) => {
@@ -690,7 +776,9 @@ impl Live {
                         history_cutoff: None,
                     },
                 );
+                let id = side.id;
                 self.emit(EngineEvent::SessionUpserted(side));
+                self.emit_prompt_commands(id);
             }
             EngineCommand::ChangeDirectory { session, cwd } => {
                 if !cwd.is_dir() {
@@ -701,6 +789,7 @@ impl Live {
                 }
                 self.close_agent(session);
                 self.update(session, |meta| meta.cwd = cwd.clone());
+                self.emit_prompt_commands(session);
                 self.notice(
                     NoticeLevel::Info,
                     format!("Working directory changed to {}.", cwd.display()),
@@ -763,6 +852,7 @@ impl Live {
                     );
                     self.configs.insert(id, default_cfg.clone());
                     self.emit(EngineEvent::SessionUpserted(meta));
+                    self.emit_prompt_commands(id);
                     self.emit(EngineEvent::SessionConfig {
                         session: id,
                         config: default_cfg,
@@ -807,7 +897,7 @@ impl Live {
                     account,
                     project,
                     title,
-                    cwd,
+                    cwd: cwd.clone(),
                     branch: None,
                     updated_at: Utc::now(),
                     archived: false,
@@ -827,6 +917,7 @@ impl Live {
                     },
                 );
                 self.emit(EngineEvent::SessionUpserted(meta));
+                self.emit_prompt_commands(id);
                 self.emit(EngineEvent::History {
                     session: id,
                     events,
@@ -860,16 +951,16 @@ impl Live {
                     Err(error) => self.notice(NoticeLevel::Warning, format!("{name}: {error}")),
                 }
             }
-            EngineCommand::RevertSession { session, turn, .. } => {
-                self.emit(EngineEvent::SessionReverted { session, turn });
-                self.notice(
-                    NoticeLevel::Info,
-                    format!("Rewound local view to turn {turn}. Open in CLI for provider rewind."),
-                );
-            }
+            EngineCommand::RevertSession {
+                session,
+                turn,
+                visible_turns,
+                scope,
+            } => self.revert_session(session, turn, visible_turns, scope),
             EngineCommand::ClearSession { session } => {
                 self.close_agent(session);
                 self.steered.remove(&session);
+                self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = None;
                     entry.source = None;
@@ -908,6 +999,7 @@ impl Live {
             }
             EngineCommand::DeleteSession { session } => {
                 self.close_agent(session);
+                self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.remove(&session) {
                     self.configs.remove(&session);
                     self.emit(EngineEvent::SessionRemoved(session));
@@ -930,6 +1022,7 @@ impl Live {
                 self.close_agent(session);
                 self.launch(session, None);
             }
+            EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
@@ -1028,6 +1121,116 @@ impl Live {
         }
     }
 
+    fn restore_revert(&mut self, session: SessionId) {
+        if let Some(pending) = self.reverting.remove(&session)
+            && let Some(entry) = self.sessions.get_mut(&session)
+        {
+            entry.native = Some(pending.thread_id);
+            entry.fork = None;
+            entry.history_cutoff = None;
+        }
+    }
+
+    fn revert_session(
+        &mut self,
+        session: SessionId,
+        turn: usize,
+        visible_turns: usize,
+        scope: RevertScope,
+    ) {
+        if scope != RevertScope::ConversationOnly {
+            return self.notice(
+                NoticeLevel::Info,
+                "File rewind is unavailable because there is no verified code checkpoint.",
+            );
+        }
+        let Some(entry) = self.sessions.get(&session) else {
+            return;
+        };
+        let account = entry.account;
+        let cwd = entry.meta.cwd.clone();
+        let native = entry.native.clone();
+        let mut source = entry.source.clone();
+        if self.provider_of(account) != Some(ProviderId::Codex) {
+            return self.notice(
+                NoticeLevel::Info,
+                "This provider cannot rewind a chat in place yet.",
+            );
+        }
+        if self.steered.contains(&session) {
+            return self.notice(
+                NoticeLevel::Info,
+                "Checkpoint rewind is unavailable after steering this chat.",
+            );
+        }
+        let Some(native_id) = native else {
+            return self.notice(
+                NoticeLevel::Info,
+                "There are no provider checkpoints to rewind to yet.",
+            );
+        };
+        if let Some(found) = history::scan(&self.stores(Some(account)))
+            .into_iter()
+            .find(|found| found.native_id == native_id)
+            .map(|found| found.source)
+        {
+            source = Some(found);
+        }
+        let Some(source) = source else {
+            return self.notice(
+                NoticeLevel::Warning,
+                "This chat does not expose a readable native checkpoint yet.",
+            );
+        };
+        let Ok((turns, user_messages)) = history::turn_ids(&source) else {
+            return self.notice(
+                NoticeLevel::Warning,
+                "This chat does not expose readable native checkpoints yet.",
+            );
+        };
+        if turns.len() != user_messages {
+            return self.notice(
+                NoticeLevel::Info,
+                "Checkpoint rewind is unavailable after steering this chat.",
+            );
+        }
+        if user_messages != visible_turns {
+            return self.notice(
+                NoticeLevel::Info,
+                "Checkpoint rewind is unavailable because this long chat is shown truncated.",
+            );
+        }
+        let Some(before_turn_id) = turns.get(turn).cloned() else {
+            return self.notice(
+                NoticeLevel::Warning,
+                "This chat does not expose a native checkpoint for that turn yet.",
+            );
+        };
+        self.close_agent(session);
+        let fork = ForkLaunch {
+            thread_id: native_id,
+            before_turn_id: Some(before_turn_id),
+        };
+        if let Some(entry) = self.sessions.get_mut(&session) {
+            entry.native = None;
+            entry.source = Some(source);
+            entry.fork = Some(fork.clone());
+            entry.history_cutoff = Some(turn);
+        }
+        self.reverting.insert(
+            session,
+            PendingRevert {
+                thread_id: fork.thread_id.clone(),
+                turn,
+            },
+        );
+        if let Some(handle) = self.spawn_agent(session, account, cwd, None, Some(fork), false) {
+            self.agents.insert(session, handle);
+        } else {
+            self.restore_revert(session);
+        }
+    }
+
     fn fork_session(&mut self, session: SessionId, at_turn: Option<usize>, kind: &str) {
         let Some(entry) = self.sessions.get(&session) else {
             return;
@@ -1050,17 +1253,15 @@ impl Live {
                 "Checkpoint forks are unavailable after steering this chat.",
             );
         }
-        if source.is_none()
-            && provider == Some(ProviderId::Codex)
+        if provider == Some(ProviderId::Codex)
             && let Some(native_id) = native.as_deref()
-        {
-            source = history::scan(&self.stores(Some(account)))
+            && let Some(refreshed) = history::scan(&self.stores(Some(account)))
                 .into_iter()
                 .find(|found| found.native_id == native_id)
-                .map(|found| found.source);
-            if source.is_some()
-                && let Some(entry) = self.sessions.get_mut(&session)
-            {
+                .map(|found| found.source)
+        {
+            source = Some(refreshed);
+            if let Some(entry) = self.sessions.get_mut(&session) {
                 entry.source = source.clone();
             }
         }
@@ -1148,7 +1349,20 @@ impl Live {
         }
     }
 
+    fn emit_prompt_commands(&mut self, session: SessionId) {
+        if let Some(entry) = self.sessions.get(&session) {
+            let cwd = entry.meta.cwd.clone();
+            self.tasks.spawn(async move {
+                let commands = tokio::task::spawn_blocking(move || prompt_commands(&cwd))
+                    .await
+                    .unwrap_or_default();
+                Job::PromptCommands(session, commands)
+            });
+        }
+    }
+
     fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
+        self.emit_prompt_commands(session);
         match self
             .sessions
             .get(&session)
@@ -1341,6 +1555,20 @@ impl Live {
                         }
                     }
                 }
+                if let Some(pending) = self.reverting.remove(&session) {
+                    if let Some(entry) = self.sessions.get(&session) {
+                        self.superseded
+                            .insert((entry.account, pending.thread_id), session);
+                    }
+                    self.emit(EngineEvent::SessionReverted {
+                        session,
+                        turn: pending.turn,
+                    });
+                    self.notice(
+                        NoticeLevel::Success,
+                        "Rewound the conversation at the checkpoint; files are unchanged.",
+                    );
+                }
             }
             SessionNotice::Title { session, title } => {
                 if !title.trim().is_empty() {
@@ -1429,6 +1657,7 @@ impl Live {
                 {
                     self.agents.remove(&session);
                 }
+                self.restore_revert(session);
             }
             SessionNotice::Disconnected { session } => {
                 if self
@@ -1438,7 +1667,13 @@ impl Live {
                 {
                     self.agents.remove(&session);
                 }
-                if self
+                if self.reverting.contains_key(&session) {
+                    self.restore_revert(session);
+                    self.notice(
+                        NoticeLevel::Warning,
+                        "The provider could not rewind the chat; the original conversation was restored.",
+                    );
+                } else if self
                     .sessions
                     .get(&session)
                     .is_some_and(|entry| entry.native.is_none() && entry.fork.is_some())
@@ -1548,8 +1783,9 @@ impl Live {
 
     fn rescan(&mut self, account: AccountId, after: Option<(SessionId, DateTime<Utc>)>) {
         let stores = self.stores(Some(account));
+        let cache = self.data.join("history-scan");
         self.tasks.spawn(async move {
-            let found = tokio::task::spawn_blocking(move || history::scan(&stores))
+            let found = tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
                 .await
                 .unwrap_or_default();
             Job::Rescan { found, after }
@@ -1560,6 +1796,7 @@ impl Live {
     fn tally(&mut self) {
         let stores = self.stores(None);
         let ledger = std::sync::Arc::clone(&self.ledger);
+        let cache = self.data.join("token-spend.json");
         self.tasks.spawn(async move {
             let spend = tokio::task::spawn_blocking(move || {
                 let mut ledger = ledger.lock().unwrap_or_else(|poisoned| {
@@ -1567,7 +1804,11 @@ impl Live {
                     *ledger = spend::Ledger::default();
                     ledger
                 });
-                ledger.tally(&stores, Utc::now())
+                let (spend, changed) = ledger.tally(&stores, Utc::now());
+                if changed {
+                    ledger.save(&cache);
+                }
+                spend
             })
             .await
             .unwrap_or_default();
@@ -1615,7 +1856,7 @@ impl Live {
             }
             item.account = target_ref;
         }
-        let (meta, new_project, _) = self.insert(item);
+        let (meta, new_project, _) = self.insert(item, false);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
         }
@@ -1939,6 +2180,11 @@ impl Live {
                 Ok(events) => self.emit(EngineEvent::History { session, events }),
                 Err(error) => self.notice(NoticeLevel::Warning, error),
             },
+            Job::PromptCommands(session, commands) => {
+                if self.sessions.contains_key(&session) {
+                    self.emit(EngineEvent::PromptCommands { session, commands });
+                }
+            }
             Job::Spend(readings) => {
                 for (account, spend) in readings {
                     if self.spend.insert(account, spend) != Some(spend) {
@@ -2348,6 +2594,208 @@ mod tests {
         (data, profiles)
     }
 
+    fn test_live(
+        connector: Connector,
+    ) -> (
+        tempfile::TempDir,
+        Live,
+        mpsc::UnboundedReceiver<EngineEvent>,
+        mpsc::UnboundedReceiver<SessionNotice>,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let capabilities = profiles
+            .accounts()
+            .iter()
+            .map(|record| (record.id, capabilities(record.provider)))
+            .collect();
+        let (events, event_rx) = mpsc::unbounded_channel();
+        let (agent_notices, notice_rx) = mpsc::unbounded_channel();
+        let live = Live {
+            profiles,
+            usage: HashMap::new(),
+            capabilities,
+            sessions: HashMap::new(),
+            configs: HashMap::new(),
+            goals: HashMap::new(),
+            projects: HashMap::new(),
+            owners: BTreeMap::new(),
+            launches: HashMap::new(),
+            agents: HashMap::new(),
+            steered: HashSet::new(),
+            reverting: HashMap::new(),
+            superseded: HashMap::new(),
+            data: data.path().to_owned(),
+            agent_notices,
+            connector,
+            ledger: std::sync::Arc::default(),
+            spend: HashMap::new(),
+            tasks: JoinSet::new(),
+            next_ticket: 0,
+            signing_in: None,
+            events,
+        };
+        (data, live, event_rx, notice_rx)
+    }
+
+    fn codex_rewind_fixture(
+        live: &mut Live,
+        dir: &Path,
+    ) -> (SessionId, PathBuf, std::sync::Arc<PathBuf>) {
+        let account = AccountSlot::CodexMain.id();
+        let cwd = dir.join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let rollout = dir.join("rollout-native-1.jsonl");
+        let user = |text: &str| {
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": text }]
+                }
+            })
+        };
+        let rows = [
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": "native-1", "cwd": cwd }
+            }),
+            serde_json::json!({
+                "type": "turn_context",
+                "payload": { "turn_id": "turn-1", "cwd": cwd }
+            }),
+            user("first"),
+            serde_json::json!({
+                "type": "turn_context",
+                "payload": { "turn_id": "turn-2", "cwd": cwd }
+            }),
+            user("second"),
+        ];
+        std::fs::write(
+            &rollout,
+            rows.iter()
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let session = SessionId::random();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: "Rewind me".into(),
+                    cwd: cwd.clone(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: Some("native-1".into()),
+                source: Some(Source::Codex(rollout.clone())),
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        (session, rollout, std::sync::Arc::new(cwd))
+    }
+
+    fn pending_connector() -> Connector {
+        std::sync::Arc::new(|_| {
+            Box::pin(async { std::future::pending().await }) as crate::agent::ConnectFuture
+        })
+    }
+
+    fn failing_connector() -> Connector {
+        std::sync::Arc::new(|_| {
+            Box::pin(async { Err("connect failed".to_owned()) }) as crate::agent::ConnectFuture
+        })
+    }
+
+    #[tokio::test]
+    async fn rewind_success_binds_the_fork_and_supersedes_the_original_thread() {
+        let (_data, mut live, mut events, _notices) = test_live(pending_connector());
+        let workspace = tempfile::tempdir().unwrap();
+        let (session, _, _) = codex_rewind_fixture(&mut live, workspace.path());
+
+        live.revert_session(session, 1, 2, RevertScope::ConversationOnly);
+        assert_eq!(live.sessions[&session].native, None);
+        assert!(live.sessions[&session].fork.is_some());
+        assert!(live.reverting.contains_key(&session));
+
+        live.handle_notice(SessionNotice::Bound {
+            session,
+            native_id: "fork-thread".into(),
+        });
+
+        let entry = &live.sessions[&session];
+        assert_eq!(entry.native.as_deref(), Some("fork-thread"));
+        assert!(entry.fork.is_none());
+        assert!(!live.reverting.contains_key(&session));
+        assert_eq!(
+            live.superseded.get(&(entry.account, "native-1".into())),
+            Some(&session)
+        );
+        assert!(events.try_recv().is_ok_and(|event| matches!(
+            event,
+            EngineEvent::SessionReverted { session: id, turn: 1 } if id == session
+        )));
+    }
+
+    #[tokio::test]
+    async fn rewind_connect_failure_restores_the_original_thread() {
+        let (_data, mut live, mut events, mut notices) = test_live(failing_connector());
+        let workspace = tempfile::tempdir().unwrap();
+        let (session, _, _) = codex_rewind_fixture(&mut live, workspace.path());
+
+        live.revert_session(session, 1, 2, RevertScope::ConversationOnly);
+        let notice = tokio::time::timeout(Duration::from_secs(2), notices.recv())
+            .await
+            .expect("the failed connector reports disconnect")
+            .expect("the notice channel stays open");
+        assert!(matches!(notice, SessionNotice::Disconnected { session: id } if id == session));
+        live.handle_notice(notice);
+
+        let entry = &live.sessions[&session];
+        assert_eq!(entry.native.as_deref(), Some("native-1"));
+        assert!(entry.fork.is_none());
+        assert!(entry.history_cutoff.is_none());
+        assert!(!live.reverting.contains_key(&session));
+        let mut saw_restore_notice = false;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, EngineEvent::SessionRemoved(id) if id == session));
+            if let EngineEvent::Notice(notice) = event {
+                saw_restore_notice |= notice.text.contains("original conversation was restored");
+            }
+        }
+        assert!(saw_restore_notice);
+    }
+
+    #[tokio::test]
+    async fn rewind_without_a_native_checkpoint_keeps_the_original_thread() {
+        let (_data, mut live, mut events, _notices) = test_live(pending_connector());
+        let workspace = tempfile::tempdir().unwrap();
+        let (session, _, _) = codex_rewind_fixture(&mut live, workspace.path());
+
+        live.revert_session(session, 2, 2, RevertScope::ConversationOnly);
+
+        let entry = &live.sessions[&session];
+        assert_eq!(entry.native.as_deref(), Some("native-1"));
+        assert!(entry.fork.is_none());
+        assert!(live.reverting.is_empty());
+        assert!(live.agents.is_empty());
+        assert!(events.try_recv().is_ok_and(|event| matches!(
+            event,
+            EngineEvent::Notice(notice) if notice.text.contains("does not expose a native checkpoint")
+        )));
+    }
+
     #[test]
     fn resuming_uses_each_cli_and_the_account_profile() {
         let (_data, profiles) = profiles();
@@ -2396,6 +2844,26 @@ mod tests {
             "alt"
         );
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn project_prompt_commands_read_markdown_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join(".hyperlattice/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(
+            commands.join("audit.md"),
+            "---\r\ndescription: Audit a change\r\n---\r\nAudit $ARGUMENTS carefully\n----\n",
+        )
+        .unwrap();
+        let found = prompt_commands(dir.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "audit");
+        assert_eq!(found[0].description, "Audit a change");
+        assert_eq!(found[0].prompt, "Audit $ARGUMENTS carefully\n----");
+        std::fs::write(commands.join("plain.md"), "---\ndescription: Plain\n---").unwrap();
+        let found = prompt_commands(dir.path());
+        assert_eq!(found.len(), 1);
     }
 
     #[test]
@@ -2472,6 +2940,9 @@ mod tests {
         let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
             panic!("expected snapshot");
         };
+        let commands_dir = workspace.path().join(".hyperlattice/commands");
+        std::fs::create_dir_all(&commands_dir).unwrap();
+        std::fs::write(commands_dir.join("audit.md"), "Audit $ARGUMENTS").unwrap();
         engine
             .commands
             .send(EngineCommand::CreateSession {
@@ -2488,6 +2959,10 @@ mod tests {
                         event: AgentEvent::Error(error),
                         ..
                     }) => return Some(error.message),
+                    Some(EngineEvent::PromptCommands { commands, .. }) => {
+                        assert_eq!(commands.len(), 1);
+                        assert_eq!(commands[0].name, "audit");
+                    }
                     Some(EngineEvent::SessionStatus { status, .. })
                         if status != SessionStatus::Idle =>
                     {

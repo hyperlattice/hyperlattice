@@ -2,8 +2,8 @@ use crate::history::Stores;
 use chrono::{DateTime, Utc};
 use hl_core::{AccountId, TokenSpend};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -26,7 +26,7 @@ impl Format {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Tally {
     offset: u64,
     running_total: u64,
@@ -35,21 +35,22 @@ struct Tally {
 }
 
 impl Tally {
-    fn read(&mut self, path: &Path, listed: Option<u64>, format: Format) {
+    fn read(&mut self, path: &Path, listed: Option<u64>, format: Format) -> bool {
         if listed == Some(self.offset) {
-            return;
+            return false;
         }
         let Ok(mut file) = std::fs::File::open(path) else {
-            return;
+            return false;
         };
         let len = file.metadata().map_or(0, |meta| meta.len());
         if len < self.offset {
             *self = Tally::default();
         }
         if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return;
+            return false;
         }
         let mut reader = BufReader::with_capacity(READ_BUFFER, file.take(len - self.offset));
+        let start = self.offset;
         let marker = format.marker();
         let mut line = Vec::new();
         loop {
@@ -66,6 +67,7 @@ impl Tally {
                 _ => break,
             }
         }
+        self.offset != start
     }
 
     fn record(&mut self, line: &str, format: Format) {
@@ -132,13 +134,55 @@ impl Tally {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Ledger {
     files: HashMap<PathBuf, Tally>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedLedger {
+    version: u32,
+    files: HashMap<PathBuf, Tally>,
+}
+
 impl Ledger {
-    pub fn tally(&mut self, stores: &Stores, now: DateTime<Utc>) -> Vec<(AccountId, TokenSpend)> {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<SavedLedger>(&text).ok())
+            .filter(|saved| saved.version == 1)
+            .map(|saved| Self { files: saved.files })
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let saved = SavedLedger {
+            version: 1,
+            files: self.files.clone(),
+        };
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
+            return;
+        };
+        let mut writer = BufWriter::new(&mut temporary);
+        if serde_json::to_writer(&mut writer, &saved).is_ok()
+            && std::io::Write::flush(&mut writer).is_ok()
+        {
+            drop(writer);
+            let _ = temporary.persist(path);
+        }
+    }
+
+    pub fn tally(
+        &mut self,
+        stores: &Stores,
+        now: DateTime<Utc>,
+    ) -> (Vec<(AccountId, TokenSpend)>, bool) {
         let now = now.timestamp();
         let since = now - WEEK_SECONDS;
         let codex = stores
@@ -150,19 +194,24 @@ impl Ledger {
             .iter()
             .map(|(account, home)| (account.id, home.join("projects"), Format::Claude));
         let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        let mut any_changed = false;
         for (account, root, format) in codex.chain(claude) {
             let mut files = Vec::new();
             collect(&root, 0, since, &mut files);
             let mut work = Vec::new();
             for (path, listed) in files {
+                visited.insert(path.clone());
                 let tally = self.files.remove(&path).unwrap_or_default();
-                work.push((path, listed, tally));
+                work.push((path, listed, tally, false));
             }
-            parallel_each(&mut work, |(path, listed, tally)| {
-                tally.read(path, *listed, format);
+            parallel_each(&mut work, |(path, listed, tally, changed)| {
+                *changed = tally.read(path, *listed, format);
             });
+            let mut changed = false;
             let mut spend = TokenSpend::default();
-            for (path, _, tally) in work {
+            for (path, _, tally, read) in work {
+                changed |= read;
                 let mut tally = tally;
                 tally.spent.retain(|(at, _)| *at >= since);
                 for &(at, tokens) in &tally.spent {
@@ -173,9 +222,11 @@ impl Ledger {
                 }
                 self.files.insert(path, tally);
             }
+            any_changed |= changed;
             out.push((account, spend));
         }
-        out
+        self.files.retain(|path, _| visited.contains(path));
+        (out, any_changed)
     }
 }
 
@@ -308,7 +359,7 @@ mod tests {
         };
         assert_eq!(AccountSlot::ClaudeMain.provider(), ProviderId::Claude);
         let mut ledger = Ledger::default();
-        let spend: HashMap<_, _> = ledger.tally(&stores, now).into_iter().collect();
+        let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();
         assert_eq!(
             spend[&AccountSlot::CodexMain.id()],
             TokenSpend {
@@ -331,7 +382,7 @@ mod tests {
         file.write_all(codex_line(now, 10_800).as_bytes()).unwrap();
         file.write_all(b"{\"timestamp\":\"partial").unwrap();
         drop(file);
-        let spend: HashMap<_, _> = ledger.tally(&stores, now).into_iter().collect();
+        let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();
         assert_eq!(
             spend[&AccountSlot::CodexMain.id()],
             TokenSpend {
@@ -339,6 +390,63 @@ mod tests {
                 week: 1_800
             }
         );
+    }
+
+    #[test]
+    fn ledgers_restore_offsets_and_token_state() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let now = Utc::now();
+        std::fs::write(day.join("rollout-a.jsonl"), codex_line(now, 1_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let cache = home.path().join("token-spend.json");
+        let mut ledger = Ledger::default();
+        let (first, changed) = ledger.tally(&stores, now);
+        assert!(changed);
+        ledger.save(&cache);
+
+        let mut restored = Ledger::load(&cache);
+        let (second, changed) = restored.tally(&stores, now);
+        assert!(!changed);
+        assert_eq!(second, first);
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(day.join("rollout-a.jsonl"))
+            .unwrap();
+        file.write_all(codex_line(now, 1_500).as_bytes()).unwrap();
+        drop(file);
+        let (_, changed) = restored.tally(&stores, now);
+        assert!(changed);
+        let spend: HashMap<_, _> = restored.tally(&stores, now).0.into_iter().collect();
+        assert_eq!(spend[&AccountSlot::CodexMain.id()].week, 1_500);
+    }
+
+    #[test]
+    fn ledgers_drop_logs_outside_the_usage_window() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let now = Utc::now();
+        std::fs::write(day.join("rollout-a.jsonl"), codex_line(now, 1_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home.clone())],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let mut ledger = Ledger::default();
+        let stale = codex_home.join("sessions/2025/01/01/rollout-old.jsonl");
+        ledger.files.insert(stale.clone(), Tally::default());
+        ledger.tally(&stores, now);
+        assert!(!ledger.files.contains_key(&stale));
     }
 
     #[test]
@@ -361,7 +469,7 @@ mod tests {
             devin: None,
         };
         let mut ledger = Ledger::default();
-        let spend: HashMap<_, _> = ledger.tally(&stores, now).into_iter().collect();
+        let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();
         assert_eq!(spend[&AccountSlot::CodexMain.id()].week, 12 * 100 + 66);
         assert_eq!(ledger.files.len(), 12);
     }

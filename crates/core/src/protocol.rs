@@ -58,6 +58,7 @@ pub enum EngineCommand {
     RevertSession {
         session: SessionId,
         turn: usize,
+        visible_turns: usize,
         scope: RevertScope,
     },
     ClearSession {
@@ -147,6 +148,9 @@ pub enum EngineCommand {
     SignOut {
         account: AccountId,
     },
+    RefreshPromptCommands {
+        session: SessionId,
+    },
     LoadHistory {
         session: SessionId,
     },
@@ -158,6 +162,13 @@ pub enum EngineCommand {
         success: bool,
     },
     Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCommand {
+    pub name: String,
+    pub description: String,
+    pub prompt: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +231,10 @@ pub enum EngineEvent {
         session: SessionId,
         config: SessionConfig,
     },
+    PromptCommands {
+        session: SessionId,
+        commands: Vec<PromptCommand>,
+    },
     SessionGoal {
         session: SessionId,
         goal: Option<SessionGoal>,
@@ -275,6 +290,7 @@ pub struct Notice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NoticeLevel {
     Info,
+    Hint,
     Success,
     Warning,
     Error,

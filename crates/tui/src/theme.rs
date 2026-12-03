@@ -119,7 +119,7 @@ impl ColorDepth {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Theme {
     pub name: String,
     colors: Vec<Color>,

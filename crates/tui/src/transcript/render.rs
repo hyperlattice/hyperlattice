@@ -5,27 +5,305 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
-use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::LazyLock;
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug)]
 pub(super) struct Row {
-    pub line: Line<'static>,
+    pub line: Rc<Line<'static>>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
-    pub copy: Option<Arc<str>>,
+    pub copy: Option<Rc<str>>,
 }
 
-pub(super) fn assistant_rows(text: &str, theme: &Theme, width: u16) -> Vec<Rc<Row>> {
+fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (line, copy) in markdown(text, theme, width) {
-        push_copy(&mut rows, line, None, width, copy);
+    for (line, copy) in markdown(state, text, theme, width) {
+        let start = rows.len();
+        push(&mut rows, line, None, width);
+        for row in &mut rows[start..] {
+            row.copy.clone_from(&copy);
+        }
     }
     rows
+}
+
+fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
+    let mut ends = Vec::new();
+    let mut offset = 0;
+    let mut stable_len = 0;
+    let mut fence = None::<(u8, usize)>;
+    let mut display_math = false;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let trimmed = content.trim_start();
+        let end = offset + line.len();
+        if fence.is_none() && !content.trim().is_empty() {
+            let html = |prefix: &str| {
+                trimmed.len() >= prefix.len()
+                    && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+            };
+            if html("<pre")
+                || html("<script")
+                || html("<style")
+                || html("<textarea")
+                || html("<!--")
+                || html("<?")
+                || html("<!")
+            {
+                return None;
+            }
+            if content.starts_with("    ")
+                || trimmed.starts_with('>')
+                || trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.starts_with("+ ")
+                || trimmed
+                    .split_once(['.', ')'])
+                    .is_some_and(|(number, rest)| {
+                        !number.is_empty()
+                            && number.bytes().all(|digit| digit.is_ascii_digit())
+                            && rest.starts_with(' ')
+                    })
+                || (trimmed.starts_with('[') && trimmed.contains("]:"))
+            {
+                return None;
+            }
+            if trimmed.starts_with("$$") && trimmed != "$$" && !trimmed.ends_with("$$") {
+                display_math = true;
+            }
+        }
+        let fence_marker = trimmed
+            .as_bytes()
+            .first()
+            .filter(|marker| **marker == b'`' || **marker == b'~')
+            .map(|marker| {
+                (
+                    *marker,
+                    trimmed.bytes().take_while(|byte| byte == marker).count(),
+                )
+            })
+            .filter(|(_, count)| *count >= 3);
+        if let Some((marker, count)) = fence_marker {
+            if fence.is_none() {
+                fence = Some((marker, count));
+            } else if fence.is_some_and(|(open_marker, open_count)| {
+                marker == open_marker && count >= open_count
+            }) && trimmed[count..].trim().is_empty()
+            {
+                fence = None;
+            }
+        } else if fence.is_none() && trimmed == "$$" {
+            display_math = !display_math;
+        }
+        offset = end;
+        if line.ends_with('\n') && fence.is_none() && !display_math && content.trim().is_empty() {
+            ends.push(end);
+            stable_len = end;
+        }
+    }
+    if ends.last().copied() != Some(text.len()) && !text.is_empty() {
+        ends.push(text.len());
+    }
+    Some((ends, stable_len))
+}
+
+fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
+    let (ends, _) = scan_markdown_blocks(text)?;
+    let mut start = 0;
+    let mut blocks = Vec::new();
+    for end in ends {
+        blocks.push(&text[start..end]);
+        start = end;
+    }
+    Some(blocks)
+}
+
+fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -> Rc<Vec<Row>> {
+    if let Some(cached) = state
+        .markdown_block_cache
+        .borrow()
+        .get(text)
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find(|(cached_theme, cached_width, _)| {
+                    cached_theme == theme && *cached_width == width
+                })
+                .map(|(_, _, rows)| Rc::clone(rows))
+        })
+    {
+        return cached;
+    }
+    let rows = Rc::new(markdown_item_rows(state, text, theme, width));
+    let mut cache = state.markdown_block_cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache
+        .entry(text.to_owned())
+        .or_default()
+        .push((theme.clone(), width, Rc::clone(&rows)));
+    rows
+}
+
+fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> Vec<Row> {
+    let Some(blocks) = safe_markdown_blocks(text) else {
+        return markdown_item_rows(state, text, theme, width);
+    };
+    let mut rows = Vec::new();
+    for block in blocks {
+        let mut identities: Vec<(*const u8, Rc<str>)> = Vec::new();
+        for cached in cached_markdown_block(state, block, theme, width).iter() {
+            let mut row = cached.clone();
+            if let Some(copy) = row.copy.clone() {
+                let pointer = copy.as_ptr();
+                let identity = identities
+                    .iter()
+                    .find(|(cached_pointer, _)| *cached_pointer == pointer)
+                    .map(|(_, identity)| Rc::clone(identity))
+                    .unwrap_or_else(|| {
+                        let identity = Rc::from(copy.as_ref());
+                        identities.push((pointer, Rc::clone(&identity)));
+                        identity
+                    });
+                row.copy = Some(identity);
+            }
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn markdown_append_rows(
+    state: &State,
+    text: &str,
+    theme: &Theme,
+    width: u16,
+    previous: Option<super::MarkdownEntry>,
+) -> (Vec<Row>, usize, usize) {
+    let previous = previous.filter(|entry| text.starts_with(entry.source.as_ref()));
+    let scan_start = previous.as_ref().map_or(0, |entry| entry.stable_len);
+    let Some((_, suffix_stable_len)) = scan_markdown_blocks(&text[scan_start..]) else {
+        return (markdown_item_rows(state, text, theme, width), 0, 0);
+    };
+    let stable_len = scan_start + suffix_stable_len;
+    let mut rows = if let Some(entry) = previous {
+        let previous_stable = entry.stable_len.min(stable_len);
+        let stable_rows = entry.stable_rows;
+        let mut rows = match Rc::try_unwrap(entry.rows) {
+            Ok(mut rows) => {
+                rows.truncate(stable_rows);
+                rows
+            }
+            Err(rows) => rows.iter().take(stable_rows).cloned().collect(),
+        };
+        if stable_len > previous_stable {
+            rows.extend(markdown_block_rows(
+                state,
+                &text[previous_stable..stable_len],
+                theme,
+                width,
+            ));
+        }
+        rows
+    } else {
+        markdown_block_rows(state, &text[..stable_len], theme, width)
+    };
+    let stable_rows = rows.len();
+    if stable_len < text.len() {
+        rows.extend(markdown_block_rows(
+            state,
+            &text[stable_len..],
+            theme,
+            width,
+        ));
+    }
+    (rows, stable_len, stable_rows)
+}
+
+fn markdown_rows(
+    state: &State,
+    transcript: &Transcript,
+    index: usize,
+    text: &str,
+    theme: &Theme,
+    width: u16,
+) -> Rc<Vec<Row>> {
+    let key = (transcript.generation, index);
+    if let Some(rows) = state
+        .markdown_cache
+        .borrow_mut()
+        .lookup(key, theme, width)
+        .filter(|entry| entry.source.as_ref() == text)
+        .map(|entry| entry.rows)
+    {
+        return rows;
+    }
+    let previous = state.markdown_cache.borrow_mut().take(key, theme, width);
+    let (rows, stable_len, stable_rows) = markdown_append_rows(state, text, theme, width, previous);
+    let rows = Rc::new(rows);
+    state.markdown_cache.borrow_mut().insert(
+        key,
+        super::MarkdownEntry {
+            theme: theme.clone(),
+            width,
+            source: Rc::from(text),
+            rows: Rc::clone(&rows),
+            stable_len,
+            stable_rows,
+        },
+    );
+    rows
+}
+
+fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>> {
+    let key = (source.to_owned(), display);
+    if let Some(cached) = state.math_cache.borrow().get(&key) {
+        return cached.as_ref().map(|rows| rows.as_ref().clone());
+    }
+    let rendered = math::render(source, display).map(Rc::new);
+    let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
+    let mut cache = state.math_cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, rendered);
+    result
+}
+
+fn cached_mermaid(state: &State, source: &str, width: usize) -> Option<Vec<String>> {
+    let key = (source.to_owned(), width);
+    if let Some(cached) = state.mermaid_cache.borrow().get(&key) {
+        return cached.as_ref().map(|rows| rows.as_ref().clone());
+    }
+    let rendered = super::mermaid::flowchart(source, width).map(Rc::new);
+    let result = rendered.as_ref().map(|rows| rows.as_ref().clone());
+    let mut cache = state.mermaid_cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, rendered);
+    result
+}
+
+fn cached_code(
+    state: &State,
+    content: &str,
+    language: &str,
+    theme: &Theme,
+) -> Rc<Vec<Line<'static>>> {
+    let key = (content.to_owned(), language.to_owned(), theme.clone());
+    if let Some(cached) = state.code_cache.borrow().get(&key) {
+        return Rc::clone(cached);
+    }
+    let rendered = Rc::new(code_lines(content, language, theme));
+    let mut cache = state.code_cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, Rc::clone(&rendered));
+    rendered
 }
 
 pub(super) fn rows(
@@ -33,12 +311,24 @@ pub(super) fn rows(
     transcript: &Transcript,
     theme: &Theme,
     width: u16,
-) -> Vec<Rc<Row>> {
-    let skip = state.cleared_from.min(transcript.items.len());
-    transcript.prewarm_assistant_rows(theme, width, skip);
-    let mut rows = Vec::new();
-    let mut items = transcript.items.iter().enumerate().skip(skip).peekable();
+    start_item: usize,
+    mut rows: Vec<Row>,
+    stable_items: usize,
+) -> (Vec<Row>, usize) {
+    let skip = state
+        .cleared_from
+        .min(transcript.items.len())
+        .max(start_item);
+    let mut items = transcript.items[skip..]
+        .iter()
+        .enumerate()
+        .map(move |(offset, item)| (skip + offset, item))
+        .peekable();
+    let mut stable_rows = (start_item >= stable_items).then_some(rows.len());
     while let Some((index, item)) = items.next() {
+        if index == stable_items && stable_rows.is_none() {
+            stable_rows = Some(rows.len());
+        }
         if is_work(item) {
             let mut group = vec![(index, item)];
             while items.peek().is_some_and(|(_, item)| is_work(item)) {
@@ -82,17 +372,13 @@ pub(super) fn rows(
                         theme.pair(Role::MessageUser, Role::MessageUserBg),
                         width,
                     );
-                    if let Some(first) = rows.get_mut(start)
-                        && let Some(first) = Rc::get_mut(first)
-                    {
+                    if let Some(first) = rows.get_mut(start) {
                         first.user_marker = true;
                     }
                 }
                 Item::Assistant(text) => {
-                    let finalized = index + 1 < transcript.items.len();
                     rows.extend(
-                        transcript
-                            .assistant_rows(index, text, finalized, theme, width)
+                        markdown_rows(state, transcript, index, text, theme, width)
                             .iter()
                             .cloned(),
                     );
@@ -242,7 +528,12 @@ pub(super) fn rows(
         }
         rows.push(blank());
     }
-    rows
+    let stable_rows = stable_rows.unwrap_or(if stable_items >= transcript.items.len() {
+        rows.len()
+    } else {
+        0
+    });
+    (rows, stable_rows)
 }
 
 pub(super) fn thinking(
@@ -251,7 +542,7 @@ pub(super) fn thinking(
     frame: i64,
     theme: &Theme,
     width: u16,
-) -> Vec<Rc<Row>> {
+) -> Vec<Row> {
     let commands: Vec<String> = transcript
         .map(|transcript| {
             let turn = transcript
@@ -310,13 +601,12 @@ pub(super) fn thinking(
     rows
 }
 
-#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Banner {
     pub facts: Vec<(&'static str, String)>,
     pub tips: Vec<String>,
 }
 
-pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Rc<Row>> {
+pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
     let mut rows = vec![blank()];
     push(
         &mut rows,
@@ -369,40 +659,30 @@ pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Rc<Row>>
     rows
 }
 
-fn blank() -> Rc<Row> {
-    Rc::new(Row {
-        line: Line::default(),
+fn blank() -> Row {
+    Row {
+        line: Rc::new(Line::default()),
         fold: None,
         user_marker: false,
         copy: None,
-    })
+    }
 }
 
-fn plain(rows: &mut Vec<Rc<Row>>, text: &str, style: Style, width: u16) {
+fn plain(rows: &mut Vec<Row>, text: &str, style: Style, width: u16) {
     for line in text.split('\n') {
         push(rows, Line::styled(line.to_owned(), style), None, width);
     }
 }
 
-fn push(rows: &mut Vec<Rc<Row>>, line: Line<'static>, fold: Option<Fold>, width: u16) {
-    push_copy(rows, line, fold, width, None);
-}
-
-fn push_copy(
-    rows: &mut Vec<Rc<Row>>,
-    line: Line<'static>,
-    fold: Option<Fold>,
-    width: u16,
-    copy: Option<Arc<str>>,
-) {
+fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16) {
     let width = usize::from(width.max(1));
     if line.width() <= width {
-        rows.push(Rc::new(Row {
-            line,
+        rows.push(Row {
+            line: Rc::new(line),
             fold,
             user_marker: false,
-            copy,
-        }));
+            copy: None,
+        });
         return;
     }
     let cells: Vec<(char, Style)> = line
@@ -438,12 +718,12 @@ fn push_copy(
                 _ => spans.push(Span::styled(c.to_string(), style)),
             }
         }
-        rows.push(Rc::new(Row {
-            line: Line::from(spans).style(line.style),
+        rows.push(Row {
+            line: Rc::new(Line::from(spans).style(line.style)),
             fold,
             user_marker: false,
-            copy: copy.clone(),
-        }));
+            copy: None,
+        });
         start = end;
     }
 }
@@ -617,50 +897,12 @@ fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn memoized<K: PartialEq, V: Clone>(
-    cache: &RefCell<Vec<(K, V)>>,
-    key: K,
-    compute: impl FnOnce() -> V,
-) -> V {
-    if let Some((_, value)) = cache.borrow().iter().find(|(cached, _)| *cached == key) {
-        return value.clone();
-    }
-    let value = compute();
-    let mut cache = cache.borrow_mut();
-    if cache.len() >= 64 {
-        cache.remove(0);
-    }
-    cache.push((key, value.clone()));
-    value
-}
-
-fn math_rows(source: &str, display: bool) -> Option<Vec<String>> {
-    thread_local! {
-        static CACHE: MemoCache<(String, bool)> =
-            const { RefCell::new(Vec::new()) };
-    }
-    CACHE.with(|cache| {
-        memoized(cache, (source.to_owned(), display), || {
-            math::render(source, display).map(Rc::new)
-        })
-        .map(|rows| rows.as_ref().clone())
-    })
-}
-
-fn flowchart_rows(source: &str, width: usize) -> Option<Vec<String>> {
-    thread_local! {
-        static CACHE: MemoCache<(String, usize)> =
-            const { RefCell::new(Vec::new()) };
-    }
-    CACHE.with(|cache| {
-        memoized(cache, (source.to_owned(), width), || {
-            super::mermaid::flowchart(source, width).map(Rc::new)
-        })
-        .map(|rows| rows.as_ref().clone())
-    })
-}
-
-fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option<Arc<str>>)> {
+fn markdown(
+    state: &State,
+    text: &str,
+    theme: &Theme,
+    width: u16,
+) -> Vec<(Line<'static>, Option<Rc<str>>)> {
     let (text, explicit) = math::delimit(text);
     let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
@@ -682,15 +924,15 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                             .map_or(span.content.as_ref(), |(_, source)| source.as_str())
                     })
                     .collect();
-                Arc::from(text)
+                Rc::from(text)
             });
             raw.clear();
             lines.push((Line::from(std::mem::take(line)), copy));
         };
     let block = |rows: Vec<String>, style: Style, source: String| {
-        let source: Arc<str> = Arc::from(source);
+        let source: Rc<str> = Rc::from(source);
         rows.into_iter()
-            .map(move |row| (Line::styled(row, style), Some(Arc::clone(&source))))
+            .map(move |row| (Line::styled(row, style), Some(Rc::clone(&source))))
     };
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
@@ -698,7 +940,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
             match event {
                 Event::End(TagEnd::CodeBlock) => {
                     if language.eq_ignore_ascii_case("mermaid")
-                        && let Some(diagram) = flowchart_rows(content, width.into())
+                        && let Some(diagram) = cached_mermaid(state, content, width.into())
                     {
                         lines.extend(block(
                             diagram,
@@ -707,8 +949,9 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                         ));
                     } else {
                         lines.extend(
-                            code_lines(content, language, theme)
-                                .into_iter()
+                            cached_code(state, content, language, theme)
+                                .iter()
+                                .cloned()
                                 .map(|line| (line, None)),
                         );
                     }
@@ -796,7 +1039,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                 let source_text = &text[range.clone()];
                 let rendered = (explicit.contains(&range.start)
                     || math::looks_like_math(&source, text[range.end..].chars().next()))
-                .then(|| math_rows(&source, false))
+                .then(|| cached_math(state, &source, false))
                 .flatten();
                 match rendered {
                     Some(rows) => {
@@ -819,9 +1062,9 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                 }
                 let fits =
                     |rows: &Vec<String>| rows.iter().all(|row| row.width() + 2 <= width.into());
-                match math_rows(&source, true)
+                match cached_math(state, &source, true)
                     .filter(fits)
-                    .or_else(|| math_rows(&source, false))
+                    .or_else(|| cached_math(state, &source, false))
                 {
                     Some(rows) => lines.extend(block(
                         rows.into_iter().map(|row| format!("  {row}")).collect(),
@@ -854,137 +1097,252 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
     lines
 }
 
-struct CodeKey {
-    content: String,
-    language: String,
-    theme: Theme,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeToken {
+    Base,
+    Comment,
+    String,
+    Keyword,
+    Constant,
 }
 
-type CodeCache = RefCell<Vec<(CodeKey, Rc<Vec<Line<'static>>>)>>;
-type MemoCache<K> = RefCell<Vec<(K, Option<Rc<Vec<String>>>)>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexerState {
+    Normal,
+    BlockComment,
+}
+
+struct CodeLexer {
+    line_comments: &'static [&'static str],
+    block_comment: Option<(&'static str, &'static str)>,
+    state: LexerState,
+}
+
+impl CodeLexer {
+    fn new(language: &str) -> Self {
+        let normalized = language.trim_start_matches('.').to_ascii_lowercase();
+        let (line_comments, block_comment) = match normalized.as_str() {
+            "py" | "python" | "rb" | "ruby" | "sh" | "bash" | "zsh" | "shell" | "yaml" | "yml"
+            | "toml" | "nix" | "r" | "make" | "makefile" | "dockerfile" => (&["#"][..], None),
+            "sql" | "lua" | "haskell" | "hs" => (&["--"][..], Some(("/*", "*/"))),
+            "html" | "xml" | "vue" | "svelte" | "markdown" | "md" => {
+                (&[][..], Some(("<!--", "-->")))
+            }
+            _ => (&["//"][..], Some(("/*", "*/"))),
+        };
+        Self {
+            line_comments,
+            block_comment,
+            state: LexerState::Normal,
+        }
+    }
+
+    fn line<'a>(&mut self, text: &'a str) -> Vec<(CodeToken, &'a str)> {
+        let bytes = text.as_bytes();
+        let mut tokens = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            if self.state == LexerState::BlockComment
+                && let Some((_, close)) = self.block_comment
+            {
+                let end = find_bytes(bytes, index, close.as_bytes()).unwrap_or(bytes.len());
+                let token_end = if end < bytes.len() {
+                    end + close.len()
+                } else {
+                    end
+                };
+                tokens.push((CodeToken::Comment, &text[index..token_end]));
+                index = token_end;
+                if end < bytes.len() {
+                    self.state = LexerState::Normal;
+                }
+                continue;
+            }
+            if let Some((open, close)) = self.block_comment
+                && bytes[index..].starts_with(open.as_bytes())
+            {
+                let end =
+                    find_bytes(bytes, index + open.len(), close.as_bytes()).unwrap_or(bytes.len());
+                let token_end = if end < bytes.len() {
+                    end + close.len()
+                } else {
+                    end
+                };
+                tokens.push((CodeToken::Comment, &text[index..token_end]));
+                if end == bytes.len() {
+                    self.state = LexerState::BlockComment;
+                }
+                index = token_end;
+                continue;
+            }
+            if self
+                .line_comments
+                .iter()
+                .any(|prefix| bytes[index..].starts_with(prefix.as_bytes()))
+            {
+                tokens.push((CodeToken::Comment, &text[index..]));
+                break;
+            }
+            if matches!(bytes[index], b'"' | b'\'') {
+                let quote = bytes[index];
+                let end = string_end(bytes, index + 1, quote);
+                let token_end = if end < bytes.len() { end + 1 } else { end };
+                tokens.push((CodeToken::String, &text[index..token_end]));
+                index = token_end;
+                continue;
+            }
+            if bytes[index].is_ascii_digit() {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'.' | b'_'))
+                {
+                    index += 1;
+                }
+                tokens.push((CodeToken::Constant, &text[start..index]));
+                continue;
+            }
+            if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                let word = &text[start..index];
+                let token = if is_keyword(word) {
+                    CodeToken::Keyword
+                } else if matches!(
+                    word,
+                    "true" | "false" | "null" | "None" | "nil" | "undefined"
+                ) {
+                    CodeToken::Constant
+                } else {
+                    CodeToken::Base
+                };
+                tokens.push((token, word));
+                continue;
+            }
+
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && !bytes[index].is_ascii_alphanumeric()
+                && !matches!(bytes[index], b'_' | b'"' | b'\'')
+                && !self
+                    .line_comments
+                    .iter()
+                    .any(|prefix| bytes[index..].starts_with(prefix.as_bytes()))
+                && !self
+                    .block_comment
+                    .is_some_and(|(open, _)| bytes[index..].starts_with(open.as_bytes()))
+            {
+                index += 1;
+            }
+            tokens.push((CodeToken::Base, &text[start..index]));
+        }
+        tokens
+    }
+}
+
+fn find_bytes(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    haystack
+        .get(start..)?
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|position| start + position)
+}
+
+fn string_end(bytes: &[u8], mut index: usize, quote: u8) -> usize {
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+        } else if bytes[index] == quote {
+            return index;
+        } else {
+            index += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "def"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "fn"
+            | "for"
+            | "func"
+            | "function"
+            | "if"
+            | "impl"
+            | "import"
+            | "in"
+            | "interface"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "mut"
+            | "new"
+            | "package"
+            | "pub"
+            | "return"
+            | "static"
+            | "struct"
+            | "switch"
+            | "trait"
+            | "try"
+            | "type"
+            | "use"
+            | "var"
+            | "where"
+            | "while"
+            | "yield"
+    )
+}
 
 fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>> {
-    thread_local! {
-        static CACHE: CodeCache = const { RefCell::new(Vec::new()) };
-    }
-    if let Some(lines) = CACHE.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(key, _)| {
-                key.content == content && key.language == language && key.theme == *theme
-            })
-            .map(|(_, lines)| Rc::clone(lines))
-    }) {
-        return lines.as_ref().clone();
-    }
-    static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
     let base = theme.pair(Role::MarkdownCode, Role::MarkdownCodeBg);
-    let plain = |lines: &mut Vec<Line<'static>>| {
-        lines.extend(
-            content
-                .lines()
-                .map(|line| Line::styled(line.replace('\t', "    "), base)),
-        );
-    };
-    let line_count = content.lines().count();
-    if content.len() > 512 * 1024
-        || line_count > 10_000
-        || content.lines().any(|line| line.len() > 4 * 1024)
-    {
-        let mut lines = Vec::new();
-        plain(&mut lines);
-        return lines;
-    }
     if language.is_empty() {
-        let mut lines = Vec::new();
-        plain(&mut lines);
-        return lines;
+        return content
+            .lines()
+            .map(|line| Line::styled(line.replace('\t', "    "), base))
+            .collect();
     }
-    let Some(syntax) = SYNTAXES.find_syntax_by_token(language) else {
-        let mut lines = Vec::new();
-        plain(&mut lines);
-        return lines;
-    };
-    let mut parser = ParseState::new(syntax);
-    let mut stack = ScopeStack::new();
-    let lines: Vec<Line<'static>> = content
-        .split_inclusive('\n')
+    let mut lexer = CodeLexer::new(language);
+    content
+        .lines()
         .map(|line| {
-            let Ok(ops) = parser.parse_line(line, &SYNTAXES) else {
-                return Line::styled(line.trim_end_matches('\n').replace('\t', "    "), base);
-            };
-            let text = line.trim_end_matches('\n');
             let mut segments = Vec::new();
-            let mut start = 0;
-            for (position, op) in ops {
-                let end = position.min(text.len());
-                if end > start {
-                    segments.push(code_span(&text[start..end], &stack, theme));
-                    start = end;
-                }
-                let _ = stack.apply(&op);
-            }
-            if start < text.len() {
-                segments.push(code_span(&text[start..], &stack, theme));
+            for (token, text) in lexer.line(line) {
+                let role = match token {
+                    CodeToken::Base => Role::MarkdownCode,
+                    CodeToken::Comment => Role::TextMuted,
+                    CodeToken::String => Role::Success,
+                    CodeToken::Keyword => Role::Accent,
+                    CodeToken::Constant => Role::Warning,
+                };
+                segments.push(Span::styled(
+                    text.replace('\t', "    "),
+                    theme.pair(role, Role::MarkdownCodeBg),
+                ));
             }
             Line::from(segments).style(base)
         })
-        .collect();
-    if content.len() <= 64 * 1024 {
-        let lines = Rc::new(lines);
-        CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= 64 {
-                cache.remove(0);
-            }
-            cache.push((
-                CodeKey {
-                    content: content.to_owned(),
-                    language: language.to_owned(),
-                    theme: theme.clone(),
-                },
-                Rc::clone(&lines),
-            ));
-        });
-        return lines.as_ref().clone();
-    }
-    lines
-}
-
-fn scope_head(scope: Scope, expected: Scope) -> bool {
-    scope.atom_at(0) == expected.atom_at(0)
-}
-
-fn code_span(text: &str, stack: &ScopeStack, theme: &Theme) -> Span<'static> {
-    static COMMENT: LazyLock<Scope> = LazyLock::new(|| Scope::new("comment").unwrap());
-    static STRING: LazyLock<Scope> = LazyLock::new(|| Scope::new("string").unwrap());
-    static KEYWORD: LazyLock<Scope> = LazyLock::new(|| Scope::new("keyword").unwrap());
-    static STORAGE: LazyLock<Scope> = LazyLock::new(|| Scope::new("storage").unwrap());
-    static CONSTANT: LazyLock<Scope> = LazyLock::new(|| Scope::new("constant").unwrap());
-    let role = stack
-        .as_slice()
-        .iter()
-        .rev()
-        .find_map(|scope| {
-            let scope = *scope;
-            if scope_head(scope, *COMMENT) {
-                Some(Role::TextMuted)
-            } else if scope_head(scope, *STRING) {
-                Some(Role::Success)
-            } else if scope_head(scope, *KEYWORD) || scope_head(scope, *STORAGE) {
-                Some(Role::Accent)
-            } else if scope_head(scope, *CONSTANT) {
-                Some(Role::Warning)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(Role::MarkdownCode);
-    Span::styled(
-        text.replace('\t', "    "),
-        theme.pair(role, Role::MarkdownCodeBg),
-    )
+        .collect()
 }
 
 #[cfg(test)]
@@ -992,17 +1350,165 @@ mod tests {
     use super::*;
 
     fn rendered(text: &str, width: u16) -> Vec<String> {
-        markdown(text, &Theme::dark(), width)
+        markdown(&State::default(), text, &Theme::dark(), width)
             .iter()
             .map(|(line, _)| line.to_string().trim_end().to_owned())
             .collect()
     }
 
     #[test]
+    fn cached_blocks_match_full_markdown_rendering() {
+        let text = "## Heading\n\nInline math: $e^{x}$.\n\n$$\\frac{a}{b}$$\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nfinal paragraph";
+        let state = State::default();
+        let theme = Theme::dark();
+        let direct = markdown_item_rows(&state, text, &theme, 80);
+        let blocked = markdown_block_rows(&state, text, &theme, 80);
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&blocked), rows(&direct));
+    }
+
+    #[test]
+    fn html_blocks_disable_block_splitting() {
+        assert_eq!(
+            safe_markdown_blocks("<pre>\n$$a/b$$\n\nmore\n</pre>\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn reference_links_disable_block_splitting() {
+        assert_eq!(
+            safe_markdown_blocks("[site][docs]\n\n[docs]: https://example.com\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn shorter_fence_does_not_close_a_longer_fence() {
+        let text = "````text\nbefore\n\n```\nstill code\n````";
+        assert_eq!(
+            safe_markdown_blocks(text).map(|blocks| blocks.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn repeated_cached_blocks_have_distinct_copy_identities() {
+        let block = "```mermaid\nflowchart LR\nA --> B\n```";
+        let text = format!("{block}\n\n{block}");
+        let rows = markdown_block_rows(&State::default(), &text, &Theme::dark(), 80);
+        let copies: Vec<Rc<str>> = rows.iter().filter_map(|row| row.copy.clone()).collect();
+        let first = copies.first().expect("mermaid rows copy their source");
+        assert!(
+            copies
+                .iter()
+                .any(|copy| !Rc::ptr_eq(copy, first) && copy.as_ref() == first.as_ref())
+        );
+    }
+
+    #[test]
+    fn lightweight_code_highlighting_marks_common_tokens() {
+        let theme = Theme::dark();
+        let lines = code_lines(
+            "fn main() {\n    // compute\n    let text = \"value\";\n    let count = 42;\n}",
+            "rust",
+            &theme,
+        );
+        assert_eq!(
+            lines[0].spans[0].style,
+            theme.pair(Role::Accent, Role::MarkdownCodeBg)
+        );
+        assert!(lines[1].spans.iter().any(|span| {
+            span.style == theme.pair(Role::TextMuted, Role::MarkdownCodeBg)
+                && span.content.contains("// compute")
+        }));
+        assert!(lines[2].spans.iter().any(|span| {
+            span.style == theme.pair(Role::Success, Role::MarkdownCodeBg)
+                && span.content.contains("\"value\"")
+        }));
+        assert!(lines[3].spans.iter().any(|span| {
+            span.style == theme.pair(Role::Warning, Role::MarkdownCodeBg)
+                && span.content.contains("42")
+        }));
+    }
+
+    #[test]
+    fn multiline_comments_preserve_their_closing_delimiter() {
+        let lines = code_lines("/* start\nmiddle\nend */ after", "rust", &Theme::dark());
+        let rendered = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rendered, ["/* start", "middle", "end */ after"]);
+    }
+
+    #[test]
+    fn streamed_display_math_matches_full_markdown_rendering() {
+        let text = "before\n\n$$a/b$$\n\nafter";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            if !text.is_char_boundary(end) {
+                continue;
+            }
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_blank_lines_do_not_split_streamed_markdown() {
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        markdown_rows(&state, &transcript, 0, "alpha\n ", &theme, 80);
+        let text = "alpha\n beta";
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| row.line.to_string().trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&markdown_rows(&state, &transcript, 0, text, &theme, 80)),
+            rows(&markdown_item_rows(&State::default(), text, &theme, 80))
+        );
+    }
+
+    #[test]
+    fn markdown_item_cache_stays_bounded() {
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        for index in 0..300 {
+            markdown_rows(&state, &transcript, index, "plain reply", &theme, 80);
+        }
+        assert_eq!(state.markdown_cache.borrow().entries.len(), 256);
+    }
+
+    #[test]
     fn rendered_math_and_diagrams_copy_as_their_source() {
         let reply =
             "See $e^{x}$ here.\n\n$$\\frac{a}{b}$$\n\n```mermaid\nflowchart LR\nA --> B\n```";
-        let copies: Vec<Option<String>> = markdown(reply, &Theme::dark(), 80)
+        let copies: Vec<Option<String>> = markdown(&State::default(), reply, &Theme::dark(), 80)
             .into_iter()
             .map(|(_, copy)| copy.map(|copy| copy.to_string()))
             .collect();
@@ -1014,7 +1520,11 @@ mod tests {
             copies[4].as_deref(),
             Some("```mermaid\nflowchart LR\nA --> B\n```")
         );
-        assert!(markdown("plain words", &Theme::dark(), 80)[0].1.is_none());
+        assert!(
+            markdown(&State::default(), "plain words", &Theme::dark(), 80)[0]
+                .1
+                .is_none()
+        );
     }
 
     #[test]

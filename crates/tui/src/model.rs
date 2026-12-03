@@ -2,8 +2,8 @@ use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
-    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend, TokenUsage,
-    UsageState,
+    PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend,
+    TokenUsage, UsageState,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -28,8 +28,8 @@ pub enum Attention {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
-    pub projects: Vec<Project>,
-    pub sessions: Vec<SessionMeta>,
+    pub(crate) projects: Vec<Project>,
+    pub(crate) sessions: Vec<SessionMeta>,
     pub status: HashMap<SessionId, SessionStatus>,
     pub unread: HashSet<SessionId>,
     pub attention_pending: HashSet<SessionId>,
@@ -40,6 +40,7 @@ pub struct Model {
     pub configs: HashMap<SessionId, SessionConfig>,
     pub goals: HashMap<SessionId, SessionGoal>,
     pub transcripts: HashMap<SessionId, Transcript>,
+    pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
     pub mcp: HashMap<AccountId, Vec<McpServerStatus>>,
@@ -47,7 +48,9 @@ pub struct Model {
     pub workspace: Option<ProjectId>,
     pub now: DateTime<Utc>,
     session_order_revision: u64,
+    account_revision: u64,
     session_order_cache: SessionOrderCache,
+    lookup_cache: LookupCache,
 }
 
 #[derive(Clone, Default)]
@@ -65,13 +68,33 @@ impl PartialEq for SessionOrderCache {
     }
 }
 
+#[derive(Clone, Default)]
+struct LookupCache(RefCell<Option<Rc<Lookup>>>);
+
+impl std::fmt::Debug for LookupCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LookupCache").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for LookupCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Lookup {
+    revision: u64,
+    sessions: HashMap<SessionId, usize>,
+    projects: HashMap<ProjectId, usize>,
+}
+
 #[derive(Clone, Debug)]
 struct SessionOrder {
     revision: u64,
     projects: Vec<usize>,
     groups: Vec<(usize, Vec<usize>)>,
-    project_index: HashMap<ProjectId, usize>,
-    session_index: HashMap<SessionId, usize>,
 }
 
 impl Model {
@@ -90,6 +113,7 @@ impl Model {
             configs: HashMap::new(),
             goals: HashMap::new(),
             transcripts: HashMap::new(),
+            prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
             mcp: HashMap::new(),
@@ -97,8 +121,37 @@ impl Model {
             workspace: None,
             now,
             session_order_revision: 0,
+            account_revision: 0,
             session_order_cache: SessionOrderCache::default(),
+            lookup_cache: LookupCache::default(),
         }
+    }
+
+    fn lookup(&self) -> Rc<Lookup> {
+        if let Some(lookup) = self.lookup_cache.0.borrow().as_ref()
+            && lookup.revision == self.session_order_revision
+        {
+            return Rc::clone(lookup);
+        }
+        let lookup = Rc::new(Lookup {
+            revision: self.session_order_revision,
+            sessions: self
+                .sessions()
+                .enumerate()
+                .map(|(index, session)| (session.id, index))
+                .collect(),
+            projects: self
+                .projects()
+                .enumerate()
+                .map(|(index, project)| (project.id, index))
+                .collect(),
+        });
+        *self.lookup_cache.0.borrow_mut() = Some(Rc::clone(&lookup));
+        lookup
+    }
+
+    pub(crate) fn sidebar_revisions(&self) -> (u64, u64) {
+        (self.session_order_revision, self.account_revision)
     }
 
     pub(crate) fn session_order_revision(&self) -> u64 {
@@ -122,9 +175,13 @@ impl Model {
                 self.capabilities = snapshot.capabilities.into_iter().collect();
                 self.workspace = snapshot.workspace;
                 self.session_order_revision += 1;
+                self.account_revision += 1;
                 self.forget_missing_sessions();
             }
-            EngineEvent::AccountUpserted(account) => upsert(&mut self.accounts, account, |a| a.id),
+            EngineEvent::AccountUpserted(account) => {
+                upsert(&mut self.accounts, account, |a| a.id);
+                self.account_revision += 1;
+            }
             EngineEvent::AccountRemoved(account) => {
                 self.accounts.retain(|known| known.id != account);
                 self.usage.remove(&account);
@@ -132,6 +189,7 @@ impl Model {
                 self.spend.remove(&account);
                 self.capabilities.remove(&account);
                 self.mcp.remove(&account);
+                self.account_revision += 1;
             }
             EngineEvent::ProjectUpserted(project) => {
                 upsert(&mut self.projects, project, |p| p.id);
@@ -140,6 +198,9 @@ impl Model {
             EngineEvent::ProjectRemoved(project) => {
                 self.projects.retain(|known| known.id != project);
                 self.session_order_revision += 1;
+            }
+            EngineEvent::PromptCommands { session, commands } => {
+                self.prompt_commands.insert(session, commands);
             }
             EngineEvent::SessionUpserted(session) => {
                 upsert(&mut self.sessions, session, |s| s.id);
@@ -173,6 +234,7 @@ impl Model {
                 capabilities,
             } => {
                 self.capabilities.insert(account, capabilities);
+                self.account_revision += 1;
             }
             EngineEvent::SessionReplaced { old, new } => {
                 let id = new.id;
@@ -247,6 +309,7 @@ impl Model {
                     self.usage_read_at.remove(&account);
                 }
                 self.usage.insert(account, state);
+                self.account_revision += 1;
             }
             EngineEvent::TokenSpend { account, spend } => {
                 self.spend.insert(account, spend);
@@ -311,18 +374,38 @@ impl Model {
         })
     }
 
+    pub fn projects(&self) -> impl Iterator<Item = &Project> {
+        self.projects.iter()
+    }
+
+    pub fn sessions(&self) -> impl Iterator<Item = &SessionMeta> {
+        self.sessions.iter()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sessions_mut(&mut self) -> impl Iterator<Item = &mut SessionMeta> {
+        self.session_order_revision += 1;
+        self.sessions.iter_mut()
+    }
+
+    pub(crate) fn set_session_branch(&mut self, id: SessionId, branch: Option<String>) {
+        if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
+            session.branch = branch;
+        }
+    }
+
     pub fn project(&self, id: ProjectId) -> Option<&Project> {
-        self.session_order()
-            .project_index
+        self.lookup()
+            .projects
             .get(&id)
-            .map(|&index| &self.projects[index])
+            .and_then(|&index| self.projects.get(index))
     }
 
     pub fn session(&self, id: SessionId) -> Option<&SessionMeta> {
-        self.session_order()
-            .session_index
+        self.lookup()
+            .sessions
             .get(&id)
-            .map(|&index| &self.sessions[index])
+            .and_then(|&index| self.sessions.get(index))
     }
 
     pub fn active_session(&self) -> Option<&SessionMeta> {
@@ -372,23 +455,10 @@ impl Model {
     }
 
     pub fn attention_count(&self) -> usize {
-        if self.attention_pending.is_empty() && self.unread.is_empty() && self.status.is_empty() {
-            return 0;
-        }
-        let mut candidates: HashSet<SessionId> = self.attention_pending.iter().copied().collect();
-        candidates.extend(self.unread.iter().copied());
-        candidates.extend(self.status.iter().filter_map(|(session, status)| {
-            matches!(
-                status,
-                SessionStatus::WaitingPermission | SessionStatus::Failed
-            )
-            .then_some(*session)
-        }));
-        candidates
-            .into_iter()
-            .filter(|session| Some(*session) != self.active)
-            .filter(|session| self.session(*session).is_some_and(|meta| !meta.archived))
-            .filter(|session| self.attention(*session).is_some())
+        self.sessions()
+            .filter(|session| !session.archived)
+            .filter(|session| Some(session.id) != self.active)
+            .filter(|session| self.attention(session.id).is_some())
             .count()
     }
 
@@ -413,8 +483,7 @@ impl Model {
 
     pub fn sessions_of(&self, project: ProjectId) -> Vec<&SessionMeta> {
         let mut sessions: Vec<&SessionMeta> = self
-            .sessions
-            .iter()
+            .sessions()
             .filter(|session| session.project == project && !session.archived)
             .collect();
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.title.cmp(&b.title)));
@@ -435,9 +504,7 @@ impl Model {
 
         let mut newest = HashMap::new();
         let mut grouped: HashMap<ProjectId, Vec<usize>> = HashMap::new();
-        let mut session_index = HashMap::new();
         for (index, session) in self.sessions.iter().enumerate() {
-            session_index.entry(session.id).or_insert(index);
             if session.archived {
                 continue;
             }
@@ -472,18 +539,10 @@ impl Model {
                 (project, sessions)
             })
             .collect();
-        let project_index = self
-            .projects
-            .iter()
-            .enumerate()
-            .map(|(index, project)| (project.id, index))
-            .collect();
         let order = Rc::new(SessionOrder {
             revision: self.session_order_revision,
             projects,
             groups,
-            project_index,
-            session_index,
         });
         *self.session_order_cache.0.borrow_mut() = Some(Rc::clone(&order));
         order
@@ -611,5 +670,37 @@ mod tests {
             model.sessions_by_project_newest_first()[0].1[0].id,
             SessionId::from_u128(3)
         );
+    }
+
+    #[test]
+    fn session_and_project_lookups_refresh_after_upserts() {
+        let project = project(1, "first");
+        let session = session(2, project.id, 10, false);
+        let session_id = session.id;
+        let project_id = project.id;
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![project],
+            sessions: vec![session],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+        assert_eq!(model.session(session_id).unwrap().title, "session-2");
+        assert_eq!(model.project(project_id).unwrap().name, "first");
+
+        let mut renamed_session = model.session(session_id).unwrap().clone();
+        renamed_session.title = "renamed-session".into();
+        model.apply(EngineEvent::SessionUpserted(renamed_session));
+        assert_eq!(model.session(session_id).unwrap().title, "renamed-session");
+
+        let mut renamed_project = model.project(project_id).unwrap().clone();
+        renamed_project.name = "renamed-project".into();
+        model.apply(EngineEvent::ProjectUpserted(renamed_project));
+        assert_eq!(model.project(project_id).unwrap().name, "renamed-project");
+
+        model.apply(EngineEvent::SessionRemoved(session_id));
+        assert!(model.session(session_id).is_none());
     }
 }

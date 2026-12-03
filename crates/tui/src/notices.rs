@@ -55,7 +55,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             let seconds = match notice.level {
                 NoticeLevel::Error | NoticeLevel::Warning => 10,
-                NoticeLevel::Info | NoticeLevel::Success => 5,
+                NoticeLevel::Info | NoticeLevel::Hint | NoticeLevel::Success => 5,
             };
             state.entries.push_back(Entry {
                 notice,
@@ -102,6 +102,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     for (row, entry) in (area.y..area.bottom()).zip(state.entries.iter().rev().take(3)) {
         let role = match entry.notice.level {
             NoticeLevel::Info => Role::Info,
+            NoticeLevel::Hint => Role::TextMuted,
             NoticeLevel::Success => Role::Success,
             NoticeLevel::Warning => Role::Warning,
             NoticeLevel::Error => Role::Error,

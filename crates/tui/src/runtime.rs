@@ -7,7 +7,7 @@ use crate::prefs::Prefs;
 use crate::theme::{ColorDepth, Theme};
 use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
 use chrono::Utc;
-use color_eyre::Result;
+use eyre::Result;
 use futures_util::StreamExt;
 use hl_core::{EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId};
 use hl_engine::EngineHandle;
@@ -535,7 +535,6 @@ async fn event_loop(
                 }
             };
             if let Some(text) = failure {
-                tracing::warn!("{text}");
                 let _ = actions.send(Action::Notify(Notice {
                     level: NoticeLevel::Error,
                     text,

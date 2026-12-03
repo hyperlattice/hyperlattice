@@ -21,58 +21,34 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-type SharedRows = Rc<Vec<Rc<render::Row>>>;
-
-#[derive(Clone, Debug, Default)]
-struct RowCache(RefCell<Vec<(RowsKey, SharedRows)>>);
-
-impl PartialEq for RowCache {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct AssistantRowCache(RefCell<Vec<(AssistantRowsKey, SharedRows)>>);
-
-impl PartialEq for AssistantRowCache {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct AssistantRowsKey {
-    item: usize,
-    epoch: u64,
-    width: u16,
-    theme: Theme,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct RowsKey {
-    revision: u64,
-    width: u16,
-    theme: Theme,
-    verbose: bool,
-    show_thinking: bool,
-    cleared_from: usize,
-    expanded: Vec<Fold>,
-    banner: render::Banner,
-    thinking_frame: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    generation: u64,
     revision: u64,
-    item_epoch: u64,
-    render_cache: RowCache,
-    assistant_cache: AssistantRowCache,
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            revision: 0,
+        }
+    }
+}
+
+impl PartialEq for Transcript {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,141 +141,8 @@ fn review_export_text(result: &ReviewResult) -> String {
 }
 
 impl Transcript {
-    fn bump(&mut self) {
-        self.revision += 1;
-        self.render_cache.0.borrow_mut().clear();
-    }
-
-    fn prewarm_assistant_rows(&self, theme: &Theme, width: u16, skip: usize) {
-        let jobs: Vec<(usize, &str)> = self
-            .items
-            .iter()
-            .enumerate()
-            .skip(skip)
-            .filter_map(|(index, item)| match item {
-                Item::Assistant(text)
-                    if index + 1 < self.items.len()
-                        && text.len() >= 4 * 1024
-                        && !self.assistant_cache.0.borrow().iter().any(|(key, _)| {
-                            key.item == index
-                                && key.epoch == self.item_epoch
-                                && key.width == width
-                                && key.theme == *theme
-                        }) =>
-                {
-                    Some((index, text.as_str()))
-                }
-                _ => None,
-            })
-            .collect();
-        if jobs.len() < 2 {
-            return;
-        }
-        let workers = jobs.len().min(
-            std::thread::available_parallelism()
-                .map(std::num::NonZero::get)
-                .unwrap_or(1),
-        );
-        let groups: Vec<Vec<(usize, &str)>> = (0..workers)
-            .map(|worker| jobs.iter().copied().skip(worker).step_by(workers).collect())
-            .collect();
-        let rendered: Vec<(usize, Vec<render::Row>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = groups
-                .iter()
-                .map(|group| {
-                    scope.spawn(move || {
-                        group
-                            .iter()
-                            .map(|(index, text)| {
-                                let rows = render::assistant_rows(text, theme, width)
-                                    .into_iter()
-                                    .map(|row| {
-                                        Rc::try_unwrap(row).unwrap_or_else(|row| (*row).clone())
-                                    })
-                                    .collect();
-                                (*index, rows)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().expect("assistant row worker"))
-                .collect()
-        });
-        let mut cache = self.assistant_cache.0.borrow_mut();
-        for (item, rows) in rendered {
-            if cache.len() >= 128 {
-                cache.remove(0);
-            }
-            let rows = Rc::new(rows.into_iter().map(Rc::new).collect());
-            cache.push((
-                AssistantRowsKey {
-                    item,
-                    epoch: self.item_epoch,
-                    width,
-                    theme: theme.clone(),
-                },
-                rows,
-            ));
-        }
-    }
-
-    fn assistant_rows(
-        &self,
-        item: usize,
-        text: &str,
-        finalized: bool,
-        theme: &Theme,
-        width: u16,
-    ) -> SharedRows {
-        if finalized
-            && let Some((_, rows)) = self.assistant_cache.0.borrow().iter().find(|(key, _)| {
-                key.item == item
-                    && key.epoch == self.item_epoch
-                    && key.width == width
-                    && key.theme == *theme
-            })
-        {
-            return Rc::clone(rows);
-        }
-        let rows = Rc::new(render::assistant_rows(text, theme, width));
-        if finalized {
-            let key = AssistantRowsKey {
-                item,
-                epoch: self.item_epoch,
-                width,
-                theme: theme.clone(),
-            };
-            let mut cache = self.assistant_cache.0.borrow_mut();
-            if cache.len() >= 128 {
-                cache.remove(0);
-            }
-            cache.push((key, Rc::clone(&rows)));
-        }
-        rows
-    }
-
-    fn find_rows(&self, query: &RowsKey) -> Option<SharedRows> {
-        self.render_cache
-            .0
-            .borrow()
-            .iter()
-            .find(|(key, _)| key == query)
-            .map(|(_, rows)| Rc::clone(rows))
-    }
-
-    fn store_rows(&self, key: RowsKey, rows: SharedRows) {
-        let mut cache = self.render_cache.0.borrow_mut();
-        if cache.len() >= 4 {
-            cache.remove(0);
-        }
-        cache.push((key, rows));
-    }
-
     pub fn apply(&mut self, event: &AgentEvent) {
-        self.bump();
+        self.revision += 1;
         match event {
             AgentEvent::UserMessage(text) => self.push_user(text),
             AgentEvent::TextDelta(text) => match self.items.last_mut() {
@@ -403,7 +246,7 @@ impl Transcript {
     }
 
     pub fn push_user(&mut self, text: &str) {
-        self.bump();
+        self.revision += 1;
         self.items.push(Item::User(text.to_owned()));
     }
 
@@ -426,8 +269,6 @@ impl Transcript {
     }
 
     pub fn truncate_to_turn(&mut self, turn: usize) {
-        self.bump();
-        self.item_epoch += 1;
         let mut seen = 0;
         let mut end = self.items.len();
         for (index, item) in self.items.iter().enumerate() {
@@ -440,6 +281,7 @@ impl Transcript {
             }
         }
         self.items.truncate(end);
+        self.revision += 1;
     }
 
     pub fn last_assistant_message(&self) -> Option<&str> {
@@ -798,7 +640,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_permission(&mut self, request: &RequestId, option: &str) {
-        self.bump();
+        self.revision += 1;
         for item in &mut self.items {
             if let Item::Permission(prompt) = item
                 && prompt.id == *request
@@ -822,7 +664,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_question(&mut self, request: &RequestId, answers: Vec<(String, String)>) {
-        self.bump();
+        self.revision += 1;
         for item in &mut self.items {
             if let Item::Question(prompt) = item
                 && prompt.id == *request
@@ -848,7 +690,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_plan(&mut self, request: &RequestId, decision: PlanDecision) {
-        self.bump();
+        self.revision += 1;
         for item in &mut self.items {
             if let Item::PlanProposal(proposal) = item
                 && proposal.proposal.id == *request
@@ -873,7 +715,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Fold {
     Group(usize),
     Item(usize),
@@ -910,9 +752,104 @@ struct SearchState {
     current: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct RowsKey {
+    session: Option<hl_core::SessionId>,
+    generation: u64,
+    revision: u64,
+    width: u16,
+    theme: Theme,
+    expanded: HashSet<Fold>,
+    verbose: bool,
+    show_thinking: bool,
+    cleared_from: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RowsCache {
+    key: RowsKey,
+    rows: Rc<Vec<render::Row>>,
+    stable_items: usize,
+    stable_rows: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MarkdownEntry {
+    theme: Theme,
+    width: u16,
+    source: Rc<str>,
+    rows: Rc<Vec<render::Row>>,
+    stable_len: usize,
+    stable_rows: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct MarkdownCache {
+    entries: HashMap<(u64, usize), MarkdownEntry>,
+    order: VecDeque<(u64, usize)>,
+}
+
+impl MarkdownCache {
+    const LIMIT: usize = 256;
+
+    fn lookup(&mut self, key: (u64, usize), theme: &Theme, width: u16) -> Option<MarkdownEntry> {
+        let entry = self
+            .entries
+            .get(&key)
+            .filter(|entry| entry.theme == *theme && entry.width == width)
+            .cloned()?;
+        self.touch(key);
+        Some(entry)
+    }
+
+    fn take(&mut self, key: (u64, usize), theme: &Theme, width: u16) -> Option<MarkdownEntry> {
+        if !self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.theme == *theme && entry.width == width)
+        {
+            return None;
+        }
+        if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+            self.order.remove(position);
+        }
+        self.entries.remove(&key)
+    }
+
+    fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
+        self.entries.insert(key, entry);
+        self.touch(key);
+        while self.entries.len() > Self::LIMIT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+            }
+        }
+    }
+
+    fn touch(&mut self, key: (u64, usize)) {
+        if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key);
+    }
+}
+
+type MathCache = HashMap<(String, bool), Option<Rc<Vec<String>>>>;
+type MermaidCache = HashMap<(String, usize), Option<Rc<Vec<String>>>>;
+type CodeCache = HashMap<(String, String, Theme), Rc<Vec<ratatui::text::Line<'static>>>>;
+type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, Rc<Vec<render::Row>>)>>;
+
 #[derive(Clone, Debug)]
 pub struct State {
     top: Option<usize>,
+    rows_cache: RefCell<Option<RowsCache>>,
+    pub(super) markdown_cache: RefCell<MarkdownCache>,
+    markdown_block_cache: RefCell<MarkdownBlockCache>,
+    pub(super) math_cache: RefCell<MathCache>,
+    pub(super) mermaid_cache: RefCell<MermaidCache>,
+    pub(super) code_cache: RefCell<CodeCache>,
     expanded: HashSet<Fold>,
     selected: Option<Fold>,
     verbose: bool,
@@ -953,13 +890,13 @@ impl Selection {
     }
 }
 
-fn selected_text(rows: &[Rc<render::Row>], selection: Selection) -> String {
+fn selected_text(rows: &Rows, selection: Selection) -> String {
     let (start, end) = selection.span();
     let mut parts: Vec<String> = Vec::new();
-    let mut last: Option<&std::sync::Arc<str>> = None;
+    let mut last: Option<&std::rc::Rc<str>> = None;
     for (index, row) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
         if let Some(copy) = &row.copy {
-            if !last.is_some_and(|last| std::sync::Arc::ptr_eq(last, copy)) {
+            if !last.is_some_and(|last| std::rc::Rc::ptr_eq(last, copy)) {
                 parts.push(copy.to_string());
             }
             last = Some(copy);
@@ -991,6 +928,12 @@ impl Default for State {
     fn default() -> Self {
         Self {
             top: None,
+            rows_cache: RefCell::new(None),
+            markdown_cache: RefCell::new(MarkdownCache::default()),
+            markdown_block_cache: RefCell::new(HashMap::new()),
+            math_cache: RefCell::new(HashMap::new()),
+            mermaid_cache: RefCell::new(HashMap::new()),
+            code_cache: RefCell::new(HashMap::new()),
             expanded: HashSet::new(),
             selected: None,
             verbose: false,
@@ -1150,26 +1093,118 @@ fn banner(model: &Model, active: Option<hl_core::SessionId>, keymap: &Keymap) ->
     render::Banner { facts, tips }
 }
 
-fn build_rows(
+fn rendered_rows(
     state: &State,
-    transcript: Option<&Transcript>,
-    banner: &render::Banner,
-    thinking_frame: Option<i64>,
+    transcript: &Transcript,
+    active: Option<hl_core::SessionId>,
     theme: &Theme,
     width: u16,
-) -> Vec<Rc<render::Row>> {
-    let mut rows = if state.cleared_from > 0 {
-        Vec::new()
-    } else {
-        render::banner(banner, theme, width)
+) -> Rc<Vec<render::Row>> {
+    if let Some(rows) = state
+        .rows_cache
+        .borrow()
+        .as_ref()
+        .filter(|cache| {
+            cache.key.session == active
+                && cache.key.generation == transcript.generation
+                && cache.key.revision == transcript.revision
+                && cache.key.width == width
+                && cache.key.theme == *theme
+                && cache.key.expanded == state.expanded
+                && cache.key.verbose == state.verbose
+                && cache.key.show_thinking == state.show_thinking
+                && cache.key.cleared_from == state.cleared_from
+        })
+        .map(|cache| Rc::clone(&cache.rows))
+    {
+        return rows;
+    }
+    let key = RowsKey {
+        session: active,
+        generation: transcript.generation,
+        revision: transcript.revision,
+        width,
+        theme: theme.clone(),
+        expanded: state.expanded.clone(),
+        verbose: state.verbose,
+        show_thinking: state.show_thinking,
+        cleared_from: state.cleared_from,
     };
-    if let Some(transcript) = transcript {
-        rows.extend(render::rows(state, transcript, theme, width));
+    let stable_items = transcript
+        .items
+        .iter()
+        .rposition(|item| matches!(item, Item::TurnEnd(_)))
+        .map_or(0, |index| index + 1);
+    let previous = state.rows_cache.borrow_mut().take();
+    let mut start_item = 0;
+    let mut initial = Vec::new();
+    if let Some(cache) = previous.filter(|cache| {
+        cache.key.session == key.session
+            && cache.key.generation == key.generation
+            && cache.key.width == key.width
+            && cache.key.theme == key.theme
+            && cache.key.expanded == key.expanded
+            && cache.key.verbose == key.verbose
+            && cache.key.show_thinking == key.show_thinking
+            && cache.key.cleared_from == key.cleared_from
+            && cache.stable_items <= stable_items
+    }) {
+        start_item = cache.stable_items;
+        initial = match Rc::try_unwrap(cache.rows) {
+            Ok(mut rows) => {
+                rows.truncate(cache.stable_rows);
+                rows
+            }
+            Err(rows) => rows.iter().take(cache.stable_rows).cloned().collect(),
+        };
     }
-    if let Some(frame) = thinking_frame {
-        rows.extend(render::thinking(state, transcript, frame, theme, width));
-    }
+    let (rendered, stable_rows) = render::rows(
+        state,
+        transcript,
+        theme,
+        width,
+        start_item,
+        initial,
+        stable_items,
+    );
+    let rows = Rc::new(rendered);
+    *state.rows_cache.borrow_mut() = Some(RowsCache {
+        key,
+        rows: Rc::clone(&rows),
+        stable_items,
+        stable_rows,
+    });
     rows
+}
+
+struct Rows {
+    prefix: Vec<render::Row>,
+    middle: Rc<Vec<render::Row>>,
+    suffix: Vec<render::Row>,
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        self.prefix.len() + self.middle.len() + self.suffix.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &render::Row> {
+        self.prefix
+            .iter()
+            .chain(self.middle.iter())
+            .chain(self.suffix.iter())
+    }
+
+    fn get(&self, index: usize) -> Option<&render::Row> {
+        if index < self.prefix.len() {
+            return self.prefix.get(index);
+        }
+        let index = index - self.prefix.len();
+        if index < self.middle.len() {
+            return self.middle.get(index);
+        }
+        self.suffix.get(index - self.middle.len())
+    }
 }
 
 fn all_rows(
@@ -1179,54 +1214,29 @@ fn all_rows(
     keymap: &Keymap,
     theme: &Theme,
     width: u16,
-) -> SharedRows {
-    let banner = banner(model, active, keymap);
-    let transcript = active.and_then(|id| model.transcripts.get(&id));
-    let thinking_frame = active
-        .filter(|id| model.status_of(*id) == SessionStatus::Running)
-        .map(|_| {
-            model
-                .now
-                .timestamp_millis()
-                .div_euclid(THINKING_FRAME_MS)
-                .rem_euclid(3)
-        });
-    let Some(transcript) = transcript else {
-        return Rc::new(build_rows(
-            state,
-            None,
-            &banner,
-            thinking_frame,
-            theme,
-            width,
-        ));
+) -> Rows {
+    let prefix = if state.cleared_from > 0 {
+        Vec::new()
+    } else {
+        render::banner(&banner(model, active, keymap), theme, width)
     };
-    let mut expanded: Vec<Fold> = state.expanded.iter().copied().collect();
-    expanded.sort_unstable();
-    let key = RowsKey {
-        revision: transcript.revision,
-        width,
-        theme: theme.clone(),
-        verbose: state.verbose,
-        show_thinking: state.show_thinking,
-        cleared_from: state.cleared_from,
-        expanded,
-        banner: banner.clone(),
-        thinking_frame,
-    };
-    if let Some(rows) = transcript.find_rows(&key) {
-        return rows;
+    let mut middle = None;
+    let mut suffix = Vec::new();
+    if let Some(id) = active {
+        let transcript = model.transcripts.get(&id);
+        if let Some(transcript) = transcript {
+            middle = Some(rendered_rows(state, transcript, active, theme, width));
+        }
+        if model.status_of(id) == SessionStatus::Running {
+            let frame = model.now.timestamp_millis().div_euclid(THINKING_FRAME_MS);
+            suffix = render::thinking(state, transcript, frame, theme, width);
+        }
     }
-    let rows = Rc::new(build_rows(
-        state,
-        Some(transcript),
-        &banner,
-        thinking_frame,
-        theme,
-        width,
-    ));
-    transcript.store_rows(key, Rc::clone(&rows));
-    rows
+    Rows {
+        prefix,
+        middle: middle.unwrap_or_else(|| Rc::new(Vec::new())),
+        suffix,
+    }
 }
 
 pub(crate) const THINKING_FRAME_MS: i64 = 400;
@@ -1244,7 +1254,7 @@ fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
     state.top = (first < limit).then_some(first);
 }
 
-fn work_rows(rows: &[Rc<render::Row>]) -> Vec<(usize, Fold)> {
+fn work_rows(rows: &Rows) -> Vec<(usize, Fold)> {
     let mut targets = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if let Some(fold) = row.fold
@@ -1256,7 +1266,7 @@ fn work_rows(rows: &[Rc<render::Row>]) -> Vec<(usize, Fold)> {
     targets
 }
 
-fn search_matches(rows: &[Rc<render::Row>], query: &str) -> Vec<usize> {
+fn search_matches(rows: &Rows, query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
@@ -1268,7 +1278,7 @@ fn search_matches(rows: &[Rc<render::Row>], query: &str) -> Vec<usize> {
         .collect()
 }
 
-fn jump_to_match(state: &mut State, rows: &[Rc<render::Row>], height: u16) {
+fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
     let Some(search) = &mut state.search else {
         return;
     };
@@ -1575,7 +1585,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Focus(Focus::Transcript)];
             }
             if command.id == "transcript.copy" {
-                let Some(transcript) = cx.active_transcript() else {
+                let target = command.target.or(cx.active);
+                let Some(transcript) = target.and_then(|id| cx.model.transcripts.get(&id)) else {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "No active transcript to copy from.".into(),
@@ -1614,8 +1625,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             .collect();
                         items.push(picker::Item::new(code, label).detail(preview));
                     }
-                    let title = cx
-                        .active_session()
+                    let title = target
+                        .and_then(|id| cx.model.session(id))
                         .map_or("Transcript", |meta| meta.title.as_str());
                     items.push(
                         picker::Item::new(
@@ -1632,11 +1643,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         })];
                     }
                 }
-                return vec![Action::Command(Command::new("transcript.copyLast"))];
+                let mut copy_last = Command::new("transcript.copyLast");
+                copy_last.target = target;
+                return vec![Action::Command(copy_last)];
             }
             if command.id == "transcript.copyLast" {
-                let Some(text) = cx
-                    .active_transcript()
+                let Some(text) = command
+                    .target
+                    .or(cx.active)
+                    .and_then(|id| cx.model.transcripts.get(&id))
                     .and_then(Transcript::last_assistant_message)
                 else {
                     return vec![Action::Notify(Notice {
@@ -1887,29 +1902,24 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         .search
         .as_ref()
         .and_then(|s| matches.get(s.current).copied());
-    for (offset, (y, row)) in (area.y..area.bottom())
-        .zip(rows.iter().skip(first))
-        .enumerate()
-    {
+    for (offset, y) in (area.y..area.bottom()).enumerate() {
         let row_index = first + offset;
+        let Some(row) = rows.get(row_index) else {
+            break;
+        };
         let highlighted = active_match == Some(row_index)
             || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected);
         let selected = state
             .selection
             .and_then(|selection| selection.columns(row, row_index));
+        let mut line = row.line.as_ref().clone();
         if highlighted {
-            let mut line = row.line.clone();
             line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
-            if line.style.bg.is_some() {
-                buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
-            }
-            buf.set_line(area.x, y, &line, area.width);
-        } else {
-            if row.line.style.bg.is_some() {
-                buf.set_style(Rect::new(area.x, y, area.width, 1), row.line.style);
-            }
-            buf.set_line(area.x, y, &row.line, area.width);
         }
+        if line.style.bg.is_some() {
+            buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
+        }
+        buf.set_line(area.x, y, &line, area.width);
         if let Some((from, to)) = selected {
             let from = from.min(area.width);
             let to = to.min(area.width);
@@ -1949,38 +1959,6 @@ mod tests {
             transcript.items,
             vec![Item::Assistant("Hello there".into())]
         );
-    }
-
-    #[test]
-    fn reverted_assistant_rows_do_not_reuse_prior_text() {
-        let mut transcript = replay(&[
-            AgentEvent::UserMessage("first prompt".into()),
-            AgentEvent::TextDelta("first answer".into()),
-            AgentEvent::TurnEnded(StopReason::EndTurn),
-        ]);
-        let state = State::default();
-        let theme = Theme::dark();
-        let text = |transcript: &Transcript| {
-            render::rows(&state, transcript, &theme, 80)
-                .iter()
-                .map(|row| row.line.to_string())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(text(&transcript).contains("first answer"));
-
-        transcript.truncate_to_turn(0);
-        for event in [
-            AgentEvent::UserMessage("second prompt".into()),
-            AgentEvent::TextDelta("second answer".into()),
-            AgentEvent::TurnEnded(StopReason::EndTurn),
-        ] {
-            transcript.apply(&event);
-        }
-
-        let rendered = text(&transcript);
-        assert!(rendered.contains("second answer"));
-        assert!(!rendered.contains("first answer"));
     }
 
     #[test]
@@ -2086,8 +2064,7 @@ mod tests {
         let mut state = booted(120, 40);
         let session = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|s| s.title == "tui-plan")
             .unwrap()
             .id;

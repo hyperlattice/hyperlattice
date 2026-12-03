@@ -9,14 +9,14 @@ fn main() {
     let mut state = booted(120, 40);
     let account = state.model.accounts[0].id;
     let now = Utc::now();
-    state.model.projects = (0..100)
+    let projects = (0..100)
         .map(|i| Project {
             id: ProjectId::from_u128(i + 1),
             root: PathBuf::from(format!("/project-{i}")),
             name: format!("project-{i}"),
         })
         .collect();
-    state.model.sessions = (0..10_000u128)
+    let sessions = (0..10_000u128)
         .map(|i| SessionMeta {
             id: SessionId::from_u128(i + 10_000),
             account,
@@ -30,9 +30,16 @@ fn main() {
             parent: None,
         })
         .collect();
-    state.model.apply(hl_core::EngineEvent::SessionUpserted(
-        state.model.sessions[0].clone(),
-    ));
+    state
+        .model
+        .apply(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
+            accounts: state.model.accounts.clone(),
+            projects,
+            sessions,
+            usage: state.model.usage.clone().into_iter().collect(),
+            capabilities: state.model.capabilities.clone().into_iter().collect(),
+            workspace: state.model.workspace,
+        }));
     for query in ["", "zzz-no-match", "session"] {
         state.palette = Default::default();
         press(&mut state, "ctrl+p");

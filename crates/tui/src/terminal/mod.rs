@@ -491,6 +491,10 @@ fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'st
         .collect()
 }
 
+fn terminal_hint() -> Action {
+    Action::StatusNote("/terminal opens a regular terminal window".into())
+}
+
 fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
     let mut actions = Vec::new();
     match command.id.as_str() {
@@ -646,6 +650,11 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             {
                 tab.active = index;
                 state.open = true;
+            } else {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Type the pane number after /pane, for example /pane 2.".into(),
+                })];
             }
         }
         "terminal.renamePane" => {
@@ -681,6 +690,9 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             };
             state.open = true;
             state.add_tab(cx, kind);
+            if kind == PaneKind::Shell {
+                actions.push(terminal_hint());
+            }
         }
         "terminal.stopAll" => {
             let mut stopped = 0usize;
@@ -733,8 +745,10 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     SplitAxis::Rows => pane_area.height >= 5,
                 })
             };
+            let mut created = false;
             if state.tabs.is_empty() {
                 state.add_tab(cx, kind);
+                created = true;
             } else if let Some(tab) = state.tabs.get(state.tab)
                 && tab.panes.len() < MAX_SPLITS
                 && fits(tab)
@@ -747,6 +761,10 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 tab.active += 1;
                 tab.panes.insert(tab.active, pane);
                 tab.zoomed = false;
+                created = true;
+            }
+            if created && kind == PaneKind::Shell {
+                actions.push(terminal_hint());
             }
             state.open = true;
         }

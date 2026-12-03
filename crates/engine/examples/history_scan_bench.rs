@@ -1,5 +1,5 @@
 use hl_core::AccountSlot;
-use hl_engine::history::{AccountRef, Stores, scan};
+use hl_engine::history::{AccountRef, Stores, scan, scan_cached};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -25,7 +25,17 @@ fn main() {
         let start = Instant::now();
         let found = scan(&stores);
         println!(
-            "round={round} sessions={} elapsed_ms={:.3}",
+            "uncached round={round} sessions={} elapsed_ms={:.3}",
+            found.len(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    let cache = root.join("history-scan");
+    for round in 0..5 {
+        let start = Instant::now();
+        let found = scan_cached(&stores, &cache);
+        println!(
+            "cached round={round} sessions={} elapsed_ms={:.3}",
             found.len(),
             start.elapsed().as_secs_f64() * 1000.0
         );

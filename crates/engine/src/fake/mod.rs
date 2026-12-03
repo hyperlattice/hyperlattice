@@ -554,6 +554,7 @@ impl World {
                 session,
                 turn,
                 scope,
+                ..
             } => {
                 if let Some(history) = self.histories.get_mut(&session) {
                     *history = truncate_history(history, turn);
@@ -861,7 +862,8 @@ impl World {
                     text: format!("{name} connected via {}.", method.short_label()),
                 }));
             }
-            EngineCommand::LoadHistory { .. }
+            EngineCommand::RefreshPromptCommands { .. }
+            | EngineCommand::LoadHistory { .. }
             | EngineCommand::OpenInCli { .. }
             | EngineCommand::LaunchEnded { .. }
             | EngineCommand::Shutdown => {}

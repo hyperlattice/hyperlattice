@@ -8,7 +8,7 @@ use hl_core::SessionId;
 pub struct Command {
     pub id: String,
     pub arg: Option<String>,
-    pub session: Option<SessionId>,
+    pub target: Option<SessionId>,
 }
 
 impl Command {
@@ -16,7 +16,7 @@ impl Command {
         Self {
             id: id.into(),
             arg: None,
-            session: None,
+            target: None,
         }
     }
 
@@ -24,12 +24,12 @@ impl Command {
         Self {
             id: id.into(),
             arg: Some(arg.into()),
-            session: None,
+            target: None,
         }
     }
 
     pub fn for_session(mut self, session: SessionId) -> Self {
-        self.session = Some(session);
+        self.target = Some(session);
         self
     }
 
@@ -115,6 +115,19 @@ mod tests {
             .map(|spec| spec.id.as_str())
             .collect();
         assert_eq!(ids.len(), registry.specs().len());
+    }
+
+    #[test]
+    fn listed_command_titles_are_unique() {
+        let registry = Registry::builtin();
+        let mut titles = HashSet::new();
+        for spec in registry.specs().iter().filter(|spec| spec.listed) {
+            assert!(
+                titles.insert(spec.title.as_str()),
+                "duplicate command title {}",
+                spec.title
+            );
+        }
     }
 
     #[test]

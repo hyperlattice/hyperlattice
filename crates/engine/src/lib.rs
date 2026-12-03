@@ -6,7 +6,7 @@ pub mod fake;
 pub mod history;
 pub mod live;
 pub mod process;
-mod spend;
+pub mod spend;
 
 use hl_core::{EngineCommand, EngineEvent};
 use tokio::sync::mpsc;

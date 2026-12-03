@@ -9,7 +9,7 @@ use hl_core::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -27,7 +27,7 @@ const TAIL_CHUNK: usize = 256 * 1024;
 #[cfg(test)]
 const TAIL_CHUNK: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AccountRef {
     pub id: AccountId,
     pub provider: ProviderId,
@@ -44,7 +44,7 @@ impl AccountRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Found {
     pub account: AccountRef,
     pub native_id: String,
@@ -60,7 +60,7 @@ impl Found {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     Codex(PathBuf),
     Claude(PathBuf),
@@ -135,6 +135,124 @@ where
             .flat_map(|job| job.join().unwrap())
             .collect()
     })
+}
+
+pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
+    let key = scan_key(stores);
+    let cache = cache_dir.join(format!("{key}.json"));
+    if let Some(found) = std::fs::read_to_string(&cache)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<Found>>(&text).ok())
+    {
+        return found;
+    }
+
+    let found = scan(stores);
+    if !found.is_empty()
+        && std::fs::create_dir_all(cache_dir).is_ok()
+        && let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir)
+    {
+        let mut writer = BufWriter::new(&mut temporary);
+        if serde_json::to_writer(&mut writer, &found).is_ok()
+            && std::io::Write::flush(&mut writer).is_ok()
+        {
+            drop(writer);
+            let _ = temporary.persist(&cache);
+        }
+    }
+    prune_scan_cache(cache_dir);
+    found
+}
+
+fn prune_scan_cache(cache_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut caches: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .collect();
+    caches.sort_by_key(|(modified, _)| *modified);
+    while caches.len() > 16 {
+        let (_, path) = caches.remove(0);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn scan_key(stores: &Stores) -> String {
+    let mut text = String::new();
+    let mut files = Vec::new();
+    for (account, home) in &stores.codex {
+        text.push_str(&format!("codex:{}:{}\n", account.id, home.display()));
+        files.push(home.join("session_index.jsonl"));
+        collect_fingerprint_tree(&home.join("sessions"), 0, 4, &mut files, &|name| {
+            name.starts_with("rollout-") && name.ends_with(".jsonl")
+        });
+    }
+    for (account, home) in &stores.claude {
+        text.push_str(&format!("claude:{}:{}\n", account.id, home.display()));
+        collect_fingerprint_tree(&home.join("projects"), 0, 2, &mut files, &|name| {
+            name.ends_with(".jsonl") && !name.starts_with("agent-")
+        });
+    }
+    if let Some((account, db)) = &stores.devin {
+        text.push_str(&format!("devin:{}:{}\n", account.id, db.display()));
+        files.push(db.clone());
+        let mut wal = db.as_os_str().to_os_string();
+        wal.push("-wal");
+        files.push(PathBuf::from(wal));
+    }
+    for path in &files {
+        text.push_str(&fingerprint_file(path));
+    }
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn collect_fingerprint_tree(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    files: &mut Vec<PathBuf>,
+    wanted: &dyn Fn(&str) -> bool,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        let is_dir = path.is_dir();
+        if is_dir && depth < max_depth {
+            collect_fingerprint_tree(&path, depth + 1, max_depth, files, wanted);
+        } else if !is_dir
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(wanted)
+        {
+            files.push(path);
+        }
+    }
+}
+
+fn fingerprint_file(path: &Path) -> String {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return format!("missing:{}\n", path.display());
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos());
+    format!("file:{}:{}:{}\n", path.display(), metadata.len(), modified)
 }
 
 pub fn scan(stores: &Stores) -> Vec<Found> {
@@ -588,6 +706,59 @@ mod tests {
         assert_eq!(found.len(), 12);
         assert_eq!(found[0].native_id, "s11");
         assert_eq!(found[11].native_id, "s0");
+    }
+
+    #[test]
+    fn cached_scans_invalidate_when_a_log_is_appended() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let log = day.join("rollout-2026-01-01T00-00-00.jsonl");
+        std::fs::write(
+            &log,
+            r#"{"type":"session_meta","payload":{"id":"s0","cwd":"/code/api"}}
+"#,
+        )
+        .unwrap();
+        let stores = Stores {
+            codex: vec![(
+                AccountRef::from_slot(AccountSlot::CodexMain),
+                dir.path().to_path_buf(),
+            )],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let cache = dir.path().join("cache");
+        let first = scan_cached(&stores, &cache);
+        assert_eq!(first[0].title, "Codex session");
+        let second = scan_cached(&stores, &cache);
+        assert_eq!(second, first);
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(
+            br#"{"type":"response_item","payload":{"type":"message","role":"user","content":"updated question"}}
+"#,
+        )
+        .unwrap();
+        drop(file);
+        let updated = scan_cached(&stores, &cache);
+        assert_eq!(updated[0].title, "updated question");
+    }
+
+    #[test]
+    fn devin_scan_keys_include_write_ahead_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        std::fs::write(&db, "main").unwrap();
+        let stores = Stores {
+            codex: Vec::new(),
+            claude: Vec::new(),
+            devin: Some((AccountRef::from_slot(AccountSlot::DevinMain), db.clone())),
+        };
+        let before = scan_key(&stores);
+        std::fs::write(dir.path().join("sessions.db-wal"), "committed chat").unwrap();
+        assert_ne!(scan_key(&stores), before);
     }
 
     #[test]

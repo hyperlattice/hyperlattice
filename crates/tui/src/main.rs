@@ -1,8 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use color_eyre::{
-    Result,
-    eyre::{bail, eyre},
-};
+use eyre::{Result, bail, eyre};
 use hl_core::{LoginMethod, ProviderId};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -77,7 +74,6 @@ enum CliCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    color_eyre::install()?;
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
     if let Some(CliCommand::Login {
@@ -104,13 +100,6 @@ async fn main() -> Result<()> {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
     }
     let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-    let (log_writer, _log_guard) = tracing_appender::non_blocking(
-        tracing_appender::rolling::never(&paths.data, "hyperlattice.log"),
-    );
-    tracing_subscriber::fmt()
-        .with_writer(log_writer)
-        .with_ansi(false)
-        .init();
     runtime::install_panic_hook();
 
     let launch = launch_dir(std::env::current_dir().ok());
