@@ -1,42 +1,54 @@
 use super::{
-    AccountRef, Builder, Found, Source, lines, modified, parallel_filter_map, scan_header,
-    tail_values, text_of, title_from,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, lines,
+    parallel_filter_map, scan_header, tail_values, text_of, title_from,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub(super) fn scan(account: &AccountRef, home: &Path, limit: usize) -> Vec<Found> {
-    let mut files: Vec<(chrono::DateTime<chrono::Utc>, PathBuf)> =
-        std::fs::read_dir(home.join("projects"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .flat_map(|project| {
-                std::fs::read_dir(project.path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-            })
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension().is_some_and(|ext| ext == "jsonl")
-                    && !path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("agent-"))
-            })
-            .filter_map(|path| Some((modified(&path)?, path)))
-            .collect();
-    files.sort_by_key(|file| std::cmp::Reverse(file.0));
+pub(super) fn scan(
+    account: &AccountRef,
+    home: &Path,
+    limit: usize,
+    cache: Option<&HeaderScanCache>,
+) -> Vec<Found> {
+    let mut files: Vec<(FileFingerprint, PathBuf)> = std::fs::read_dir(home.join("projects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|project| {
+            std::fs::read_dir(project.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                && !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("agent-"))
+        })
+        .filter_map(|path| Some((FileFingerprint::at(&path)?, path)))
+        .collect();
+    files.sort_by_key(|file| std::cmp::Reverse(file.0.modified_key()));
     files.truncate(limit);
-    parallel_filter_map(&files, |(updated_at, path)| {
-        let (cwd, title) = header(path)?;
+    parallel_filter_map(&files, |(fingerprint, path)| {
+        let (cwd, title) = cache
+            .and_then(|cache| cache.claude(path, *fingerprint))
+            .or_else(|| {
+                let parsed = header(path)?;
+                if let Some(cache) = cache {
+                    cache.insert_claude(path, *fingerprint, &parsed.0, parsed.1.as_deref());
+                }
+                Some(parsed)
+            })?;
         Some(Found {
             account: account.clone(),
             native_id: path.file_stem()?.to_string_lossy().into_owned(),
             title: title?,
             cwd,
-            updated_at: *updated_at,
+            updated_at: fingerprint.time(),
             source: Source::Claude(path.clone()),
         })
     })
@@ -169,6 +181,7 @@ mod tests {
             &AccountRef::from_slot(hl_core::AccountSlot::ClaudeMain),
             home.path(),
             10,
+            None,
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Fix the red build");

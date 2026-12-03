@@ -14,7 +14,7 @@ fn main() {
     write_codex(&codex.join("sessions/2026/01"), 200);
     write_claude(&claude, 200);
     let stores = Stores {
-        codex: vec![(AccountRef::from_slot(AccountSlot::CodexMain), codex)],
+        codex: vec![(AccountRef::from_slot(AccountSlot::CodexMain), codex.clone())],
         claude: vec![(
             AccountRef::from_slot(AccountSlot::ClaudeMain),
             root.join("claude"),
@@ -36,6 +36,22 @@ fn main() {
         let found = scan_cached(&stores, &cache);
         println!(
             "cached round={round} sessions={} elapsed_ms={:.3}",
+            found.len(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    use std::io::Write as _;
+    let mut appended = fs::OpenOptions::new()
+        .append(true)
+        .open(codex.join("sessions/2026/01/rollout-2026-01-01T00-00-0000.jsonl"))
+        .unwrap();
+    writeln!(appended, "{{\"type\":\"noise\",\"payload\":\"appended\"}}").unwrap();
+    drop(appended);
+    for round in 0..3 {
+        let start = Instant::now();
+        let found = scan_cached(&stores, &cache);
+        println!(
+            "appended round={round} sessions={} elapsed_ms={:.3}",
             found.len(),
             start.elapsed().as_secs_f64() * 1000.0
         );

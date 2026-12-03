@@ -9,8 +9,10 @@ use hl_core::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::thread;
 
 const PER_STORE: usize = 200;
@@ -148,21 +150,211 @@ pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
         return found;
     }
 
-    let found = scan(stores);
-    if !found.is_empty()
-        && std::fs::create_dir_all(cache_dir).is_ok()
-        && let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir)
-    {
-        let mut writer = BufWriter::new(&mut temporary);
-        if serde_json::to_writer(&mut writer, &found).is_ok()
-            && std::io::Write::flush(&mut writer).is_ok()
+    let headers = HeaderScanCache::load(cache_dir);
+    let found = scan_with_cache(stores, Some(&headers));
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        headers.save(cache_dir);
+        if !found.is_empty()
+            && let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir)
         {
-            drop(writer);
-            let _ = temporary.persist(&cache);
+            let mut writer = BufWriter::new(&mut temporary);
+            if serde_json::to_writer(&mut writer, &found).is_ok()
+                && std::io::Write::flush(&mut writer).is_ok()
+            {
+                drop(writer);
+                let _ = temporary.persist(&cache);
+            }
         }
     }
     prune_scan_cache(cache_dir);
     found
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileFingerprint {
+    len: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
+}
+
+impl FileFingerprint {
+    fn at(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok()?;
+        let nanos = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+        let secs = nanos.div_euclid(1_000_000_000);
+        let subsec_nanos = nanos.rem_euclid(1_000_000_000) as u32;
+        Some(Self {
+            len: metadata.len(),
+            modified_secs: secs.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            modified_nanos: subsec_nanos,
+        })
+    }
+
+    fn modified_key(self) -> (i64, u32) {
+        (self.modified_secs, self.modified_nanos)
+    }
+
+    fn time(self) -> DateTime<Utc> {
+        DateTime::from_timestamp(self.modified_secs, self.modified_nanos)
+            .unwrap_or_else(|| DateTime::<Utc>::from(std::time::UNIX_EPOCH))
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum CachedHeader {
+    Codex {
+        id: String,
+        cwd: PathBuf,
+        title: Option<String>,
+    },
+    Claude {
+        cwd: PathBuf,
+        title: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CachedHeaderEntry {
+    fingerprint: FileFingerprint,
+    header: CachedHeader,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct HeaderScanCacheFile {
+    entries: BTreeMap<String, CachedHeaderEntry>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct HeaderScanCache {
+    file: Mutex<HeaderScanCacheFile>,
+}
+
+impl HeaderScanCache {
+    const FILE_NAME: &'static str = "headers-v1.json";
+    const ENTRY_LIMIT: usize = 2048;
+
+    fn load(cache_dir: &Path) -> Self {
+        let file = std::fs::read_to_string(cache_dir.join(Self::FILE_NAME))
+            .ok()
+            .and_then(|text| serde_json::from_str::<HeaderScanCacheFile>(&text).ok())
+            .unwrap_or_default();
+        Self {
+            file: Mutex::new(file),
+        }
+    }
+
+    fn save(&self, cache_dir: &Path) {
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while file.entries.len() > Self::ENTRY_LIMIT {
+            let Some(oldest) = file.entries.keys().next().cloned() else {
+                break;
+            };
+            file.entries.remove(&oldest);
+        }
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir) else {
+            return;
+        };
+        let mut writer = BufWriter::new(&mut temporary);
+        if serde_json::to_writer(&mut writer, &*file).is_ok()
+            && std::io::Write::flush(&mut writer).is_ok()
+        {
+            drop(writer);
+            let _ = temporary.persist(cache_dir.join(Self::FILE_NAME));
+        }
+        drop(file);
+    }
+
+    fn get(&self, key: &str, fingerprint: FileFingerprint) -> Option<CachedHeader> {
+        self.file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .get(key)
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .map(|entry| entry.header.clone())
+    }
+
+    fn insert(&self, key: String, fingerprint: FileFingerprint, header: CachedHeader) {
+        self.file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .insert(
+                key,
+                CachedHeaderEntry {
+                    fingerprint,
+                    header,
+                },
+            );
+    }
+
+    pub(crate) fn codex(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+    ) -> Option<(String, PathBuf, Option<String>)> {
+        let key = format!("codex:{}", path.display());
+        match self.get(&key, fingerprint) {
+            Some(CachedHeader::Codex { id, cwd, title }) => Some((id, cwd, title)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn insert_codex(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+        id: &str,
+        cwd: &Path,
+        title: Option<&str>,
+    ) {
+        self.insert(
+            format!("codex:{}", path.display()),
+            fingerprint,
+            CachedHeader::Codex {
+                id: id.to_owned(),
+                cwd: cwd.to_path_buf(),
+                title: title.map(str::to_owned),
+            },
+        );
+    }
+
+    pub(crate) fn claude(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+    ) -> Option<(PathBuf, Option<String>)> {
+        let key = format!("claude:{}", path.display());
+        match self.get(&key, fingerprint) {
+            Some(CachedHeader::Claude { cwd, title }) => Some((cwd, title)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn insert_claude(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+        cwd: &Path,
+        title: Option<&str>,
+    ) {
+        self.insert(
+            format!("claude:{}", path.display()),
+            fingerprint,
+            CachedHeader::Claude {
+                cwd: cwd.to_path_buf(),
+                title: title.map(str::to_owned),
+            },
+        );
+    }
 }
 
 fn prune_scan_cache(cache_dir: &Path) {
@@ -173,8 +365,13 @@ fn prune_scan_cache(cache_dir: &Path) {
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.len() == 69
+                        && name.ends_with(".json")
+                        && name[..64].bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
         })
         .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
         .collect();
@@ -249,24 +446,29 @@ fn collect_fingerprint_tree(
 }
 
 fn fingerprint_file(path: &Path) -> String {
-    let Ok(metadata) = std::fs::metadata(path) else {
+    let Some(fingerprint) = FileFingerprint::at(path) else {
         return format!("missing:{}\n", path.display());
     };
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |time| time.as_nanos());
-    format!("file:{}:{}:{}\n", path.display(), metadata.len(), modified)
+    format!(
+        "file:{}:{}:{}:{}\n",
+        path.display(),
+        fingerprint.len,
+        fingerprint.modified_secs,
+        fingerprint.modified_nanos
+    )
 }
 
 pub fn scan(stores: &Stores) -> Vec<Found> {
+    scan_with_cache(stores, None)
+}
+
+fn scan_with_cache(stores: &Stores, cache: Option<&HeaderScanCache>) -> Vec<Found> {
     let mut found = Vec::new();
     for (account, home) in &stores.codex {
-        found.extend(codex::scan(account, home, PER_STORE));
+        found.extend(codex::scan(account, home, PER_STORE, cache));
     }
     for (account, home) in &stores.claude {
-        found.extend(claude::scan(account, home, PER_STORE));
+        found.extend(claude::scan(account, home, PER_STORE, cache));
     }
     if let Some((account, db)) = &stores.devin {
         found.extend(devin::scan(account, db, PER_STORE));
@@ -303,13 +505,6 @@ pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
         }
     }
     events[..end].to_vec()
-}
-
-fn modified(path: &Path) -> Option<DateTime<Utc>> {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .map(DateTime::<Utc>::from)
 }
 
 fn capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<(usize, bool)> {
@@ -787,6 +982,71 @@ mod tests {
         drop(file);
         let updated = scan_cached(&stores, &cache);
         assert_eq!(updated[0].title, "updated question");
+    }
+
+    #[test]
+    fn cached_codex_headers_still_use_the_current_thread_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-01-01T00-00-00.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"s0","cwd":"/code/api"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"first question"}}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("session_index.jsonl"),
+            r#"{"id":"s0","thread_name":"Original name"}"#,
+        )
+        .unwrap();
+        let stores = Stores {
+            codex: vec![(
+                AccountRef::from_slot(AccountSlot::CodexMain),
+                dir.path().to_path_buf(),
+            )],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let cache = dir.path().join("cache");
+        assert_eq!(scan_cached(&stores, &cache)[0].title, "Original name");
+        std::fs::write(
+            dir.path().join("session_index.jsonl"),
+            r#"{"id":"s0","thread_name":"Renamed chat"}"#,
+        )
+        .unwrap();
+        assert_eq!(scan_cached(&stores, &cache)[0].title, "Renamed chat");
+    }
+
+    #[test]
+    fn scans_include_logs_modified_before_the_unix_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join("rollout-2026-01-01T00-00-00.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"session_meta","payload":{"id":"s0","cwd":"/code/api"}}
+"#,
+        )
+        .unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH - std::time::Duration::new(60, 500_000_000))
+            .unwrap();
+        drop(file);
+        let stores = Stores {
+            codex: vec![(
+                AccountRef::from_slot(AccountSlot::CodexMain),
+                dir.path().to_path_buf(),
+            )],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let found = scan(&stores);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].updated_at.timestamp(), -61);
+        assert_eq!(found[0].updated_at.timestamp_subsec_nanos(), 500_000_000);
     }
 
     #[test]
