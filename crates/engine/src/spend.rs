@@ -2,7 +2,7 @@ use crate::history::Stores;
 use chrono::{DateTime, Utc};
 use hl_core::{AccountId, TokenSpend};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -194,12 +194,14 @@ impl Ledger {
             .iter()
             .map(|(account, home)| (account.id, home.join("projects"), Format::Claude));
         let mut out = Vec::new();
+        let mut visited = HashSet::new();
         let mut any_changed = false;
         for (account, root, format) in codex.chain(claude) {
             let mut files = Vec::new();
             collect(&root, 0, since, &mut files);
             let mut work = Vec::new();
             for (path, listed) in files {
+                visited.insert(path.clone());
                 let tally = self.files.remove(&path).unwrap_or_default();
                 work.push((path, listed, tally, false));
             }
@@ -223,6 +225,7 @@ impl Ledger {
             any_changed |= changed;
             out.push((account, spend));
         }
+        self.files.retain(|path, _| visited.contains(path));
         (out, any_changed)
     }
 }
@@ -424,6 +427,26 @@ mod tests {
         assert!(changed);
         let spend: HashMap<_, _> = restored.tally(&stores, now).0.into_iter().collect();
         assert_eq!(spend[&AccountSlot::CodexMain.id()].week, 1_500);
+    }
+
+    #[test]
+    fn ledgers_drop_logs_outside_the_usage_window() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let now = Utc::now();
+        std::fs::write(day.join("rollout-a.jsonl"), codex_line(now, 1_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home.clone())],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let mut ledger = Ledger::default();
+        let stale = codex_home.join("sessions/2025/01/01/rollout-old.jsonl");
+        ledger.files.insert(stale.clone(), Tally::default());
+        ledger.tally(&stores, now);
+        assert!(!ledger.files.contains_key(&stale));
     }
 
     #[test]
