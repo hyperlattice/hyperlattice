@@ -570,8 +570,12 @@ fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'st
         .collect()
 }
 
+fn search_normalized(text: &str) -> String {
+    text.to_lowercase().replace('ς', "σ")
+}
+
 fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
-    let needle = query.to_lowercase();
+    let needle = search_normalized(query);
     if needle.is_empty() {
         return false;
     }
@@ -581,7 +585,7 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     let furthest = screen.scrollback();
     for offset in original.min(furthest)..=furthest {
         screen.set_scrollback(offset);
-        if screen.contents().to_lowercase().contains(&needle) {
+        if search_normalized(&screen.contents()).contains(&needle) {
             return true;
         }
     }
@@ -1782,6 +1786,13 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
         parser.process(b"12345678needle\r\n");
         assert!(search_scrollback(&mut parser, "needle"));
+    }
+
+    #[test]
+    fn scrollback_search_matches_sigma_variants() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        parser.process("ς".as_bytes());
+        assert!(search_scrollback(&mut parser, "σ"));
     }
 
     #[test]
