@@ -1,6 +1,7 @@
+use ratatui::buffer::CellWidth;
 use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 const SHAPES: [(&str, &str); 8] = [
     ("((", "))"),
@@ -129,6 +130,10 @@ fn state(source: &str) -> Option<String> {
     (transitions > 0).then_some(flowchart)
 }
 
+fn terminal_width(text: &str) -> usize {
+    usize::from(text.cell_width())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Cell {
     Empty,
@@ -162,8 +167,8 @@ impl Canvas {
         }
         while start < end {
             let width = match &self.cells[start] {
-                Cell::Char(ch) => ch.width().unwrap_or(1),
-                Cell::Text(text) => text.width().max(1),
+                Cell::Char(ch) => terminal_width(ch.encode_utf8(&mut [0; 4])).max(1),
+                Cell::Text(text) => terminal_width(text).max(1),
                 Cell::Empty | Cell::Continuation => 1,
             };
             for cell in &mut self.cells[start..end.min(start + width)] {
@@ -176,7 +181,7 @@ impl Canvas {
     fn put_text(&mut self, start: usize, text: &str) {
         let mut at = start;
         for grapheme in text.graphemes(true) {
-            let width = grapheme.width();
+            let width = terminal_width(grapheme);
             if width == 0 {
                 continue;
             }
@@ -213,7 +218,7 @@ fn fit_text(text: &str, width: usize) -> String {
     let mut fitted = String::new();
     let mut used = 0;
     for grapheme in text.graphemes(true) {
-        let cell = grapheme.width();
+        let cell = terminal_width(grapheme);
         if used + cell > width {
             break;
         }
@@ -323,8 +328,8 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
     for (index, id) in participants.iter().enumerate() {
         let label = labels.get(id).unwrap_or(id);
         let mut label = fit_text(label, lane.saturating_sub(1));
-        if label.width() + 1 < lane {
-            let pad = (lane - label.width()) / 2;
+        if terminal_width(&label) + 1 < lane {
+            let pad = (lane - terminal_width(&label)) / 2;
             if pad > 0 {
                 label = format!("{}{}", " ".repeat(pad), label);
             }
@@ -356,7 +361,7 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
         if !text.is_empty() && end.saturating_sub(start) > 4 {
             let available = end.saturating_sub(start + 2);
             let label = fit_text(&text, available);
-            let label_start = start + (end - start).saturating_sub(label.width()) / 2;
+            let label_start = start + (end - start).saturating_sub(terminal_width(&label)) / 2;
             line.put_text(label_start, &label);
         }
         rows.push(line.render());
@@ -769,7 +774,7 @@ B-->>A: 界界界界";
         for width in [32, 48, 64] {
             let rows = render(source, width).unwrap();
             assert!(
-                rows.iter().all(|row| row.width() <= width),
+                rows.iter().all(|row| terminal_width(row) <= width),
                 "width {width}: {rows:?}"
             );
         }
@@ -780,6 +785,17 @@ B-->>A: 界界界界";
                 .any(|row| row.contains('世') && row.contains('▶')),
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn sequence_diagrams_fit_halfwidth_kana_sound_marks() {
+        let source = "sequenceDiagram
+participant A as ｶﾞｶﾞｶﾞｶﾞ
+participant B as ﾊﾟﾊﾟﾊﾟ
+A->>B: ｶﾞｶﾞｶﾞ
+B-->>A: ﾊﾟﾊﾟ";
+        let rows = render(source, 32).unwrap();
+        assert!(rows.iter().all(|row| terminal_width(row) <= 32), "{rows:?}");
     }
 
     #[test]
