@@ -714,18 +714,11 @@ impl Screen {
             }
             let attrs = self.attrs;
             let available = usize::from(size.cols - pos.col).min(bytes.len() - index);
-            let mut written = 0usize;
+            let written;
             {
                 let grid = self.grid_mut();
                 let row = grid.drawing_row_mut(pos.row).unwrap();
-                for (offset, byte) in bytes[index..index + available].iter().enumerate() {
-                    let cell = row.get_mut(pos.col + offset as u16).unwrap();
-                    if cell.is_wide() || cell.is_wide_continuation() {
-                        break;
-                    }
-                    cell.set_ascii(*byte, attrs);
-                    written += 1;
-                }
+                written = row.write_ascii_run(pos.col, &bytes[index..index + available], attrs);
                 if written > 0 {
                     grid.col_inc(written as u16);
                 }
@@ -756,9 +749,12 @@ impl Screen {
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && pos.col < size.cols {
             let grid = self.grid_mut();
-            let cell = grid.drawing_cell_mut(pos).unwrap();
-            if !cell.is_wide() && !cell.is_wide_continuation() {
-                cell.set_ascii(c as u8, attrs);
+            let row = grid.drawing_row_mut(pos.row).unwrap();
+            if row
+                .get(pos.col)
+                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
+                && row.write_ascii(pos.col, c as u8, attrs)
+            {
                 grid.col_inc(1);
                 return;
             }

@@ -30,12 +30,16 @@ impl PartialEq<Self> for Cell {
 }
 
 impl Cell {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
-            contents: Default::default(),
+            contents: [0; CONTENT_BYTES],
             len: 0,
-            attrs: crate::attrs::Attrs::default(),
+            attrs: crate::attrs::Attrs::empty(),
         }
+    }
+
+    pub(crate) fn new() -> Self {
+        Self::empty()
     }
 
     fn len(&self) -> usize {

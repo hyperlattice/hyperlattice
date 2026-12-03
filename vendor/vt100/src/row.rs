@@ -4,13 +4,19 @@ use crate::term::BufWrite as _;
 pub struct Row {
     cells: Vec<crate::Cell>,
     wrapped: bool,
+    dirty: bool,
+    fresh_len: u16,
 }
+
+static EMPTY_CELL: crate::Cell = crate::Cell::empty();
 
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
             cells: vec![crate::Cell::new(); usize::from(cols)],
             wrapped: false,
+            dirty: false,
+            fresh_len: cols,
         }
     }
 
@@ -23,36 +29,121 @@ impl Row {
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
-        for cell in &mut self.cells {
-            cell.clear(attrs);
+        if attrs == crate::attrs::Attrs::default() {
+            self.dirty = true;
+            self.fresh_len = 0;
+        } else {
+            self.dirty = false;
+            self.fresh_len = self.cols();
+            for cell in &mut self.cells {
+                cell.clear(attrs);
+            }
         }
         self.wrapped = false;
     }
 
+    fn materialize(&mut self) {
+        if self.dirty {
+            for index in usize::from(self.fresh_len)..self.cells.len() {
+                self.cells[index].clear(crate::attrs::Attrs::default());
+            }
+            self.dirty = false;
+            self.fresh_len = self.cols();
+        }
+    }
+
     fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
-        self.cells.iter()
+        let dirty = self.dirty;
+        let fresh_len = usize::from(self.fresh_len);
+        self.cells.iter().enumerate().map(move |(index, cell)| {
+            if dirty && index >= fresh_len {
+                &EMPTY_CELL
+            } else {
+                cell
+            }
+        })
     }
 
     pub fn get(&self, col: u16) -> Option<&crate::Cell> {
+        if self.dirty && col >= self.fresh_len {
+            return (col < self.cols()).then_some(&EMPTY_CELL);
+        }
         self.cells.get(usize::from(col))
     }
 
     pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::Cell> {
+        self.materialize();
         self.cells.get_mut(usize::from(col))
     }
 
+    pub(crate) fn write_ascii(&mut self, col: u16, c: u8, attrs: crate::attrs::Attrs) -> bool {
+        self.write_ascii_run(col, &[c], attrs) == 1
+    }
+
+    pub(crate) fn write_ascii_run(
+        &mut self,
+        col: u16,
+        bytes: &[u8],
+        attrs: crate::attrs::Attrs,
+    ) -> usize {
+        if col >= self.cols() {
+            return 0;
+        }
+        let start = usize::from(col);
+        let available = bytes.len().min(self.cells.len() - start);
+        let mut written = 0usize;
+        if self.dirty && start > self.fresh_len.into() {
+            for index in usize::from(self.fresh_len)..start {
+                self.cells[index].clear(crate::attrs::Attrs::default());
+            }
+            self.fresh_len = col;
+        }
+        let valid = if self.dirty {
+            usize::from(self.fresh_len).saturating_sub(start).min(available)
+        } else {
+            available
+        };
+        while written < valid {
+            let index = start + written;
+            let cell = &self.cells[index];
+            if cell.is_wide() || cell.is_wide_continuation() {
+                break;
+            }
+            let byte = bytes[written];
+            self.cells[index].set_ascii(byte, attrs);
+            written += 1;
+        }
+        if written == valid {
+            while written < available {
+                let index = start + written;
+                self.cells[index].set_ascii(bytes[written], attrs);
+                written += 1;
+            }
+        }
+        if self.dirty && written > 0 {
+            self.fresh_len = self.fresh_len.max((start + written) as u16);
+            if self.fresh_len == self.cols() {
+                self.dirty = false;
+            }
+        }
+        written
+    }
+
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
+        self.materialize();
         self.cells.insert(usize::from(i), cell);
         self.wrapped = false;
     }
 
     pub fn remove(&mut self, i: u16) {
+        self.materialize();
         self.clear_wide(i);
         self.cells.remove(usize::from(i));
         self.wrapped = false;
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
+        self.materialize();
         let wide = self.cells[usize::from(i)].is_wide();
         self.clear_wide(i);
         self.cells[usize::from(i)].clear(attrs);
@@ -62,6 +153,7 @@ impl Row {
     }
 
     pub fn truncate(&mut self, len: u16) {
+        self.materialize();
         self.cells.truncate(usize::from(len));
         self.wrapped = false;
         let last_cell = &mut self.cells[usize::from(len) - 1];
@@ -72,6 +164,7 @@ impl Row {
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
         self.cells.resize(usize::from(len), cell);
+        self.fresh_len = self.fresh_len.min(len);
         self.wrapped = false;
     }
 
@@ -84,6 +177,7 @@ impl Row {
     }
 
     pub fn clear_wide(&mut self, col: u16) {
+        self.materialize();
         let cell = &self.cells[usize::from(col)];
         let other = if cell.is_wide() {
             &mut self.cells[usize::from(col + 1)]
@@ -153,7 +247,7 @@ impl Row {
         });
         let mut prev_attrs = prev_attrs.unwrap_or_default();
 
-        let first_cell = &self.cells[usize::from(start)];
+        let first_cell = self.get(start).unwrap();
         if wrapping && first_cell == &default_cell {
             let default_attrs = default_cell.attrs();
             if &prev_attrs != default_attrs {
@@ -273,8 +367,8 @@ impl Row {
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
         let mut prev_was_wide = false;
 
-        let first_cell = &self.cells[usize::from(start)];
-        let prev_first_cell = &prev.cells[usize::from(start)];
+        let first_cell = self.get(start).unwrap();
+        let prev_first_cell = prev.get(start).unwrap();
         if wrapping
             && !prev_wrapping
             && first_cell == prev_first_cell
@@ -397,7 +491,7 @@ impl Row {
         // position the cursor after the end of the line correctly so that
         // drawing the next line can just start writing and be wrapped.
         if (!self.wrapped && prev.wrapped) || (!prev.wrapped && self.wrapped) {
-            let end_pos = if self.cells[usize::from(self.cols() - 1)].is_wide_continuation() {
+            let end_pos = if self.get(self.cols() - 1).unwrap().is_wide_continuation() {
                 crate::grid::Pos {
                     row,
                     col: self.cols() - 2,
@@ -413,7 +507,7 @@ impl Row {
             if !self.wrapped {
                 crate::term::EraseChar::new(1).write_buf(contents);
             }
-            let end_cell = &self.cells[usize::from(end_pos.col)];
+            let end_cell = self.get(end_pos.col).unwrap();
             if end_cell.has_contents() {
                 let attrs = end_cell.attrs();
                 if &prev_attrs != attrs {
