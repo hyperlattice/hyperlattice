@@ -148,6 +148,9 @@ pub enum EngineCommand {
     SignOut {
         account: AccountId,
     },
+    RefreshPromptCommands {
+        session: SessionId,
+    },
     LoadHistory {
         session: SessionId,
     },
@@ -159,6 +162,13 @@ pub enum EngineCommand {
         success: bool,
     },
     Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCommand {
+    pub name: String,
+    pub description: String,
+    pub prompt: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +230,10 @@ pub enum EngineEvent {
     SessionConfig {
         session: SessionId,
         config: SessionConfig,
+    },
+    PromptCommands {
+        session: SessionId,
+        commands: Vec<PromptCommand>,
     },
     SessionGoal {
         session: SessionId,

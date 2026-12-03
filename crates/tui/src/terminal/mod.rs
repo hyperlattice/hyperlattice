@@ -646,6 +646,11 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             {
                 tab.active = index;
                 state.open = true;
+            } else {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Type the pane number after /pane, for example /pane 2.".into(),
+                })];
             }
         }
         "terminal.renamePane" => {

@@ -584,6 +584,10 @@ pub fn commands() -> Vec<CommandSpec> {
             "Session: fix the latest review findings",
         ),
         (
+            "session.bugCatcher",
+            "Session: hunt for concrete correctness bugs",
+        ),
+        (
             "session.goal",
             "Session: set, view, pause, or clear a task goal",
         ),
@@ -970,13 +974,31 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             })]
         }
         Action::GitBranchChanged { session, branch } => {
-            if let Some(meta) = state.model.sessions.iter_mut().find(|s| s.id == session) {
-                meta.branch = Some(branch.clone());
-            }
-            vec![notice(
+            let cwd = state
+                .model
+                .sessions
+                .iter_mut()
+                .find(|s| s.id == session)
+                .map(|meta| {
+                    meta.branch = Some(branch.clone());
+                    meta.cwd.clone()
+                });
+            let mut actions: Vec<Action> = state
+                .model
+                .sessions
+                .iter()
+                .filter(|meta| Some(&meta.cwd) == cwd.as_ref())
+                .map(|meta| {
+                    Action::Effect(Effect::Engine(EngineCommand::RefreshPromptCommands {
+                        session: meta.id,
+                    }))
+                })
+                .collect();
+            actions.push(notice(
                 NoticeLevel::Success,
                 format!("Switched to branch {branch}."),
-            )]
+            ));
+            actions
         }
         Action::WorktreeFinished { session } => {
             vec![Action::Effect(Effect::Engine(
@@ -1571,10 +1593,21 @@ fn on_command(state: &mut AppState, command: Command) -> Vec<Action> {
 }
 
 fn target_session(state: &AppState, command: &Command) -> Option<SessionId> {
-    match &command.arg {
-        Some(arg) => arg.parse().ok(),
-        None => state.model.active,
+    if let Some(arg) = command.arg.as_deref() {
+        return arg.parse().ok();
     }
+    command.target.or(state.model.active)
+}
+
+fn command_session(state: &AppState, command: &Command) -> Option<SessionId> {
+    command.target.or(state.model.active)
+}
+
+fn command_session_meta<'a>(
+    state: &'a AppState,
+    command: &Command,
+) -> Option<&'a hl_core::SessionMeta> {
+    command_session(state, command).and_then(|session| state.model.session(session))
 }
 
 fn next_attention(state: &AppState) -> Option<SessionId> {
@@ -1774,7 +1807,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             } else {
                 None
             };
-            explicit_session.or(state.model.active).map(|session| {
+            explicit_session.or(command.target).or(state.model.active).map(|session| {
                 let mut out = vec![
                     engine(EngineCommand::ClearSession { session }),
                     notice(NoticeLevel::Info, "Cleared conversation history."),
@@ -1806,7 +1839,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .map(str::to_owned);
             vec![engine(EngineCommand::CreateSideSession { parent })]
         }),
-        "session.name" => state.model.active_session().map(|meta| {
+        "session.name" => command_session_meta(state, &command).map(|meta| {
             if let Some(title) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 vec![engine(EngineCommand::RenameSession {
                     session: meta.id,
@@ -1822,14 +1855,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "session.info" => Some(vec![Action::Inspector(inspector::Msg::Open(
             inspector::Tab::Context,
         ))]),
-        "session.recap" => state.model.active.map(|session| {
+        "session.recap" => command_session(state, &command).map(|session| {
             vec![Action::SubmitPrompt {
                 session,
                 text: "Provide a concise recap of our conversation so far: decisions made, files changed, and next steps.".into(),
                 attachments: Vec::new(),
             }]
         }),
-        "session.goal" => state.model.active.map(|session| {
+        "session.goal" => command_session(state, &command).map(|session| {
             let arg = command.arg.as_deref().map(str::trim).unwrap_or("");
             match arg {
                 "" => {
@@ -1913,16 +1946,19 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 ],
             }
         }),
-        "session.pwd" => state.model.active_session().map(|meta| {
+        "session.pwd" => command_session_meta(state, &command).map(|meta| {
             let shown = paths::display(&meta.cwd);
             vec![
                 Action::Effect(Effect::CopyText(meta.cwd.to_string_lossy().into_owned())),
                 notice(NoticeLevel::Info, format!("Working directory: {shown} (copied)")),
             ]
         }),
-        "session.cd" => state.model.active_session().map(|meta| {
+        "session.cd" => command_session_meta(state, &command).map(|meta| {
             let session = meta.id;
-            if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0 {
+            if command.target.is_none()
+                && (state.model.turn_running(session)
+                    || composer::queued(&state.composer, session) > 0)
+            {
                 return vec![notice(
                     NoticeLevel::Warning,
                     "Wait until the session is idle with no queued prompts before changing directory.",
@@ -1991,14 +2027,24 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::RewindTurn { session },
             })]
         }),
-        "session.compact" => state.model.active.map(|session| {
+        "session.compact" => command_session(state, &command).map(|session| {
             let instructions = command.arg.filter(|arg| !arg.trim().is_empty());
             vec![engine(EngineCommand::CompactSession {
                 session,
                 instructions,
             })]
         }),
-        "session.review" => state.model.active.map(|session| {
+        "session.bugCatcher" => command_session(state, &command).map(|session| {
+            let mut instructions = "Hunt for concrete correctness bugs in the current changes. Prioritize runtime failures, data loss, races, security issues, and edge cases. Report only actionable findings with severity and file/line references; omit style nits. If there are no concrete bugs, say so.".to_owned();
+            if let Some(focus) = command.arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                instructions.push_str(&format!(" Focus especially on: {focus}."));
+            }
+            vec![engine(EngineCommand::StartReview {
+                session,
+                target: ReviewTarget::Custom(instructions),
+            })]
+        }),
+        "session.review" => command_session(state, &command).map(|session| {
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![engine(EngineCommand::StartReview {
                     session,
@@ -2020,7 +2066,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ReviewTarget { session },
             })]
         }),
-        "session.fixReview" => state.model.active.map(|session| {
+        "session.fixReview" => command_session(state, &command).map(|session| {
             let Some(result) = state
                 .model
                 .transcripts
@@ -2065,14 +2111,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 attachments: Vec::new(),
             }]
         }),
-        "session.init" => state.model.active.map(|session| {
+        "session.init" => command_session(state, &command).map(|session| {
             vec![Action::SubmitPrompt {
                 session,
                 text: "Analyze this codebase and create or update AGENTS.md / CLAUDE.md with build commands, architecture, test commands, and key conventions.".into(),
                 attachments: Vec::new(),
             }]
         }),
-        "session.retry" => command.session.or(state.model.active).map(|session| {
+        "session.retry" => command.target.or(state.model.active).map(|session| {
             if state.model.turn_running(session) || composer::queued(&state.composer, session) > 0 {
                 return vec![notice(
                     NoticeLevel::Warning,
@@ -2099,7 +2145,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 attachments,
             }]
         }),
-        "session.export" => state.model.active_session().map(|meta| {
+        "session.export" => command_session_meta(state, &command).map(|meta| {
             let session = meta.id;
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 let path = resolve_dir(&meta.cwd, arg.trim());
@@ -2122,7 +2168,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::ExportPath { session },
             })]
         }),
-        "git.branch" => state.model.active_session().map(|meta| {
+        "git.branch" => command_session_meta(state, &command).map(|meta| {
             if let Some(arg) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![Action::Effect(Effect::Git(GitAction::CheckoutBranch {
                     session: meta.id,
@@ -2136,7 +2182,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 cwd: meta.cwd.clone(),
             }))]
         }),
-        "git.commit" => state.model.active_session().map(|meta| {
+        "git.commit" => command_session_meta(state, &command).map(|meta| {
             if let Some(message) = command.arg.filter(|arg| !arg.trim().is_empty()) {
                 return vec![Action::Effect(Effect::Git(GitAction::Commit {
                     cwd: meta.cwd.clone(),
@@ -2153,17 +2199,17 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 },
             })]
         }),
-        "git.pull" => state.model.active_session().map(|meta| {
+        "git.pull" => command_session_meta(state, &command).map(|meta| {
             vec![Action::Effect(Effect::Git(GitAction::Pull {
                 cwd: meta.cwd.clone(),
             }))]
         }),
-        "git.push" => state.model.active_session().map(|meta| {
+        "git.push" => command_session_meta(state, &command).map(|meta| {
             vec![Action::Effect(Effect::Git(GitAction::Push {
                 cwd: meta.cwd.clone(),
             }))]
         }),
-        "git.pr" => state.model.active_session().map(|meta| {
+        "git.pr" => command_session_meta(state, &command).map(|meta| {
             vec![Action::OpenPicker(picker::Spec {
                 title: "Create pull request: title".into(),
                 kind: picker::Kind::Input {
@@ -2222,7 +2268,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }),
         "session.rename" => match &command.arg {
             Some(arg) if arg.parse::<SessionId>().is_err() && !arg.trim().is_empty() => {
-                state.model.active.map(|session| {
+                command_session(state, &command).map(|session| {
                     vec![engine(EngineCommand::RenameSession {
                         session,
                         title: arg.trim().to_owned(),
@@ -2351,11 +2397,13 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "project.openInEditor" => target_project(state, &command)
             .and_then(|project| state.model.project(project))
             .map(|project| vec![Action::Effect(Effect::OpenInEditor(project.root.clone()))]),
-        "turn.cancel" => state
-            .model
-            .active
-            .filter(|session| state.model.turn_running(*session))
-            .map(|session| vec![engine(EngineCommand::CancelTurn { session })]),
+        "turn.cancel" => command_session(state, &command).map(|session| {
+            if state.model.turn_running(session) {
+                vec![engine(EngineCommand::CancelTurn { session })]
+            } else {
+                vec![notice(NoticeLevel::Info, "No turn is running in this chat.")]
+            }
+        }),
         "permission.allowOnce" => Some(answer_permission(state, &[PermissionKind::AllowOnce])),
         "permission.allowAlways" => Some(answer_permission(state, &[PermissionKind::AllowAlways])),
         "permission.reject" => Some(answer_permission(
@@ -2770,7 +2818,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 command: Command {
                     id: command.clone(),
                     arg: arg.clone(),
-                    session: None,
+                    target: None,
                 },
                 when: parsed_when,
             });
@@ -3584,6 +3632,42 @@ mod tests {
     }
 
     #[test]
+    fn changing_a_branch_refreshes_project_prompt_commands() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let cwd = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id == session)
+            .unwrap()
+            .cwd
+            .clone();
+        let other = state
+            .model
+            .sessions
+            .iter_mut()
+            .find(|meta| meta.id != session)
+            .unwrap();
+        other.cwd = cwd;
+        let other = other.id;
+        let effects = update(
+            &mut state,
+            Action::GitBranchChanged {
+                session,
+                branch: "feature".into(),
+            },
+        );
+        for session in [session, other] {
+            assert!(
+                effects.contains(&Effect::Engine(EngineCommand::RefreshPromptCommands {
+                    session
+                }))
+            );
+        }
+    }
+
+    #[test]
     fn a_new_session_asks_for_an_account_and_is_selected_when_it_arrives() {
         let mut state = booted(100, 30);
         press(&mut state, "alt+2");
@@ -3989,6 +4073,19 @@ mod tests {
     }
 
     #[test]
+    fn a_mistyped_archive_target_does_not_archive_the_current_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let session = state.model.active.unwrap();
+        let effects = update(
+            &mut state,
+            Action::Command(Command::with_arg("session.archive", "not-a-session")),
+        );
+        assert!(effects.is_empty(), "unexpected effects: {effects:?}");
+        assert!(state.model.session(session).is_some());
+    }
+
+    #[test]
     fn fork_rewind_clear_review_worktree_git_and_session_diffs_work() {
         let mut state = booted(120, 30);
         press(&mut state, "alt+4");
@@ -4028,6 +4125,21 @@ mod tests {
                 session: session.id,
                 target: ReviewTarget::Uncommitted,
             })]
+        );
+
+        type_text(&mut state, "/bug-catcher composer state");
+        let effects = press(&mut state, "enter");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Engine(EngineCommand::StartReview {
+                    session: id,
+                    target: ReviewTarget::Custom(instructions),
+                })] if *id == session.id
+                    && instructions.contains("concrete correctness bugs")
+                    && instructions.contains("Focus especially on: composer state")
+            ),
+            "unexpected /bug-catcher effects: {effects:?}"
         );
 
         type_text(&mut state, "/clear");

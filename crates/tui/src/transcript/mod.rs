@@ -1575,7 +1575,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::Focus(Focus::Transcript)];
             }
             if command.id == "transcript.copy" {
-                let Some(transcript) = cx.active_transcript() else {
+                let target = command.target.or(cx.active);
+                let Some(transcript) = target.and_then(|id| cx.model.transcripts.get(&id)) else {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "No active transcript to copy from.".into(),
@@ -1614,8 +1615,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             .collect();
                         items.push(picker::Item::new(code, label).detail(preview));
                     }
-                    let title = cx
-                        .active_session()
+                    let title = target
+                        .and_then(|id| cx.model.session(id))
                         .map_or("Transcript", |meta| meta.title.as_str());
                     items.push(
                         picker::Item::new(
@@ -1632,11 +1633,15 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         })];
                     }
                 }
-                return vec![Action::Command(Command::new("transcript.copyLast"))];
+                let mut copy_last = Command::new("transcript.copyLast");
+                copy_last.target = target;
+                return vec![Action::Command(copy_last)];
             }
             if command.id == "transcript.copyLast" {
-                let Some(text) = cx
-                    .active_transcript()
+                let Some(text) = command
+                    .target
+                    .or(cx.active)
+                    .and_then(|id| cx.model.transcripts.get(&id))
                     .and_then(Transcript::last_assistant_message)
                 else {
                     return vec![Action::Notify(Notice {

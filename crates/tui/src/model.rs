@@ -2,8 +2,8 @@ use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
-    SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend, TokenUsage,
-    UsageState,
+    PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend,
+    TokenUsage, UsageState,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +38,7 @@ pub struct Model {
     pub usage_read_at: HashMap<AccountId, DateTime<Utc>>,
     pub capabilities: HashMap<AccountId, Capabilities>,
     pub configs: HashMap<SessionId, SessionConfig>,
+    pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub goals: HashMap<SessionId, SessionGoal>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
@@ -88,6 +89,7 @@ impl Model {
             usage_read_at: HashMap::new(),
             capabilities: HashMap::new(),
             configs: HashMap::new(),
+            prompt_commands: HashMap::new(),
             goals: HashMap::new(),
             transcripts: HashMap::new(),
             token_usage: HashMap::new(),
@@ -159,6 +161,9 @@ impl Model {
             }
             EngineEvent::SessionConfig { session, config } => {
                 self.configs.insert(session, config);
+            }
+            EngineEvent::PromptCommands { session, commands } => {
+                self.prompt_commands.insert(session, commands);
             }
             EngineEvent::SessionGoal { session, goal } => match goal {
                 Some(goal) => {
@@ -264,6 +269,8 @@ impl Model {
         self.acknowledged_failures
             .retain(|session| known.contains(session));
         self.configs.retain(|session, _| known.contains(session));
+        self.prompt_commands
+            .retain(|session, _| known.contains(session));
         self.goals.retain(|session, _| known.contains(session));
         self.transcripts
             .retain(|session, _| known.contains(session));
