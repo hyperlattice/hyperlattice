@@ -150,6 +150,65 @@ fn markdown_block_rows(state: &State, text: &str, theme: &Theme, width: u16) -> 
     rows
 }
 
+fn ends_in_blank_line(block: &str) -> bool {
+    block
+        .split_inclusive('\n')
+        .next_back()
+        .is_some_and(|line| line.trim().is_empty())
+}
+
+fn markdown_append_rows(
+    state: &State,
+    text: &str,
+    theme: &Theme,
+    width: u16,
+    previous: Option<super::MarkdownEntry>,
+) -> (Vec<Row>, usize, usize) {
+    let Some(blocks) = safe_markdown_blocks(text) else {
+        return (markdown_item_rows(state, text, theme, width), 0, 0);
+    };
+    let stable_len = blocks.last().map_or(0, |last| {
+        if ends_in_blank_line(last) {
+            text.len()
+        } else {
+            text.len() - last.len()
+        }
+    });
+    let mut rows =
+        if let Some(entry) = previous.filter(|entry| text.starts_with(entry.source.as_ref())) {
+            let previous_stable = entry.stable_len.min(stable_len);
+            let stable_rows = entry.stable_rows;
+            let mut rows = match Rc::try_unwrap(entry.rows) {
+                Ok(mut rows) => {
+                    rows.truncate(stable_rows);
+                    rows
+                }
+                Err(rows) => rows.iter().take(stable_rows).cloned().collect(),
+            };
+            if stable_len > previous_stable {
+                rows.extend(markdown_block_rows(
+                    state,
+                    &text[previous_stable..stable_len],
+                    theme,
+                    width,
+                ));
+            }
+            rows
+        } else {
+            markdown_block_rows(state, &text[..stable_len], theme, width)
+        };
+    let stable_rows = rows.len();
+    if stable_len < text.len() {
+        rows.extend(markdown_block_rows(
+            state,
+            &text[stable_len..],
+            theme,
+            width,
+        ));
+    }
+    (rows, stable_len, stable_rows)
+}
+
 fn markdown_rows(
     state: &State,
     transcript: &Transcript,
@@ -162,12 +221,15 @@ fn markdown_rows(
     if let Some(rows) = state
         .markdown_cache
         .borrow_mut()
-        .get(key, theme, width, text)
+        .lookup(key, theme, width)
+        .filter(|entry| entry.source.as_ref() == text)
+        .map(|entry| entry.rows)
     {
         return rows;
     }
-
-    let rows = Rc::new(markdown_block_rows(state, text, theme, width));
+    let previous = state.markdown_cache.borrow_mut().take(key, theme, width);
+    let (rows, stable_len, stable_rows) = markdown_append_rows(state, text, theme, width, previous);
+    let rows = Rc::new(rows);
     state.markdown_cache.borrow_mut().insert(
         key,
         super::MarkdownEntry {
@@ -175,6 +237,8 @@ fn markdown_rows(
             width,
             source: Rc::from(text),
             rows: Rc::clone(&rows),
+            stable_len,
+            stable_rows,
         },
     );
     rows
@@ -229,11 +293,29 @@ fn cached_code(
     rendered
 }
 
-pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width: u16) -> Vec<Row> {
-    let mut rows = Vec::new();
-    let skip = state.cleared_from.min(transcript.items.len());
-    let mut items = transcript.items.iter().enumerate().skip(skip).peekable();
+pub(super) fn rows(
+    state: &State,
+    transcript: &Transcript,
+    theme: &Theme,
+    width: u16,
+    start_item: usize,
+    mut rows: Vec<Row>,
+    stable_items: usize,
+) -> (Vec<Row>, usize) {
+    let skip = state
+        .cleared_from
+        .min(transcript.items.len())
+        .max(start_item);
+    let mut items = transcript.items[skip..]
+        .iter()
+        .enumerate()
+        .map(move |(offset, item)| (skip + offset, item))
+        .peekable();
+    let mut stable_rows = (start_item >= stable_items).then_some(rows.len());
     while let Some((index, item)) = items.next() {
+        if index == stable_items && stable_rows.is_none() {
+            stable_rows = Some(rows.len());
+        }
         if is_work(item) {
             let mut group = vec![(index, item)];
             while items.peek().is_some_and(|(_, item)| is_work(item)) {
@@ -433,7 +515,12 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
         }
         rows.push(blank());
     }
-    rows
+    let stable_rows = stable_rows.unwrap_or(if stable_items >= transcript.items.len() {
+        rows.len()
+    } else {
+        0
+    });
+    (rows, stable_rows)
 }
 
 pub(super) fn thinking(

@@ -769,6 +769,8 @@ struct RowsKey {
 struct RowsCache {
     key: RowsKey,
     rows: Rc<Vec<render::Row>>,
+    stable_items: usize,
+    stable_rows: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -777,6 +779,8 @@ pub(super) struct MarkdownEntry {
     width: u16,
     source: Rc<str>,
     rows: Rc<Vec<render::Row>>,
+    stable_len: usize,
+    stable_rows: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -788,22 +792,28 @@ pub(super) struct MarkdownCache {
 impl MarkdownCache {
     const LIMIT: usize = 256;
 
-    fn get(
-        &mut self,
-        key: (u64, usize),
-        theme: &Theme,
-        width: u16,
-        source: &str,
-    ) -> Option<Rc<Vec<render::Row>>> {
-        let rows = self
+    fn lookup(&mut self, key: (u64, usize), theme: &Theme, width: u16) -> Option<MarkdownEntry> {
+        let entry = self
             .entries
             .get(&key)
-            .filter(|entry| {
-                entry.theme == *theme && entry.width == width && entry.source.as_ref() == source
-            })
-            .map(|entry| Rc::clone(&entry.rows))?;
+            .filter(|entry| entry.theme == *theme && entry.width == width)
+            .cloned()?;
         self.touch(key);
-        Some(rows)
+        Some(entry)
+    }
+
+    fn take(&mut self, key: (u64, usize), theme: &Theme, width: u16) -> Option<MarkdownEntry> {
+        if !self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.theme == *theme && entry.width == width)
+        {
+            return None;
+        }
+        if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+            self.order.remove(position);
+        }
+        self.entries.remove(&key)
     }
 
     fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
@@ -1110,10 +1120,49 @@ fn rendered_rows(
     {
         return rows;
     }
-    let rows = Rc::new(render::rows(state, transcript, theme, width));
+    let stable_items = transcript
+        .items
+        .iter()
+        .rposition(|item| matches!(item, Item::TurnEnd(_)))
+        .map_or(0, |index| index + 1);
+    let previous = state.rows_cache.borrow_mut().take();
+    let mut start_item = 0;
+    let mut initial = Vec::new();
+    if let Some(cache) = previous.filter(|cache| {
+        cache.key.session == key.session
+            && cache.key.generation == key.generation
+            && cache.key.width == key.width
+            && cache.key.theme == key.theme
+            && cache.key.expanded == key.expanded
+            && cache.key.verbose == key.verbose
+            && cache.key.show_thinking == key.show_thinking
+            && cache.key.cleared_from == key.cleared_from
+            && cache.stable_items <= stable_items
+    }) {
+        start_item = cache.stable_items;
+        initial = match Rc::try_unwrap(cache.rows) {
+            Ok(mut rows) => {
+                rows.truncate(cache.stable_rows);
+                rows
+            }
+            Err(rows) => rows.iter().take(cache.stable_rows).cloned().collect(),
+        };
+    }
+    let (rendered, stable_rows) = render::rows(
+        state,
+        transcript,
+        theme,
+        width,
+        start_item,
+        initial,
+        stable_items,
+    );
+    let rows = Rc::new(rendered);
     *state.rows_cache.borrow_mut() = Some(RowsCache {
         key,
         rows: Rc::clone(&rows),
+        stable_items,
+        stable_rows,
     });
     rows
 }
@@ -1838,11 +1887,11 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         .search
         .as_ref()
         .and_then(|s| matches.get(s.current).copied());
-    for (offset, (y, row)) in (area.y..area.bottom())
-        .zip(rows.iter().skip(first))
-        .enumerate()
-    {
+    for (offset, y) in (area.y..area.bottom()).enumerate() {
         let row_index = first + offset;
+        let Some(row) = rows.get(row_index) else {
+            break;
+        };
         let highlighted = active_match == Some(row_index)
             || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected);
         let selected = state
