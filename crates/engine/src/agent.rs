@@ -35,7 +35,6 @@ impl<R: AsyncRead + Unpin> RpcLines<R> {
     }
 
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
-        self.pending.clear();
         loop {
             let (count, newline) = {
                 let available = self.reader.fill_buf().await?;
@@ -478,6 +477,19 @@ mod tests {
         let mut lines = RpcLines::new(line.as_slice());
         let error = lines.next_line().await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn rpc_lines_keep_partial_records_after_cancellation() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"abc").await.unwrap();
+        let mut lines = RpcLines::new(reader);
+        let interrupted = tokio::time::timeout(Duration::from_millis(10), lines.next_line()).await;
+        assert!(interrupted.is_err());
+        writer.write_all(b"def\n").await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("abcdef"));
     }
 
     #[tokio::test]
