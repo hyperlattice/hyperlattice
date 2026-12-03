@@ -66,6 +66,8 @@ pub struct State {
 #[derive(Clone, Debug)]
 struct InputRenderCache {
     revision: u64,
+    width: u16,
+    height: u16,
     input: TextArea<'static>,
 }
 
@@ -2400,14 +2402,17 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     }
     let focused = cx.focus == Focus::Composer;
     let mut cache = state.render_input_cache.borrow_mut();
-    if cache
-        .as_ref()
-        .is_none_or(|cached| cached.revision != state.input_revision)
-    {
+    if cache.as_ref().is_none_or(|cached| {
+        cached.revision != state.input_revision
+            || cached.width != editor.width
+            || cached.height != editor.height
+    }) {
         let mut input = state.input.clone();
         input.set_wrap_mode(WrapMode::Glyph);
         *cache = Some(InputRenderCache {
             revision: state.input_revision,
+            width: editor.width,
+            height: editor.height,
             input,
         });
     }
