@@ -778,6 +778,7 @@ dependencies = [
  "hl-core",
  "hl-engine",
  "image",
+ "memchr",
  "nucleo-matcher",
  "portable-pty",
  "process-wrap",

@@ -69,7 +69,15 @@ pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>, Vec<DelimitEdit>
     let mut explicit = Vec::new();
     let mut edits = Vec::new();
     let mut at = 0;
-    while let Some(next) = text[at..].chars().next() {
+    while at < text.len() {
+        let Some(candidate) =
+            memchr::memchr2(b'\\', b'$', &text.as_bytes()[at..]).map(|offset| at + offset)
+        else {
+            output.push_str(&text[at..]);
+            break;
+        };
+        output.push_str(&text[at..candidate]);
+        at = candidate;
         let rest = &text[at..];
         let pair = [
             ("\\[", "\\]", true),
@@ -85,13 +93,19 @@ pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>, Vec<DelimitEdit>
             let inner = &rest[open.len()..open.len() + length];
             let blank = inner.lines().skip(1).any(|line| line.trim().is_empty());
             if !blank && !inner.trim().is_empty() && !in_code(at + open.len() + length) {
-                let inner = inner.split_whitespace().collect::<Vec<_>>().join(" ");
                 let delimiter = if display { "$$" } else { "$" };
                 let output_start = output.len();
                 if !display {
                     explicit.push(output_start);
                 }
-                output.push_str(&format!("{delimiter}{inner}{delimiter}"));
+                output.push_str(delimiter);
+                for (index, part) in inner.split_whitespace().enumerate() {
+                    if index > 0 {
+                        output.push(' ');
+                    }
+                    output.push_str(part);
+                }
+                output.push_str(delimiter);
                 edits.push(DelimitEdit {
                     output_start,
                     output_end: output.len(),
@@ -102,8 +116,8 @@ pub(super) fn delimit(text: &str) -> (Cow<'_, str>, Vec<usize>, Vec<DelimitEdit>
                 continue;
             }
         }
-        output.push(next);
-        at += next.len_utf8();
+        output.push_str(&text[at..at + 1]);
+        at += 1;
     }
     (Cow::Owned(output), explicit, edits)
 }
@@ -1212,6 +1226,7 @@ mod tests {
     fn bracket_delimiters_become_dollar_math_outside_code() {
         let delimited = |text| delimit(text).0.into_owned();
         assert_eq!(delimited("a \\(x^2\\) b"), "a $x^2$ b");
+        assert_eq!(delimited("界 \\(x^2\\) 界"), "界 $x^2$ 界");
         assert_eq!(delimited("\\[\nx\n- y\n\\]"), "$$x - y$$");
         assert_eq!(delimited("$$\na \\\\\n-b\n$$"), "$$a \\\\ -b$$");
         assert_eq!(delimited("`\\(x\\)` \\(y\\)"), "`\\(x\\)` $y$");

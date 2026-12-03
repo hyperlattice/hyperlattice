@@ -19,6 +19,7 @@ futures-util.workspace = true
 hl-core.workspace = true
 hl-engine.workspace = true
 image.workspace = true
+memchr.workspace = true
 nucleo-matcher.workspace = true
 portable-pty.workspace = true
 process-wrap.workspace = true
