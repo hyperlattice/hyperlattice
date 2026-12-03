@@ -2739,6 +2739,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("retry", "session.retry"),
     ("review", "session.review"),
     ("fix-review", "session.fixReview"),
+    ("verify", "session.verify"),
+    ("fix-verify", "session.fixVerify"),
     ("bug-catcher", "session.bugCatcher"),
     ("goal", "session.goal"),
     ("pwd", "session.pwd"),

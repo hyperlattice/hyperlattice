@@ -788,6 +788,7 @@ fn work_title(item: &Item) -> String {
             command,
             exit_code,
             local_only,
+            verification,
             ..
         } => {
             let mark = match exit_code {
@@ -795,7 +796,13 @@ fn work_title(item: &Item) -> String {
                 Some(_) => "×",
                 None => "●",
             };
-            let prefix = if *local_only { "!! (local)" } else { "!" };
+            let prefix = if *verification {
+                "verify"
+            } else if *local_only {
+                "!! (local)"
+            } else {
+                "!"
+            };
             format!("{mark} {prefix} {command}")
         }
         _ => String::new(),
@@ -858,6 +865,7 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
             command,
             output,
             exit_code,
+            verification,
             ..
         } => {
             body.push(Line::styled(
@@ -874,6 +882,12 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                     format!("    Exit code {code}"),
                     theme.fg(Role::TextMuted),
                 ));
+                if *verification && *code != 0 {
+                    body.push(Line::styled(
+                        "    /fix-verify sends this failure back for repair",
+                        theme.fg(Role::TextMuted),
+                    ));
+                }
             }
         }
         _ => {}

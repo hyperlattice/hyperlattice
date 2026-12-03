@@ -368,7 +368,33 @@ async fn event_loop(
                             output,
                             exit_code,
                             local_only,
+                            verification: false,
                         });
+                    });
+                    None
+                }
+                Effect::RunVerification { session, cwd } => {
+                    let actions = actions.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let script = discover_scripts(Some(&cwd))
+                            .into_iter()
+                            .find(|script| script.name == "verify");
+                        if let Some(script) = script {
+                            let command = script.command;
+                            let (output, exit_code) = run_inline_shell(&cwd, &command);
+                            let _ = actions.send(Action::ShellCompleted {
+                                session,
+                                command,
+                                output,
+                                exit_code,
+                                local_only: false,
+                                verification: true,
+                            });
+                        } else {
+                            let _ = actions.send(Action::Command(crate::commands::Command::new(
+                                "inspector.scripts",
+                            )));
+                        }
                     });
                     None
                 }
@@ -2316,6 +2342,24 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(25));
         flow.close();
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn verify_scripts_are_discovered_from_project_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".hyperlattice.toml"),
+            "[scripts]\nverify = \"cargo test --workspace\"\n",
+        )
+        .unwrap();
+        let scripts = discover_scripts(Some(dir.path()));
+        assert_eq!(
+            scripts
+                .iter()
+                .find(|script| script.name == "verify")
+                .map(|script| script.command.as_str()),
+            Some("cargo test --workspace")
+        );
     }
 
     #[test]
