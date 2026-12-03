@@ -1121,6 +1121,11 @@ fn markdown(
                             cell.push_str(&text);
                         }
                     }
+                    Event::FootnoteReference(label) => {
+                        if let Some(cell) = &mut table.cell {
+                            cell.push_str(&format!("[^{label}]"));
+                        }
+                    }
                     Event::InlineMath(source) => {
                         if let Some(cell) = &mut table.cell {
                             let source_text = &text[range.clone()];
@@ -1630,6 +1635,18 @@ mod tests {
             lines
                 .iter()
                 .any(|line| line.contains("x²") && line.contains("done")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_keep_footnote_references() {
+        let lines = rendered(
+            "| Value |\n|---|\n| measured[^method] |\n\n[^method]: Repeated terminal runs.",
+            72,
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("measured[^method]")),
             "{lines:?}"
         );
     }
