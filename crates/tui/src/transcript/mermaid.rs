@@ -269,7 +269,7 @@ fn pie(source: &str, width: usize) -> Option<Vec<String>> {
         }
         if let Some(rest) = line.strip_prefix("title") {
             let rest = rest.trim();
-            if title.is_some() || rest.is_empty() {
+            if title.is_some() || rest.is_empty() || rest.chars().any(char::is_control) {
                 return None;
             }
             title = Some(rest.to_owned());
@@ -771,6 +771,7 @@ mod tests {
         assert!(render("pie\n\"negative\" : -1", 48).is_none());
         assert!(render("pie showData title Pets\n\"Q1: Sales\" : 20", 48).is_some());
         assert!(render("pie title bad\ttab\n\"x\" : 1", 48).is_none());
+        assert!(render("pie\ntitle bad\ttab\n\"x\" : 1", 48).is_none());
     }
 
     #[test]
