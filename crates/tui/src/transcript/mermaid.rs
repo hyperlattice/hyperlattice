@@ -608,11 +608,39 @@ fn xychart_horizontal(
             }
         }
     }
-    for (fraction, value) in [(0.0, y_min), (0.5, (y_min + y_max) / 2.0), (1.0, y_max)] {
+    let mut ticks = Vec::new();
+    for (fraction, value, middle) in [
+        (0.0, y_min, false),
+        (1.0, y_max, false),
+        (0.5, (y_min + y_max) / 2.0, true),
+    ] {
         let tick = fit_text(&compact_number(value), 7);
+        let tick_width = terminal_width(&tick);
         let center = plot_left + (fraction * (plot_width - 1) as f64).round() as usize;
-        let start = center.saturating_sub(terminal_width(&tick) / 2);
-        canvases[chart_rows + 1].put_text(start, &tick);
+        let start = if fraction == 0.0 {
+            plot_left
+        } else if fraction == 1.0 {
+            plot_right + 1 - tick_width
+        } else {
+            center.saturating_sub(tick_width / 2)
+        }
+        .clamp(plot_left, plot_right + 1 - tick_width.min(plot_width));
+        ticks.push((start, start + tick_width, tick, middle));
+    }
+    let [
+        (left_start, left_end, _, _),
+        (right_start, right_end, _, _),
+        ..,
+    ] = ticks[..3]
+    else {
+        return None;
+    };
+    for (start, end, tick, middle) in ticks {
+        let overlaps_endpoint = middle
+            && ((start < left_end && end > left_start) || (start < right_end && end > right_start));
+        if !overlaps_endpoint {
+            canvases[chart_rows + 1].put_text(start, &tick);
+        }
     }
     let mut rows = Vec::new();
     if let Some(title) = title {
@@ -1619,6 +1647,17 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("100")), "{rows:?}");
         assert!(rows.iter().all(|row| row.width() <= 56), "{rows:?}");
         assert!(render("xychart-beta horizontal\nline [1]", 48).is_some());
+    }
+
+    #[test]
+    fn horizontal_xy_chart_ticks_stay_inside_the_plot() {
+        let rows = render(
+            "xychart horizontal\nx-axis [v]\ny-axis 0 --> 10000\nline [10000]",
+            32,
+        )
+        .unwrap();
+        assert!(rows[2].contains("10000"), "{rows:?}");
+        assert!(rows.iter().all(|row| row.width() <= 32), "{rows:?}");
     }
 
     #[test]
