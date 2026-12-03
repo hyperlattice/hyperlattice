@@ -1759,6 +1759,21 @@ mod tests {
     use crate::testing::{booted, press, render, type_text};
 
     #[test]
+    fn vt100_cells_preserve_unicode_and_combining_content() {
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process("e\u{301}🙂".as_bytes());
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "e\u{301}");
+        assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "🙂");
+        assert!(parser.screen().cell(0, 1).unwrap().is_wide());
+        assert!(parser.screen().cell(0, 2).unwrap().is_wide_continuation());
+
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        let text = format!("e{}", "\u{301}".repeat(8));
+        parser.process(text.as_bytes());
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), text);
+    }
+
+    #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
         let mut state = booted(100, 30);
         let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
