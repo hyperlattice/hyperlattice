@@ -1210,15 +1210,24 @@ fn spawn_inline_shell(mut cmd: std::process::Command) -> io::Result<Box<dyn Chil
     }
 }
 
-fn kill_inline_shell(child: &mut dyn ChildWrapper) {
+fn kill_inline_shell(child: &mut dyn ChildWrapper, shell_exited: bool) {
     #[cfg(unix)]
-    if let Some(pid) = i32::try_from(child.id())
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
     {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        if let Some(pid) = i32::try_from(child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        if !shell_exited {
+            let _ = child.start_kill();
+        }
     }
-    let _ = child.start_kill();
+    #[cfg(not(unix))]
+    {
+        let _ = shell_exited;
+        let _ = child.start_kill();
+    }
 }
 
 fn run_inline_shell_bounded(
@@ -1269,7 +1278,7 @@ fn run_inline_shell_bounded(
                 Ok(Some(done)) => status = Some(done),
                 Ok(None) => {}
                 Err(err) => {
-                    kill_inline_shell(child.as_mut());
+                    kill_inline_shell(child.as_mut(), false);
                     let _ = child.wait();
                     return (format!("Could not run command: {err}"), None);
                 }
@@ -1280,7 +1289,7 @@ fn run_inline_shell_bounded(
         }
         if started.elapsed() >= time_limit {
             timed_out = true;
-            kill_inline_shell(child.as_mut());
+            kill_inline_shell(child.as_mut(), status.is_some());
             if let Ok(done) = child.wait() {
                 status = Some(done);
             }
