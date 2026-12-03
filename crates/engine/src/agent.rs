@@ -19,6 +19,64 @@ const STDERR_LINES: usize = 20;
 pub(crate) type BoxedReader = Pin<Box<dyn AsyncRead + Send>>;
 pub(crate) type BoxedWriter = Pin<Box<dyn AsyncWrite + Send>>;
 
+pub(crate) const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) struct RpcLines<R: AsyncRead + Unpin> {
+    reader: BufReader<R>,
+    pending: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> RpcLines<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        self.pending.clear();
+        loop {
+            let (count, newline) = {
+                let available = self.reader.fill_buf().await?;
+                if available.is_empty() {
+                    if self.pending.is_empty() {
+                        return Ok(None);
+                    }
+                    let bytes = std::mem::take(&mut self.pending);
+                    return String::from_utf8(bytes).map(Some).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                    });
+                }
+                let newline = memchr::memchr(b'\n', available);
+                let count = newline.map_or(available.len(), |index| index + 1);
+                if self.pending.len() + count > MAX_RPC_LINE_BYTES + usize::from(newline.is_some())
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "agent protocol line exceeded the size limit",
+                    ));
+                }
+                self.pending.extend_from_slice(&available[..count]);
+                (count, newline.is_some())
+            };
+            self.reader.consume(count);
+            if newline {
+                let mut bytes = std::mem::take(&mut self.pending);
+                if bytes.ends_with(b"\n") {
+                    bytes.pop();
+                    if bytes.ends_with(b"\r") {
+                        bytes.pop();
+                    }
+                }
+                return String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+            }
+        }
+    }
+}
+
 pub(crate) struct Transport {
     pub reader: BoxedReader,
     pub writer: BoxedWriter,
@@ -412,5 +470,22 @@ mod tests {
             auto_approval(Some("bypass"), ToolKind::Edit, reject_only),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_lines_bound_oversized_records() {
+        let line = vec![b'x'; MAX_RPC_LINE_BYTES + 1];
+        let mut lines = RpcLines::new(line.as_slice());
+        let error = lines.next_line().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn rpc_lines_keep_normal_and_final_records() {
+        let input = b"first\r\nsecond";
+        let mut lines = RpcLines::new(&input[..]);
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("first"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("second"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
     }
 }
