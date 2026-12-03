@@ -574,6 +574,23 @@ fn search_normalized(text: &str) -> String {
     text.to_lowercase().replace('ς', "σ")
 }
 
+fn logical_contents(screen: &vt100::Screen) -> String {
+    let (rows, _) = screen.size();
+    let full_rows: Vec<String> = screen.rows(0, u16::MAX).collect();
+    let mut contents = String::new();
+    for (index, row) in full_rows.iter().enumerate() {
+        contents.push_str(row);
+        if index + 1 < usize::from(rows)
+            && screen
+                .contents_between(index as u16, 0, index as u16 + 1, 0)
+                .ends_with('\n')
+        {
+            contents.push('\n');
+        }
+    }
+    contents
+}
+
 fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     let needle = search_normalized(query);
     if needle.is_empty() {
@@ -585,7 +602,7 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     let furthest = screen.scrollback();
     for offset in original.min(furthest)..=furthest {
         screen.set_scrollback(offset);
-        if search_normalized(&screen.contents()).contains(&needle) {
+        if search_normalized(&logical_contents(screen)).contains(&needle) {
             return true;
         }
     }
@@ -1793,6 +1810,19 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
         parser.process("ς".as_bytes());
         assert!(search_scrollback(&mut parser, "σ"));
+    }
+
+    #[test]
+    fn scrollback_search_does_not_invent_text_after_narrowing() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        let mut output = String::from("abcdefghijK\r\n");
+        for index in 0..10 {
+            output.push_str(&format!(" filler{index}\r\n"));
+        }
+        parser.process(output.as_bytes());
+        parser.screen_mut().set_size(3, 5);
+        assert!(search_scrollback(&mut parser, "abcdefghijK"));
+        assert!(!search_scrollback(&mut parser, "eK"));
     }
 
     #[test]
