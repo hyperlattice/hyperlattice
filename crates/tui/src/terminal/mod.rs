@@ -256,6 +256,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
         ("terminal.copy", "Terminal: copy visible terminal text"),
+        ("terminal.search", "Terminal: search scrollback"),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
             "terminal.stopAll",
@@ -567,6 +568,29 @@ fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'st
             (rect, label, command)
         })
         .collect()
+}
+
+fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let screen = parser.screen_mut();
+    let original = screen.scrollback();
+    screen.set_scrollback(usize::MAX);
+    let furthest = screen.scrollback();
+    for offset in original.min(furthest)..=furthest {
+        screen.set_scrollback(offset);
+        let (_, cols) = screen.size();
+        if screen
+            .rows(0, cols)
+            .any(|row| row.to_lowercase().contains(&needle))
+        {
+            return true;
+        }
+    }
+    screen.set_scrollback(original);
+    false
 }
 
 fn terminal_hint() -> Action {
@@ -980,6 +1004,29 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
         }
+        "terminal.search" => {
+            if !state.open
+                || state
+                    .active()
+                    .and_then(|pane| pane.parser.as_ref())
+                    .is_none()
+            {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Open a shell terminal before searching scrollback.".into(),
+                })];
+            }
+            return vec![Action::OpenPicker(Spec {
+                title: "Search terminal scrollback".into(),
+                kind: Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::Module {
+                    owner: "terminal",
+                    tag: "search".into(),
+                },
+            })];
+        }
         "terminal.copy" => {
             let active = state
                 .tabs
@@ -1099,6 +1146,24 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let trimmed = value.trim();
                 pane.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
+        }
+        Msg::Picked { tag, value } if tag == "search" => {
+            let found = state
+                .active()
+                .and_then(|pane| pane.parser.as_mut())
+                .is_some_and(|parser| search_scrollback(parser, value.trim()));
+            return vec![Action::Notify(Notice {
+                level: if found {
+                    NoticeLevel::Success
+                } else {
+                    NoticeLevel::Info
+                },
+                text: if found {
+                    "Terminal scrollback match found.".into()
+                } else {
+                    "No terminal scrollback match.".into()
+                },
+            })];
         }
         Msg::Picked { tag, value } if tag == "grid" => {
             return command(state, &Command::with_arg("terminal.grid", value), cx);
@@ -1682,6 +1747,38 @@ mod tests {
             .as_ref()
             .map(|parser| (parser.screen().size(), parser.screen().contents()));
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn searching_scrollback_scrolls_to_the_match() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::new();
+        for index in 0..100 {
+            output.push_str(&format!("line{index:03}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: output.into_bytes(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Picked {
+                tag: "search".into(),
+                value: "line002".into(),
+            }),
+        );
+        let offset = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().scrollback());
+        assert!(offset.unwrap_or(0) > 0);
     }
 
     #[test]
