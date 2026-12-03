@@ -1,3 +1,4 @@
+use clap::{Parser, Subcommand, ValueEnum};
 use color_eyre::{
     Result,
     eyre::{bail, eyre},
@@ -8,21 +9,23 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
-use std::ffi::OsString;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum EngineKind {
+    #[value(alias = "live-usage")]
     Live,
     Fake,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum CliLoginMethod {
     Browser,
     Acp,
+    #[value(alias = "token")]
     ApiKey,
+    #[value(alias = "terminal")]
     Cli,
     Folder,
 }
@@ -39,140 +42,43 @@ impl From<CliLoginMethod> for LoginMethod {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Parser)]
+#[command(
+    name = "hyperlattice",
+    version,
+    about = "Interactive terminal for coding agents"
+)]
 struct Args {
+    #[arg(long, value_enum, default_value_t = EngineKind::Live)]
     engine: EngineKind,
+    #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    #[command(subcommand)]
     command: Option<CliCommand>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
         target: String,
+        #[arg(long)]
         label: Option<String>,
+        #[arg(long, value_enum)]
         method: Option<CliLoginMethod>,
+        #[arg(long)]
         api_key: Option<String>,
+        #[arg(long)]
         folder: Option<PathBuf>,
     },
-}
-
-fn print_help() {
-    println!(
-        "Interactive terminal for coding agents\n\nUsage: hyperlattice [OPTIONS] [COMMAND]\n\nCommands:\n  login  Add or connect an account (provider name or account slug)\n\nOptions:\n      --engine <ENGINE>        Agent engine: live or fake [default: live]\n      --config-dir <DIR>     Configuration directory\n      --data-dir <DIR>       Data directory\n  -h, --help                 Print help\n  -V, --version              Print version\n\nLogin options:\n      --label <LABEL>        Account label\n      --method <METHOD>      Login method: browser, acp, api-key, cli, or folder\n      --api-key <KEY>        API key\n      --folder <DIR>         Account folder"
-    );
-}
-
-fn inline_value(arg: &OsString, name: &str) -> Option<OsString> {
-    let text = arg.to_str()?;
-    text.strip_prefix(name)
-        .and_then(|rest| rest.strip_prefix('='))
-        .map(OsString::from)
-}
-
-fn parse_args() -> Result<Args> {
-    parse_from(std::env::args_os().skip(1).collect())
-}
-
-fn parse_from(raw: Vec<OsString>) -> Result<Args> {
-    let mut engine = EngineKind::Live;
-    let mut config_dir = None;
-    let mut data_dir = None;
-    let mut label = None;
-    let mut method = None;
-    let mut api_key = None;
-    let mut folder = None;
-    let mut positional = Vec::new();
-    let mut index = 0;
-    while index < raw.len() {
-        let arg = &raw[index];
-        if arg == "--help" || arg == "-h" {
-            print_help();
-            std::process::exit(0);
-        }
-        if arg == "--version" || arg == "-V" {
-            println!("hyperlattice {}", env!("CARGO_PKG_VERSION"));
-            std::process::exit(0);
-        }
-        let mut value = |name: &str| -> Result<Option<OsString>> {
-            if arg == name {
-                index += 1;
-                return raw
-                    .get(index)
-                    .cloned()
-                    .map(Some)
-                    .ok_or_else(|| eyre!("missing value for {name}"));
-            }
-            Ok(inline_value(arg, name))
-        };
-        if let Some(value) = value("--engine")? {
-            engine = match value.to_str() {
-                Some("live" | "live-usage") => EngineKind::Live,
-                Some("fake") => EngineKind::Fake,
-                _ => bail!("unsupported engine; expected live or fake"),
-            };
-        } else if let Some(value) = value("--config-dir")? {
-            config_dir = Some(PathBuf::from(value));
-        } else if let Some(value) = value("--data-dir")? {
-            data_dir = Some(PathBuf::from(value));
-        } else if let Some(value) = value("--label")? {
-            label = Some(value.to_string_lossy().into_owned());
-        } else if let Some(value) = value("--method")? {
-            method = Some(match value.to_str() {
-                Some("browser") => CliLoginMethod::Browser,
-                Some("acp") => CliLoginMethod::Acp,
-                Some("token" | "api-key") => CliLoginMethod::ApiKey,
-                Some("terminal" | "cli") => CliLoginMethod::Cli,
-                Some("folder") => CliLoginMethod::Folder,
-                _ => bail!("unsupported login method"),
-            });
-        } else if let Some(value) = value("--api-key")? {
-            api_key = Some(value.to_string_lossy().into_owned());
-        } else if let Some(value) = value("--folder")? {
-            folder = Some(PathBuf::from(value));
-        } else if arg.to_string_lossy().starts_with('-') {
-            bail!("unknown argument {}", arg.to_string_lossy());
-        } else {
-            positional.push(arg.clone());
-        }
-        index += 1;
-    }
-
-    let login_options_present =
-        label.is_some() || method.is_some() || api_key.is_some() || folder.is_some();
-    let command = if positional.is_empty() {
-        None
-    } else {
-        if positional[0] != "login" {
-            bail!("unknown command {}", positional[0].to_string_lossy());
-        }
-        if positional.len() != 2 {
-            bail!("usage: hyperlattice login <target> [OPTIONS]");
-        }
-        Some(CliCommand::Login {
-            target: positional[1].to_string_lossy().into_owned(),
-            label,
-            method,
-            api_key,
-            folder,
-        })
-    };
-    if command.is_none() && login_options_present {
-        bail!("login options require the login command");
-    }
-    Ok(Args {
-        engine,
-        config_dir,
-        data_dir,
-        command,
-    })
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     color_eyre::install()?;
-    let args = parse_args()?;
+    let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
     if let Some(CliCommand::Login {
         target,
@@ -349,57 +255,4 @@ fn run_claude_cli_login(
         bail!("Claude sign-in did not finish");
     }
     Ok(())
-}
-#[cfg(test)]
-mod tests {
-    use super::{CliCommand, EngineKind, parse_from};
-    use std::ffi::OsString;
-
-    fn args(values: &[&str]) -> Vec<OsString> {
-        values.iter().map(OsString::from).collect()
-    }
-
-    #[test]
-    fn parses_engine_and_global_paths() {
-        let parsed = parse_from(args(&[
-            "--engine",
-            "fake",
-            "--config-dir=cfg",
-            "--data-dir",
-            "data",
-        ]))
-        .unwrap();
-        assert_eq!(parsed.engine, EngineKind::Fake);
-        assert_eq!(parsed.config_dir, Some("cfg".into()));
-        assert_eq!(parsed.data_dir, Some("data".into()));
-    }
-
-    #[test]
-    fn parses_login_after_global_options() {
-        let parsed = parse_from(args(&[
-            "--data-dir",
-            "data",
-            "login",
-            "codex",
-            "--method=terminal",
-            "--label",
-            "work",
-        ]))
-        .unwrap();
-        let Some(CliCommand::Login {
-            target,
-            label,
-            method,
-            api_key,
-            folder,
-        }) = parsed.command
-        else {
-            panic!("expected login command");
-        };
-        assert_eq!(target, "codex");
-        assert_eq!(label.as_deref(), Some("work"));
-        assert!(matches!(method, Some(super::CliLoginMethod::Cli)));
-        assert_eq!(api_key, None);
-        assert_eq!(folder, None);
-    }
 }
