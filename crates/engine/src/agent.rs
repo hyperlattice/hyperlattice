@@ -244,7 +244,7 @@ fn spawn_process(command: &AgentCommand, cwd: &Path, label: &str) -> Result<Tran
     if let Some(stderr) = child.stderr.take() {
         let capture = Arc::clone(&stderr_buf);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
+            let mut lines = RpcLines::new(stderr);
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
