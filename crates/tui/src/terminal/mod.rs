@@ -1428,7 +1428,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::{Msg, Operation};
     use crate::app::{Action, Effect, update};
-    use crate::testing::{booted, press, render};
+    use crate::testing::{booted, press, render, type_text};
 
     #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
