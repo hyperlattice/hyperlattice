@@ -469,6 +469,180 @@ fn compact_number(value: f64) -> String {
     }
 }
 
+fn xychart_horizontal(
+    title: Option<String>,
+    axis_titles: (Option<String>, Option<String>),
+    series: &[Series],
+    labels: &[String],
+    range: (f64, f64),
+    width: usize,
+) -> Option<Vec<String>> {
+    let ((x_title, y_title), (y_min, y_max)) = (axis_titles, range);
+    let count = labels.len();
+    let bar_count = series
+        .iter()
+        .filter(|plot| plot.kind == SeriesKind::Bar)
+        .count();
+    let stride = bar_count.max(1);
+    let chart_rows = count.checked_mul(stride)?;
+    if chart_rows == 0 || chart_rows > 24 {
+        return None;
+    }
+    let label_width = labels
+        .iter()
+        .map(|label| terminal_width(label))
+        .max()?
+        .clamp(1, 12);
+    let axis_x = label_width + 1;
+    let plot_width = width.saturating_sub(axis_x + 2);
+    if plot_width < 12 {
+        return None;
+    }
+    let plot_left = axis_x + 1;
+    let plot_right = plot_left + plot_width - 1;
+    let position = |value: f64| {
+        let ratio = (value - y_min) / (y_max - y_min);
+        plot_left as f64 + ratio * (plot_width - 1) as f64
+    };
+    let mut canvases: Vec<Canvas> = (0..chart_rows + 2).map(|_| Canvas::new(width)).collect();
+    for canvas in canvases.iter_mut().take(chart_rows) {
+        canvas.put_text(axis_x, "│");
+    }
+    canvases[chart_rows].put_text(axis_x, "└");
+    for x in plot_left..=plot_right {
+        canvases[chart_rows].put_text(x, "─");
+    }
+    for (index, label) in labels.iter().enumerate() {
+        let fitted = fit_text(label, label_width);
+        canvases[index * stride].put_text(label_width - terminal_width(&fitted), &fitted);
+    }
+    for series_kind in [SeriesKind::Bar, SeriesKind::Line] {
+        let mut bar_ordinal = 0;
+        for (series_index, plot) in series
+            .iter()
+            .enumerate()
+            .filter(|(_, plot)| plot.kind == series_kind)
+        {
+            match plot.kind {
+                SeriesKind::Bar => {
+                    let mark = ["█", "▓", "▒", "░"][series_index % 4];
+                    let zero = position(0.0)
+                        .round()
+                        .clamp(plot_left as f64, plot_right as f64)
+                        as usize;
+                    for (index, value) in plot.values.iter().enumerate() {
+                        let row = index * stride + bar_ordinal;
+                        let end = position(*value)
+                            .round()
+                            .clamp(plot_left as f64, plot_right as f64)
+                            as usize;
+                        for x in zero.min(end)..=zero.max(end) {
+                            canvases[row].put_text(x, mark);
+                        }
+                    }
+                    bar_ordinal += 1;
+                }
+                SeriesKind::Line => {
+                    let mark = ["•", "○", "◆", "×"][series_index % 4];
+                    let center = (stride - 1) as f64 / 2.0;
+                    let points: Vec<_> = plot
+                        .values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            (
+                                position(*value),
+                                index as f64 * stride as f64 + center,
+                                *value,
+                            )
+                        })
+                        .collect();
+                    for window in points.windows(2) {
+                        let [(x1, y1, _), (x2, y2, _)] = window else {
+                            continue;
+                        };
+                        let (mut dx, mut dy) = (x2 - x1, y2 - y1);
+                        let (mut x1, mut y1) = (*x1, *y1);
+                        let (mut start, mut end) = (0.0f64, 1.0f64);
+                        if dx != 0.0 {
+                            let left = (plot_left as f64 - x1) / dx;
+                            let right = (plot_right as f64 - x1) / dx;
+                            start = start.max(left.min(right));
+                            end = end.min(left.max(right));
+                        } else if !(plot_left..=plot_right).contains(&(x1.round() as usize)) {
+                            continue;
+                        }
+                        if start > end {
+                            continue;
+                        }
+                        x1 += dx * start;
+                        y1 += dy * start;
+                        dx *= end - start;
+                        dy *= end - start;
+                        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+                        for step in 0..=steps {
+                            let fraction = step as f64 / steps as f64;
+                            let x = x1 + dx * fraction;
+                            let y = y1 + dy * fraction;
+                            if x >= plot_left as f64 - 1e-9
+                                && x <= plot_right as f64 + 1e-9
+                                && y >= -1e-9
+                                && y <= (chart_rows - 1) as f64 + 1e-9
+                            {
+                                let x =
+                                    x.clamp(plot_left as f64, plot_right as f64).round() as usize;
+                                let y = y.clamp(0.0, (chart_rows - 1) as f64).round() as usize;
+                                canvases[y].put_text(x, "·");
+                            }
+                        }
+                    }
+                    for (x, y, value) in points {
+                        if (y_min..=y_max).contains(&value) {
+                            canvases[y.round() as usize].put_text(x.round() as usize, mark);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (fraction, value) in [(0.0, y_min), (0.5, (y_min + y_max) / 2.0), (1.0, y_max)] {
+        let tick = fit_text(&compact_number(value), 7);
+        let center = plot_left + (fraction * (plot_width - 1) as f64).round() as usize;
+        let start = center.saturating_sub(terminal_width(&tick) / 2);
+        canvases[chart_rows + 1].put_text(start, &tick);
+    }
+    let mut rows = Vec::new();
+    if let Some(title) = title {
+        rows.push(fit_text(&title, width));
+    }
+    rows.extend(canvases.into_iter().map(|canvas| canvas.render()));
+    let legend: Vec<String> = series
+        .iter()
+        .enumerate()
+        .filter_map(|(series_index, plot)| {
+            plot.name.as_ref().map(|name| {
+                let mark = match plot.kind {
+                    SeriesKind::Bar => ["█", "▓", "▒", "░"][series_index % 4],
+                    SeriesKind::Line => ["•", "○", "◆", "×"][series_index % 4],
+                };
+                format!("{mark} {name}")
+            })
+        })
+        .collect();
+    if !legend.is_empty() {
+        rows.push(fit_text(&legend.join("  "), width));
+    }
+    let axis_titles = [y_title, x_title]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" / ");
+    if !axis_titles.is_empty() {
+        rows.push(fit_text(&axis_titles, width));
+    }
+    Some(rows)
+}
+
 fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
     if source.len() > MAX_SOURCE_LEN || source.lines().count() > MAX_LINES || width < 28 {
         return None;
@@ -478,10 +652,8 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("%%"));
     let header = lines.next()?;
-    if header == "xychart horizontal" || header == "xychart-beta horizontal" {
-        return None;
-    }
-    if !matches!(header, "xychart" | "xychart-beta") {
+    let horizontal = matches!(header, "xychart horizontal" | "xychart-beta horizontal");
+    if !horizontal && !matches!(header, "xychart" | "xychart-beta") {
         return None;
     }
     let mut title = None;
@@ -593,6 +765,16 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
             .collect(),
         None => (1..=count).map(|index| index.to_string()).collect(),
     };
+    if horizontal {
+        return xychart_horizontal(
+            title,
+            (x_title, y_title),
+            &series,
+            &labels,
+            (y_min, y_max),
+            width,
+        );
+    }
     let height = 8;
     let tick_width = [y_min, y_max, (y_min + y_max) / 2.0]
         .into_iter()
@@ -1421,11 +1603,26 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_xy_charts_render_category_rows_and_value_axes() {
+        let rows = render(
+            "xychart horizontal\n  title \"Revenue\"\n  x-axis [Q1, Q2, Q3]\n  y-axis \"Millions\" 0 --> 100\n  bar \"Booked\" [20, 60, 90]\n  line \"Forecast\" [30, 70, 80]",
+            56,
+        )
+        .unwrap();
+        assert_eq!(rows[0], "Revenue");
+        assert!(rows.iter().any(|row| row.contains("Q1")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains('█')), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains('○')), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("100")), "{rows:?}");
+        assert!(rows.iter().all(|row| row.width() <= 56), "{rows:?}");
+    }
+
+    #[test]
     fn xy_charts_auto_scale_and_reject_inconsistent_data() {
         assert!(render("xychart\nline [+1.3, .6, 2.4, -.34]", 48).is_some());
         assert!(render("xychart\nx-axis 0 --> 10\nline [1, 2]", 48).is_some());
         assert!(render("xychart\nx-axis [a, b]\nline [1]", 48).is_none());
-        assert!(render("xychart horizontal\nline [1]", 48).is_none());
+        assert!(render("xychart horizontal\nline [1]", 48).is_some());
     }
 
     #[test]
