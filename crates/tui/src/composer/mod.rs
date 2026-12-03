@@ -2765,10 +2765,9 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("reload", "app.reload"),
     ("warnings", "notices.warnings"),
     ("changelog", "app.changelog"),
-    ("terminal", "terminal.toggle"),
+    ("terminal", "terminal.newShell"),
     ("chat", "chat.toggle"),
     ("grid", "terminal.grid"),
-    ("shell", "terminal.newShell"),
     ("broadcast", "terminal.broadcast"),
     ("spawn", "terminal.spawn"),
     ("pane", "terminal.focusPane"),
@@ -2801,6 +2800,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("add-account", "accounts.add"),
     ("connect", "accounts.add"),
     ("split", "terminal.toggle"),
+    ("shell", "terminal.newShell"),
     ("orchestrator", "terminal.grid"),
     ("orchestrate", "terminal.grid"),
     ("sync", "terminal.broadcast"),
@@ -3674,6 +3674,26 @@ mod tests {
         let mut state = booted(100, 30);
         type_text(&mut state, "/");
         assert!(render(&state).contains("Ctrl+N"));
+    }
+
+    #[test]
+    fn terminal_slash_opens_a_shell_and_shows_the_terminal_hint() {
+        let mut state = booted(180, 34);
+        type_text(&mut state, "/terminal");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Terminal(crate::terminal::Operation::Spawn { .. })
+            )),
+            "opening /terminal did not spawn a shell: {effects:?}"
+        );
+        let screen = render(&state);
+        assert!(screen.contains("Terminal 1/1"), "{screen}");
+        assert!(
+            screen.contains("/terminal opens a regular terminal window"),
+            "{screen}"
+        );
     }
 
     #[test]

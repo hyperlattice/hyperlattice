@@ -59,6 +59,7 @@ pub enum Action {
     Focus(Focus),
     Retarget(Option<terminal::PaneId>),
     SelectSession(SessionId),
+    StatusNote(String),
     SubmitPrompt {
         session: SessionId,
         text: String,
@@ -829,6 +830,18 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             Vec::new()
         }
         Action::Retarget(target) => retarget(state, target),
+        Action::StatusNote(note) => {
+            let Some(session) = state.model.active else {
+                return Vec::new();
+            };
+            state
+                .model
+                .transcripts
+                .entry(session)
+                .or_default()
+                .apply(&AgentEvent::StatusNote(note));
+            vec![Action::Transcript(transcript::Msg::Follow)]
+        }
         Action::SelectSession(session) => select_session(state, session),
         Action::SubmitPrompt {
             session,

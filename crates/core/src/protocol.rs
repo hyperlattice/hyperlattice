@@ -290,6 +290,7 @@ pub struct Notice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NoticeLevel {
     Info,
+    Hint,
     Success,
     Warning,
     Error,
