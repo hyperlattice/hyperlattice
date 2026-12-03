@@ -7,6 +7,8 @@ use hl_core::{
     AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
     ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -748,7 +750,6 @@ fn tool_kind(name: &str) -> ToolKind {
     }
 }
 
-#[derive(Default, serde::Deserialize)]
 struct ToolInput {
     command: Option<Value>,
     cmd: Option<Value>,
@@ -758,6 +759,55 @@ struct ToolInput {
     query: Option<Value>,
     url: Option<Value>,
     skill: Option<Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for ToolInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct InputVisitor;
+
+        impl<'de> Visitor<'de> for InputVisitor {
+            type Value = ToolInput;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a tool input object")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                #[derive(serde::Deserialize)]
+                struct Fields {
+                    command: Option<Value>,
+                    cmd: Option<Value>,
+                    file_path: Option<Value>,
+                    path: Option<Value>,
+                    pattern: Option<Value>,
+                    query: Option<Value>,
+                    url: Option<Value>,
+                    skill: Option<Value>,
+                }
+
+                let fields =
+                    <Fields as serde::Deserialize>::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(ToolInput {
+                    command: fields.command,
+                    cmd: fields.cmd,
+                    file_path: fields.file_path,
+                    path: fields.path,
+                    pattern: fields.pattern,
+                    query: fields.query,
+                    url: fields.url,
+                    skill: fields.skill,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(InputVisitor)
+    }
 }
 
 impl ToolInput {
@@ -1167,6 +1217,10 @@ mod tests {
             tool_title("shell", &Value::String(encoded)),
             "shell  echo hi"
         );
+        let positional =
+            serde_json::to_string(&serde_json::json!(["a", "b", "c", "d", "e", "f", "g", "h"]))
+                .unwrap();
+        assert_eq!(tool_title("shell", &Value::String(positional)), "shell");
         assert_eq!(
             tool_title("shell", &Value::String("not json".into())),
             "shell  not json"
