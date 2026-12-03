@@ -554,6 +554,7 @@ impl World {
                 session,
                 turn,
                 scope,
+                ..
             } => {
                 if let Some(history) = self.histories.get_mut(&session) {
                     *history = truncate_history(history, turn);
