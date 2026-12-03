@@ -26,6 +26,8 @@ pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
         .find(|line| !line.is_empty())?;
     if kind == "sequenceDiagram" {
         sequence(source, width)
+    } else if kind == "pie" || kind.starts_with("pie ") {
+        pie(source, width)
     } else if matches!(kind, "stateDiagram" | "stateDiagram-v2") {
         state(source).and_then(|source| flowchart(&source, width))
     } else {
@@ -226,6 +228,101 @@ fn fit_text(text: &str, width: usize) -> String {
         used += cell;
     }
     fitted
+}
+
+fn pie(source: &str, width: usize) -> Option<Vec<String>> {
+    if source.len() > MAX_SOURCE_LEN || source.lines().count() > MAX_LINES {
+        return None;
+    }
+    let mut lines = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("%%"));
+    let first = lines.next()?;
+    let rest = first.strip_prefix("pie")?.trim_start();
+    let mut show_data = rest == "showData";
+    let mut title = rest
+        .strip_prefix("title")
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
+    if !rest.is_empty() && title.is_none() && !show_data {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for line in lines {
+        if line == "showData" {
+            show_data = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("title") {
+            let rest = rest.trim();
+            if title.is_some() || rest.is_empty() {
+                return None;
+            }
+            title = Some(rest.to_owned());
+            continue;
+        }
+        let (label, value) = line.split_once(':')?;
+        let label = label.trim();
+        let label = label
+            .strip_prefix('"')
+            .and_then(|label| label.strip_suffix('"'))
+            .unwrap_or(label);
+        let label = clean(label)?;
+        let value = value.trim();
+        let amount: f64 = value.parse().ok()?;
+        if !amount.is_finite() || amount < 0.0 || entries.len() >= MAX_NODES {
+            return None;
+        }
+        entries.push((label, value.to_owned(), amount));
+    }
+    let total: f64 = entries.iter().map(|(_, _, amount)| amount).sum();
+    let largest = entries
+        .iter()
+        .map(|(_, _, amount)| *amount)
+        .fold(0.0, f64::max);
+    if entries.is_empty() || total <= 0.0 {
+        return None;
+    }
+    let label_width = entries
+        .iter()
+        .map(|(label, _, _)| terminal_width(label))
+        .max()?
+        .min(24);
+    let percent_width = if show_data {
+        entries
+            .iter()
+            .map(|(_, value, amount)| value.len() + 11 + usize::from(*amount < 10.0))
+            .max()?
+    } else {
+        6
+    };
+    let bar_width = width
+        .saturating_sub(label_width + percent_width + 3)
+        .min(40);
+    if bar_width < 6 {
+        return None;
+    }
+    let mut rows = Vec::new();
+    if let Some(title) = title {
+        rows.push(fit_text(&title, width));
+    }
+    for (label, value, amount) in entries {
+        let label = fit_text(label, label_width);
+        let padding = " ".repeat(label_width - terminal_width(&label));
+        let filled = ((amount / largest) * bar_width as f64).round() as usize;
+        let filled = if amount > 0.0 { filled.max(1) } else { 0 };
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_width - filled));
+        let percent = amount / total * 100.0;
+        let data = if show_data {
+            format!("{value} ({percent:.1}%)")
+        } else {
+            format!("{percent:.1}%")
+        };
+        rows.push(format!("{label}{padding} {bar} {data}"));
+    }
+    Some(rows)
 }
 
 fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
@@ -642,6 +739,23 @@ fn clean(label: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pie_charts_render_proportional_bars_and_optional_values() {
+        let rows = render(
+            "pie showData\n  title Pets\n  \"Dogs\" : 60\n  \"Cats\" : 30\n  \"Birds\" : 10",
+            48,
+        )
+        .unwrap();
+        assert_eq!(rows[0], "Pets");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Dogs") && row.contains("60 (60.0%)")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().all(|row| row.width() <= 48), "{rows:?}");
+        assert!(render("pie\n\"negative\" : -1", 48).is_none());
+    }
 
     #[test]
     fn narrow_flowcharts_stack_nodes_and_resolve_labels_from_later_statements() {
