@@ -49,6 +49,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
 const SHELL_OUTPUT_CREDIT: usize = 256 * 1024;
+const IO_CHUNK_BYTES: usize = 32 * 1024;
 const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
@@ -729,7 +730,7 @@ fn open_shell(
     let flow = Arc::new(ShellFlow::new());
     let reading = Arc::clone(&flow);
     std::thread::spawn(move || {
-        let mut bytes = [0; 8192];
+        let mut bytes = [0; IO_CHUNK_BYTES];
         while let Ok(count) = reader.read(&mut bytes) {
             if count == 0
                 || !reading.take(count)
@@ -1034,7 +1035,7 @@ fn capped_pipe(
     thread::spawn(move || {
         let mut bytes = Vec::new();
         let mut truncated = false;
-        let mut chunk = [0; 8192];
+        let mut chunk = [0; IO_CHUNK_BYTES];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => return Ok((bytes, truncated)),
@@ -1069,7 +1070,7 @@ fn capped_output(
         .ok_or_else(|| io::Error::other("child stdout was unavailable"))?;
     let mut stdout_bytes = Vec::new();
     let mut stdout_truncated = false;
-    let mut chunk = [0; 8192];
+    let mut chunk = [0; IO_CHUNK_BYTES];
     loop {
         match stdout.read(&mut chunk) {
             Ok(0) => break,
@@ -1513,7 +1514,7 @@ fn capture_output(pipe: impl Read + Send + 'static) -> PipeCapture {
     let finished = Arc::clone(&done);
     thread::spawn(move || {
         let mut pipe = pipe;
-        let mut chunk = [0; 8192];
+        let mut chunk = [0; IO_CHUNK_BYTES];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
