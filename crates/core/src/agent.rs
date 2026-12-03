@@ -40,6 +40,8 @@ pub enum AgentEvent {
         exit_code: Option<i32>,
         #[serde(default)]
         local_only: bool,
+        #[serde(default)]
+        verification: bool,
     },
     StatusNote(String),
     TurnEnded(StopReason),

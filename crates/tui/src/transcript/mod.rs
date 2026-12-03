@@ -74,6 +74,7 @@ pub enum Item {
         output: String,
         exit_code: Option<i32>,
         local_only: bool,
+        verification: bool,
     },
     StatusNote(String),
     Error(ProviderError),
@@ -233,11 +234,13 @@ impl Transcript {
                 output,
                 exit_code,
                 local_only,
+                verification,
             } => self.items.push(Item::Shell {
                 command: command.clone(),
                 output: output.clone(),
                 exit_code: *exit_code,
                 local_only: *local_only,
+                verification: *verification,
             }),
             AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
             AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
@@ -373,8 +376,15 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     output,
                     exit_code,
                     local_only,
+                    verification,
                 } => {
-                    let prefix = if *local_only { "!!" } else { "!" };
+                    let prefix = if *verification {
+                        "verify"
+                    } else if *local_only {
+                        "!!"
+                    } else {
+                        "!"
+                    };
                     out.push_str(&format!(
                         "<pre>{prefix} {}\n{}\n[exit {:?}]</pre>\n",
                         escape(command),
@@ -424,12 +434,14 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     output,
                     exit_code,
                     local_only,
+                    verification,
                 } => serde_json::json!({
                     "role": "shell",
                     "command": command,
                     "output": output,
                     "exit_code": exit_code,
                     "local_only": local_only,
+                    "verification": verification,
                 }),
                 Item::Compacted {
                     summary,
@@ -517,6 +529,10 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                                 .get("local_only")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false),
+                            verification: value
+                                .get("verification")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
                         });
                     }
                 }
@@ -556,6 +572,19 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     pub fn latest_review(&self) -> Option<&ReviewResult> {
         self.items.iter().rev().find_map(|item| match item {
             Item::Review(result) => Some(result),
+            _ => None,
+        })
+    }
+
+    pub fn latest_verification_failure(&self) -> Option<(&str, &str)> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Shell {
+                command,
+                output,
+                exit_code,
+                verification: true,
+                ..
+            } => (!matches!(exit_code, Some(0))).then_some((command.as_str(), output.as_str())),
             _ => None,
         })
     }
@@ -2352,6 +2381,43 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::CopyText(t) if t.contains("retries with backoff")))
         );
+    }
+
+    #[test]
+    fn verification_failures_round_trip_and_are_repairable() {
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::ShellOutput {
+            command: "cargo test --workspace".into(),
+            output: "test failed".into(),
+            exit_code: Some(1),
+            local_only: false,
+            verification: true,
+        });
+        assert_eq!(
+            transcript.latest_verification_failure(),
+            Some(("cargo test --workspace", "test failed"))
+        );
+        transcript.apply(&AgentEvent::ShellOutput {
+            command: "cargo test --workspace".into(),
+            output: "timed out".into(),
+            exit_code: None,
+            local_only: false,
+            verification: true,
+        });
+        assert_eq!(
+            transcript.latest_verification_failure(),
+            Some(("cargo test --workspace", "timed out"))
+        );
+        let jsonl = transcript.to_jsonl_with_cwd("Demo", None);
+        let (_, _, events) = Transcript::from_jsonl(&jsonl);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ShellOutput {
+                verification: true,
+                exit_code: Some(1),
+                ..
+            }
+        )));
     }
 
     #[test]
