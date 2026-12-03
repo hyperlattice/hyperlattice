@@ -650,7 +650,11 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                     let center = point_x(index);
                     let first_x = center
                         .saturating_sub(group_width / 2)
-                        .saturating_add(bar_ordinal * bar_width);
+                        .saturating_add(bar_ordinal * bar_width)
+                        .clamp(
+                            axis_x + 1,
+                            axis_x + plot_width + 1 - group_width.min(plot_width),
+                        );
                     let value_level = level(*value);
                     let (start, end) = if value_level <= zero_level {
                         (value_level, zero_level)
@@ -1295,6 +1299,19 @@ mod tests {
         assert!(legend.contains("█ Booked"), "{legend}");
         assert!(legend.contains("○ Forecast"), "{legend}");
         assert!(legend.contains("◆ Actual"), "{legend}");
+    }
+
+    #[test]
+    fn grouped_xy_chart_bars_stay_inside_the_plot() {
+        let rows = render(
+            "xychart\ny-axis 0 --> 100\nbar \"First\" [100, 100]\nbar \"Second\" [100, 100]",
+            28,
+        )
+        .unwrap();
+        for row in &rows[1..8] {
+            assert_eq!(row.chars().nth(4), Some('│'), "{row:?}");
+        }
+        assert!(rows.iter().all(|row| row.width() <= 28), "{rows:?}");
     }
 
     #[test]
