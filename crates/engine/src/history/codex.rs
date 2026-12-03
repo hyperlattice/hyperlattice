@@ -73,7 +73,11 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
     let mut read = 0;
     scan_header(path, |line| {
         read += 1;
-        if let Ok(entry) = serde_json::from_str::<Value>(line) {
+        let relevant = line.contains("\"session_meta\"")
+            || line.contains("\"turn_context\"")
+            || line.contains("\"response_item\"")
+            || !line.contains("\"type\"");
+        if relevant && let Ok(entry) = serde_json::from_str::<Value>(line) {
             let payload = &entry["payload"];
             match entry["type"].as_str() {
                 Some("session_meta") => {
