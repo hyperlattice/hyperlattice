@@ -56,7 +56,7 @@ fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
                 return None;
             }
             if trimmed.starts_with("$$") && trimmed != "$$" && !trimmed.ends_with("$$") {
-                return None;
+                display_math = true;
             }
         }
         let fence_marker = trimmed
@@ -1430,6 +1430,30 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(rendered, ["/* start", "middle", "end */ after"]);
+    }
+
+    #[test]
+    fn streamed_display_math_matches_full_markdown_rendering() {
+        let text = "before\n\n$$a/b$$\n\nafter";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            if !text.is_char_boundary(end) {
+                continue;
+            }
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}"
+            );
+        }
     }
 
     #[test]
