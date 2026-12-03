@@ -474,15 +474,13 @@ fn sync_layout(
         }
         let (rows, cols) = (content.height, content.width);
         if let Some(parser) = &mut pane.parser {
-            if parser.screen().size() != (rows, cols) {
+            if !pane.ended && parser.screen().size() != (rows, cols) {
                 parser.screen_mut().set_size(rows, cols);
-                if !pane.ended {
-                    actions.push(effect(Operation::Resize {
-                        pane: pane.id,
-                        rows,
-                        cols,
-                    }));
-                }
+                actions.push(effect(Operation::Resize {
+                    pane: pane.id,
+                    rows,
+                    cols,
+                }));
             }
         } else {
             pane.parser = Some(vt100::Parser::new_with_callbacks(
@@ -942,12 +940,34 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         "terminal.copy" => {
+            let active = state
+                .tabs
+                .get(state.tab)
+                .and_then(|tab| tab.panes.get(tab.active))
+                .map(|pane| pane.id);
+            let area = active.and_then(|active| {
+                panes(state, cx.layout)
+                    .into_iter()
+                    .find(|pane| pane.id == active)
+                    .map(|pane| pane.area)
+            });
             let text = if state.open {
-                state
-                    .active()
-                    .and_then(|pane| pane.parser.as_ref())
-                    .map(|parser| parser.screen().contents())
-                    .unwrap_or_default()
+                area.and_then(|area| {
+                    state
+                        .active()
+                        .and_then(|pane| pane.parser.as_ref())
+                        .map(|parser| {
+                            parser
+                                .screen()
+                                .rows(0, area.width)
+                                .take(usize::from(area.height))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                                .trim_end()
+                                .to_owned()
+                        })
+                })
+                .unwrap_or_default()
             } else {
                 String::new()
             };
@@ -1603,23 +1623,30 @@ mod tests {
     }
 
     #[test]
-    fn exited_shells_still_track_the_visible_pane_size() {
+    fn exited_shells_keep_their_output_across_resizes() {
         let mut state = booted(100, 30);
         let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
         else {
             panic!("splitting with a shell did not spawn one");
         };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: b"finished output".to_vec(),
+            }),
+        );
         let before = state.terminal.tabs[state.terminal.tab].panes[0]
             .parser
             .as_ref()
-            .map(|parser| parser.screen().size());
+            .map(|parser| (parser.screen().size(), parser.screen().contents()));
         update(&mut state, Action::Terminal(Msg::Exited(pane)));
         update(&mut state, Action::Resize(60, 30));
         let after = state.terminal.tabs[state.terminal.tab].panes[0]
             .parser
             .as_ref()
-            .map(|parser| parser.screen().size());
-        assert_ne!(before, after);
+            .map(|parser| (parser.screen().size(), parser.screen().contents()));
+        assert_eq!(before, after);
     }
 
     #[test]
