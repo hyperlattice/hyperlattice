@@ -28,7 +28,7 @@ use ratatui::crossterm::terminal::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{self, Read, Stdout, Write, stdout};
+use std::io::{self, BufRead, Read, Stdout, Write, stdout};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1012,9 +1012,8 @@ fn git_patch(cwd: &Path, file: &review::Change) -> Result<String, String> {
     })
 }
 
-fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
-    const LIMIT: usize = 4096;
-    let git = std::process::Command::new("git")
+fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
+    let mut child = std::process::Command::new("git")
         .args([
             "ls-files",
             "--cached",
@@ -1023,19 +1022,57 @@ fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
             "-z",
         ])
         .current_dir(cwd)
-        .output();
-    let mut paths = if let Ok(output) = git
-        && output.status.success()
-    {
-        output
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter(|path| !path.is_empty())
-            .filter_map(|path| std::str::from_utf8(path).ok())
-            .filter(|path| cwd.join(path).is_file())
-            .take(LIMIT)
-            .map(str::to_owned)
-            .collect()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let mut reader = io::BufReader::new(stdout);
+    let mut paths = Vec::new();
+    let mut entry = Vec::new();
+    let mut stopped_at_limit = false;
+    loop {
+        if paths.len() >= limit {
+            stopped_at_limit = true;
+            break;
+        }
+        entry.clear();
+        match reader.read_until(0, &mut entry) {
+            Ok(0) => break,
+            Ok(_) => {
+                if entry.last() == Some(&0) {
+                    entry.pop();
+                }
+                if !entry.is_empty()
+                    && let Ok(path) = std::str::from_utf8(&entry)
+                    && cwd.join(path).is_file()
+                {
+                    paths.push(path.to_owned());
+                }
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    if stopped_at_limit {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    (stopped_at_limit || status.success()).then_some(paths)
+}
+
+fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
+    const LIMIT: usize = 4096;
+    let mut paths = if let Some(paths) = git_project_files(cwd, LIMIT) {
+        paths
     } else {
         let mut result = Vec::new();
         let mut dirs = std::collections::VecDeque::from([cwd.to_path_buf()]);
@@ -2221,6 +2258,18 @@ mod tests {
         git_ok(&root, &["add", "README.md"]);
         git_ok(&root, &["commit", "-m", "initial"]);
         (dir, root)
+    }
+
+    #[test]
+    fn git_project_files_streaming_stops_at_the_limit() {
+        let (_dir, root) = repo();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        git_ok(&root, &["add", "a.txt", "b.txt"]);
+        let files = git_project_files(&root, 2).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|path| root.join(path).is_file()));
+        assert!(project_files(&root).unwrap().contains(&"a.txt".to_owned()));
     }
 
     #[test]
