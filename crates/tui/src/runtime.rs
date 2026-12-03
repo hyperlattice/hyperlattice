@@ -557,42 +557,50 @@ async fn event_loop(
     }
 }
 
+struct ShellFlowState {
+    credit: usize,
+    closed: bool,
+}
+
 struct ShellFlow {
-    credit: Mutex<usize>,
+    state: Mutex<ShellFlowState>,
     available: Condvar,
-    closed: AtomicBool,
 }
 
 impl ShellFlow {
     fn new() -> Self {
         Self {
-            credit: Mutex::new(SHELL_OUTPUT_CREDIT),
+            state: Mutex::new(ShellFlowState {
+                credit: SHELL_OUTPUT_CREDIT,
+                closed: false,
+            }),
             available: Condvar::new(),
-            closed: AtomicBool::new(false),
         }
     }
 
     fn take(&self, bytes: usize) -> bool {
-        let mut credit = self.credit.lock().unwrap();
-        while *credit < bytes && !self.closed.load(Ordering::SeqCst) {
-            credit = self.available.wait(credit).unwrap();
+        let mut state = self.state.lock().unwrap();
+        while state.credit < bytes && !state.closed {
+            state = self.available.wait(state).unwrap();
         }
-        if self.closed.load(Ordering::SeqCst) {
+        if state.closed {
             return false;
         }
-        *credit -= bytes;
+        state.credit -= bytes;
         true
     }
 
     fn restore(&self, bytes: usize) {
-        let mut credit = self.credit.lock().unwrap();
-        *credit = (*credit + bytes).min(SHELL_OUTPUT_CREDIT);
-        drop(credit);
+        let mut state = self.state.lock().unwrap();
+        state.credit = (state.credit + bytes).min(SHELL_OUTPUT_CREDIT);
+        drop(state);
         self.available.notify_all();
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        drop(state);
         self.available.notify_all();
     }
 }
