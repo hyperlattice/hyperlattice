@@ -255,6 +255,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectTab", "Terminal: select a tab by number"),
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
+        ("terminal.copy", "Terminal: copy visible terminal text"),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
             "terminal.stopAll",
@@ -938,6 +939,21 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
         }
+        "terminal.copy" => {
+            let text = state
+                .active()
+                .and_then(|pane| pane.parser.as_ref())
+                .map(|parser| parser.screen().contents())
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "The focused terminal has no visible text to copy.".into(),
+                }));
+            } else {
+                actions.push(Action::Effect(Effect::CopyText(text)));
+            }
+        }
         "terminal.close" => {
             if let Some(tab) = state.tabs.get_mut(state.tab) {
                 let pane = tab.panes.remove(tab.active);
@@ -1577,6 +1593,32 @@ mod tests {
                 pane: right,
                 bytes: b"x".to_vec()
             })]
+        );
+    }
+
+    #[test]
+    fn copying_a_shell_copies_its_visible_text() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: b"copy me".to_vec(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(text) if text.contains("copy me"))),
+            "{effects:?}"
         );
     }
 
