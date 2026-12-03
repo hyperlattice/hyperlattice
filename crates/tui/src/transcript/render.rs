@@ -1390,11 +1390,16 @@ fn markdown(
                 finish_line(&mut lines, &mut line, &mut raw);
             }
             Event::Text(text) | Event::InlineHtml(text) | Event::Html(text) => {
-                for (index, part) in text.split('\n').enumerate() {
+                let parts: Vec<_> = text.split('\n').collect();
+                for (index, part) in parts.iter().enumerate() {
                     if index > 0 {
                         finish_line(&mut lines, &mut line, &mut raw);
                     }
-                    line.push(Span::styled(part.to_owned(), current));
+                    let trailing_newline =
+                        index + 1 == parts.len() && part.is_empty() && text.ends_with('\n');
+                    if !trailing_newline {
+                        line.push(Span::styled((*part).to_owned(), current));
+                    }
                 }
             }
             Event::InlineMath(source) => {
@@ -1409,11 +1414,17 @@ fn markdown(
                         line.push(Span::styled(rows.join(" "), current));
                     }
                     None => {
-                        for (index, part) in source_text.split('\n').enumerate() {
+                        let parts: Vec<_> = source_text.split('\n').collect();
+                        for (index, part) in parts.iter().enumerate() {
                             if index > 0 {
                                 finish_line(&mut lines, &mut line, &mut raw);
                             }
-                            line.push(Span::styled(part.to_owned(), current));
+                            let trailing_newline = index + 1 == parts.len()
+                                && part.is_empty()
+                                && source_text.ends_with('\n');
+                            if !trailing_newline {
+                                line.push(Span::styled((*part).to_owned(), current));
+                            }
                         }
                     }
                 }
@@ -1972,6 +1983,70 @@ mod tests {
                 scan_markdown_blocks(text).map(|(_, stable)| stable),
                 Some(0)
             );
+        }
+    }
+
+    #[test]
+    fn html_ending_at_a_newline_does_not_leave_an_eof_blank() {
+        let rows = markdown_item_rows(&State::default(), "<div>\n", &Theme::dark(), 80);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+    }
+
+    #[test]
+    fn streamed_html_before_a_paragraph_matches_full_rendering() {
+        let text = "<div>\nhtml\n</div>\n\npara";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| row.line.to_string())
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}: {prefix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_markdown_prefixes_match_full_rendering() {
+        let samples = [
+            "## Heading\n\npara",
+            "hello world\n\nnext",
+            "```rust\nfn main() {}\n```\n\nnext",
+            "```mermaid\nflowchart LR\nA --> B\n```\n\nnext",
+            "inline $e^{x}$ math\n\nnext",
+            "$$\n\\frac{a}{b}\n$$\n\nnext",
+            "- one\n- two\n\nnext",
+            "> quote\n\nnext",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\nnext",
+            "foot[^a]\n\n[^a]: note\n\nnext",
+        ];
+        for text in samples {
+            let state = State::default();
+            let transcript = Transcript::default();
+            let theme = Theme::dark();
+            let rows = |rows: &[Row]| {
+                rows.iter()
+                    .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                    .collect::<Vec<_>>()
+            };
+            for end in 1..=text.len() {
+                if !text.is_char_boundary(end) {
+                    continue;
+                }
+                let prefix = &text[..end];
+                assert_eq!(
+                    rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                    rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                    "{text:?} prefix {end}: {prefix:?}"
+                );
+            }
         }
     }
 
