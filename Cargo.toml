@@ -57,5 +57,6 @@ vt100 = "0.16"
 opt-level = 1
 
 [profile.release]
+codegen-units = 1
 lto = "thin"
 strip = "symbols"
