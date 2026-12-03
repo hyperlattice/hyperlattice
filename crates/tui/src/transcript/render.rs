@@ -1125,8 +1125,8 @@ fn markdown(
                     }
                     Event::DisplayMath(source) => {
                         if let Some(cell) = &mut table.cell {
-                            if let Some(rows) = cached_math(state, &source, true)
-                                .or_else(|| cached_math(state, &source, false))
+                            if let Some(rows) = cached_math(state, &source, false)
+                                .or_else(|| cached_math(state, &source, true))
                             {
                                 cell.push_str(&rows.join(" "));
                             } else {
@@ -1576,7 +1576,10 @@ mod tests {
             .into_iter()
             .map(|(_, copy)| copy.map(|copy| copy.to_string()))
             .collect();
-        assert!(copies.iter().any(|copy| copy.as_deref() == Some(reply)));
+        assert!(
+            copies.iter().any(|copy| copy.as_deref() == Some(reply)),
+            "{copies:?}"
+        );
     }
 
     #[test]
@@ -1604,13 +1607,25 @@ mod tests {
     }
 
     #[test]
+    fn markdown_tables_keep_display_fractions_in_order() {
+        let lines = rendered("| Value |\n|---|\n| $$\\frac{a+b}{c}$$ |", 60);
+        assert!(
+            lines.iter().any(|line| line.contains("(a+b)/c")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn markdown_tables_copy_original_latex_delimiters() {
-        let reply = "| Value |\n|---|\n| \\(x\\) |";
+        let reply = "| Value |\n|---|\n| \\(α\\) |";
         let copies: Vec<Option<String>> = markdown(&State::default(), reply, &Theme::dark(), 60)
             .into_iter()
             .map(|(_, copy)| copy.map(|copy| copy.to_string()))
             .collect();
-        assert!(copies.iter().any(|copy| copy.as_deref() == Some(reply)));
+        assert!(
+            copies.iter().any(|copy| copy.as_deref() == Some(reply)),
+            "{copies:?}"
+        );
     }
 
     #[test]
