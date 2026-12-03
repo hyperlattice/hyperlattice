@@ -205,6 +205,7 @@ pub enum Msg {
         bytes: Vec<u8>,
     },
     Exited(PaneId),
+    Drained(PaneId),
     Bind {
         pane: PaneId,
         session: Option<SessionId>,
@@ -1233,6 +1234,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 pane.ended = true;
             }
         }
+        Msg::Drained(_) => {}
         Msg::Bind { pane, session } => {
             if let Some(pane) = state.by_id(pane) {
                 pane.session = session;

@@ -298,6 +298,7 @@ async fn event_loop(
         let needed = needs_redraw(state, &action);
         redraw |= needed;
         immediate_redraw |= needed && input_driven(&action);
+        retire_shell_action(&mut shells, &action);
         effects.extend(app::update(state, action));
         for _ in 0..MAX_BATCH {
             match inbox.try_recv() {
@@ -305,6 +306,7 @@ async fn event_loop(
                     let needed = needs_redraw(state, &action);
                     redraw |= needed;
                     immediate_redraw |= needed && input_driven(&action);
+                    retire_shell_action(&mut shells, &action);
                     effects.extend(app::update(state, action));
                 }
                 Err(_) => break,
@@ -642,16 +644,44 @@ impl ShellFlow {
 }
 
 struct ShellProcess {
-    input: std::sync::mpsc::Sender<Vec<u8>>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
-    master: Box<dyn MasterPty + Send>,
+    input: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    master: Option<Box<dyn MasterPty + Send>>,
     flow: Arc<ShellFlow>,
+    exited: bool,
+    drained: bool,
 }
 
 impl Drop for ShellProcess {
     fn drop(&mut self) {
         self.flow.close();
-        let _ = self.killer.kill();
+        if let Some(killer) = &mut self.killer {
+            let _ = killer.kill();
+        }
+    }
+}
+
+fn retire_shell_action(shells: &mut HashMap<shell::PaneId, ShellProcess>, action: &Action) {
+    let (pane, exited) = match action {
+        Action::Terminal(shell::Msg::Exited(pane)) => (*pane, true),
+        Action::Terminal(shell::Msg::Drained(pane)) => (*pane, false),
+        _ => return,
+    };
+    let remove = if let Some(process) = shells.get_mut(&pane) {
+        if exited {
+            process.exited = true;
+            process.input.take();
+            process.killer.take();
+            process.master.take();
+        } else {
+            process.drained = true;
+        }
+        process.exited && process.drained
+    } else {
+        false
+    };
+    if remove {
+        shells.remove(&pane);
     }
 }
 
@@ -713,6 +743,7 @@ fn open_shell(
                 break;
             }
         }
+        let _ = output.send(Action::Terminal(shell::Msg::Drained(pane)));
     });
     let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -732,10 +763,12 @@ fn open_shell(
         let _ = ended.send(Action::Terminal(shell::Msg::Exited(pane)));
     });
     Ok(ShellProcess {
-        input,
-        killer,
-        master: pty.master,
+        input: Some(input),
+        killer: Some(killer),
+        master: Some(pty.master),
         flow,
+        exited: false,
+        drained: false,
     })
 }
 
@@ -762,11 +795,14 @@ fn shell_operation(
         },
         shell::Operation::Resize { pane, rows, cols } => shells
             .get(&pane)
-            .and_then(|shell| shell.master.resize(pty_size(rows, cols)).err())
+            .and_then(|shell| shell.master.as_ref())
+            .and_then(|master| master.resize(pty_size(rows, cols)).err())
             .map(|err| format!("Could not resize the shell: {err}")),
         shell::Operation::Write { pane, bytes } => {
-            if let Some(shell) = shells.get(&pane) {
-                let _ = shell.input.send(bytes);
+            if let Some(shell) = shells.get(&pane)
+                && let Some(input) = &shell.input
+            {
+                let _ = input.send(bytes);
             }
             None
         }
