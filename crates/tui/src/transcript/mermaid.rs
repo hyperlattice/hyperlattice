@@ -619,18 +619,10 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
             + if count == 1 {
                 plot_width / 2
             } else {
-                ((index * (plot_width - 1)) as f64 / (count - 1) as f64).round() as usize
+                (index * (plot_width - 1)) / (count - 1)
             }
     };
-    let continuous_x = |index: usize| {
-        axis_x as f64
-            + 1.0
-            + if count == 1 {
-                plot_width as f64 / 2.0
-            } else {
-                index as f64 * (plot_width - 1) as f64 / (count - 1) as f64
-            }
-    };
+
     for canvas in canvases.iter_mut().take(height) {
         canvas.put_text(axis_x, "│");
     }
@@ -689,7 +681,7 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
                     .iter()
                     .enumerate()
                     .map(|(index, value)| {
-                        (index, continuous_x(index), row_position(*value), *value)
+                        (index, point_x(index) as f64, row_position(*value), *value)
                     })
                     .collect();
                 for window in points.windows(2) {
