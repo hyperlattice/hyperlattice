@@ -2017,6 +2017,24 @@ mod tests {
     }
 
     #[test]
+    fn widening_a_shell_reuses_scrollback_rows_at_the_new_width() {
+        let mut parser = vt100::Parser::new_with_callbacks(2, 5, 1, Replies::default());
+        for _ in 0..10 {
+            parser.process(b"abcde\r\n");
+        }
+        parser.screen_mut().set_size(2, 10);
+        for _ in 0..4 {
+            parser.process(b"0123456789\r\n");
+        }
+        assert!(
+            parser
+                .screen()
+                .rows(0, 10)
+                .any(|row| row.contains("0123456789"))
+        );
+    }
+
+    #[test]
     fn copying_a_shell_copies_its_visible_text() {
         let mut state = booted(100, 30);
         let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
