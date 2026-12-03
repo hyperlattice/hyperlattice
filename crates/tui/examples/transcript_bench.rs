@@ -129,6 +129,7 @@ fn measure_long_streaming(markdown: &str, completed: usize, chunks: usize) {
     for index in 0..completed {
         streaming.apply(&AgentEvent::UserMessage(format!("prompt {index}")));
         streaming.apply(&AgentEvent::TextDelta(markdown.to_owned()));
+        streaming.apply(&AgentEvent::TurnEnded(hl_core::StopReason::EndTurn));
     }
     streaming.apply(&AgentEvent::UserMessage(
         "stream after stable history".into(),
