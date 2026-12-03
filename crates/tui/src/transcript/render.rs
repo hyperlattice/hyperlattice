@@ -1058,7 +1058,8 @@ fn markdown(
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH
-        | Options::ENABLE_TABLES;
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         if let Some((language, content)) = &mut code {
             match event {
@@ -1202,6 +1203,15 @@ fn markdown(
                 line.push(Span::styled("│ ", quote));
                 styles.push(quote);
             }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                if !line.is_empty() {
+                    finish_line(&mut lines, &mut line, &mut raw);
+                }
+                line.push(Span::styled(
+                    format!("[{label}] "),
+                    theme.fg(Role::MarkdownLink),
+                ));
+            }
             Event::End(TagEnd::Heading(_)) => {
                 styles.pop();
                 finish_line(&mut lines, &mut line, &mut raw);
@@ -1296,6 +1306,10 @@ fn markdown(
                     ),
                 }
             }
+            Event::FootnoteReference(label) => line.push(Span::styled(
+                format!("[^{label}]"),
+                theme.fg(Role::MarkdownLink),
+            )),
             Event::Code(text) => line.push(Span::styled(
                 text.into_string(),
                 current.patch(theme.pair(Role::MarkdownCode, Role::MarkdownCodeBg)),
@@ -1616,6 +1630,24 @@ mod tests {
             lines
                 .iter()
                 .any(|line| line.contains("x²") && line.contains("done")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_footnotes_render_references_and_definitions() {
+        let lines = rendered(
+            "Research conclusion.[^method]\n\n[^method]: Measured against repeated terminal runs.",
+            72,
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("[^method]")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("[method] Measured against repeated terminal runs.")),
             "{lines:?}"
         );
     }
