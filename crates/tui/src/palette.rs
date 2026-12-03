@@ -20,7 +20,7 @@ pub struct State {
     query: String,
     selected: usize,
     entries: EntryCache,
-    matches: RefCell<Option<(MatchKey, Rc<Vec<Entry>>)>>,
+    matches: RefCell<Option<(MatchKey, SharedEntries)>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,9 +74,10 @@ struct Entry {
     ordinal: usize,
 }
 
-type EntryCache = RefCell<Option<(EntryKey, Rc<Vec<Entry>>)>>;
+type SharedEntries = Rc<Vec<Rc<Entry>>>;
+type EntryCache = RefCell<Option<(EntryKey, SharedEntries)>>;
 
-fn compute_entries(registry: &Registry, model: &Model) -> Vec<Entry> {
+fn compute_entries(registry: &Registry, model: &Model) -> Vec<Rc<Entry>> {
     let commands = registry
         .specs()
         .iter()
@@ -122,12 +123,12 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Entry> {
         .enumerate()
         .map(|(ordinal, mut entry)| {
             entry.ordinal = ordinal;
-            entry
+            Rc::new(entry)
         })
         .collect()
 }
 
-fn filter_entries(query: &str, entries: &[Entry]) -> Vec<Entry> {
+fn filter_entries(query: &str, entries: &[Rc<Entry>]) -> Vec<Rc<Entry>> {
     let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
     let mut chars = Vec::new();
@@ -146,14 +147,14 @@ fn filter_entries(query: &str, entries: &[Entry]) -> Vec<Entry> {
                     combined.push_str(&entry.label);
                     score(&combined)
                 })?;
-            Some((rank, entry.clone()))
+            Some((rank, Rc::clone(entry)))
         })
         .collect();
     matches.sort_by_key(|(rank, entry)| (std::cmp::Reverse(*rank), entry.ordinal));
     matches.into_iter().map(|(_, entry)| entry).collect()
 }
 
-fn entries(registry: &Registry, model: &Model, cache: &EntryCache) -> Rc<Vec<Entry>> {
+fn entries(registry: &Registry, model: &Model, cache: &EntryCache) -> SharedEntries {
     let key = EntryKey {
         commands: registry.revision(),
         sessions: model.session_order_revision(),
@@ -170,7 +171,7 @@ fn entries(registry: &Registry, model: &Model, cache: &EntryCache) -> Rc<Vec<Ent
     entries
 }
 
-fn matches(state: &State, registry: &Registry, model: &Model) -> Rc<Vec<Entry>> {
+fn matches(state: &State, registry: &Registry, model: &Model) -> SharedEntries {
     let key = MatchKey {
         query: state.query.clone(),
         commands: registry.revision(),
@@ -218,7 +219,7 @@ fn first_visible(selected: usize, count: usize, inner: Rect) -> usize {
         .saturating_sub(usize::from(inner.height.saturating_sub(1)))
 }
 
-fn choose(state: &mut State, entries: Rc<Vec<Entry>>, index: usize) -> Vec<Action> {
+fn choose(state: &mut State, entries: SharedEntries, index: usize) -> Vec<Action> {
     let Some(entry) = entries.get(index) else {
         return Vec::new();
     };
