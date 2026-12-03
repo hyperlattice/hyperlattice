@@ -1,6 +1,6 @@
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,10 +71,31 @@ impl Prefs {
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let text = toml::to_string(self).map_err(io::Error::other)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let base_parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Preference path has no parent"))?;
+        let mut destination = path.to_path_buf();
+        for _ in 0..40 {
+            let Ok(target) = std::fs::read_link(&destination) else {
+                break;
+            };
+            destination = if target.is_absolute() {
+                target
+            } else {
+                destination.parent().unwrap_or(base_parent).join(target)
+            };
         }
-        std::fs::write(path, text)
+        let parent = destination
+            .parent()
+            .ok_or_else(|| io::Error::other("Preference path has no parent"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(&destination).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
     }
 }
 
