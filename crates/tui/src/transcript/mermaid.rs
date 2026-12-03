@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const SHAPES: [(&str, &str); 8] = [
     ("((", "))"),
@@ -19,48 +20,74 @@ const MAX_EDGES: usize = 400;
 
 fn fit_width(text: &str, width: usize) -> String {
     let mut used = 0;
-    text.chars()
-        .take_while(|ch| {
-            let cells = UnicodeWidthChar::width(*ch).unwrap_or(0);
-            if used + cells <= width {
-                used += cells;
-                true
-            } else {
-                false
-            }
-        })
-        .collect()
+    let mut fitted = String::new();
+    for cluster in text.graphemes(true) {
+        let cells = cluster.width();
+        if used + cells > width {
+            break;
+        }
+        used += cells;
+        fitted.push_str(cluster);
+    }
+    fitted
 }
 
-fn put_cell(line: &mut [Option<char>], at: usize, ch: char) {
-    let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+#[derive(Clone)]
+enum Cell {
+    Blank,
+    Text(String),
+    Continuation,
+}
+
+fn put_cell(line: &mut [Cell], at: usize, text: &str) {
+    let width = text.width();
     if width == 0 || at + width > line.len() {
         return;
     }
-    line[at] = Some(ch);
+    for cell in line.iter_mut().skip(at).take(width) {
+        *cell = Cell::Blank;
+    }
+    line[at] = Cell::Text(text.to_owned());
     for continuation in 1..width {
-        line[at + continuation] = None;
+        line[at + continuation] = Cell::Continuation;
     }
 }
 
-fn write_cells(line: &mut [Option<char>], start: usize, text: &str) {
+fn write_cells(line: &mut [Cell], start: usize, text: &str) {
     let mut at = start;
-    for ch in text.chars() {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+    for cluster in text.graphemes(true) {
+        let width = cluster.width();
         if width == 0 || at >= line.len() {
             continue;
         }
-        put_cell(line, at, ch);
+        put_cell(line, at, cluster);
         at += width;
     }
 }
 
-fn canvas_text(line: Vec<Option<char>>) -> String {
-    line.into_iter()
-        .flatten()
-        .collect::<String>()
-        .trim_end()
-        .to_owned()
+fn canvas_text(line: Vec<Cell>) -> String {
+    let mut text = String::new();
+    let mut continuations: usize = 0;
+    for cell in line {
+        match cell {
+            Cell::Blank => {
+                continuations = continuations.saturating_sub(1);
+                text.push(' ');
+            }
+            Cell::Text(cluster) => {
+                continuations = cluster.width().saturating_sub(1);
+                text.push_str(&cluster);
+            }
+            Cell::Continuation => {
+                if continuations == 0 {
+                    text.push(' ');
+                } else {
+                    continuations -= 1;
+                }
+            }
+        }
+    }
+    text.trim_end().to_owned()
 }
 
 pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
@@ -172,7 +199,7 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
     let total = lane * participants.len();
     let center = |index: usize| index * lane + lane / 2;
     let mut rows = Vec::new();
-    let mut header = vec![Some(' '); total];
+    let mut header = vec![Cell::Blank; total];
     for (index, id) in participants.iter().enumerate() {
         let label = labels.get(id).unwrap_or(id);
         let mut label = fit_width(label, lane.saturating_sub(1));
@@ -186,9 +213,9 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
     }
     rows.push(canvas_text(header));
     let lifeline = |rows: &mut Vec<String>| {
-        let mut line = vec![Some(' '); total];
+        let mut line = vec![Cell::Blank; total];
         for index in 0..participants.len() {
-            put_cell(&mut line, center(index), '│');
+            put_cell(&mut line, center(index), "│");
         }
         rows.push(canvas_text(line));
     };
@@ -198,17 +225,17 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
         let to_at = participants.iter().position(|id| id == &to)?;
         let a = center(from_at);
         let b = center(to_at);
-        let mut line = vec![Some(' '); total];
-        put_cell(&mut line, a, '│');
-        put_cell(&mut line, b, '│');
+        let mut line = vec![Cell::Blank; total];
+        put_cell(&mut line, a, "│");
+        put_cell(&mut line, b, "│");
         let (start, end) = if a < b { (a + 1, b) } else { (b, a) };
         for cell in line.iter_mut().take(end).skip(start) {
-            *cell = Some(if dashed { '┄' } else { '─' });
+            *cell = Cell::Text(if dashed { "┄" } else { "─" }.to_owned());
         }
         if a < b {
-            put_cell(&mut line, b, '▶');
+            put_cell(&mut line, b, "▶");
         } else {
-            put_cell(&mut line, b, '◀');
+            put_cell(&mut line, b, "◀");
         }
         if !text.is_empty() && end.saturating_sub(start) > 4 {
             let available = end.saturating_sub(start + 2);
@@ -550,6 +577,25 @@ mod tests {
         let source =
             "sequenceDiagram\nA->>B: try\nalt success\nB-->>A: yes\nelse failure\nB-->>A: no\nend";
         assert!(render(source, 72).is_none());
+    }
+
+    #[test]
+    fn sequence_labels_preserve_graphemes_without_erasing_arrowheads() {
+        let accented = "Cafe\u{301}";
+        let rows = render(
+            &format!(
+                "sequenceDiagram\nparticipant A as {accented}\nparticipant B as Bob\nA->>B: 👍🏽👍🏽👍🏽"
+            ),
+            24,
+        )
+        .unwrap();
+        assert!(rows[0].contains(accented), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("👍🏽👍🏽👍🏽") && row.contains('▶')),
+            "{rows:?}"
+        );
+        assert!(rows.iter().all(|row| row.width() <= 24));
     }
 
     #[test]
