@@ -75,6 +75,7 @@ source. To see an example, open the `tui-plan` chat in the fake engine.
 | `Ctrl+T` | Open or close the split screen |
 | `Ctrl+Shift+G` | Split the right side into a grid of chats |
 | `Ctrl+Alt+D` | Split with a shell |
+| `/terminal` | Open a regular shell terminal tab |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
 | `F6` and `Shift+F6` | Move focus between the chats list, the main chat and each split pane |
 | `Esc` in the chats list or history | Go back to the prompt |

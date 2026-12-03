@@ -905,14 +905,19 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             else {
                 return Vec::new();
             };
-            return bar(state, cx.model, cx.active, cx.focus, area)
-                .into_iter()
-                .find(|chip| {
-                    chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column)
-                })
-                .map(|chip| Action::Command(Command::new(chip.command)))
-                .into_iter()
-                .collect();
+            return bar(
+                state,
+                cx.model,
+                cx.active,
+                cx.focus,
+                area,
+                cx.layout.terminal.is_some(),
+            )
+            .into_iter()
+            .find(|chip| chip.clickable() && (chip.x..chip.x + chip.width).contains(&mouse.column))
+            .map(|chip| Action::Command(Command::new(chip.command)))
+            .into_iter()
+            .collect();
         }
         Msg::Picked { tag, value }
             if tag == "mention"
@@ -2080,7 +2085,9 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
 }
 
 const NEWLINE_HINT: &str = "Alt+Enter new line";
+const TERMINAL_HINT_LABEL: &str = "/terminal opens a regular terminal window";
 const HINT: &str = "hint";
+const TERMINAL_HINT: &str = "terminalHint";
 const STATUS: &str = "status";
 const SEPARATOR: &str = " · ";
 
@@ -2089,7 +2096,14 @@ fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         return;
     }
     let theme = cx.theme;
-    let chips = bar(state, cx.model, cx.active, cx.focus, area);
+    let chips = bar(
+        state,
+        cx.model,
+        cx.active,
+        cx.focus,
+        area,
+        cx.layout.terminal.is_some(),
+    );
     for pair in chips.windows(2) {
         if pair[0].left && pair[1].left {
             buf.set_stringn(
@@ -2105,7 +2119,7 @@ fn view_bar(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let role = match chip.command {
             "composer.account" | "composer.model" => Role::FooterText,
             STATUS => Role::Accent,
-            HINT | "inspector.context" => Role::TextFaint,
+            HINT | TERMINAL_HINT | "inspector.context" => Role::TextFaint,
             _ => Role::TextMuted,
         };
         buf.set_stringn(
@@ -2172,11 +2186,11 @@ struct Chip {
 
 impl Chip {
     fn clickable(&self) -> bool {
-        self.command != HINT && self.command != STATUS
+        self.command != HINT && self.command != TERMINAL_HINT && self.command != STATUS
     }
 }
 
-const CHIP_DROP_ORDER: [&str; 13] = [
+const CHIP_DROP_ORDER: [&str; 14] = [
     "usage.open",
     "session.goal",
     "session.pwd",
@@ -2190,6 +2204,7 @@ const CHIP_DROP_ORDER: [&str; 13] = [
     "composer.effort",
     STATUS,
     "composer.model",
+    TERMINAL_HINT,
 ];
 
 fn bar(
@@ -2198,6 +2213,7 @@ fn bar(
     active: Option<SessionId>,
     focus: Focus,
     area: Rect,
+    terminal_open: bool,
 ) -> Vec<Chip> {
     let entry = |label: String, command: &'static str, left: bool| {
         let width = u16::try_from(label.width()).unwrap_or(u16::MAX);
@@ -2216,6 +2232,9 @@ fn bar(
     let status = bar_status(state, model, active, focus);
     if !status.is_empty() {
         present.push(entry(status, STATUS, false));
+    }
+    if terminal_open {
+        present.push(entry(TERMINAL_HINT_LABEL.to_owned(), TERMINAL_HINT, false));
     }
     present.push(entry(NEWLINE_HINT.to_owned(), HINT, false));
     let gap = |chip: &Chip| {
@@ -2488,7 +2507,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("warnings", "notices.warnings"),
     ("changelog", "app.changelog"),
     ("split", "terminal.toggle"),
-    ("terminal", "terminal.toggle"),
+    ("terminal", "terminal.newShell"),
     ("chat", "chat.toggle"),
     ("grid", "terminal.grid"),
     ("orchestrator", "terminal.grid"),
@@ -2906,6 +2925,26 @@ mod tests {
                 text: "/insights".into(),
                 attachments: Vec::new(),
             })]
+        );
+    }
+
+    #[test]
+    fn terminal_slash_opens_a_shell_and_shows_the_terminal_hint() {
+        let mut state = booted(180, 34);
+        type_text(&mut state, "/terminal");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Terminal(crate::terminal::Operation::Spawn { .. })
+            )),
+            "opening /terminal did not spawn a shell: {effects:?}"
+        );
+        let screen = render(&state);
+        assert!(screen.contains("Terminal 1/1"), "{screen}");
+        assert!(
+            screen.contains("/terminal opens a regular terminal window"),
+            "{screen}"
         );
     }
 
