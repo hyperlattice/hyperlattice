@@ -18,8 +18,7 @@ fn make_state(markdown: &str, repeats: usize) -> hyperlattice::app::AppState {
     let mut state = booted(120, 40);
     let session = state
         .model
-        .sessions
-        .iter()
+        .sessions()
         .find(|session| session.title == "tui-plan")
         .expect("fixture session")
         .id;

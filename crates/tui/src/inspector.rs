@@ -392,8 +392,7 @@ fn task_sessions(model: &crate::model::Model) -> Vec<SessionId> {
         .filter(|session| running(*session))
         .collect();
     let archived: Vec<SessionId> = model
-        .sessions
-        .iter()
+        .sessions()
         .filter(|meta| meta.archived && running(meta.id) && !sessions.contains(&meta.id))
         .map(|meta| meta.id)
         .collect();
@@ -1139,8 +1138,7 @@ mod tests {
         let active = state.model.active.unwrap();
         let target = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.id != active)
             .unwrap()
             .id;
@@ -1151,8 +1149,7 @@ mod tests {
             .insert(target, hl_core::SessionStatus::Running);
         state
             .model
-            .sessions
-            .iter_mut()
+            .sessions_mut()
             .find(|session| session.id == target)
             .unwrap()
             .archived = true;

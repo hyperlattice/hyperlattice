@@ -987,19 +987,13 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             })]
         }
         Action::GitBranchChanged { session, branch } => {
-            let cwd = state
+            let cwd = state.model.session(session).map(|meta| meta.cwd.clone());
+            state
                 .model
-                .sessions
-                .iter_mut()
-                .find(|s| s.id == session)
-                .map(|meta| {
-                    meta.branch = Some(branch.clone());
-                    meta.cwd.clone()
-                });
+                .set_session_branch(session, Some(branch.clone()));
             let mut actions: Vec<Action> = state
                 .model
-                .sessions
-                .iter()
+                .sessions()
                 .filter(|meta| Some(&meta.cwd) == cwd.as_ref())
                 .map(|meta| {
                     Action::Effect(Effect::Engine(EngineCommand::RefreshPromptCommands {
@@ -1490,7 +1484,7 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
 
 fn new_chat(state: &mut AppState, project: ProjectId) -> Option<Action> {
     let accounts: Vec<AccountId> = state.model.session_accounts().map(|a| a.id).collect();
-    let mut recent: Vec<_> = state.model.sessions.iter().collect();
+    let mut recent: Vec<_> = state.model.sessions().collect();
     recent.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
     let account = settings::default_account(&state.settings)
         .filter(|id| accounts.contains(id))
@@ -1772,8 +1766,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             }
             if state
                 .model
-                .sessions
-                .iter()
+                .sessions()
                 .any(|other| other.id != session && other.cwd == meta.cwd)
             {
                 return Some(vec![notice(
@@ -2315,8 +2308,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             None => {
                 let archived: Vec<_> = state
                     .model
-                    .sessions
-                    .iter()
+                    .sessions()
                     .filter(|meta| meta.archived)
                     .collect();
                 let mut counts = std::collections::HashMap::new();
@@ -3499,8 +3491,7 @@ mod tests {
         assert_eq!(composer::queued(&state.composer, session), 1);
         let other = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|meta| meta.id != session)
             .unwrap()
             .id;
@@ -3586,8 +3577,7 @@ mod tests {
         let active = state.model.active.unwrap();
         let background = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|meta| meta.id != active)
             .unwrap()
             .id;
@@ -4027,9 +4017,9 @@ mod tests {
     #[test]
     fn unarchive_restores_a_hidden_session() {
         let mut state = booted(120, 30);
-        let target = state.model.sessions.first().unwrap().id;
-        let project = state.model.sessions.first().unwrap().project;
-        for meta in state.model.sessions.iter_mut().take(2) {
+        let target = state.model.sessions().next().unwrap().id;
+        let project = state.model.sessions().next().unwrap().project;
+        for meta in state.model.sessions_mut().take(2) {
             meta.project = project;
             meta.title = "same title".into();
             meta.archived = true;

@@ -124,6 +124,7 @@ struct PendingRevert {
 }
 
 struct Live {
+    data: PathBuf,
     profiles: Profiles,
     usage: HashMap<AccountId, AccountState>,
     capabilities: HashMap<AccountId, Capabilities>,
@@ -335,6 +336,7 @@ async fn run(
         .collect();
     load_options(&options.data, &mut initial_capabilities);
     let mut live = Live {
+        data: options.data.clone(),
         profiles,
         usage: HashMap::new(),
         capabilities: initial_capabilities,
@@ -350,7 +352,9 @@ async fn run(
         superseded: HashMap::new(),
         agent_notices,
         connector,
-        ledger: std::sync::Arc::default(),
+        ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
+            &options.data.join("token-spend.json"),
+        ))),
         spend: HashMap::new(),
         tasks: JoinSet::new(),
         next_ticket: 0,
@@ -361,7 +365,8 @@ async fn run(
         live.recover_devin_swap();
     }
     let stores = live.stores(None);
-    let found = tokio::task::spawn_blocking(move || history::scan(&stores))
+    let cache = options.data.join("history-scan");
+    let found = tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
         .await
         .unwrap_or_default();
     let workspace = options
@@ -1778,8 +1783,9 @@ impl Live {
 
     fn rescan(&mut self, account: AccountId, after: Option<(SessionId, DateTime<Utc>)>) {
         let stores = self.stores(Some(account));
+        let cache = self.data.join("history-scan");
         self.tasks.spawn(async move {
-            let found = tokio::task::spawn_blocking(move || history::scan(&stores))
+            let found = tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
                 .await
                 .unwrap_or_default();
             Job::Rescan { found, after }
@@ -1790,6 +1796,7 @@ impl Live {
     fn tally(&mut self) {
         let stores = self.stores(None);
         let ledger = std::sync::Arc::clone(&self.ledger);
+        let cache = self.data.join("token-spend.json");
         self.tasks.spawn(async move {
             let spend = tokio::task::spawn_blocking(move || {
                 let mut ledger = ledger.lock().unwrap_or_else(|poisoned| {
@@ -1797,7 +1804,11 @@ impl Live {
                     *ledger = spend::Ledger::default();
                     ledger
                 });
-                ledger.tally(&stores, Utc::now())
+                let (spend, changed) = ledger.tally(&stores, Utc::now());
+                if changed {
+                    ledger.save(&cache);
+                }
+                spend
             })
             .await
             .unwrap_or_default();
@@ -2614,6 +2625,7 @@ mod tests {
             steered: HashSet::new(),
             reverting: HashMap::new(),
             superseded: HashMap::new(),
+            data: data.path().to_owned(),
             agent_notices,
             connector,
             ledger: std::sync::Arc::default(),

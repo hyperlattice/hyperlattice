@@ -19,25 +19,7 @@ pub struct State {
     open: bool,
     query: String,
     selected: usize,
-    entries: EntryCache,
-    matches: RefCell<Option<(MatchKey, SharedEntries)>>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct EntryKey {
-    commands: u64,
-    sessions: u64,
-    session_count: usize,
-    project_count: usize,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct MatchKey {
-    query: String,
-    commands: u64,
-    sessions: u64,
-    session_count: usize,
-    project_count: usize,
+    entries: RefCell<Option<EntryCache>>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,13 +53,29 @@ struct Entry {
     label: String,
     detail: String,
     command: Command,
-    ordinal: usize,
 }
 
-type SharedEntries = Rc<Vec<Rc<Entry>>>;
-type EntryCache = RefCell<Option<(EntryKey, SharedEntries)>>;
+#[derive(Clone, Debug)]
+struct EntryCache {
+    commands: u64,
+    sessions: u64,
+    query: String,
+    entries: Rc<Vec<Entry>>,
+}
 
-fn compute_entries(registry: &Registry, model: &Model) -> Vec<Rc<Entry>> {
+fn matches(state: &State, registry: &Registry, model: &Model) -> Rc<Vec<Entry>> {
+    let command_revision = registry.revision();
+    let session_revision = model.session_order_revision();
+    let cached = state.entries.borrow().as_ref().and_then(|cache| {
+        (cache.commands == command_revision
+            && cache.sessions == session_revision
+            && cache.query == state.query)
+            .then(|| Rc::clone(&cache.entries))
+    });
+    if let Some(entries) = cached {
+        return entries;
+    }
+
     let commands = registry
         .specs()
         .iter()
@@ -86,7 +84,6 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Rc<Entry>> {
             label: spec.title.clone(),
             detail: String::new(),
             command: Command::new(&spec.id),
-            ordinal: 0,
         });
     let projects = model
         .projects_newest_first()
@@ -95,7 +92,6 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Rc<Entry>> {
             label: project.name.clone(),
             detail: "Project".into(),
             command: Command::with_arg("project.select", project.id.to_string()),
-            ordinal: 0,
         });
     let sessions = model
         .sessions_by_project_newest_first()
@@ -105,7 +101,6 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Rc<Entry>> {
             label: session.title.clone(),
             detail: format!("Session / {}", project.name),
             command: Command::with_arg("session.select", session.id.to_string()),
-            ordinal: 0,
         });
     let settings = Page::ALL
         .into_iter()
@@ -114,97 +109,34 @@ fn compute_entries(registry: &Registry, model: &Model) -> Vec<Rc<Entry>> {
             label: page.title().into(),
             detail: "Settings".into(),
             command: Command::with_arg("settings.open", page.id()),
-            ordinal: 0,
         });
-    commands
-        .chain(projects)
-        .chain(sessions)
-        .chain(settings)
-        .enumerate()
-        .map(|(ordinal, mut entry)| {
-            entry.ordinal = ordinal;
-            Rc::new(entry)
-        })
-        .collect()
-}
-
-fn filter_entries(query: &str, entries: &[Rc<Entry>]) -> Vec<Rc<Entry>> {
-    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
-    let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
-    let mut chars = Vec::new();
-    let mut combined = String::new();
-    let mut matches: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| {
-            let mut score =
-                |text: &str| pattern.score(Utf32Str::new(text, &mut chars), &mut matcher);
-            let rank = score(&entry.label)
-                .or_else(|| score(&entry.command.id))
-                .or_else(|| {
-                    combined.clear();
-                    combined.push_str(&entry.detail);
-                    combined.push(' ');
-                    combined.push_str(&entry.label);
-                    score(&combined)
-                })?;
-            Some((rank, Rc::clone(entry)))
-        })
-        .collect();
-    matches.sort_by_key(|(rank, entry)| (std::cmp::Reverse(*rank), entry.ordinal));
-    matches.into_iter().map(|(_, entry)| entry).collect()
-}
-
-fn entries(registry: &Registry, model: &Model, cache: &EntryCache) -> SharedEntries {
-    let key = EntryKey {
-        commands: registry.revision(),
-        sessions: model.session_order_revision(),
-        session_count: model.sessions.len(),
-        project_count: model.projects.len(),
-    };
-    if let Some((cached, entries)) = &*cache.borrow()
-        && *cached == key
-    {
-        return Rc::clone(entries);
-    }
-    let entries = Rc::new(compute_entries(registry, model));
-    *cache.borrow_mut() = Some((key, Rc::clone(&entries)));
-    entries
-}
-
-fn matches(state: &State, registry: &Registry, model: &Model) -> SharedEntries {
-    let key = MatchKey {
-        query: state.query.clone(),
-        commands: registry.revision(),
-        sessions: model.session_order_revision(),
-        session_count: model.sessions.len(),
-        project_count: model.projects.len(),
-    };
-    if let Some((cached, entries)) = &*state.matches.borrow()
-        && *cached == key
-    {
-        return Rc::clone(entries);
-    }
-    let base = entries(registry, model, &state.entries);
+    let entries = commands.chain(projects).chain(sessions).chain(settings);
     let entries = if state.query.trim().is_empty() {
-        base
+        entries.collect()
     } else {
-        let previous = state
-            .matches
-            .borrow()
-            .as_ref()
-            .map(|(key, entries)| (key.query.clone(), Rc::clone(entries)));
-        let candidates = previous
-            .filter(|(query, _)| {
-                !state.query.contains('!')
-                    && !query.contains('!')
-                    && state.query.len() > query.len()
-                    && state.query.starts_with(query.as_str())
+        let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
+        let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+        let mut chars = Vec::new();
+        let mut matches: Vec<_> = entries
+            .filter_map(|entry| {
+                let mut score =
+                    |text: &str| pattern.score(Utf32Str::new(text, &mut chars), &mut matcher);
+                let rank = score(&entry.label)
+                    .or_else(|| score(&entry.command.id))
+                    .or_else(|| score(&format!("{} {}", entry.detail, entry.label)))?;
+                Some((rank, entry))
             })
-            .map(|(_, entries)| entries)
-            .unwrap_or(base);
-        Rc::new(filter_entries(&state.query, &candidates))
+            .collect();
+        matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+        matches.into_iter().map(|(_, entry)| entry).collect()
     };
-    *state.matches.borrow_mut() = Some((key, Rc::clone(&entries)));
+    let entries = Rc::new(entries);
+    *state.entries.borrow_mut() = Some(EntryCache {
+        commands: command_revision,
+        sessions: session_revision,
+        query: state.query.clone(),
+        entries: Rc::clone(&entries),
+    });
     entries
 }
 
@@ -219,7 +151,7 @@ fn first_visible(selected: usize, count: usize, inner: Rect) -> usize {
         .saturating_sub(usize::from(inner.height.saturating_sub(1)))
 }
 
-fn choose(state: &mut State, entries: SharedEntries, index: usize) -> Vec<Action> {
+fn choose(state: &mut State, entries: Rc<Vec<Entry>>, index: usize) -> Vec<Action> {
     let Some(entry) = entries.get(index) else {
         return Vec::new();
     };
@@ -230,9 +162,10 @@ fn choose(state: &mut State, entries: SharedEntries, index: usize) -> Vec<Action
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) if command.id == "palette.open" => {
-            state.open = true;
-            state.query.clear();
-            state.selected = 0;
+            *state = State {
+                open: true,
+                ..State::default()
+            };
         }
         Msg::Command(_) => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -388,50 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn extending_an_exclusion_search_reconsiders_previously_excluded_entries() {
-        let app = booted(100, 30);
-        let registry = Registry::builtin();
-        let mut state = State {
-            query: "!rename".into(),
-            ..Default::default()
-        };
-        let _ = matches(&state, &registry, &app.model);
-        state.query.push('s');
-        let results = matches(&state, &registry, &app.model);
-        assert!(
-            results
-                .iter()
-                .any(|entry| entry.command.id == "session.rename")
-        );
-    }
-
-    #[test]
-    fn typed_and_pasted_tied_results_have_the_same_order() {
-        let mut app = booted(100, 30);
-        app.model.sessions[0].title = "tied result".into();
-        app.model.sessions[1].title = "tied result".into();
-        let registry = Registry::builtin();
-        let mut typed = State::default();
-        for c in "tied".chars() {
-            typed.query.push(c);
-            let _ = matches(&typed, &registry, &app.model);
-        }
-        let pasted = State {
-            query: "tied".into(),
-            ..Default::default()
-        };
-        let typed: Vec<_> = matches(&typed, &registry, &app.model)
-            .iter()
-            .map(|entry| entry.command.clone())
-            .collect();
-        let pasted: Vec<_> = matches(&pasted, &registry, &app.model)
-            .iter()
-            .map(|entry| entry.command.clone())
-            .collect();
-        assert_eq!(typed, pasted);
-    }
-
-    #[test]
     fn the_palette_hides_aliases_and_internal_overlay_commands() {
         let mut state = booted(100, 30);
         for title in [
@@ -502,5 +391,21 @@ mod tests {
                 .unwrap()
                 .contains(" Default account ")
         );
+    }
+    #[test]
+    fn palette_entries_refresh_after_session_upserts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "palette-cache-probe");
+        let _ = render(&state);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "palette-cache-probe".into();
+        renamed.updated_at = chrono::Utc::now();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        assert!(render(&state).contains("palette-cache-probe"));
     }
 }

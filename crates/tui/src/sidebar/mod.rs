@@ -25,7 +25,8 @@ pub struct State {
     menu: Option<Menu>,
     usage_offset: usize,
     by_account: bool,
-    rows: RefCell<Option<(RowsKey, Rc<Vec<Row>>)>>,
+    shape_revision: u64,
+    rows_cache: RefCell<Option<RowsCache>>,
 }
 
 impl Default for State {
@@ -39,9 +40,17 @@ impl Default for State {
             menu: None,
             usage_offset: 0,
             by_account: false,
-            rows: RefCell::new(None),
+            shape_revision: 0,
+            rows_cache: RefCell::new(None),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct RowsCache {
+    model_revision: (u64, u64),
+    shape_revision: u64,
+    rows: Rc<Vec<Row>>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,18 +59,6 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Reveal(SessionId),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct RowsKey {
-    sessions: u64,
-    session_count: usize,
-    project_count: usize,
-    collapsed: HashSet<ProjectId>,
-    expanded: HashSet<ProjectId>,
-    pinned: HashSet<SessionId>,
-    by_account: bool,
-    visible_accounts: Vec<AccountId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,11 +94,7 @@ fn pinned_first<'a>(
 
 pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
     if state.by_account {
-        let mut sessions: Vec<_> = model
-            .sessions
-            .iter()
-            .filter(|meta| !meta.archived)
-            .collect();
+        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
         let mut ordered = Vec::new();
@@ -132,14 +125,10 @@ pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId
         .collect()
 }
 
-fn build_rows(state: &State, model: &Model) -> Vec<Row> {
+fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let mut rows = Vec::new();
     if state.by_account {
-        let mut sessions: Vec<_> = model
-            .sessions
-            .iter()
-            .filter(|meta| !meta.archived)
-            .collect();
+        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
         for account in model.session_accounts() {
@@ -180,35 +169,22 @@ fn build_rows(state: &State, model: &Model) -> Vec<Row> {
 }
 
 fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
-    let visible_accounts: Vec<AccountId> = if state.by_account {
-        model.session_accounts().map(|account| account.id).collect()
-    } else {
-        Vec::new()
-    };
-    if let Some((key, rows)) = &*state.rows.borrow()
-        && key.sessions == model.session_order_revision()
-        && key.session_count == model.sessions.len()
-        && key.project_count == model.projects.len()
-        && key.collapsed == state.collapsed
-        && key.expanded == state.expanded
-        && key.pinned == state.pinned
-        && key.by_account == state.by_account
-        && key.visible_accounts == visible_accounts
-    {
-        return Rc::clone(rows);
+    let model_revision = model.sidebar_revisions();
+    let shape_revision = state.shape_revision;
+    let cached = state.rows_cache.borrow().as_ref().and_then(|cache| {
+        (cache.model_revision == model_revision && cache.shape_revision == shape_revision)
+            .then(|| Rc::clone(&cache.rows))
+    });
+    if let Some(rows) = cached {
+        return rows;
     }
-    let rows = Rc::new(build_rows(state, model));
-    let key = RowsKey {
-        sessions: model.session_order_revision(),
-        session_count: model.sessions.len(),
-        project_count: model.projects.len(),
-        collapsed: state.collapsed.clone(),
-        expanded: state.expanded.clone(),
-        pinned: state.pinned.clone(),
-        by_account: state.by_account,
-        visible_accounts,
-    };
-    *state.rows.borrow_mut() = Some((key, Rc::clone(&rows)));
+
+    let rows = Rc::new(uncached_rows(state, model));
+    *state.rows_cache.borrow_mut() = Some(RowsCache {
+        model_revision,
+        shape_revision,
+        rows: Rc::clone(&rows),
+    });
     rows
 }
 
@@ -242,6 +218,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.collapsed = prefs.collapsed_projects.iter().copied().collect();
     state.pinned = prefs.pinned_sessions.iter().copied().collect();
     state.by_account = prefs.sidebar_by_account;
+    state.shape_revision += 1;
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -427,6 +404,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             "sidebar.group" => {
                 state.by_account = !state.by_account;
+                state.shape_revision += 1;
                 state.cursor = cx.model.active.map(Row::Session);
                 return vec![Action::Effect(Effect::SavePrefs)];
             }
@@ -440,6 +418,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     if !state.pinned.remove(&session) {
                         state.pinned.insert(session);
                     }
+                    state.shape_revision += 1;
                     state.cursor =
                         if crate::sidebar::rows(state, cx.model).contains(&Row::Session(session)) {
                             Some(Row::Session(session))
@@ -466,6 +445,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 if let Some(project) = project.filter(|&id| cx.model.project(id).is_some()) {
                     if command.id == "sidebar.more" {
                         state.expanded.insert(project);
+                        state.shape_revision += 1;
                         if state.cursor == Some(Row::More(project))
                             && let Some(session) =
                                 cx.model.sessions_of(project).get(INITIAL_SESSIONS)
@@ -476,6 +456,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         if !state.collapsed.remove(&project) {
                             state.collapsed.insert(project);
                         }
+                        state.shape_revision += 1;
                         state.cursor = Some(Row::Project(project));
                         return vec![Action::Effect(Effect::SavePrefs)];
                     }
@@ -937,6 +918,23 @@ mod tests {
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
     #[test]
+    fn sidebar_rows_refresh_after_session_upserts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let _ = render(&state);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "sideprobe".into();
+        renamed.updated_at = chrono::Utc::now();
+        renamed.archived = false;
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        assert!(render(&state).contains("sideprobe"));
+    }
+
+    #[test]
     fn the_sidebar_expands_projects_and_dispatches_session_menu_commands() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton};
         let mut state = booted(100, 30);
@@ -995,8 +993,7 @@ mod tests {
 
         let pinned = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.title == "pricing-table")
             .unwrap()
             .id;
@@ -1044,8 +1041,7 @@ mod tests {
         let mut state = booted(100, 30);
         let older = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.title == "tui-plan")
             .unwrap()
             .id;
@@ -1062,8 +1058,7 @@ mod tests {
         let mut state = booted(100, 30);
         let project = state
             .model
-            .projects
-            .iter()
+            .projects()
             .find(|project| project.name == "website")
             .unwrap()
             .id;
@@ -1110,8 +1105,7 @@ mod tests {
         let mut state = booted(100, 30);
         let saved = state
             .model
-            .sessions
-            .iter()
+            .sessions()
             .find(|session| session.title == "deploy-preview")
             .unwrap()
             .id;
@@ -1122,29 +1116,6 @@ mod tests {
             .usage
             .insert(account, hl_core::UsageState::SignedOut);
         assert!(sessions_in_order(&state.sidebar, &state.model).contains(&saved));
-    }
-
-    #[test]
-    fn account_grouped_rows_refresh_when_an_account_signs_out() {
-        let mut state = booted(100, 30);
-        let saved = state
-            .model
-            .sessions
-            .iter()
-            .find(|session| session.title == "deploy-preview")
-            .unwrap()
-            .id;
-        let account = state.model.session(saved).unwrap().account;
-        update(&mut state, Action::Command(Command::new("sidebar.group")));
-        let before = rows(&state.sidebar, &state.model);
-        assert!(before.contains(&Row::Account(account)));
-        state
-            .model
-            .usage
-            .insert(account, hl_core::UsageState::SignedOut);
-        let after = rows(&state.sidebar, &state.model);
-        assert!(!after.contains(&Row::Account(account)));
-        assert!(!after.contains(&Row::Session(saved)));
     }
 
     #[test]

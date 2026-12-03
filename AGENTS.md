@@ -1,7 +1,5 @@
 # Hyperlattice agent notes
 
-The plan is `IMPLEMENTATION_PLAN.md`. Read the section for the phase you work on before you write code.
-
 ## Commands
 
 Run these from the repository root. All four must pass before you commit.

@@ -18,7 +18,7 @@ pub(crate) mod review;
 pub mod runtime;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
-pub(crate) mod terminal;
+pub mod terminal;
 pub mod testing;
 pub(crate) mod theme;
 pub(crate) mod transcript;
