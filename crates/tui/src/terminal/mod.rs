@@ -257,6 +257,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
         ("terminal.copy", "Terminal: copy visible terminal text"),
+        ("terminal.clear", "Terminal: clear the focused terminal"),
         ("terminal.search", "Terminal: search scrollback"),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
@@ -1164,6 +1165,35 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 actions.push(Action::Effect(Effect::CopyText(text)));
             }
         }
+        "terminal.clear" => {
+            if !state.open {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Open a shell terminal before clearing it.".into(),
+                })];
+            }
+            let pane_count = state.tabs.get(state.tab).map_or(1, |tab| tab.panes.len());
+            if let Some(parser) = state.active().and_then(|pane| pane.parser.as_mut()) {
+                let (rows, cols) = parser.screen().size();
+                let (cursor_row, cursor_col) = parser.screen().cursor_position();
+                let application_cursor = parser.screen().application_cursor();
+                let bracketed_paste = parser.screen().bracketed_paste();
+                let mut cleared = vt100::Parser::new_with_callbacks(
+                    rows,
+                    cols,
+                    scrollback_for_panes(pane_count),
+                    Replies::default(),
+                );
+                if application_cursor {
+                    cleared.process(b"\x1b[?1h");
+                }
+                if bracketed_paste {
+                    cleared.process(b"\x1b[?2004h");
+                }
+                cleared.process(format!("\x1b[{};{}H", cursor_row + 1, cursor_col + 1).as_bytes());
+                *parser = cleared;
+            }
+        }
         "terminal.close" => {
             if state.tabs.get(state.tab).is_some() {
                 let pane_index = state.tabs[state.tab].active;
@@ -2022,6 +2052,106 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn clearing_a_shell_discards_visible_text_and_scrollback() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: b"clear me".to_vec(),
+            }),
+        );
+        let cursor_before = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .map(|parser| parser.screen().cursor_position());
+        press(&mut state, "alt+shift+k");
+        let cursor_after = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .map(|parser| parser.screen().cursor_position());
+        assert_eq!(cursor_after, cursor_before);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn clearing_a_shell_preserves_terminal_input_modes() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.clear")),
+        );
+        let parser = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .expect("shell parser missing");
+        assert!(parser.screen().application_cursor());
+        assert!(parser.screen().bracketed_paste());
+    }
+
+    #[test]
+    fn clearing_a_closed_terminal_leaves_its_output_alone() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: b"keep me".to_vec(),
+            }),
+        );
+        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.clear")),
+        );
+        press(&mut state, "ctrl+t");
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(text) if text.contains("keep me"))),
             "{effects:?}"
         );
     }
