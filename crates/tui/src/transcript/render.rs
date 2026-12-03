@@ -82,7 +82,9 @@ fn markdown_item_rows(state: &State, text: &str, theme: &Theme, width: u16) -> V
 }
 
 fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
-    if text.lines().any(|line| {
+    let (delimited, _, edits) = math::delimit(text);
+    let scan_text = delimited.as_ref();
+    if scan_text.lines().any(|line| {
         let trimmed = line.trim_start();
         trimmed.starts_with('[') && trimmed.contains("]:")
     }) {
@@ -113,13 +115,13 @@ fn scan_markdown_blocks(text: &str) -> Option<(Vec<usize>, usize)> {
             .and_then(|prefix| prefix.split_inclusive('\n').next_back())
             .is_some_and(|line| line.trim().is_empty())
     };
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(scan_text, options).into_offset_iter() {
         match event {
             Event::Start(_) => depth += 1,
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    let end = range.end.min(text.len());
+                    let end = math::original_range(&edits, range).end.min(text.len());
                     if ends.last().copied() != Some(end) {
                         ends.push(end);
                     }
@@ -1834,6 +1836,27 @@ mod tests {
             assert_eq!(
                 scan_markdown_blocks(text).map(|(_, stable)| stable),
                 Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_bracket_math_matches_full_rendering() {
+        let text = "before\n\n\\[\n- x + y\n\\]\n\nafter";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}"
             );
         }
     }
