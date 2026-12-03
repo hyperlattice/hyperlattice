@@ -193,7 +193,7 @@ impl Open {
 
     fn refilter(&mut self, narrowed: bool) {
         let query = self.input.to_lowercase();
-        if narrowed && !query.is_empty() {
+        if narrowed && query.is_ascii() && !query.is_empty() {
             let items = match &self.spec.kind {
                 Kind::List(items) | Kind::Search { items, .. } => items.as_slice(),
                 Kind::Input { .. } => &[],
@@ -502,6 +502,24 @@ mod tests {
                 root: "path-19".into()
             })]
         );
+    }
+
+    #[test]
+    fn unicode_case_changes_refilter_from_all_items() {
+        let mut state = empty(80, 10);
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose".into(),
+                kind: Kind::Search {
+                    items: vec![Item::new("ost", "ΟΣΤ")],
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+        type_text(&mut state, "ΟΣΤ");
+        assert!(render(&state).contains("ΟΣΤ"));
     }
 
     #[test]
