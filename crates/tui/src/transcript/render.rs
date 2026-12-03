@@ -21,6 +21,9 @@ pub(super) struct Row {
 const CACHE_ENTRIES: usize = 256;
 const CACHE_MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const CACHE_ENTRY_MEMORY_LIMIT: usize = CACHE_MEMORY_LIMIT / 4;
+const STREAMING_MARKDOWN_LAG_BYTES: usize = 2 * 1024;
+const STREAMING_MARKDOWN_MIN_UPDATE: usize = 128;
+const STREAMING_MARKDOWN_MAX_UPDATE: usize = 4 * 1024;
 
 type MarkdownBlockVariant = (Theme, u16, usize, u64, Rc<Vec<Row>>);
 
@@ -346,6 +349,7 @@ fn markdown_rows(
     text: &str,
     theme: &Theme,
     width: u16,
+    streaming: bool,
 ) -> Rc<Vec<Row>> {
     let key = (transcript.generation, index);
     if let Some(rows) = state
@@ -356,6 +360,18 @@ fn markdown_rows(
         .map(|entry| entry.rows)
     {
         return rows;
+    }
+    if streaming
+        && let Some(previous) = state.markdown_cache.borrow_mut().lookup(key, theme, width)
+        && text.starts_with(previous.source.as_ref())
+    {
+        let unstable = previous.source.len().saturating_sub(previous.stable_len);
+        let appended = text.len() - previous.source.len();
+        let threshold = (previous.source.len() / 8)
+            .clamp(STREAMING_MARKDOWN_MIN_UPDATE, STREAMING_MARKDOWN_MAX_UPDATE);
+        if unstable >= STREAMING_MARKDOWN_LAG_BYTES && appended < threshold {
+            return previous.rows;
+        }
     }
     let previous = state.markdown_cache.borrow_mut().take(key, theme, width);
     let (rows, stable_len, stable_rows) = markdown_append_rows(state, text, theme, width, previous);
@@ -507,9 +523,17 @@ pub(super) fn rows(
                 }
                 Item::Assistant(text) => {
                     rows.extend(
-                        markdown_rows(state, transcript, index, text, theme, width)
-                            .iter()
-                            .cloned(),
+                        markdown_rows(
+                            state,
+                            transcript,
+                            index,
+                            text,
+                            theme,
+                            width,
+                            index + 1 == transcript.items.len() && index >= stable_items,
+                        )
+                        .iter()
+                        .cloned(),
                     );
                 }
                 Item::Thought(text) => {
@@ -1903,7 +1927,15 @@ mod tests {
             }
             let prefix = &text[..end];
             assert_eq!(
-                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_rows(
+                    &state,
+                    &transcript,
+                    0,
+                    prefix,
+                    &theme,
+                    80,
+                    false
+                )),
                 rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                 "prefix {end}"
             );
@@ -1927,7 +1959,15 @@ mod tests {
             }
             let prefix = &text[..end];
             assert_eq!(
-                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_rows(
+                    &state,
+                    &transcript,
+                    0,
+                    prefix,
+                    &theme,
+                    80,
+                    false
+                )),
                 rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                 "prefix {end}"
             );
@@ -1948,7 +1988,15 @@ mod tests {
         for end in 1..=text.len() {
             let prefix = &text[..end];
             assert_eq!(
-                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_rows(
+                    &state,
+                    &transcript,
+                    0,
+                    prefix,
+                    &theme,
+                    80,
+                    false
+                )),
                 rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                 "prefix {end}"
             );
@@ -1969,7 +2017,15 @@ mod tests {
         for end in 1..=text.len() {
             let prefix = &text[..end];
             assert_eq!(
-                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_rows(
+                    &state,
+                    &transcript,
+                    0,
+                    prefix,
+                    &theme,
+                    80,
+                    false
+                )),
                 rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                 "prefix {end}"
             );
@@ -2006,7 +2062,15 @@ mod tests {
         for end in 1..=text.len() {
             let prefix = &text[..end];
             assert_eq!(
-                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_rows(
+                    &state,
+                    &transcript,
+                    0,
+                    prefix,
+                    &theme,
+                    80,
+                    false
+                )),
                 rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                 "prefix {end}: {prefix:?}"
             );
@@ -2042,7 +2106,15 @@ mod tests {
                 }
                 let prefix = &text[..end];
                 assert_eq!(
-                    rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                    rows(&markdown_rows(
+                        &state,
+                        &transcript,
+                        0,
+                        prefix,
+                        &theme,
+                        80,
+                        false
+                    )),
                     rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                     "{text:?} prefix {end}: {prefix:?}"
                 );
@@ -2166,7 +2238,15 @@ mod tests {
             }
             let prefix = &text[..end];
             assert_eq!(
-                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_rows(
+                    &state,
+                    &transcript,
+                    0,
+                    prefix,
+                    &theme,
+                    80,
+                    false
+                )),
                 rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
                 "prefix {end}"
             );
@@ -2174,11 +2254,33 @@ mod tests {
     }
 
     #[test]
+    fn long_streaming_markdown_lags_but_finished_blocks_render_fully() {
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let text = "a".repeat(STREAMING_MARKDOWN_LAG_BYTES + 76);
+        markdown_rows(&state, &transcript, 0, &text, &theme, 80, true);
+        let appended = format!("{text}marker");
+        let lagged = markdown_rows(&state, &transcript, 0, &appended, &theme, 80, true);
+        assert!(
+            !lagged
+                .iter()
+                .any(|row| row.line.to_string().contains("marker"))
+        );
+        let finished = markdown_rows(&state, &transcript, 0, &appended, &theme, 80, false);
+        assert!(
+            finished
+                .iter()
+                .any(|row| row.line.to_string().contains("marker"))
+        );
+    }
+
+    #[test]
     fn partial_blank_lines_do_not_split_streamed_markdown() {
         let state = State::default();
         let transcript = Transcript::default();
         let theme = Theme::dark();
-        markdown_rows(&state, &transcript, 0, "alpha\n ", &theme, 80);
+        markdown_rows(&state, &transcript, 0, "alpha\n ", &theme, 80, false);
         let text = "alpha\n beta";
         let rows = |rows: &[Row]| {
             rows.iter()
@@ -2186,7 +2288,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            rows(&markdown_rows(&state, &transcript, 0, text, &theme, 80)),
+            rows(&markdown_rows(
+                &state,
+                &transcript,
+                0,
+                text,
+                &theme,
+                80,
+                false
+            )),
             rows(&markdown_item_rows(&State::default(), text, &theme, 80))
         );
     }
@@ -2217,7 +2327,7 @@ mod tests {
         let transcript = Transcript::default();
         let theme = Theme::dark();
         for index in 0..300 {
-            markdown_rows(&state, &transcript, index, "plain reply", &theme, 80);
+            markdown_rows(&state, &transcript, index, "plain reply", &theme, 80, false);
         }
         assert_eq!(state.markdown_cache.borrow().entries.len(), 256);
     }
