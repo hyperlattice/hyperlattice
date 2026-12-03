@@ -1,7 +1,7 @@
 use super::{Fold, Item, State, Transcript, math};
 use crate::theme::{Role, Theme};
 use hl_core::{FileDiff, PlanStatus, ToolContent, ToolKind, ToolStatus};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
@@ -903,13 +903,113 @@ fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
         .collect()
 }
 
+struct TableState {
+    alignments: Vec<Alignment>,
+    rows: Vec<Vec<String>>,
+    row: Option<Vec<String>>,
+    cell: Option<String>,
+    source: std::ops::Range<usize>,
+}
+
+fn clip_cell(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let mut clipped = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let cell = c.width().unwrap_or(0);
+        if used + cell + 1 > width {
+            break;
+        }
+        clipped.push(c);
+        used += cell;
+    }
+    clipped.push('…');
+    clipped
+}
+
+fn pad_cell(text: &str, width: usize, alignment: Alignment) -> String {
+    let text = clip_cell(text, width);
+    let padding = width.saturating_sub(text.width());
+    let spaces = |count| " ".repeat(count);
+    match alignment {
+        Alignment::Right => format!("{}{text}", spaces(padding)),
+        Alignment::Center => {
+            let left = padding / 2;
+            format!("{}{text}{}", spaces(left), spaces(padding - left))
+        }
+        Alignment::None | Alignment::Left => format!("{text}{}", spaces(padding)),
+    }
+}
+
+fn table_lines(rows: &[Vec<String>], alignments: &[Alignment], width: u16) -> Option<Vec<String>> {
+    let columns = rows.iter().map(Vec::len).max()?;
+    if columns == 0 {
+        return None;
+    }
+    let mut widths = vec![1usize; columns];
+    for row in rows {
+        for (column, cell) in row.iter().enumerate() {
+            widths[column] = widths[column].max(cell.width().min(32)).max(1);
+        }
+    }
+    let overhead = columns * 3 + 1;
+    let available = usize::from(width).saturating_sub(overhead);
+    if available < columns {
+        return None;
+    }
+    while widths.iter().sum::<usize>() > available {
+        let (_, widest) = widths
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, width)| **width > 1)
+            .max_by_key(|(_, width)| **width)?;
+        *widest -= 1;
+    }
+    if widths.iter().sum::<usize>() > available {
+        return None;
+    }
+
+    let border = |left: char, middle: char, right: char| {
+        let mut line = String::from(left);
+        for (index, width) in widths.iter().enumerate() {
+            line.push_str(&"─".repeat(width + 2));
+            line.push(if index + 1 == columns { right } else { middle });
+        }
+        line
+    };
+    let row_line = |row: &[String]| {
+        let mut line = String::from("│");
+        for (column, width) in widths.iter().enumerate() {
+            let cell = row.get(column).map_or("", String::as_str);
+            let alignment = alignments.get(column).copied().unwrap_or(Alignment::None);
+            line.push(' ');
+            line.push_str(&pad_cell(cell, *width, alignment));
+            line.push_str(" │");
+        }
+        line
+    };
+
+    let mut lines = vec![border('┌', '┬', '┐')];
+    let mut rows = rows.iter();
+    if let Some(header) = rows.next() {
+        lines.push(row_line(header));
+        lines.push(border('├', '┼', '┤'));
+    }
+    lines.extend(rows.map(|row| row_line(row)));
+    lines.push(border('└', '┴', '┘'));
+    Some(lines)
+}
+
 fn markdown(
     state: &State,
     text: &str,
     theme: &Theme,
     width: u16,
 ) -> Vec<(Line<'static>, Option<Rc<str>>)> {
-    let (text, explicit) = math::delimit(text);
+    let original = text;
+    let (text, explicit, delimit_edits) = math::delimit(original);
     let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
     let mut styles = vec![base];
@@ -917,6 +1017,7 @@ fn markdown(
     let mut line: Vec<Span<'static>> = Vec::new();
     let mut raw: Vec<(usize, String)> = Vec::new();
     let mut code: Option<(String, String)> = None;
+    let mut table_state = None::<TableState>;
     let mut lists = Vec::new();
     let finish_line =
         |lines: &mut Vec<_>, line: &mut Vec<Span<'static>>, raw: &mut Vec<(usize, String)>| {
@@ -940,7 +1041,10 @@ fn markdown(
         rows.into_iter()
             .map(move |row| (Line::styled(row, style), Some(Rc::clone(&source))))
     };
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_TABLES;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         if let Some((language, content)) = &mut code {
             match event {
@@ -965,6 +1069,100 @@ fn markdown(
                 }
                 Event::Text(text) => content.push_str(&text),
                 _ => {}
+            }
+            continue;
+        }
+        if let Event::Start(Tag::Table(alignments)) = &event {
+            table_state = Some(TableState {
+                alignments: alignments.clone(),
+                rows: Vec::new(),
+                row: None,
+                cell: None,
+                source: range.clone(),
+            });
+            continue;
+        }
+        if table_state.is_some() {
+            if matches!(event, Event::End(TagEnd::Table)) {
+                let table = table_state.take().expect("table state checked");
+                let source =
+                    original[math::original_range(&delimit_edits, table.source.clone())].to_owned();
+                if let Some(rows) = table_lines(&table.rows, &table.alignments, width) {
+                    lines.extend(block(rows, base, source));
+                } else {
+                    lines.extend(
+                        source
+                            .lines()
+                            .map(|row| (Line::styled(row.to_owned(), base), None)),
+                    );
+                }
+            } else {
+                let table = table_state.as_mut().expect("table state checked");
+                match event {
+                    Event::Start(Tag::TableHead | Tag::TableRow) => table.row = Some(Vec::new()),
+                    Event::Start(Tag::TableCell) => table.cell = Some(String::new()),
+                    Event::Text(text) | Event::Code(text) => {
+                        if let Some(cell) = &mut table.cell {
+                            cell.push_str(&text);
+                        }
+                    }
+                    Event::InlineMath(source) => {
+                        if let Some(cell) = &mut table.cell {
+                            let source_text = &text[range.clone()];
+                            let rendered = (explicit.contains(&range.start)
+                                || math::looks_like_math(
+                                    &source,
+                                    text[range.end..].chars().next(),
+                                ))
+                            .then(|| cached_math(state, &source, false))
+                            .flatten();
+                            if let Some(rows) = rendered {
+                                cell.push_str(&rows.join(" "));
+                            } else {
+                                cell.push_str(source_text);
+                            }
+                        }
+                    }
+                    Event::DisplayMath(source) => {
+                        if let Some(cell) = &mut table.cell {
+                            if let Some(rows) = cached_math(state, &source, false)
+                                .or_else(|| cached_math(state, &source, true))
+                            {
+                                cell.push_str(&rows.join(" "));
+                            } else {
+                                cell.push_str(&text[range.clone()]);
+                            }
+                        }
+                    }
+                    Event::Html(html) | Event::InlineHtml(html) => {
+                        if html
+                            .trim_start_matches('<')
+                            .trim_end_matches(['/', '>'])
+                            .eq_ignore_ascii_case("br")
+                            && let Some(cell) = &mut table.cell
+                        {
+                            cell.push(' ');
+                        }
+                    }
+                    Event::SoftBreak | Event::HardBreak => {
+                        if let Some(cell) = &mut table.cell {
+                            cell.push(' ');
+                        }
+                    }
+                    Event::End(TagEnd::TableCell) => {
+                        if let Some(cell) = table.cell.take()
+                            && let Some(row) = &mut table.row
+                        {
+                            row.push(cell.trim().to_owned());
+                        }
+                    }
+                    Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                        if let Some(row) = table.row.take() {
+                            table.rows.push(row);
+                        }
+                    }
+                    _ => {}
+                }
             }
             continue;
         }
@@ -1360,6 +1558,111 @@ mod tests {
             .iter()
             .map(|(line, _)| line.to_string().trim_end().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn markdown_tables_render_as_grid_and_copy_their_source() {
+        let reply = "| Tool | Speed | Notes |\n|:-----|------:|:------|\n| search | fast | parallel |\n| read | slow | careful |";
+        let lines = rendered(reply, 80);
+        assert!(lines.iter().any(|line| line.starts_with('┌')), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("search") && line.contains("parallel")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.starts_with('└')), "{lines:?}");
+        let copies: Vec<Option<String>> = markdown(&State::default(), reply, &Theme::dark(), 80)
+            .into_iter()
+            .map(|(_, copy)| copy.map(|copy| copy.to_string()))
+            .collect();
+        assert!(
+            copies.iter().any(|copy| copy.as_deref() == Some(reply)),
+            "{copies:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_render_inline_math() {
+        let lines = rendered("| Value |\n|---|\n| $e^x$ |", 30);
+        assert!(lines.iter().any(|line| line.contains("eˣ")), "{lines:?}");
+    }
+
+    #[test]
+    fn markdown_tables_keep_prices_display_math_and_breaks() {
+        let lines = rendered(
+            "| Price | Work |\n|---|---|\n| $5/$10 | $$x^2$$<br>done |",
+            60,
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("$5/$10")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("x²") && line.contains("done")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_keep_display_fractions_in_order() {
+        let lines = rendered("| Value |\n|---|\n| $$\\frac{a+b}{c}$$ |", 60);
+        assert!(
+            lines.iter().any(|line| line.contains("(a+b)/c")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_copy_original_latex_delimiters() {
+        let reply = "| Value |\n|---|\n| \\(α\\)";
+        let copies: Vec<Option<String>> = markdown(&State::default(), reply, &Theme::dark(), 60)
+            .into_iter()
+            .map(|(_, copy)| copy.map(|copy| copy.to_string()))
+            .collect();
+        assert!(
+            copies.iter().any(|copy| copy.as_deref() == Some(reply)),
+            "{copies:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_shrink_to_narrow_panes() {
+        let reply = "| Tool | Speed | Notes |\n|:-----|------:|:------|\n| search | fast | parallel across accounts |\n| read | slow | careful sequential scan |";
+        let lines = rendered(reply, 30);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("search") && line.contains('…')),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|line| line.width() <= 30), "{lines:?}");
+    }
+
+    #[test]
+    fn streamed_tables_match_full_markdown_rendering() {
+        let text = "before\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nafter";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            if !text.is_char_boundary(end) {
+                continue;
+            }
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}"
+            );
+        }
     }
 
     #[test]
