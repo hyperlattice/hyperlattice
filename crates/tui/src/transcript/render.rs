@@ -58,6 +58,13 @@ fn strings_cost(rows: &[String]) -> usize {
     rows.iter().map(|row| row.len() + 24).sum()
 }
 
+fn theme_cost(theme: &Theme) -> usize {
+    std::mem::size_of::<Theme>()
+        + theme.name.len()
+        + Role::ALL.len() * std::mem::size_of::<ratatui::style::Color>()
+        + 32
+}
+
 fn cached_entry(cost: usize) -> bool {
     cost <= CACHE_ENTRY_MEMORY_LIMIT
 }
@@ -182,7 +189,7 @@ fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -
         return cached;
     }
     let rows = Rc::new(markdown_item_rows(state, text, theme, width));
-    let cost = rows_cost(&rows);
+    let cost = rows_cost(&rows) + theme_cost(theme) + 32;
     if cached_entry(text.len() + cost) {
         let mut cache = state.markdown_block_cache.borrow_mut();
         cache.entry(text.to_owned()).or_default().push((
@@ -357,7 +364,7 @@ fn cached_code(
         return Rc::clone(cached);
     }
     let rendered = Rc::new(code_lines(content, language, theme));
-    let cost = content.len() + language.len() + lines_cost(&rendered);
+    let cost = content.len() + language.len() + theme_cost(theme) + lines_cost(&rendered);
     if cached_entry(cost) {
         let mut cache = state.code_cache.borrow_mut();
         cache.insert(key, (cost, Rc::clone(&rendered)));
