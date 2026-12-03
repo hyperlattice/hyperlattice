@@ -47,7 +47,8 @@ pub(super) fn original_range(edits: &[DelimitEdit], range: Range<usize>) -> Rang
             if at == edit.output_end {
                 return edit.input_end;
             }
-            shift += edit.input_end as isize - edit.output_end as isize;
+            shift += (edit.input_end - edit.input_start) as isize
+                - (edit.output_end - edit.output_start) as isize;
         }
         (at as isize + shift).max(0) as usize
     }
@@ -1218,6 +1219,16 @@ mod tests {
         assert_eq!(delimited("still \\[streaming"), "still \\[streaming");
         assert_eq!(delimited("\\[a\n\nb\\]"), "\\[a\n\nb\\]");
         assert_eq!(delimit("a \\(b\\) \\(c\\)").1, [2, 6]);
+    }
+
+    #[test]
+    fn original_ranges_accumulate_independent_rewrite_lengths() {
+        let original = "before \\(x\\) middle \\(y\\) after";
+        let (delimited, _, edits) = delimit(original);
+        assert_eq!(
+            original_range(&edits, 0..delimited.len()),
+            0..original.len()
+        );
     }
 
     #[test]
