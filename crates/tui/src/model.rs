@@ -70,6 +70,8 @@ struct SessionOrder {
     revision: u64,
     projects: Vec<usize>,
     groups: Vec<(usize, Vec<usize>)>,
+    project_index: HashMap<ProjectId, usize>,
+    session_index: HashMap<SessionId, usize>,
 }
 
 impl Model {
@@ -97,6 +99,10 @@ impl Model {
             session_order_revision: 0,
             session_order_cache: SessionOrderCache::default(),
         }
+    }
+
+    pub(crate) fn session_order_revision(&self) -> u64 {
+        self.session_order_revision
     }
 
     pub fn apply(&mut self, event: EngineEvent) {
@@ -306,11 +312,17 @@ impl Model {
     }
 
     pub fn project(&self, id: ProjectId) -> Option<&Project> {
-        self.projects.iter().find(|project| project.id == id)
+        self.session_order()
+            .project_index
+            .get(&id)
+            .map(|&index| &self.projects[index])
     }
 
     pub fn session(&self, id: SessionId) -> Option<&SessionMeta> {
-        self.sessions.iter().find(|session| session.id == id)
+        self.session_order()
+            .session_index
+            .get(&id)
+            .map(|&index| &self.sessions[index])
     }
 
     pub fn active_session(&self) -> Option<&SessionMeta> {
@@ -360,11 +372,23 @@ impl Model {
     }
 
     pub fn attention_count(&self) -> usize {
-        self.sessions
-            .iter()
-            .filter(|session| !session.archived)
-            .filter(|session| Some(session.id) != self.active)
-            .filter(|session| self.attention(session.id).is_some())
+        if self.attention_pending.is_empty() && self.unread.is_empty() && self.status.is_empty() {
+            return 0;
+        }
+        let mut candidates: HashSet<SessionId> = self.attention_pending.iter().copied().collect();
+        candidates.extend(self.unread.iter().copied());
+        candidates.extend(self.status.iter().filter_map(|(session, status)| {
+            matches!(
+                status,
+                SessionStatus::WaitingPermission | SessionStatus::Failed
+            )
+            .then_some(*session)
+        }));
+        candidates
+            .into_iter()
+            .filter(|session| Some(*session) != self.active)
+            .filter(|session| self.session(*session).is_some_and(|meta| !meta.archived))
+            .filter(|session| self.attention(*session).is_some())
             .count()
     }
 
@@ -411,7 +435,9 @@ impl Model {
 
         let mut newest = HashMap::new();
         let mut grouped: HashMap<ProjectId, Vec<usize>> = HashMap::new();
+        let mut session_index = HashMap::new();
         for (index, session) in self.sessions.iter().enumerate() {
+            session_index.entry(session.id).or_insert(index);
             if session.archived {
                 continue;
             }
@@ -446,10 +472,18 @@ impl Model {
                 (project, sessions)
             })
             .collect();
+        let project_index = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(index, project)| (project.id, index))
+            .collect();
         let order = Rc::new(SessionOrder {
             revision: self.session_order_revision,
             projects,
             groups,
+            project_index,
+            session_index,
         });
         *self.session_order_cache.0.borrow_mut() = Some(Rc::clone(&order));
         order

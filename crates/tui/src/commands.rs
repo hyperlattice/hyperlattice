@@ -63,6 +63,7 @@ impl CommandSpec {
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
     specs: Vec<CommandSpec>,
+    revision: u64,
 }
 
 impl Registry {
@@ -83,7 +84,11 @@ impl Registry {
             tree::commands(),
         ]
         .concat();
-        Self { specs }
+        Self { specs, revision: 0 }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn specs(&self) -> &[CommandSpec] {
@@ -92,13 +97,6 @@ impl Registry {
 
     pub fn get(&self, id: &str) -> Option<&CommandSpec> {
         self.specs.iter().find(|spec| spec.id == id)
-    }
-
-    pub fn register(&mut self, spec: CommandSpec) {
-        match self.specs.iter_mut().find(|known| known.id == spec.id) {
-            Some(known) => *known = spec,
-            None => self.specs.push(spec),
-        }
     }
 }
 

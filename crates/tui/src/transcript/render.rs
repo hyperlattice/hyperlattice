@@ -5,21 +5,38 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use similar::TextDiff;
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::LazyLock;
-use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[derive(Clone, Debug)]
 pub(super) struct Row {
     pub line: Line<'static>,
     pub fold: Option<Fold>,
     pub user_marker: bool,
-    pub copy: Option<Rc<str>>,
+    pub copy: Option<Arc<str>>,
 }
 
-pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width: u16) -> Vec<Row> {
+pub(super) fn assistant_rows(text: &str, theme: &Theme, width: u16) -> Vec<Rc<Row>> {
     let mut rows = Vec::new();
+    for (line, copy) in markdown(text, theme, width) {
+        push_copy(&mut rows, line, None, width, copy);
+    }
+    rows
+}
+
+pub(super) fn rows(
+    state: &State,
+    transcript: &Transcript,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Rc<Row>> {
     let skip = state.cleared_from.min(transcript.items.len());
+    transcript.prewarm_assistant_rows(theme, width, skip);
+    let mut rows = Vec::new();
     let mut items = transcript.items.iter().enumerate().skip(skip).peekable();
     while let Some((index, item)) = items.next() {
         if is_work(item) {
@@ -65,18 +82,20 @@ pub(super) fn rows(state: &State, transcript: &Transcript, theme: &Theme, width:
                         theme.pair(Role::MessageUser, Role::MessageUserBg),
                         width,
                     );
-                    if let Some(first) = rows.get_mut(start) {
+                    if let Some(first) = rows.get_mut(start)
+                        && let Some(first) = Rc::get_mut(first)
+                    {
                         first.user_marker = true;
                     }
                 }
                 Item::Assistant(text) => {
-                    for (line, copy) in markdown(text, theme, width) {
-                        let start = rows.len();
-                        push(&mut rows, line, None, width);
-                        for row in &mut rows[start..] {
-                            row.copy.clone_from(&copy);
-                        }
-                    }
+                    let finalized = index + 1 < transcript.items.len();
+                    rows.extend(
+                        transcript
+                            .assistant_rows(index, text, finalized, theme, width)
+                            .iter()
+                            .cloned(),
+                    );
                 }
                 Item::Thought(text) => {
                     if !state.show_thinking && !state.verbose {
@@ -232,7 +251,7 @@ pub(super) fn thinking(
     frame: i64,
     theme: &Theme,
     width: u16,
-) -> Vec<Row> {
+) -> Vec<Rc<Row>> {
     let commands: Vec<String> = transcript
         .map(|transcript| {
             let turn = transcript
@@ -291,12 +310,13 @@ pub(super) fn thinking(
     rows
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Banner {
     pub facts: Vec<(&'static str, String)>,
     pub tips: Vec<String>,
 }
 
-pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
+pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Rc<Row>> {
     let mut rows = vec![blank()];
     push(
         &mut rows,
@@ -349,30 +369,40 @@ pub(super) fn banner(banner: &Banner, theme: &Theme, width: u16) -> Vec<Row> {
     rows
 }
 
-fn blank() -> Row {
-    Row {
+fn blank() -> Rc<Row> {
+    Rc::new(Row {
         line: Line::default(),
         fold: None,
         user_marker: false,
         copy: None,
-    }
+    })
 }
 
-fn plain(rows: &mut Vec<Row>, text: &str, style: Style, width: u16) {
+fn plain(rows: &mut Vec<Rc<Row>>, text: &str, style: Style, width: u16) {
     for line in text.split('\n') {
         push(rows, Line::styled(line.to_owned(), style), None, width);
     }
 }
 
-fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16) {
+fn push(rows: &mut Vec<Rc<Row>>, line: Line<'static>, fold: Option<Fold>, width: u16) {
+    push_copy(rows, line, fold, width, None);
+}
+
+fn push_copy(
+    rows: &mut Vec<Rc<Row>>,
+    line: Line<'static>,
+    fold: Option<Fold>,
+    width: u16,
+    copy: Option<Arc<str>>,
+) {
     let width = usize::from(width.max(1));
     if line.width() <= width {
-        rows.push(Row {
+        rows.push(Rc::new(Row {
             line,
             fold,
             user_marker: false,
-            copy: None,
-        });
+            copy,
+        }));
         return;
     }
     let cells: Vec<(char, Style)> = line
@@ -408,12 +438,12 @@ fn push(rows: &mut Vec<Row>, line: Line<'static>, fold: Option<Fold>, width: u16
                 _ => spans.push(Span::styled(c.to_string(), style)),
             }
         }
-        rows.push(Row {
+        rows.push(Rc::new(Row {
             line: Line::from(spans).style(line.style),
             fold,
             user_marker: false,
-            copy: None,
-        });
+            copy: copy.clone(),
+        }));
         start = end;
     }
 }
@@ -587,7 +617,50 @@ fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option<Rc<str>>)> {
+fn memoized<K: PartialEq, V: Clone>(
+    cache: &RefCell<Vec<(K, V)>>,
+    key: K,
+    compute: impl FnOnce() -> V,
+) -> V {
+    if let Some((_, value)) = cache.borrow().iter().find(|(cached, _)| *cached == key) {
+        return value.clone();
+    }
+    let value = compute();
+    let mut cache = cache.borrow_mut();
+    if cache.len() >= 64 {
+        cache.remove(0);
+    }
+    cache.push((key, value.clone()));
+    value
+}
+
+fn math_rows(source: &str, display: bool) -> Option<Vec<String>> {
+    thread_local! {
+        static CACHE: MemoCache<(String, bool)> =
+            const { RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|cache| {
+        memoized(cache, (source.to_owned(), display), || {
+            math::render(source, display).map(Rc::new)
+        })
+        .map(|rows| rows.as_ref().clone())
+    })
+}
+
+fn flowchart_rows(source: &str, width: usize) -> Option<Vec<String>> {
+    thread_local! {
+        static CACHE: MemoCache<(String, usize)> =
+            const { RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|cache| {
+        memoized(cache, (source.to_owned(), width), || {
+            super::mermaid::flowchart(source, width).map(Rc::new)
+        })
+        .map(|rows| rows.as_ref().clone())
+    })
+}
+
+fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option<Arc<str>>)> {
     let (text, explicit) = math::delimit(text);
     let text = text.as_ref();
     let base = theme.fg(Role::MessageAssistant);
@@ -609,15 +682,15 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                             .map_or(span.content.as_ref(), |(_, source)| source.as_str())
                     })
                     .collect();
-                Rc::from(text)
+                Arc::from(text)
             });
             raw.clear();
             lines.push((Line::from(std::mem::take(line)), copy));
         };
     let block = |rows: Vec<String>, style: Style, source: String| {
-        let source: Rc<str> = Rc::from(source);
+        let source: Arc<str> = Arc::from(source);
         rows.into_iter()
-            .map(move |row| (Line::styled(row, style), Some(Rc::clone(&source))))
+            .map(move |row| (Line::styled(row, style), Some(Arc::clone(&source))))
     };
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
@@ -625,7 +698,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
             match event {
                 Event::End(TagEnd::CodeBlock) => {
                     if language.eq_ignore_ascii_case("mermaid")
-                        && let Some(diagram) = super::mermaid::flowchart(content, width.into())
+                        && let Some(diagram) = flowchart_rows(content, width.into())
                     {
                         lines.extend(block(
                             diagram,
@@ -723,7 +796,7 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                 let source_text = &text[range.clone()];
                 let rendered = (explicit.contains(&range.start)
                     || math::looks_like_math(&source, text[range.end..].chars().next()))
-                .then(|| math::render(&source, false))
+                .then(|| math_rows(&source, false))
                 .flatten();
                 match rendered {
                     Some(rows) => {
@@ -746,9 +819,9 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
                 }
                 let fits =
                     |rows: &Vec<String>| rows.iter().all(|row| row.width() + 2 <= width.into());
-                match math::render(&source, true)
+                match math_rows(&source, true)
                     .filter(fits)
-                    .or_else(|| math::render(&source, false))
+                    .or_else(|| math_rows(&source, false))
                 {
                     Some(rows) => lines.extend(block(
                         rows.into_iter().map(|row| format!("  {row}")).collect(),
@@ -781,24 +854,61 @@ fn markdown(text: &str, theme: &Theme, width: u16) -> Vec<(Line<'static>, Option
     lines
 }
 
+struct CodeKey {
+    content: String,
+    language: String,
+    theme: Theme,
+}
+
+type CodeCache = RefCell<Vec<(CodeKey, Rc<Vec<Line<'static>>>)>>;
+type MemoCache<K> = RefCell<Vec<(K, Option<Rc<Vec<String>>>)>>;
+
 fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>> {
+    thread_local! {
+        static CACHE: CodeCache = const { RefCell::new(Vec::new()) };
+    }
+    if let Some(lines) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(key, _)| {
+                key.content == content && key.language == language && key.theme == *theme
+            })
+            .map(|(_, lines)| Rc::clone(lines))
+    }) {
+        return lines.as_ref().clone();
+    }
     static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
     let base = theme.pair(Role::MarkdownCode, Role::MarkdownCodeBg);
+    let plain = |lines: &mut Vec<Line<'static>>| {
+        lines.extend(
+            content
+                .lines()
+                .map(|line| Line::styled(line.replace('\t', "    "), base)),
+        );
+    };
+    let line_count = content.lines().count();
+    if content.len() > 512 * 1024
+        || line_count > 10_000
+        || content.lines().any(|line| line.len() > 4 * 1024)
+    {
+        let mut lines = Vec::new();
+        plain(&mut lines);
+        return lines;
+    }
     if language.is_empty() {
-        return content
-            .lines()
-            .map(|line| Line::styled(line.replace('\t', "    "), base))
-            .collect();
+        let mut lines = Vec::new();
+        plain(&mut lines);
+        return lines;
     }
     let Some(syntax) = SYNTAXES.find_syntax_by_token(language) else {
-        return content
-            .lines()
-            .map(|line| Line::styled(line.replace('\t', "    "), base))
-            .collect();
+        let mut lines = Vec::new();
+        plain(&mut lines);
+        return lines;
     };
     let mut parser = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
-    content
+    let lines: Vec<Line<'static>> = content
         .split_inclusive('\n')
         .map(|line| {
             let Ok(ops) = parser.parse_line(line, &SYNTAXES) else {
@@ -820,22 +930,54 @@ fn code_lines(content: &str, language: &str, theme: &Theme) -> Vec<Line<'static>
             }
             Line::from(segments).style(base)
         })
-        .collect()
+        .collect();
+    if content.len() <= 64 * 1024 {
+        let lines = Rc::new(lines);
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 64 {
+                cache.remove(0);
+            }
+            cache.push((
+                CodeKey {
+                    content: content.to_owned(),
+                    language: language.to_owned(),
+                    theme: theme.clone(),
+                },
+                Rc::clone(&lines),
+            ));
+        });
+        return lines.as_ref().clone();
+    }
+    lines
+}
+
+fn scope_head(scope: Scope, expected: Scope) -> bool {
+    scope.atom_at(0) == expected.atom_at(0)
 }
 
 fn code_span(text: &str, stack: &ScopeStack, theme: &Theme) -> Span<'static> {
+    static COMMENT: LazyLock<Scope> = LazyLock::new(|| Scope::new("comment").unwrap());
+    static STRING: LazyLock<Scope> = LazyLock::new(|| Scope::new("string").unwrap());
+    static KEYWORD: LazyLock<Scope> = LazyLock::new(|| Scope::new("keyword").unwrap());
+    static STORAGE: LazyLock<Scope> = LazyLock::new(|| Scope::new("storage").unwrap());
+    static CONSTANT: LazyLock<Scope> = LazyLock::new(|| Scope::new("constant").unwrap());
     let role = stack
         .as_slice()
         .iter()
         .rev()
         .find_map(|scope| {
-            let name = scope.to_string();
-            match name.split('.').next().unwrap_or_default() {
-                "comment" => Some(Role::TextMuted),
-                "string" => Some(Role::Success),
-                "keyword" | "storage" => Some(Role::Accent),
-                "constant" => Some(Role::Warning),
-                _ => None,
+            let scope = *scope;
+            if scope_head(scope, *COMMENT) {
+                Some(Role::TextMuted)
+            } else if scope_head(scope, *STRING) {
+                Some(Role::Success)
+            } else if scope_head(scope, *KEYWORD) || scope_head(scope, *STORAGE) {
+                Some(Role::Accent)
+            } else if scope_head(scope, *CONSTANT) {
+                Some(Role::Warning)
+            } else {
+                None
             }
         })
         .unwrap_or(Role::MarkdownCode);

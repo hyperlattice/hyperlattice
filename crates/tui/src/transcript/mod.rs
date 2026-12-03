@@ -20,12 +20,59 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
+
+type SharedRows = Rc<Vec<Rc<render::Row>>>;
+
+#[derive(Clone, Debug, Default)]
+struct RowCache(RefCell<Vec<(RowsKey, SharedRows)>>);
+
+impl PartialEq for RowCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct AssistantRowCache(RefCell<Vec<(AssistantRowsKey, SharedRows)>>);
+
+impl PartialEq for AssistantRowCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AssistantRowsKey {
+    item: usize,
+    epoch: u64,
+    width: u16,
+    theme: Theme,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RowsKey {
+    revision: u64,
+    width: u16,
+    theme: Theme,
+    verbose: bool,
+    show_thinking: bool,
+    cleared_from: usize,
+    expanded: Vec<Fold>,
+    banner: render::Banner,
+    thinking_frame: Option<i64>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    revision: u64,
+    item_epoch: u64,
+    render_cache: RowCache,
+    assistant_cache: AssistantRowCache,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,7 +165,141 @@ fn review_export_text(result: &ReviewResult) -> String {
 }
 
 impl Transcript {
+    fn bump(&mut self) {
+        self.revision += 1;
+        self.render_cache.0.borrow_mut().clear();
+    }
+
+    fn prewarm_assistant_rows(&self, theme: &Theme, width: u16, skip: usize) {
+        let jobs: Vec<(usize, &str)> = self
+            .items
+            .iter()
+            .enumerate()
+            .skip(skip)
+            .filter_map(|(index, item)| match item {
+                Item::Assistant(text)
+                    if index + 1 < self.items.len()
+                        && text.len() >= 4 * 1024
+                        && !self.assistant_cache.0.borrow().iter().any(|(key, _)| {
+                            key.item == index
+                                && key.epoch == self.item_epoch
+                                && key.width == width
+                                && key.theme == *theme
+                        }) =>
+                {
+                    Some((index, text.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        if jobs.len() < 2 {
+            return;
+        }
+        let workers = jobs.len().min(
+            std::thread::available_parallelism()
+                .map(std::num::NonZero::get)
+                .unwrap_or(1),
+        );
+        let groups: Vec<Vec<(usize, &str)>> = (0..workers)
+            .map(|worker| jobs.iter().copied().skip(worker).step_by(workers).collect())
+            .collect();
+        let rendered: Vec<(usize, Vec<render::Row>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .iter()
+                .map(|group| {
+                    scope.spawn(move || {
+                        group
+                            .iter()
+                            .map(|(index, text)| {
+                                let rows = render::assistant_rows(text, theme, width)
+                                    .into_iter()
+                                    .map(|row| {
+                                        Rc::try_unwrap(row).unwrap_or_else(|row| (*row).clone())
+                                    })
+                                    .collect();
+                                (*index, rows)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("assistant row worker"))
+                .collect()
+        });
+        let mut cache = self.assistant_cache.0.borrow_mut();
+        for (item, rows) in rendered {
+            if cache.len() >= 128 {
+                cache.remove(0);
+            }
+            let rows = Rc::new(rows.into_iter().map(Rc::new).collect());
+            cache.push((
+                AssistantRowsKey {
+                    item,
+                    epoch: self.item_epoch,
+                    width,
+                    theme: theme.clone(),
+                },
+                rows,
+            ));
+        }
+    }
+
+    fn assistant_rows(
+        &self,
+        item: usize,
+        text: &str,
+        finalized: bool,
+        theme: &Theme,
+        width: u16,
+    ) -> SharedRows {
+        if finalized
+            && let Some((_, rows)) = self.assistant_cache.0.borrow().iter().find(|(key, _)| {
+                key.item == item
+                    && key.epoch == self.item_epoch
+                    && key.width == width
+                    && key.theme == *theme
+            })
+        {
+            return Rc::clone(rows);
+        }
+        let rows = Rc::new(render::assistant_rows(text, theme, width));
+        if finalized {
+            let key = AssistantRowsKey {
+                item,
+                epoch: self.item_epoch,
+                width,
+                theme: theme.clone(),
+            };
+            let mut cache = self.assistant_cache.0.borrow_mut();
+            if cache.len() >= 128 {
+                cache.remove(0);
+            }
+            cache.push((key, Rc::clone(&rows)));
+        }
+        rows
+    }
+
+    fn find_rows(&self, query: &RowsKey) -> Option<SharedRows> {
+        self.render_cache
+            .0
+            .borrow()
+            .iter()
+            .find(|(key, _)| key == query)
+            .map(|(_, rows)| Rc::clone(rows))
+    }
+
+    fn store_rows(&self, key: RowsKey, rows: SharedRows) {
+        let mut cache = self.render_cache.0.borrow_mut();
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((key, rows));
+    }
+
     pub fn apply(&mut self, event: &AgentEvent) {
+        self.bump();
         match event {
             AgentEvent::UserMessage(text) => self.push_user(text),
             AgentEvent::TextDelta(text) => match self.items.last_mut() {
@@ -222,6 +403,7 @@ impl Transcript {
     }
 
     pub fn push_user(&mut self, text: &str) {
+        self.bump();
         self.items.push(Item::User(text.to_owned()));
     }
 
@@ -244,6 +426,8 @@ impl Transcript {
     }
 
     pub fn truncate_to_turn(&mut self, turn: usize) {
+        self.bump();
+        self.item_epoch += 1;
         let mut seen = 0;
         let mut end = self.items.len();
         for (index, item) in self.items.iter().enumerate() {
@@ -373,10 +557,6 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         }
         out.push_str("</body></html>\n");
         out
-    }
-
-    pub fn to_jsonl(&self, title: &str) -> String {
-        self.to_jsonl_with_cwd(title, None)
     }
 
     pub fn to_jsonl_with_cwd(&self, title: &str, cwd: Option<&std::path::Path>) -> String {
@@ -618,6 +798,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_permission(&mut self, request: &RequestId, option: &str) {
+        self.bump();
         for item in &mut self.items {
             if let Item::Permission(prompt) = item
                 && prompt.id == *request
@@ -641,6 +822,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_question(&mut self, request: &RequestId, answers: Vec<(String, String)>) {
+        self.bump();
         for item in &mut self.items {
             if let Item::Question(prompt) = item
                 && prompt.id == *request
@@ -666,6 +848,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn answer_plan(&mut self, request: &RequestId, decision: PlanDecision) {
+        self.bump();
         for item in &mut self.items {
             if let Item::PlanProposal(proposal) = item
                 && proposal.proposal.id == *request
@@ -690,7 +873,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Fold {
     Group(usize),
     Item(usize),
@@ -770,13 +953,13 @@ impl Selection {
     }
 }
 
-fn selected_text(rows: &[render::Row], selection: Selection) -> String {
+fn selected_text(rows: &[Rc<render::Row>], selection: Selection) -> String {
     let (start, end) = selection.span();
     let mut parts: Vec<String> = Vec::new();
-    let mut last: Option<&std::rc::Rc<str>> = None;
+    let mut last: Option<&std::sync::Arc<str>> = None;
     for (index, row) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
         if let Some(copy) = &row.copy {
-            if !last.is_some_and(|last| std::rc::Rc::ptr_eq(last, copy)) {
+            if !last.is_some_and(|last| std::sync::Arc::ptr_eq(last, copy)) {
                 parts.push(copy.to_string());
             }
             last = Some(copy);
@@ -967,6 +1150,28 @@ fn banner(model: &Model, active: Option<hl_core::SessionId>, keymap: &Keymap) ->
     render::Banner { facts, tips }
 }
 
+fn build_rows(
+    state: &State,
+    transcript: Option<&Transcript>,
+    banner: &render::Banner,
+    thinking_frame: Option<i64>,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Rc<render::Row>> {
+    let mut rows = if state.cleared_from > 0 {
+        Vec::new()
+    } else {
+        render::banner(banner, theme, width)
+    };
+    if let Some(transcript) = transcript {
+        rows.extend(render::rows(state, transcript, theme, width));
+    }
+    if let Some(frame) = thinking_frame {
+        rows.extend(render::thinking(state, transcript, frame, theme, width));
+    }
+    rows
+}
+
 fn all_rows(
     state: &State,
     model: &Model,
@@ -974,22 +1179,53 @@ fn all_rows(
     keymap: &Keymap,
     theme: &Theme,
     width: u16,
-) -> Vec<render::Row> {
-    let mut rows = if state.cleared_from > 0 {
-        Vec::new()
-    } else {
-        render::banner(&banner(model, active, keymap), theme, width)
+) -> SharedRows {
+    let banner = banner(model, active, keymap);
+    let transcript = active.and_then(|id| model.transcripts.get(&id));
+    let thinking_frame = active
+        .filter(|id| model.status_of(*id) == SessionStatus::Running)
+        .map(|_| {
+            model
+                .now
+                .timestamp_millis()
+                .div_euclid(THINKING_FRAME_MS)
+                .rem_euclid(3)
+        });
+    let Some(transcript) = transcript else {
+        return Rc::new(build_rows(
+            state,
+            None,
+            &banner,
+            thinking_frame,
+            theme,
+            width,
+        ));
     };
-    if let Some(id) = active {
-        let transcript = model.transcripts.get(&id);
-        if let Some(transcript) = transcript {
-            rows.extend(render::rows(state, transcript, theme, width));
-        }
-        if model.status_of(id) == SessionStatus::Running {
-            let frame = model.now.timestamp_millis().div_euclid(THINKING_FRAME_MS);
-            rows.extend(render::thinking(state, transcript, frame, theme, width));
-        }
+    let mut expanded: Vec<Fold> = state.expanded.iter().copied().collect();
+    expanded.sort_unstable();
+    let key = RowsKey {
+        revision: transcript.revision,
+        width,
+        theme: theme.clone(),
+        verbose: state.verbose,
+        show_thinking: state.show_thinking,
+        cleared_from: state.cleared_from,
+        expanded,
+        banner: banner.clone(),
+        thinking_frame,
+    };
+    if let Some(rows) = transcript.find_rows(&key) {
+        return rows;
     }
+    let rows = Rc::new(build_rows(
+        state,
+        Some(transcript),
+        &banner,
+        thinking_frame,
+        theme,
+        width,
+    ));
+    transcript.store_rows(key, Rc::clone(&rows));
     rows
 }
 
@@ -1008,7 +1244,7 @@ fn scroll(state: &mut State, rows: usize, area: Rect, delta: isize) {
     state.top = (first < limit).then_some(first);
 }
 
-fn work_rows(rows: &[render::Row]) -> Vec<(usize, Fold)> {
+fn work_rows(rows: &[Rc<render::Row>]) -> Vec<(usize, Fold)> {
     let mut targets = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if let Some(fold) = row.fold
@@ -1020,7 +1256,7 @@ fn work_rows(rows: &[render::Row]) -> Vec<(usize, Fold)> {
     targets
 }
 
-fn search_matches(rows: &[render::Row], query: &str) -> Vec<usize> {
+fn search_matches(rows: &[Rc<render::Row>], query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
@@ -1032,7 +1268,7 @@ fn search_matches(rows: &[render::Row], query: &str) -> Vec<usize> {
         .collect()
 }
 
-fn jump_to_match(state: &mut State, rows: &[render::Row], height: u16) {
+fn jump_to_match(state: &mut State, rows: &[Rc<render::Row>], height: u16) {
     let Some(search) = &mut state.search else {
         return;
     };
@@ -1652,7 +1888,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         .as_ref()
         .and_then(|s| matches.get(s.current).copied());
     for (offset, (y, row)) in (area.y..area.bottom())
-        .zip(rows.into_iter().skip(first))
+        .zip(rows.iter().skip(first))
         .enumerate()
     {
         let row_index = first + offset;
@@ -1660,15 +1896,20 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             || (cx.focus == Focus::Transcript && row.fold.is_some() && row.fold == state.selected);
         let selected = state
             .selection
-            .and_then(|selection| selection.columns(&row, row_index));
-        let mut line = row.line;
+            .and_then(|selection| selection.columns(row, row_index));
         if highlighted {
+            let mut line = row.line.clone();
             line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
+            if line.style.bg.is_some() {
+                buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
+            }
+            buf.set_line(area.x, y, &line, area.width);
+        } else {
+            if row.line.style.bg.is_some() {
+                buf.set_style(Rect::new(area.x, y, area.width, 1), row.line.style);
+            }
+            buf.set_line(area.x, y, &row.line, area.width);
         }
-        if line.style.bg.is_some() {
-            buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
-        }
-        buf.set_line(area.x, y, &line, area.width);
         if let Some((from, to)) = selected {
             let from = from.min(area.width);
             let to = to.min(area.width);
@@ -1708,6 +1949,38 @@ mod tests {
             transcript.items,
             vec![Item::Assistant("Hello there".into())]
         );
+    }
+
+    #[test]
+    fn reverted_assistant_rows_do_not_reuse_prior_text() {
+        let mut transcript = replay(&[
+            AgentEvent::UserMessage("first prompt".into()),
+            AgentEvent::TextDelta("first answer".into()),
+            AgentEvent::TurnEnded(StopReason::EndTurn),
+        ]);
+        let state = State::default();
+        let theme = Theme::dark();
+        let text = |transcript: &Transcript| {
+            render::rows(&state, transcript, &theme, 80)
+                .iter()
+                .map(|row| row.line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text(&transcript).contains("first answer"));
+
+        transcript.truncate_to_turn(0);
+        for event in [
+            AgentEvent::UserMessage("second prompt".into()),
+            AgentEvent::TextDelta("second answer".into()),
+            AgentEvent::TurnEnded(StopReason::EndTurn),
+        ] {
+            transcript.apply(&event);
+        }
+
+        let rendered = text(&transcript);
+        assert!(rendered.contains("second answer"));
+        assert!(!rendered.contains("first answer"));
     }
 
     #[test]

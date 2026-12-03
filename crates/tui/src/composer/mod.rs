@@ -168,10 +168,6 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.presets = state.presets.clone();
 }
 
-pub fn vim_enabled(state: &State) -> bool {
-    state.vim_enabled
-}
-
 pub fn is_vim_insert(state: &State) -> bool {
     state.vim_enabled && state.vim_mode == VimMode::Insert
 }
