@@ -703,11 +703,12 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
     rows.extend(canvases.into_iter().map(|canvas| canvas.render()));
     let legend: Vec<String> = series
         .iter()
-        .filter_map(|plot| {
+        .enumerate()
+        .filter_map(|(series_index, plot)| {
             plot.name.as_ref().map(|name| {
                 let mark = match plot.kind {
-                    SeriesKind::Bar => "█",
-                    SeriesKind::Line => "•",
+                    SeriesKind::Bar => ["█", "▓", "▒", "░"][series_index % 4],
+                    SeriesKind::Line => ["•", "○", "◆", "×"][series_index % 4],
                 };
                 format!("{mark} {name}")
             })
@@ -1281,6 +1282,19 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("Q1")), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("Booked")), "{rows:?}");
         assert!(rows.iter().all(|row| row.width() <= 64), "{rows:?}");
+    }
+
+    #[test]
+    fn xy_chart_legends_use_the_same_marks_as_their_series() {
+        let rows = render(
+            "xychart\nbar \"Booked\" [1, 2]\nline \"Forecast\" [1, 2]\nline \"Actual\" [2, 3]",
+            48,
+        )
+        .unwrap();
+        let legend = rows.iter().find(|row| row.contains("Booked")).unwrap();
+        assert!(legend.contains("█ Booked"), "{legend}");
+        assert!(legend.contains("○ Forecast"), "{legend}");
+        assert!(legend.contains("◆ Actual"), "{legend}");
     }
 
     #[test]
