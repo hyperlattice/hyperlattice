@@ -806,6 +806,24 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return steer(state, cx, text);
             }
             "composer.queue" => {
+                if let Some(session) = command.target {
+                    let Some(text) = command.arg.filter(|v| !v.trim().is_empty()) else {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "Type a message after /queue to queue a follow-up.".into(),
+                        })];
+                    };
+                    let prompt = Prompt {
+                        text,
+                        attachments: Vec::new(),
+                        expand_shortcuts: true,
+                    };
+                    if cx.model.turn_running(session) {
+                        state.queues.entry(session).or_default().push_back(prompt);
+                        return Vec::new();
+                    }
+                    return dispatch_prompt(state, session, prompt, cx);
+                }
                 let text = command
                     .arg
                     .filter(|v| !v.trim().is_empty())
@@ -816,7 +834,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         text: "Type a message after /queue to queue a follow-up.".into(),
                     })];
                 }
-                return enqueue(state, cx, text);
+                return enqueue_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
             }
             "composer.popQueued" => {
                 if let Some(session) = cx.active
@@ -902,6 +920,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                                 expand_shortcuts: project.is_none(),
                             },
                         )];
+                    }
+                    if text.trim().is_empty() && state.attachments.is_empty() {
+                        return Vec::new();
                     }
                     return send_with_shortcuts(state, cx, text, project.is_none());
                 }
@@ -1573,13 +1594,54 @@ fn starts_turn(state: &State, cx: &UpdateCx, actions: &[Action]) -> bool {
     })
 }
 
+fn expand_project_prompt(text: &str, cx: &UpdateCx, session: SessionId) -> Option<String> {
+    let rest = text.strip_prefix('/')?;
+    let (name, args) = match rest.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, args.trim()),
+        None => (rest, ""),
+    };
+    if builtin_slash_name(name) {
+        return None;
+    }
+    let project = cx
+        .model
+        .prompt_commands
+        .get(&session)
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
+    let mut text = if project.prompt.contains("$ARGUMENTS") {
+        project.prompt.replace("$ARGUMENTS", args)
+    } else if args.is_empty() {
+        project.prompt.clone()
+    } else {
+        format!("{}\n\n{args}", project.prompt)
+    };
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Some(text)
+}
+
 fn dispatch_prompt(
     state: &mut State,
     session: SessionId,
-    prompt: Prompt,
+    mut prompt: Prompt,
     cx: &UpdateCx,
 ) -> Vec<Action> {
     let text = prompt.text.trim();
+    if prompt.expand_shortcuts
+        && !prompt.attachments.is_empty()
+        && let Some(expanded) = expand_project_prompt(text, cx, session)
+    {
+        prompt.text = expanded;
+        prompt.expand_shortcuts = false;
+        return if prompt.text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![submit(session, prompt)]
+        };
+    }
     if prompt.expand_shortcuts
         && prompt.attachments.is_empty()
         && let Some(rest) = text.strip_prefix('!')
