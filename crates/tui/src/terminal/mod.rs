@@ -653,15 +653,27 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
         physical_index += 1;
     }
     let mut matched_row = None;
-    for (start, _) in normalized.match_indices(&needle) {
-        let position = row_positions.partition_point(|(position, _)| *position <= start);
-        if let Some((_, row)) = position
+    let row_at = |position: usize| {
+        let index = row_positions.partition_point(|(start, _)| *start <= position);
+        index
             .checked_sub(1)
             .and_then(|index| row_positions.get(index))
-            && *row <= cutoff
+            .map(|(_, row)| *row)
+    };
+    let mut search_from = 0;
+    while let Some(relative) = normalized
+        .get(search_from..)
+        .and_then(|text| text.find(&needle))
+    {
+        let start = search_from + relative;
+        let end = start + needle.len();
+        if let (Some(row), Some(end_row)) = (row_at(start), row_at(end.saturating_sub(1)))
+            && end_row <= cutoff
+            && end_row.saturating_sub(row) < usize::from(rows)
         {
-            matched_row = Some(*row);
+            matched_row = Some(row);
         }
+        search_from = start + normalized[start..].chars().next().map_or(1, char::len_utf8);
     }
     if let Some(row) = matched_row {
         screen.set_scrollback(start_offset.max(furthest.saturating_sub(row)));
@@ -1900,6 +1912,45 @@ mod tests {
         let visible = parser.screen().rows(0, 40).collect::<Vec<_>>().join("\n");
         assert!(visible.contains("needle-old"), "{visible}");
         assert!(!visible.contains("needle-new"), "{visible}");
+    }
+
+    #[test]
+    fn scrollback_search_does_not_report_matches_ending_below_the_search_range() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 200, Replies::default());
+        let mut long = "a".repeat(38);
+        long.push_str("needle");
+        long.push_str(&"a".repeat(100));
+        parser.process(long.as_bytes());
+        parser.process(b"\r\n");
+        for _ in 0..20 {
+            parser.process(b"filler\r\n");
+        }
+        parser.screen_mut().set_scrollback(usize::MAX);
+        let furthest = parser.screen().scrollback();
+        let mut found = false;
+        for offset in 0..=furthest {
+            parser.screen_mut().set_scrollback(offset);
+            if search_scrollback(&mut parser, "needle") {
+                found = true;
+                let visible = parser.screen().rows(0, 10).collect::<String>();
+                assert!(visible.contains("needle"), "offset {offset}: {visible}");
+            }
+        }
+        assert!(found);
+    }
+
+    #[test]
+    fn scrollback_search_includes_overlapping_matches() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 1, 200, Replies::default());
+        parser.process(b"ababa\r\n");
+        for _ in 0..20 {
+            parser.process(b"filler\r\n");
+        }
+        parser.screen_mut().set_scrollback(usize::MAX);
+        let furthest = parser.screen().scrollback();
+        parser.screen_mut().set_scrollback(0);
+        assert!(search_scrollback(&mut parser, "aba"));
+        assert_eq!(parser.screen().scrollback(), furthest - 2);
     }
 
     #[test]
