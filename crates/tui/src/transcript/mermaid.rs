@@ -419,6 +419,7 @@ fn mindmap(source: &str, width: usize) -> Option<Vec<String>> {
 fn mindmap_label(token: &str) -> Option<&str> {
     let token = token
         .strip_prefix("root")
+        .map(str::trim_start)
         .filter(|rest| rest.starts_with(['[', '(', '{']))
         .unwrap_or(token);
     let shaped = SHAPES
