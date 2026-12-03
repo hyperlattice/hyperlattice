@@ -47,6 +47,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const INLINE_SHELL_OUTPUT_LIMIT: usize = 64 * 1024;
 const SHELL_OUTPUT_CREDIT: usize = 256 * 1024;
+const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -380,8 +381,13 @@ async fn event_loop(
                             .into_iter()
                             .find(|script| script.name == "verify");
                         if let Some(script) = script {
+                            let timeout = script
+                                .timeout_secs
+                                .map(Duration::from_secs)
+                                .unwrap_or(VERIFICATION_SHELL_TIMEOUT);
                             let command = script.command;
-                            let (output, exit_code) = run_inline_shell(&cwd, &command);
+                            let (output, exit_code) =
+                                run_inline_shell_bounded(&cwd, &command, timeout);
                             let _ = actions.send(Action::ShellCompleted {
                                 session,
                                 command,
@@ -2070,11 +2076,26 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
         && let Some(map) = table.get("scripts").and_then(|v| v.as_table())
     {
         for (name, val) in map {
-            if let Some(cmd) = val.as_str() {
+            let (cmd, timeout_secs) = if let Some(cmd) = val.as_str() {
+                (Some(cmd), None)
+            } else if let Some(table) = val.as_table() {
+                (
+                    table.get("command").and_then(|cmd| cmd.as_str()),
+                    table
+                        .get("timeout_secs")
+                        .and_then(|secs| secs.as_integer())
+                        .and_then(|secs| u64::try_from(secs).ok())
+                        .filter(|secs| *secs > 0),
+                )
+            } else {
+                (None, None)
+            };
+            if let Some(cmd) = cmd {
                 scripts.push(inspector::ScriptEntry {
                     name: name.clone(),
                     command: cmd.to_owned(),
                     source: ".hyperlattice.toml".into(),
+                    timeout_secs,
                 });
             }
         }
@@ -2088,6 +2109,7 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
                 name: name.clone(),
                 command: format!("npm run {name}"),
                 source: "package.json".into(),
+                timeout_secs: None,
             });
         }
     }
@@ -2106,6 +2128,7 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
                     name: name.into(),
                     command: cmd.into(),
                     source: "Cargo.toml".into(),
+                    timeout_secs: None,
                 });
             }
         }
@@ -2122,6 +2145,7 @@ fn discover_scripts(cwd: Option<&Path>) -> Vec<inspector::ScriptEntry> {
                     name: target.to_owned(),
                     command: format!("make {target}"),
                     source: "Makefile".into(),
+                    timeout_secs: None,
                 });
             }
         }
@@ -2349,7 +2373,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".hyperlattice.toml"),
-            "[scripts]\nverify = \"cargo test --workspace\"\n",
+            "[scripts.verify]\ncommand = \"cargo test --workspace\"\ntimeout_secs = 120\n",
         )
         .unwrap();
         let scripts = discover_scripts(Some(dir.path()));
@@ -2359,6 +2383,13 @@ mod tests {
                 .find(|script| script.name == "verify")
                 .map(|script| script.command.as_str()),
             Some("cargo test --workspace")
+        );
+        assert_eq!(
+            scripts
+                .iter()
+                .find(|script| script.name == "verify")
+                .and_then(|script| script.timeout_secs),
+            Some(120)
         );
     }
 

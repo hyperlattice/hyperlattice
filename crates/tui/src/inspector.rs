@@ -111,6 +111,7 @@ pub struct ScriptEntry {
     pub name: String,
     pub command: String,
     pub source: String,
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1204,6 +1205,7 @@ mod tests {
                     name: "test".into(),
                     command: "cargo test".into(),
                     source: "Cargo.toml".into(),
+                    timeout_secs: None,
                 }]),
             )),
         );
