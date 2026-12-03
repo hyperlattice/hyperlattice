@@ -59,15 +59,83 @@ struct Entry {
 }
 
 #[derive(Clone, Debug)]
+struct MatchList {
+    entries: Arc<Vec<Arc<Entry>>>,
+    indices: Arc<Vec<usize>>,
+}
+
+impl MatchList {
+    fn new(entries: Arc<Vec<Arc<Entry>>>, indices: Vec<usize>) -> Self {
+        Self {
+            entries,
+            indices: Arc::new(indices),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    fn get(&self, index: usize) -> Option<&Arc<Entry>> {
+        self.indices.get(index).map(|index| &self.entries[*index])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Arc<Entry>> {
+        self.indices.iter().map(|index| &self.entries[*index])
+    }
+}
+
+#[derive(Clone, Debug)]
 struct EntryCache {
     commands: u64,
     sessions: u64,
     entries: Arc<Vec<Arc<Entry>>>,
     query: String,
-    matches: Arc<Vec<Arc<Entry>>>,
+    matches: MatchList,
 }
 
-fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Entry>>> {
+fn position_ascii_case_insensitive(text: &str, query: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let query = query.as_bytes();
+    let (&first, rest) = query.split_first()?;
+    let mut offset = 0;
+    while let Some(found) = memchr::memchr2(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        &bytes[offset..],
+    ) {
+        let at = offset + found;
+        if bytes.len() - at < query.len() {
+            return None;
+        }
+        if bytes[at + 1..at + query.len()].eq_ignore_ascii_case(rest) {
+            return Some(at);
+        }
+        offset = at + 1;
+    }
+    None
+}
+
+fn direct_rank(entry: &Entry, query: &str) -> Option<u32> {
+    let positioned = |text: &str, base: u32| {
+        position_ascii_case_insensitive(text, query).map(|position| base - position.min(999) as u32)
+    };
+    positioned(&entry.label, 5_000)
+        .or_else(|| {
+            entry
+                .search
+                .as_deref()
+                .and_then(|text| positioned(text, 4_000))
+        })
+        .or_else(|| positioned(&entry.detail, 3_000))
+        .or_else(|| positioned(&entry.command.id, 2_000))
+}
+
+fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     let command_revision = registry.revision();
     let session_revision = model.session_order_revision();
     let cached = state.entries.borrow().as_ref().and_then(|cache| {
@@ -75,14 +143,14 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
             (
                 Arc::clone(&cache.entries),
                 cache.query.clone(),
-                Arc::clone(&cache.matches),
+                cache.matches.clone(),
             )
         })
     });
     if let Some((_, query, matches)) = cached.as_ref()
         && query == &state.query
     {
-        return Arc::clone(matches);
+        return matches.clone();
     }
 
     let (entries, previous_query, previous_matches) = if let Some(cached) = cached {
@@ -142,7 +210,9 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
                 Arc::new(entry)
             })
             .collect();
-        (Arc::new(entries), String::new(), Arc::new(Vec::new()))
+        let entries = Arc::new(entries);
+        let matches = MatchList::new(Arc::clone(&entries), Vec::new());
+        (entries, String::new(), matches)
     };
     if state.query.trim().is_empty() {
         *state.entries.borrow_mut() = Some(EntryCache {
@@ -150,9 +220,9 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
             sessions: session_revision,
             entries: Arc::clone(&entries),
             query: state.query.clone(),
-            matches: Arc::clone(&entries),
+            matches: MatchList::new(Arc::clone(&entries), (0..entries.len()).collect()),
         });
-        return entries;
+        return MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
     }
 
     let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
@@ -165,47 +235,60 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
         && !previous_query.is_empty()
         && state.query.len() > previous_query.len()
         && state.query.starts_with(&previous_query);
+    let identity;
     let base = if incremental {
         &previous_matches
     } else {
-        &entries
+        identity = MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
+        &identity
     };
-    let score = |entry: &Arc<Entry>, matcher: &mut Matcher, chars: &mut Vec<char>| {
-        let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
-        let rank = score(&entry.label)
-            .or_else(|| score(&entry.command.id))
-            .or_else(|| entry.search.as_deref().and_then(score))?;
-        Some((rank, entry.order))
-    };
-    let mut matches: Vec<(u32, usize)> = if base.len() >= 512 {
-        base.as_slice()
-            .par_iter()
-            .map_init(
-                || (Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new()),
-                |(matcher, chars), entry| score(entry, matcher, chars),
-            )
-            .flatten()
+    let query = state.query.clone();
+    let direct = plain_fuzzy && query.len() >= 2;
+    let mut matches: Vec<(u32, usize)> = if direct {
+        base.iter()
+            .filter_map(|entry| direct_rank(entry, &query).map(|rank| (rank, entry.order)))
             .collect()
     } else {
-        let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let mut chars = Vec::new();
-        base.iter()
-            .filter_map(|entry| score(entry, &mut matcher, &mut chars))
-            .collect()
+        Vec::new()
     };
+    if matches.is_empty() {
+        let score = |entry: &Arc<Entry>, matcher: &mut Matcher, chars: &mut Vec<char>| {
+            let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
+            let rank = score(&entry.label)
+                .or_else(|| score(&entry.command.id))
+                .or_else(|| entry.search.as_deref().and_then(score))?;
+            Some((rank, entry.order))
+        };
+        matches = if entries.len() >= 512 {
+            entries
+                .as_slice()
+                .par_iter()
+                .map_init(
+                    || (Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new()),
+                    |(matcher, chars), entry| score(entry, matcher, chars),
+                )
+                .flatten()
+                .collect()
+        } else {
+            let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+            let mut chars = Vec::new();
+            entries
+                .iter()
+                .filter_map(|entry| score(entry, &mut matcher, &mut chars))
+                .collect()
+        };
+    }
     matches.sort_by_key(|(rank, order)| (std::cmp::Reverse(*rank), *order));
-    let matches = Arc::new(
-        matches
-            .into_iter()
-            .map(|(_, order)| entries[order].clone())
-            .collect(),
+    let matches = MatchList::new(
+        Arc::clone(&entries),
+        matches.into_iter().map(|(_, order)| order).collect(),
     );
     *state.entries.borrow_mut() = Some(EntryCache {
         commands: command_revision,
         sessions: session_revision,
         entries,
         query: state.query.clone(),
-        matches: Arc::clone(&matches),
+        matches: matches.clone(),
     });
     matches
 }
@@ -221,7 +304,7 @@ fn first_visible(selected: usize, count: usize, inner: Rect) -> usize {
         .saturating_sub(usize::from(inner.height.saturating_sub(1)))
 }
 
-fn choose(state: &mut State, entries: Arc<Vec<Arc<Entry>>>, index: usize) -> Vec<Action> {
+fn choose(state: &mut State, entries: MatchList, index: usize) -> Vec<Action> {
     let Some(entry) = entries.get(index) else {
         return Vec::new();
     };
