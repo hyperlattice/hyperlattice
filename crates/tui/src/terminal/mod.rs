@@ -256,6 +256,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
         ("terminal.copy", "Terminal: copy visible terminal text"),
+        ("terminal.search", "Terminal: search scrollback"),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
             "terminal.stopAll",
@@ -567,6 +568,46 @@ fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'st
             (rect, label, command)
         })
         .collect()
+}
+
+fn search_normalized(text: &str) -> String {
+    text.to_lowercase().replace('ς', "σ")
+}
+
+fn logical_contents(screen: &vt100::Screen) -> String {
+    let (rows, cols) = screen.size();
+    let clipped_rows: Vec<String> = screen.rows(0, cols).collect();
+    let mut contents = String::new();
+    for (index, row) in clipped_rows.iter().enumerate() {
+        contents.push_str(row);
+        if index + 1 < usize::from(rows) {
+            let row = index as u16;
+            let clipped = screen.cell(row, cols).is_some();
+            if !(screen.row_wrapped(row) && !clipped) {
+                contents.push('\n');
+            }
+        }
+    }
+    contents
+}
+
+fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
+    let needle = search_normalized(query);
+    if needle.is_empty() {
+        return false;
+    }
+    let screen = parser.screen_mut();
+    let original = screen.scrollback();
+    screen.set_scrollback(usize::MAX);
+    let furthest = screen.scrollback();
+    for offset in original.min(furthest)..=furthest {
+        screen.set_scrollback(offset);
+        if search_normalized(&logical_contents(screen)).contains(&needle) {
+            return true;
+        }
+    }
+    screen.set_scrollback(original);
+    false
 }
 
 fn terminal_hint() -> Action {
@@ -980,6 +1021,29 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
         }
+        "terminal.search" => {
+            if !state.open
+                || state
+                    .active()
+                    .and_then(|pane| pane.parser.as_ref())
+                    .is_none()
+            {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Open a shell terminal before searching scrollback.".into(),
+                })];
+            }
+            return vec![Action::OpenPicker(Spec {
+                title: "Search terminal scrollback".into(),
+                kind: Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::Module {
+                    owner: "terminal",
+                    tag: "search".into(),
+                },
+            })];
+        }
         "terminal.copy" => {
             let active = state
                 .tabs
@@ -1099,6 +1163,24 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let trimmed = value.trim();
                 pane.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
+        }
+        Msg::Picked { tag, value } if tag == "search" => {
+            let found = state
+                .active()
+                .and_then(|pane| pane.parser.as_mut())
+                .is_some_and(|parser| search_scrollback(parser, value.trim()));
+            return vec![Action::Notify(Notice {
+                level: if found {
+                    NoticeLevel::Success
+                } else {
+                    NoticeLevel::Info
+                },
+                text: if found {
+                    "Terminal scrollback match found.".into()
+                } else {
+                    "No terminal scrollback match.".into()
+                },
+            })];
         }
         Msg::Picked { tag, value } if tag == "grid" => {
             return command(state, &Command::with_arg("terminal.grid", value), cx);
@@ -1567,7 +1649,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Msg, Operation, PaneId, PaneKind};
+    use super::{Msg, Operation, PaneId, PaneKind, Replies, search_scrollback};
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
 
@@ -1682,6 +1764,78 @@ mod tests {
             .as_ref()
             .map(|parser| (parser.screen().size(), parser.screen().contents()));
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn searching_scrollback_scrolls_to_the_match() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::new();
+        for index in 0..100 {
+            output.push_str(&format!("line{index:03}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: output.into_bytes(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Picked {
+                tag: "search".into(),
+                value: "line002".into(),
+            }),
+        );
+        let offset = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().scrollback());
+        assert!(offset.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn scrollback_search_matches_wrapped_text() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        parser.process(b"12345678needle\r\n");
+        assert!(search_scrollback(&mut parser, "needle"));
+    }
+
+    #[test]
+    fn scrollback_search_matches_sigma_variants() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        parser.process("ς".as_bytes());
+        assert!(search_scrollback(&mut parser, "σ"));
+    }
+
+    #[test]
+    fn scrollback_search_does_not_invent_text_after_narrowing() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        let mut output = String::from("abcdefghijK\r\n");
+        for index in 0..10 {
+            output.push_str(&format!(" filler{index}\r\n"));
+        }
+        parser.process(output.as_bytes());
+        parser.screen_mut().set_size(3, 5);
+        assert!(!search_scrollback(&mut parser, "abcdefghijK"));
+        assert!(!search_scrollback(&mut parser, "eK"));
+        assert!(!search_scrollback(&mut parser, "fghijK"));
+    }
+
+    #[test]
+    fn scrollback_search_preserves_wrapped_text_after_widening() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 5, 20, Replies::default());
+        let mut output = String::from("abcdeX\r\n");
+        for index in 0..10 {
+            output.push_str(&format!(" filler{index}\r\n"));
+        }
+        parser.process(output.as_bytes());
+        parser.screen_mut().set_size(3, 10);
+        assert!(search_scrollback(&mut parser, "abcdeX"));
     }
 
     #[test]
