@@ -376,7 +376,74 @@ impl<T: Copy + Eq> Splits<T> {
         }
     }
 
-    fn place(&self, area: Rect, regions: &mut TerminalRegions<T>) {
+    pub(crate) fn resize_terminal(
+        &mut self,
+        area: Rect,
+        left_border: bool,
+        node: usize,
+        column: u16,
+        row: u16,
+    ) -> bool {
+        let mut next = 0;
+        self.resize_at(
+            terminal_content_area(area, left_border),
+            node,
+            column,
+            row,
+            &mut next,
+        )
+    }
+
+    fn resize_at(
+        &mut self,
+        area: Rect,
+        node: usize,
+        column: u16,
+        row: u16,
+        next: &mut usize,
+    ) -> bool {
+        match self {
+            Self::Pane(_) => false,
+            Self::Pair {
+                axis,
+                first,
+                second,
+                first_weight,
+                second_weight,
+            } => {
+                let current = *next;
+                *next += 1;
+                if current == node {
+                    let length = match axis {
+                        SplitAxis::Columns => area.width,
+                        SplitAxis::Rows => area.height,
+                    };
+                    if length < 3 {
+                        return false;
+                    }
+                    let gap = u16::from(length >= 3);
+                    let available = length - gap;
+                    if available < 2 {
+                        return false;
+                    }
+                    let offset = match axis {
+                        SplitAxis::Columns => column.saturating_sub(area.x),
+                        SplitAxis::Rows => row.saturating_sub(area.y),
+                    };
+                    let first_size = offset.clamp(1, available - 1);
+                    *first_weight = first_size;
+                    *second_weight = available - first_size;
+                    return true;
+                }
+                let (first_area, _, second_area) =
+                    split_areas(area, *axis, *first_weight, *second_weight);
+                first.resize_at(first_area, node, column, row, next)
+                    || second.resize_at(second_area, node, column, row, next)
+            }
+        }
+    }
+
+    fn place(&self, area: Rect, regions: &mut TerminalRegions<T>, next: &mut usize) {
         match self {
             Self::Pane(id) => regions.panes.push((*id, area)),
             Self::Pair {
@@ -386,19 +453,31 @@ impl<T: Copy + Eq> Splits<T> {
                 first_weight,
                 second_weight,
             } => {
+                let node = *next;
+                *next += 1;
                 let (first_area, divider, second_area) =
                     split_areas(area, *axis, *first_weight, *second_weight);
-                regions.dividers.push((*axis, divider));
-                first.place(first_area, regions);
-                second.place(second_area, regions);
+                regions.dividers.push(TerminalDivider {
+                    node,
+                    axis: *axis,
+                    area: divider,
+                });
+                first.place(first_area, regions, next);
+                second.place(second_area, regions, next);
             }
         }
     }
 }
 
+pub(crate) struct TerminalDivider {
+    pub node: usize,
+    pub axis: SplitAxis,
+    pub area: Rect,
+}
+
 pub(crate) struct TerminalRegions<T> {
     pub panes: Vec<(T, Rect)>,
-    pub dividers: Vec<(SplitAxis, Rect)>,
+    pub dividers: Vec<TerminalDivider>,
 }
 
 fn split_areas(
@@ -429,6 +508,17 @@ fn split_areas(
     )
 }
 
+pub(crate) fn terminal_content_area(area: Rect, left_border: bool) -> Rect {
+    let title = area.height.min(1);
+    let left = u16::from(left_border && area.width > 1);
+    Rect::new(
+        area.x + left,
+        area.y + title,
+        area.width.saturating_sub(left),
+        area.height.saturating_sub(title),
+    )
+}
+
 pub(crate) fn terminal_regions<T: Copy + Eq>(
     area: Rect,
     splits: &Splits<T>,
@@ -436,20 +526,14 @@ pub(crate) fn terminal_regions<T: Copy + Eq>(
     zoomed: bool,
     left_border: bool,
 ) -> TerminalRegions<T> {
-    let title = area.height.min(1);
-    let left = u16::from(left_border && area.width > 1);
-    let content = Rect::new(
-        area.x + left,
-        area.y + title,
-        area.width - left,
-        area.height - title,
-    );
+    let content = terminal_content_area(area, left_border);
     let mut regions = TerminalRegions {
         panes: Vec::new(),
         dividers: Vec::new(),
     };
     if !zoomed {
-        splits.place(content, &mut regions);
+        let mut next = 0;
+        splits.place(content, &mut regions, &mut next);
     }
     if !regions
         .panes
@@ -637,6 +721,36 @@ mod tests {
                 assert_eq!(used, height);
             }
         }
+    }
+
+    #[test]
+    fn dragging_a_grid_divider_reweights_the_split() {
+        let ids = [1u8, 2];
+        let mut grid = Splits::grid(&ids).unwrap();
+        let area = Rect::new(0, 0, 61, 21);
+        let divider = terminal_regions(area, &grid, 1, false, false)
+            .dividers
+            .into_iter()
+            .next()
+            .expect("two panes have one divider");
+        assert_eq!(divider.axis, SplitAxis::Columns);
+        assert!(grid.resize_terminal(area, false, divider.node, 45, 10));
+
+        let regions = terminal_regions(area, &grid, 1, false, false);
+        let first = regions
+            .panes
+            .iter()
+            .find(|(id, _)| *id == 1)
+            .map(|(_, rect)| rect)
+            .unwrap();
+        let second = regions
+            .panes
+            .iter()
+            .find(|(id, _)| *id == 2)
+            .map(|(_, rect)| rect)
+            .unwrap();
+        assert_eq!(first.width, 45);
+        assert_eq!(second.width, 15);
     }
 
     #[test]

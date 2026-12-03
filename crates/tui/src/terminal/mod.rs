@@ -81,6 +81,7 @@ pub struct State {
     open: bool,
     side_chat_width: Option<u16>,
     dragging: bool,
+    split_drag: Option<usize>,
     broadcast: bool,
     tabs: Vec<Tab>,
     tab: usize,
@@ -137,6 +138,7 @@ impl State {
             open: false,
             side_chat_width: None,
             dragging: false,
+            split_drag: None,
             broadcast: false,
             tabs: Vec::new(),
             tab: 0,
@@ -282,7 +284,7 @@ pub fn side_chat_width(state: &State) -> Option<u16> {
 }
 
 pub fn is_dragging(state: &State) -> bool {
-    state.dragging
+    state.dragging || state.split_drag.is_some()
 }
 
 pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
@@ -1147,15 +1149,42 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Mouse(mouse) => {
-            if state.dragging {
+            if state.dragging || state.split_drag.is_some() {
                 match mouse.kind {
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        state.side_chat_width =
-                            Some(mouse.column.saturating_sub(cx.layout.header.x));
+                        if state.dragging {
+                            state.side_chat_width =
+                                Some(mouse.column.saturating_sub(cx.layout.header.x));
+                        } else if let Some(node) = state.split_drag {
+                            let left_border =
+                                has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown);
+                            let resized = cx.layout.terminal.is_some_and(|area| {
+                                state.tabs.get_mut(state.tab).is_some_and(|tab| {
+                                    tab.splits.resize_terminal(
+                                        area,
+                                        left_border,
+                                        node,
+                                        mouse.column,
+                                        mouse.row,
+                                    )
+                                })
+                            });
+                            if resized {
+                                return sync_layout(
+                                    state,
+                                    cx.layout.terminal,
+                                    cx.layout.terminal_dock,
+                                    cx.layout.chat_shown,
+                                );
+                            }
+                        }
                     }
                     MouseEventKind::Up(_) | MouseEventKind::Down(_) => {
-                        state.dragging = false;
-                        return vec![Action::Effect(Effect::SavePrefs)];
+                        if state.dragging {
+                            state.dragging = false;
+                            return vec![Action::Effect(Effect::SavePrefs)];
+                        }
+                        state.split_drag = None;
                     }
                     _ => {}
                 }
@@ -1187,6 +1216,23 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         "terminal.selectTab",
                         (index + 1).to_string(),
                     ))];
+                }
+                let hit = state.tabs.get(state.tab).and_then(|tab| {
+                    terminal_regions(
+                        area,
+                        &tab.splits,
+                        tab.panes[tab.active].id,
+                        tab.zoomed,
+                        has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
+                    )
+                    .dividers
+                    .into_iter()
+                    .find(|divider| ui::contains(divider.area, mouse.column, mouse.row))
+                    .map(|divider| divider.node)
+                });
+                if let Some(node) = hit {
+                    state.split_drag = Some(node);
+                    return Vec::new();
                 }
             }
             if let Some(area) = cx.layout.terminal
@@ -1354,14 +1400,19 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     let pane_count = tab.panes.len();
     let regions = terminal_regions(area, &tab.splits, shell.id, tab.zoomed, left_border);
-    for (axis, divider) in regions.dividers {
-        let symbol = match axis {
+    for divider in regions.dividers {
+        let symbol = match divider.axis {
             SplitAxis::Columns => "│",
             SplitAxis::Rows => "─",
         };
-        for y in divider.y..divider.bottom() {
-            for x in divider.x..divider.right() {
-                buf.set_stringn(x, y, symbol, 1, theme.fg(Role::Border));
+        let role = if state.split_drag == Some(divider.node) {
+            Role::BorderFocus
+        } else {
+            Role::Border
+        };
+        for y in divider.area.y..divider.area.bottom() {
+            for x in divider.area.x..divider.area.right() {
+                buf.set_stringn(x, y, symbol, 1, theme.fg(role));
             }
         }
     }
