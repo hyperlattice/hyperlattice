@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
+const MAX_IMPORT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BATCH: usize = 512;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -385,31 +386,34 @@ async fn event_loop(
                         Err(error) => Some(format!("Could not export transcript: {error}")),
                     }
                 }
-                Effect::ImportSessionFile(path) => match std::fs::read_to_string(&path) {
-                    Ok(content) => {
-                        let (title, exported_cwd, events) =
-                            crate::transcript::Transcript::from_jsonl(&content);
-                        if events.is_empty() {
-                            Some(format!("No session messages found in {}.", path.display()))
-                        } else {
-                            let title = title.unwrap_or_else(|| {
-                                path.file_stem()
-                                    .map(|s| s.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "Imported session".into())
-                            });
-                            let cwd = exported_cwd
-                                .filter(|p| p.is_dir())
-                                .or_else(|| {
-                                    path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
-                                })
-                                .or_else(|| std::env::current_dir().ok())
-                                .unwrap_or_else(|| PathBuf::from("."));
-                            let _ = actions.send(Action::SessionImported { title, cwd, events });
-                            None
+                Effect::ImportSessionFile(path) => {
+                    match read_import_file(&path, MAX_IMPORT_FILE_BYTES) {
+                        Ok(content) => {
+                            let (title, exported_cwd, events) =
+                                crate::transcript::Transcript::from_jsonl(&content);
+                            if events.is_empty() {
+                                Some(format!("No session messages found in {}.", path.display()))
+                            } else {
+                                let title = title.unwrap_or_else(|| {
+                                    path.file_stem()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "Imported session".into())
+                                });
+                                let cwd = exported_cwd
+                                    .filter(|p| p.is_dir())
+                                    .or_else(|| {
+                                        path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+                                    })
+                                    .or_else(|| std::env::current_dir().ok())
+                                    .unwrap_or_else(|| PathBuf::from("."));
+                                let _ =
+                                    actions.send(Action::SessionImported { title, cwd, events });
+                                None
+                            }
                         }
+                        Err(error) => Some(format!("Could not read {}: {error}", path.display())),
                     }
-                    Err(error) => Some(format!("Could not read {}: {error}", path.display())),
-                },
+                }
                 Effect::ReloadConfig => {
                     let prefs = Prefs::load(&paths.prefs());
                     let (keymap, keymap_warnings) = Keymap::load(&paths.keybindings());
@@ -1124,6 +1128,24 @@ async fn pump_ticks(actions: ActionSender) {
     }
 }
 
+fn read_import_file(path: &Path, limit: u64) -> io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("session imports are limited to {limit} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session imports must be UTF-8 JSONL",
+        )
+    })
+}
+
 fn run_inline_shell(cwd: &Path, command: &str) -> (String, Option<i32>) {
     let mut cmd = if cfg!(windows) {
         let mut c = std::process::Command::new("cmd");
@@ -1804,6 +1826,17 @@ mod tests {
     use super::*;
     use crate::testing;
     use chrono::Duration;
+
+    #[test]
+    fn import_reads_are_bounded_and_utf8_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "abc").unwrap();
+        assert_eq!(read_import_file(&path, 3).unwrap(), "abc");
+        assert!(read_import_file(&path, 2).is_err());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_import_file(&path, 3).is_err());
+    }
 
     #[test]
     fn idle_ticks_within_the_same_minute_do_not_redraw() {
