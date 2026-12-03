@@ -11,8 +11,9 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Margin, Rect};
+use rayon::prelude::*;
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -52,6 +53,7 @@ const UNLISTED: [&str; 7] = [
 struct Entry {
     label: String,
     detail: String,
+    search: String,
     command: Command,
 }
 
@@ -59,85 +61,132 @@ struct Entry {
 struct EntryCache {
     commands: u64,
     sessions: u64,
+    entries: Arc<Vec<Arc<Entry>>>,
     query: String,
-    entries: Rc<Vec<Entry>>,
+    matches: Arc<Vec<Arc<Entry>>>,
 }
 
-fn matches(state: &State, registry: &Registry, model: &Model) -> Rc<Vec<Entry>> {
+fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Entry>>> {
     let command_revision = registry.revision();
     let session_revision = model.session_order_revision();
     let cached = state.entries.borrow().as_ref().and_then(|cache| {
-        (cache.commands == command_revision
-            && cache.sessions == session_revision
-            && cache.query == state.query)
-            .then(|| Rc::clone(&cache.entries))
+        (cache.commands == command_revision && cache.sessions == session_revision).then(|| {
+            (
+                Arc::clone(&cache.entries),
+                cache.query.clone(),
+                Arc::clone(&cache.matches),
+            )
+        })
     });
-    if let Some(entries) = cached {
+    if let Some((_, query, matches)) = cached.as_ref()
+        && query == &state.query
+    {
+        return Arc::clone(matches);
+    }
+
+    let entries = if let Some((entries, _, _)) = cached {
+        entries
+    } else {
+        let commands = registry
+            .specs()
+            .iter()
+            .filter(|spec| spec.listed && !UNLISTED.contains(&spec.id.as_str()))
+            .map(|spec| Entry {
+                search: spec.title.clone(),
+                label: spec.title.clone(),
+                detail: String::new(),
+                command: Command::new(&spec.id),
+            });
+        let projects = model
+            .projects_newest_first()
+            .into_iter()
+            .map(|project| Entry {
+                search: format!("Project {}", project.name),
+                label: project.name.clone(),
+                detail: "Project".into(),
+                command: Command::with_arg("project.select", project.id.to_string()),
+            });
+        let sessions = model
+            .sessions_by_project_newest_first()
+            .into_iter()
+            .flat_map(|(project, sessions)| {
+                sessions.into_iter().map(move |session| (project, session))
+            })
+            .map(|(project, session)| Entry {
+                search: format!("Session / {} {}", project.name, session.title),
+                label: session.title.clone(),
+                detail: format!("Session / {}", project.name),
+                command: Command::with_arg("session.select", session.id.to_string()),
+            });
+        let settings = Page::ALL
+            .into_iter()
+            .filter(|page| *page != Page::Accounts)
+            .map(|page| Entry {
+                search: format!("Settings {}", page.title()),
+                label: page.title().into(),
+                detail: "Settings".into(),
+                command: Command::with_arg("settings.open", page.id()),
+            });
+        let entries: Vec<_> = commands
+            .chain(projects)
+            .chain(sessions)
+            .chain(settings)
+            .collect();
+        Arc::new(entries.into_iter().map(Arc::new).collect())
+    };
+    if state.query.trim().is_empty() {
+        *state.entries.borrow_mut() = Some(EntryCache {
+            commands: command_revision,
+            sessions: session_revision,
+            entries: Arc::clone(&entries),
+            query: state.query.clone(),
+            matches: Arc::clone(&entries),
+        });
         return entries;
     }
 
-    let commands = registry
-        .specs()
-        .iter()
-        .filter(|spec| spec.listed && !UNLISTED.contains(&spec.id.as_str()))
-        .map(|spec| Entry {
-            label: spec.title.clone(),
-            detail: String::new(),
-            command: Command::new(&spec.id),
-        });
-    let projects = model
-        .projects_newest_first()
-        .into_iter()
-        .map(|project| Entry {
-            label: project.name.clone(),
-            detail: "Project".into(),
-            command: Command::with_arg("project.select", project.id.to_string()),
-        });
-    let sessions = model
-        .sessions_by_project_newest_first()
-        .into_iter()
-        .flat_map(|(project, sessions)| sessions.into_iter().map(move |session| (project, session)))
-        .map(|(project, session)| Entry {
-            label: session.title.clone(),
-            detail: format!("Session / {}", project.name),
-            command: Command::with_arg("session.select", session.id.to_string()),
-        });
-    let settings = Page::ALL
-        .into_iter()
-        .filter(|page| *page != Page::Accounts)
-        .map(|page| Entry {
-            label: page.title().into(),
-            detail: "Settings".into(),
-            command: Command::with_arg("settings.open", page.id()),
-        });
-    let entries = commands.chain(projects).chain(sessions).chain(settings);
-    let entries = if state.query.trim().is_empty() {
-        entries.collect()
+    let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
+    let base = &entries;
+    let score = |(index, entry): (usize, &Entry), matcher: &mut Matcher, chars: &mut Vec<char>| {
+        let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
+        let rank = score(&entry.label)
+            .or_else(|| score(&entry.command.id))
+            .or_else(|| score(&entry.search))?;
+        Some((index, rank))
+    };
+    let mut matches: Vec<(usize, u32)> = if base.len() >= 512 {
+        base.as_slice()
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || (Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new()),
+                |(matcher, chars), (index, entry)| score((index, entry), matcher, chars),
+            )
+            .flatten()
+            .collect()
     } else {
-        let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
         let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
         let mut chars = Vec::new();
-        let mut matches: Vec<_> = entries
-            .filter_map(|entry| {
-                let mut score =
-                    |text: &str| pattern.score(Utf32Str::new(text, &mut chars), &mut matcher);
-                let rank = score(&entry.label)
-                    .or_else(|| score(&entry.command.id))
-                    .or_else(|| score(&format!("{} {}", entry.detail, entry.label)))?;
-                Some((rank, entry))
-            })
-            .collect();
-        matches.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
-        matches.into_iter().map(|(_, entry)| entry).collect()
+        base.iter()
+            .enumerate()
+            .filter_map(|(index, entry)| score((index, entry), &mut matcher, &mut chars))
+            .collect()
     };
-    let entries = Rc::new(entries);
+    matches.sort_by_key(|(index, rank)| (std::cmp::Reverse(*rank), *index));
+    let matches = Arc::new(
+        matches
+            .into_iter()
+            .map(|(index, _)| base[index].clone())
+            .collect(),
+    );
     *state.entries.borrow_mut() = Some(EntryCache {
         commands: command_revision,
         sessions: session_revision,
+        entries,
         query: state.query.clone(),
-        entries: Rc::clone(&entries),
+        matches: Arc::clone(&matches),
     });
-    entries
+    matches
 }
 
 fn bounds(area: Rect, count: usize) -> Rect {
@@ -151,7 +200,7 @@ fn first_visible(selected: usize, count: usize, inner: Rect) -> usize {
         .saturating_sub(usize::from(inner.height.saturating_sub(1)))
 }
 
-fn choose(state: &mut State, entries: Rc<Vec<Entry>>, index: usize) -> Vec<Action> {
+fn choose(state: &mut State, entries: Arc<Vec<Arc<Entry>>>, index: usize) -> Vec<Action> {
     let Some(entry) = entries.get(index) else {
         return Vec::new();
     };
@@ -295,6 +344,31 @@ mod tests {
     use crate::commands::Registry;
     use crate::testing::{booted, press, render, type_text};
     use std::collections::HashSet;
+
+    #[test]
+    fn an_extended_query_matches_a_fresh_query() {
+        let state = booted(100, 30);
+        let registry = Registry::builtin();
+        let mut typed = State {
+            query: "!git".into(),
+            ..State::default()
+        };
+        let _ = matches(&typed, &registry, &state.model);
+        typed.query = "!github".into();
+        let typed: Vec<_> = matches(&typed, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        let fresh = State {
+            query: "!github".into(),
+            ..State::default()
+        };
+        let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        assert_eq!(typed, fresh);
+    }
 
     #[test]
     fn every_palette_entry_is_a_distinct_action_with_a_distinct_label() {

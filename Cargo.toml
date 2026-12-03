@@ -33,6 +33,7 @@ nucleo-matcher = "0.3"
 open = "5"
 portable-pty = "0.9"
 pulldown-cmark = { version = "0.13", default-features = false }
+rayon = "1.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "std"] }
 ratatui-textarea = "0.9"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
