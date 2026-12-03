@@ -19,7 +19,7 @@ hl-core = { path = "crates/core" }
 hl-engine = { path = "crates/engine" }
 
 arboard = "3.7"
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.6", features = ["derive"] }
 eyre = "0.6"
