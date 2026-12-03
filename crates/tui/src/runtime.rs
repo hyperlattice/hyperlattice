@@ -1,6 +1,7 @@
 use crate::app::{self, Action, ActionSender, AppOptions, AppState, Effect, GitAction};
 use crate::clipboard;
 use crate::keymap::Keymap;
+use crate::output::BatchBackend;
 use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
@@ -14,7 +15,6 @@ use hl_engine::EngineHandle;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use process_wrap::std::ChildWrapper;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -56,9 +56,9 @@ const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+pub(crate) fn enter_terminal() -> io::Result<Terminal<BatchBackend<Stdout>>> {
     enter_modes()?;
-    Terminal::new(CrosstermBackend::new(stdout()))
+    Terminal::new(BatchBackend::new(stdout()))
 }
 
 fn enter_modes() -> io::Result<()> {
@@ -241,7 +241,7 @@ fn needs_redraw(state: &AppState, action: &Action) -> bool {
 }
 
 async fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<BatchBackend<Stdout>>,
     state: &mut AppState,
     inbox: &mut mpsc::UnboundedReceiver<Action>,
     channels: Channels<'_>,
@@ -1401,7 +1401,7 @@ fn launch_command(launch: &NativeLaunch) -> tokio::process::Command {
 }
 
 async fn hand_off(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<BatchBackend<Stdout>>,
     input: &mpsc::UnboundedSender<InputControl>,
     launch: &NativeLaunch,
 ) -> Result<bool, String> {
@@ -1744,7 +1744,7 @@ fn create_prompt_file(initial: &str) -> Result<tempfile::TempPath, String> {
 }
 
 async fn edit_in_external_editor(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<BatchBackend<Stdout>>,
     input: &mpsc::UnboundedSender<InputControl>,
     initial: &str,
 ) -> Result<Option<String>, String> {
