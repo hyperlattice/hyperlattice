@@ -18,6 +18,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Margin, Rect};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
@@ -58,6 +59,14 @@ pub struct State {
     status_line: Option<Vec<String>>,
     presets: Vec<Preset>,
     suppress_input_shortcuts: bool,
+    input_revision: u64,
+    render_input_cache: RefCell<Option<InputRenderCache>>,
+}
+
+#[derive(Clone, Debug)]
+struct InputRenderCache {
+    revision: u64,
+    input: TextArea<'static>,
 }
 
 #[derive(Clone, Debug)]
@@ -472,7 +481,7 @@ fn configure(cx: &UpdateCx, kind: SettingKind, title: &str) -> Vec<Action> {
     })]
 }
 
-pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) => match command.id.as_str() {
             "composer.clear" => {
@@ -2390,8 +2399,19 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
         return;
     }
     let focused = cx.focus == Focus::Composer;
-    let mut input = state.input.clone();
-    input.set_wrap_mode(WrapMode::Glyph);
+    let mut cache = state.render_input_cache.borrow_mut();
+    if cache
+        .as_ref()
+        .is_none_or(|cached| cached.revision != state.input_revision)
+    {
+        let mut input = state.input.clone();
+        input.set_wrap_mode(WrapMode::Glyph);
+        *cache = Some(InputRenderCache {
+            revision: state.input_revision,
+            input,
+        });
+    }
+    let input = &mut cache.as_mut().expect("input cache initialized").input;
     input.set_style(cx.theme.pair(Role::Text, Role::ComposerBg));
     input.set_cursor_style(if focused {
         cx.theme.pair(Role::Bg, Role::Text)
@@ -2403,8 +2423,10 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     if state.attachments.is_empty() {
         input.set_placeholder_text(placeholder(cx.model, cx.active, editor.width));
         input.set_placeholder_style(cx.theme.fg(Role::ComposerPlaceholder));
+    } else {
+        input.set_placeholder_text("");
     }
-    (&input).render(editor, buf);
+    (&*input).render(editor, buf);
 }
 
 const NEWLINE_HINT: &str = "Alt+Enter new line";
@@ -3197,6 +3219,12 @@ fn view_modal(state: &State, modal: Modal, cx: &ViewCx, area: Rect, buf: &mut Bu
             cx.theme.fg(Role::TextFaint),
         );
     }
+}
+
+pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+    let actions = update_inner(state, msg, cx);
+    state.input_revision = state.input_revision.wrapping_add(1);
+    actions
 }
 
 #[cfg(test)]
