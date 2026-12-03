@@ -45,6 +45,7 @@ fn main() {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: chunk.len(),
                 bytes: chunk.to_vec(),
             }),
         );
