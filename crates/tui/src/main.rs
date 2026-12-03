@@ -135,6 +135,12 @@ async fn main() -> Result<()> {
     runtime::run(engine, paths, live, launch).await
 }
 
+fn env_api_key() -> Option<String> {
+    std::env::var(API_KEY_ENV)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+}
+
 fn cli_api_key(argument: Option<String>) -> Result<String> {
     if let Some(key) = argument.filter(|key| !key.trim().is_empty()) {
         eprintln!(
@@ -142,9 +148,7 @@ fn cli_api_key(argument: Option<String>) -> Result<String> {
         );
         return Ok(key);
     }
-    if let Ok(key) = std::env::var(API_KEY_ENV)
-        && !key.trim().is_empty()
-    {
+    if let Some(key) = env_api_key() {
         return Ok(key);
     }
     if stdin().is_terminal()
@@ -168,12 +172,19 @@ async fn run_cli_login(
     let mut profiles = accounts::Profiles::load(data, adopt);
     let method: LoginMethod = if let Some(method) = method {
         method.into()
-    } else if api_key.is_some() || std::env::var_os(API_KEY_ENV).is_some() {
+    } else if api_key.is_some() {
         LoginMethod::Token
     } else if folder.is_some() {
         LoginMethod::Folder
+    } else if env_api_key().is_some() {
+        LoginMethod::Token
     } else {
         LoginMethod::Browser
+    };
+    let key = if method == LoginMethod::Token {
+        Some(cli_api_key(api_key)?)
+    } else {
+        None
     };
     let record = if let Some(existing) = profiles.by_slug(&target).cloned() {
         existing
@@ -204,7 +215,7 @@ async fn run_cli_login(
             println!("Linked {display}.");
         }
         LoginMethod::Token => {
-            let key = cli_api_key(api_key)?;
+            let key = key.ok_or_else(|| eyre!("Missing API key"))?;
             accounts::save_token(&profiles, record.id, &key)
                 .await
                 .map_err(|message| eyre!(message))?;
