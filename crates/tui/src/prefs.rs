@@ -1,6 +1,6 @@
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,8 +73,13 @@ impl Prefs {
         let text = toml::to_string(self).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            file.write_all(text.as_bytes())?;
+            file.persist(path).map_err(|error| error.error)?;
+            Ok(())
+        } else {
+            Err(io::Error::other("Preference path has no parent"))
         }
-        std::fs::write(path, text)
     }
 }
 
