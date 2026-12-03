@@ -61,6 +61,7 @@ struct RowsKey {
     expanded: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
     by_account: bool,
+    visible_accounts: Vec<AccountId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +180,11 @@ fn build_rows(state: &State, model: &Model) -> Vec<Row> {
 }
 
 fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
+    let visible_accounts: Vec<AccountId> = if state.by_account {
+        model.session_accounts().map(|account| account.id).collect()
+    } else {
+        Vec::new()
+    };
     if let Some((key, rows)) = &*state.rows.borrow()
         && key.sessions == model.session_order_revision()
         && key.session_count == model.sessions.len()
@@ -187,6 +193,7 @@ fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
         && key.expanded == state.expanded
         && key.pinned == state.pinned
         && key.by_account == state.by_account
+        && key.visible_accounts == visible_accounts
     {
         return Rc::clone(rows);
     }
@@ -199,6 +206,7 @@ fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
         expanded: state.expanded.clone(),
         pinned: state.pinned.clone(),
         by_account: state.by_account,
+        visible_accounts,
     };
     *state.rows.borrow_mut() = Some((key, Rc::clone(&rows)));
     rows
@@ -1114,6 +1122,29 @@ mod tests {
             .usage
             .insert(account, hl_core::UsageState::SignedOut);
         assert!(sessions_in_order(&state.sidebar, &state.model).contains(&saved));
+    }
+
+    #[test]
+    fn account_grouped_rows_refresh_when_an_account_signs_out() {
+        let mut state = booted(100, 30);
+        let saved = state
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.title == "deploy-preview")
+            .unwrap()
+            .id;
+        let account = state.model.session(saved).unwrap().account;
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        let before = rows(&state.sidebar, &state.model);
+        assert!(before.contains(&Row::Account(account)));
+        state
+            .model
+            .usage
+            .insert(account, hl_core::UsageState::SignedOut);
+        let after = rows(&state.sidebar, &state.model);
+        assert!(!after.contains(&Row::Account(account)));
+        assert!(!after.contains(&Row::Session(saved)));
     }
 
     #[test]
