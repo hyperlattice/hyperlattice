@@ -2014,14 +2014,18 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         let selected = state
             .selection
             .and_then(|selection| selection.columns(row, row_index));
-        let mut line = row.line.as_ref().clone();
-        if highlighted {
-            line.style = line.style.patch(cx.theme.bg(Role::SelectionBg));
-        }
+        let mut patched;
+        let line = if highlighted {
+            patched = row.line.as_ref().clone();
+            patched.style = patched.style.patch(cx.theme.bg(Role::SelectionBg));
+            &patched
+        } else {
+            row.line.as_ref()
+        };
         if line.style.bg.is_some() {
             buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
         }
-        buf.set_line(area.x, y, &line, area.width);
+        buf.set_line(area.x, y, line, area.width);
         if let Some((from, to)) = selected {
             let from = from.min(area.width);
             let to = to.min(area.width);
