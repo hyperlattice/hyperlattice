@@ -530,7 +530,7 @@ pub(super) fn rows(
                             text,
                             theme,
                             width,
-                            index >= stable_items,
+                            index + 1 == transcript.items.len() && index >= stable_items,
                         )
                         .iter()
                         .cloned(),
