@@ -957,14 +957,19 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                         .active()
                         .and_then(|pane| pane.parser.as_ref())
                         .map(|parser| {
-                            parser
+                            let rows = parser
                                 .screen()
                                 .rows(0, area.width)
                                 .take(usize::from(area.height))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                                .trim_end()
-                                .to_owned()
+                                .collect::<Vec<_>>();
+                            let mut text = String::new();
+                            for (index, row) in rows.iter().enumerate() {
+                                if index > 0 && !parser.screen().row_wrapped((index - 1) as u16) {
+                                    text.push('\n');
+                                }
+                                text.push_str(row);
+                            }
+                            text.trim_end().to_owned()
                         })
                 })
                 .unwrap_or_default()
@@ -1685,6 +1690,33 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn copying_a_shell_preserves_wrapped_lines() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let wrapped = "x".repeat(180);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                bytes: format!("copy me\r\n{wrapped}").into_bytes(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(text) if text == &format!("copy me\n{wrapped}"))),
             "{effects:?}"
         );
     }
