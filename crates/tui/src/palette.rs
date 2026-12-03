@@ -390,8 +390,10 @@ mod tests {
     fn extending_an_exclusion_search_reconsiders_previously_excluded_entries() {
         let app = booted(100, 30);
         let registry = Registry::builtin();
-        let mut state = State::default();
-        state.query = "!rename".into();
+        let mut state = State {
+            query: "!rename".into(),
+            ..Default::default()
+        };
         let _ = matches(&state, &registry, &app.model);
         state.query.push('s');
         let results = matches(&state, &registry, &app.model);
@@ -413,8 +415,10 @@ mod tests {
             typed.query.push(c);
             let _ = matches(&typed, &registry, &app.model);
         }
-        let mut pasted = State::default();
-        pasted.query = "tied".into();
+        let pasted = State {
+            query: "tied".into(),
+            ..Default::default()
+        };
         let typed: Vec<_> = matches(&typed, &registry, &app.model)
             .iter()
             .map(|entry| entry.command.clone())
