@@ -1236,35 +1236,47 @@ fn run_inline_shell_bounded(
     let stderr_capture = child.stderr.take().map(capture_output);
     let started = std::time::Instant::now();
     let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= time_limit => {
-                timed_out = true;
-                kill_inline_shell(&mut child);
-                break child.wait().ok();
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(err) => {
-                kill_inline_shell(&mut child);
-                let _ = child.wait();
-                return (format!("Could not run command: {err}"), None);
+    let mut status = None;
+    let captures_done = |stdout_capture: &Option<PipeCapture>,
+                         stderr_capture: &Option<PipeCapture>| {
+        stdout_capture
+            .as_ref()
+            .map(|capture| capture.done.load(Ordering::SeqCst))
+            .unwrap_or(true)
+            && stderr_capture
+                .as_ref()
+                .map(|capture| capture.done.load(Ordering::SeqCst))
+                .unwrap_or(true)
+    };
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(done)) => status = Some(done),
+                Ok(None) => {}
+                Err(err) => {
+                    kill_inline_shell(&mut child);
+                    let _ = child.wait();
+                    return (format!("Could not run command: {err}"), None);
+                }
             }
         }
-    };
-    let drain_started = std::time::Instant::now();
-    loop {
-        let stdout_done = stdout_capture
-            .as_ref()
-            .map(|capture| capture.done.load(Ordering::SeqCst))
-            .unwrap_or(true);
-        let stderr_done = stderr_capture
-            .as_ref()
-            .map(|capture| capture.done.load(Ordering::SeqCst))
-            .unwrap_or(true);
-        if (stdout_done && stderr_done) || drain_started.elapsed() >= Duration::from_millis(100) {
+        if status.is_some() && captures_done(&stdout_capture, &stderr_capture) {
             break;
         }
+        if started.elapsed() >= time_limit {
+            timed_out = true;
+            kill_inline_shell(&mut child);
+            if let Ok(done) = child.wait() {
+                status = Some(done);
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let drain_started = std::time::Instant::now();
+    while !captures_done(&stdout_capture, &stderr_capture)
+        && drain_started.elapsed() < Duration::from_millis(100)
+    {
         thread::sleep(Duration::from_millis(1));
     }
     let (out, out_truncated) = stdout_capture
@@ -1994,6 +2006,28 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(output.contains("command timed out"));
         assert_eq!(exit_code, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_shell_waits_for_background_output_until_the_deadline() {
+        let (output, exit_code) = run_inline_shell_bounded(
+            Path::new("."),
+            "(sleep 0.1; echo late-output) &",
+            std::time::Duration::from_secs(1),
+        );
+        assert!(output.contains("late-output"));
+        assert!(!output.contains("timed out"));
+        assert_eq!(exit_code, Some(0));
+
+        let started = std::time::Instant::now();
+        let (output, _) = run_inline_shell_bounded(
+            Path::new("."),
+            "sleep 5 &",
+            std::time::Duration::from_millis(50),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(output.contains("timed out"));
     }
 
     #[cfg(unix)]
