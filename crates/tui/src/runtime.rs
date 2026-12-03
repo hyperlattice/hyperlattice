@@ -848,8 +848,17 @@ fn save_keybinding(
     if let Some(when) = when {
         existing.push_str(&format!("when = {:?}\n", when));
     }
-    std::fs::write(path, existing)
-        .map_err(|err| format!("Could not write {}: {err}", path.display()))
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Could not write {}: no parent directory", path.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|err| format!("Could not write {}: {err}", path.display()))?;
+    file.write_all(existing.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|err| format!("Could not write {}: {err}", path.display()))?;
+    file.persist(path)
+        .map_err(|err| format!("Could not write {}: {err}", path.display()))?;
+    Ok(())
 }
 
 fn executable(name: &str) -> PathBuf {

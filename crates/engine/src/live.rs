@@ -148,6 +148,21 @@ struct Live {
     events: mpsc::UnboundedSender<EngineEvent>,
 }
 
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("state file has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(text.as_bytes())?;
+    file.flush()?;
+    file.persist(path)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    Ok(())
+}
+
 fn capabilities(provider: ProviderId) -> Capabilities {
     let models = |names: &[&str]| {
         names
@@ -1476,7 +1491,7 @@ impl Live {
         if let Ok(text) = serde_json::to_string_pretty(&saved)
             && std::fs::create_dir_all(&self.profiles.data).is_ok()
         {
-            let _ = std::fs::write(self.profiles.data.join(OPTIONS_FILE), text);
+            let _ = write_atomic(&self.profiles.data.join(OPTIONS_FILE), &text);
         }
     }
 
@@ -1551,7 +1566,7 @@ impl Live {
                     {
                         self.owners.insert(native_id, record.slug.clone());
                         if let Ok(text) = toml::to_string(&self.owners) {
-                            let _ = std::fs::write(self.profiles.data.join(OWNERS_FILE), text);
+                            let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
                         }
                     }
                 }
@@ -1852,7 +1867,7 @@ impl Live {
             self.owners
                 .insert(item.native_id.clone(), target_ref.slug.clone());
             if let Ok(text) = toml::to_string(&self.owners) {
-                let _ = std::fs::write(self.profiles.data.join(OWNERS_FILE), text);
+                let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
             }
             item.account = target_ref;
         }
