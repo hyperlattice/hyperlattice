@@ -581,10 +581,10 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             Item::Shell {
                 command,
                 output,
-                exit_code: Some(code),
+                exit_code,
                 verification: true,
                 ..
-            } if *code != 0 => Some((command.as_str(), output.as_str())),
+            } => (!matches!(exit_code, Some(0))).then_some((command.as_str(), output.as_str())),
             _ => None,
         })
     }
@@ -2396,6 +2396,17 @@ mod tests {
         assert_eq!(
             transcript.latest_verification_failure(),
             Some(("cargo test --workspace", "test failed"))
+        );
+        transcript.apply(&AgentEvent::ShellOutput {
+            command: "cargo test --workspace".into(),
+            output: "timed out".into(),
+            exit_code: None,
+            local_only: false,
+            verification: true,
+        });
+        assert_eq!(
+            transcript.latest_verification_failure(),
+            Some(("cargo test --workspace", "timed out"))
         );
         let jsonl = transcript.to_jsonl_with_cwd("Demo", None);
         let (_, _, events) = Transcript::from_jsonl(&jsonl);
