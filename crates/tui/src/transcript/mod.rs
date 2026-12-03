@@ -577,16 +577,27 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn latest_verification_failure(&self) -> Option<(&str, &str)> {
-        self.items.iter().rev().find_map(|item| match item {
-            Item::Shell {
-                command,
-                output,
-                exit_code,
-                verification: true,
-                ..
-            } => (!matches!(exit_code, Some(0))).then_some((command.as_str(), output.as_str())),
-            _ => None,
-        })
+        self.items
+            .iter()
+            .rev()
+            .find(|item| {
+                matches!(
+                    item,
+                    Item::Shell {
+                        verification: true,
+                        ..
+                    }
+                )
+            })
+            .and_then(|item| match item {
+                Item::Shell {
+                    command,
+                    output,
+                    exit_code,
+                    ..
+                } => (!matches!(exit_code, Some(0))).then_some((command.as_str(), output.as_str())),
+                _ => None,
+            })
     }
 
     pub fn subagents(&self) -> Vec<&SubagentInfo> {
@@ -2408,6 +2419,14 @@ mod tests {
             transcript.latest_verification_failure(),
             Some(("cargo test --workspace", "timed out"))
         );
+        transcript.apply(&AgentEvent::ShellOutput {
+            command: "cargo test --workspace".into(),
+            output: "passed".into(),
+            exit_code: Some(0),
+            local_only: false,
+            verification: true,
+        });
+        assert_eq!(transcript.latest_verification_failure(), None);
         let jsonl = transcript.to_jsonl_with_cwd("Demo", None);
         let (_, _, events) = Transcript::from_jsonl(&jsonl);
         assert!(events.iter().any(|event| matches!(
