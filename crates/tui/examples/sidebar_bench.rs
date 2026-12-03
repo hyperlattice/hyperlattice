@@ -39,13 +39,17 @@ fn main() {
     ));
     let _ = render(&state);
     let start = Instant::now();
+    let mut best = f64::INFINITY;
     for _ in 0..iterations {
+        let frame = Instant::now();
         let _ = render(&state);
+        best = best.min(frame.elapsed().as_secs_f64());
     }
     let elapsed = start.elapsed();
     println!(
-        "sidebar_sessions=10000 projects=1000 iterations={iterations} total_ms={:.3} avg_ms={:.3}",
+        "sidebar_sessions=10000 projects=1000 iterations={iterations} total_ms={:.3} avg_ms={:.3} best_ms={:.3}",
         elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_secs_f64() * 1000.0 / (iterations as f64)
+        elapsed.as_secs_f64() * 1000.0 / (iterations as f64),
+        best * 1000.0
     );
 }
