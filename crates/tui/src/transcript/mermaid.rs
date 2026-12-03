@@ -18,16 +18,114 @@ const MAX_NODES: usize = 200;
 const MAX_EDGES: usize = 400;
 
 pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
-    if source
+    let kind = source
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .is_some_and(|line| line == "sequenceDiagram")
-    {
+        .find(|line| !line.is_empty())?;
+    if kind == "sequenceDiagram" {
         sequence(source, width)
+    } else if matches!(kind, "stateDiagram" | "stateDiagram-v2") {
+        state(source).and_then(|source| flowchart(&source, width))
     } else {
         flowchart(source, width)
     }
+}
+
+fn state(source: &str) -> Option<String> {
+    if source.contains("__hl_start") || source.contains("__hl_end") {
+        return None;
+    }
+    let lines: Vec<_> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("%%"))
+        .collect();
+    let uses_start = lines.iter().any(|line| {
+        line.split_once("-->")
+            .is_some_and(|(from, _)| from.trim() == "[*]")
+    });
+    let uses_end = lines.iter().any(|line| {
+        line.split_once("-->")
+            .is_some_and(|(_, to)| to.split(':').next().is_some_and(|to| to.trim() == "[*]"))
+    });
+    let mut flowchart = "flowchart LR\n".to_owned();
+    if uses_start {
+        flowchart.push_str("__hl_start[*]\n");
+    }
+    if uses_end {
+        flowchart.push_str("__hl_end[*]\n");
+    }
+    let mut transitions = 0;
+    let mut descriptions = HashSet::new();
+    for line in lines {
+        if matches!(line, "stateDiagram" | "stateDiagram-v2") {
+            continue;
+        }
+        if line.contains(['{', '}']) || line.contains("<<") {
+            return None;
+        }
+        if let Some(rest) = line.strip_prefix("state ") {
+            if let Some((label, id)) = rest
+                .strip_prefix('"')
+                .and_then(|rest| rest.split_once("\" as "))
+            {
+                flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
+            } else if let Some((id, label)) = rest.split_once(" as ") {
+                flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
+            } else {
+                flowchart.push_str(&format!("{}\n", rest.trim()));
+            }
+            continue;
+        }
+        let Some((from, rest)) = line.split_once("-->") else {
+            if line.starts_with("accTitle:") || line.starts_with("accDescr:") {
+                continue;
+            }
+            if let Some((id, label)) = line.split_once(':')
+                && !id.trim().is_empty()
+                && !label.trim().is_empty()
+            {
+                if !descriptions.insert(id.trim()) {
+                    return None;
+                }
+                flowchart.push_str(&format!("{}[{}]\n", id.trim(), label.trim()));
+                continue;
+            }
+            if line.split_whitespace().next().is_some_and(|keyword| {
+                matches!(
+                    keyword,
+                    "direction" | "note" | "end" | "choice" | "fork" | "join"
+                )
+            }) {
+                return None;
+            }
+            if line.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                flowchart.push_str(line);
+                flowchart.push('\n');
+            }
+            continue;
+        };
+        let endpoint = |endpoint: &str, start: bool| {
+            let endpoint = endpoint.trim();
+            if endpoint == "[*]" {
+                if start { "__hl_start" } else { "__hl_end" }.to_owned()
+            } else {
+                endpoint.to_owned()
+            }
+        };
+        let (to, label) = rest
+            .split_once(':')
+            .map_or((rest.trim(), ""), |(to, label)| (to.trim(), label.trim()));
+        let from = endpoint(from, true);
+        let to = endpoint(to, false);
+        if label.is_empty() {
+            flowchart.push_str(&format!("{from} --> {to}\n"));
+        } else {
+            flowchart.push_str(&format!("{from} -- {label} --> {to}\n"));
+        }
+        transitions += 1;
+    }
+    (transitions > 0).then_some(flowchart)
 }
 
 fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
@@ -496,6 +594,59 @@ mod tests {
                 "    └─no─▶ Retry",
                 "        └─▶ Check (above)",
             ]
+        );
+    }
+
+    #[test]
+    fn state_diagrams_draw_transitions_and_labels() {
+        let source = "stateDiagram-v2\n  [*] --> Draft\n  Draft --> Review: submit\n  Review --> [*]: approve";
+        let rows = render(source, 72).unwrap();
+        assert!(rows.iter().any(|row| row.contains("Draft")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("submit")), "{rows:?}");
+        assert!(rows.iter().all(|row| row.width() <= 72), "{rows:?}");
+    }
+
+    #[test]
+    fn unsupported_state_constructs_and_marker_collisions_fall_back() {
+        assert!(render("stateDiagram-v2\nstate Working {\nA --> B\n}", 72).is_none());
+        assert!(render("stateDiagram-v2\nstate Decide <<choice>>\nA --> Decide", 72).is_none());
+        assert!(render("stateDiagram-v2\n[*] --> start\nstart --> [*]", 72).is_some());
+        assert!(render("stateDiagram-v2\n[*] --> __hl_start", 72).is_none());
+    }
+
+    #[test]
+    fn standalone_states_and_descriptions_are_preserved() {
+        let rows = render(
+            "stateDiagram-v2\nDraft: editing text\nDraft --> Review: submit\nArchived",
+            72,
+        )
+        .unwrap();
+        assert!(
+            rows.iter().any(|row| row.contains("editing text")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("Archived")), "{rows:?}");
+    }
+
+    #[test]
+    fn comments_metadata_and_duplicate_descriptions_do_not_create_states() {
+        let rows = render(
+            "stateDiagram-v2\naccTitle: workflow\n[*] --> Draft\n%% Draft --> [*]",
+            72,
+        )
+        .unwrap();
+        assert!(!rows.iter().any(|row| row.contains("workflow")), "{rows:?}");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("│ * │")).count(),
+            1,
+            "{rows:?}"
+        );
+        assert!(
+            render(
+                "stateDiagram-v2\nDraft: one\nDraft: two\nDraft --> Review",
+                72
+            )
+            .is_none()
         );
     }
 

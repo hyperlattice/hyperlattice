@@ -1500,6 +1500,26 @@ mod tests {
     }
 
     #[test]
+    fn markdown_cache_evicts_by_source_bytes() {
+        let mut cache = crate::transcript::MarkdownCache::default();
+        for index in 0..20 {
+            cache.insert(
+                (0, index),
+                crate::transcript::MarkdownEntry {
+                    theme: Theme::dark(),
+                    width: 80,
+                    source: Rc::from("x".repeat(300_000)),
+                    rows: Rc::new(Vec::new()),
+                    stable_len: 0,
+                    stable_rows: 0,
+                },
+            );
+        }
+        assert!(cache.bytes <= crate::transcript::MarkdownCache::BYTE_LIMIT);
+        assert!(cache.entries.len() < 20);
+    }
+
+    #[test]
     fn markdown_item_cache_stays_bounded() {
         let state = State::default();
         let transcript = Transcript::default();

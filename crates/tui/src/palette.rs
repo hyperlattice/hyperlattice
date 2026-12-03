@@ -53,8 +53,8 @@ const UNLISTED: [&str; 7] = [
 struct Entry {
     label: String,
     detail: String,
-    search: String,
     command: Command,
+    order: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -84,27 +84,27 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
         return Arc::clone(matches);
     }
 
-    let entries = if let Some((entries, _, _)) = cached {
-        entries
+    let (entries, previous_query, previous_matches) = if let Some(cached) = cached {
+        cached
     } else {
         let commands = registry
             .specs()
             .iter()
             .filter(|spec| spec.listed && !UNLISTED.contains(&spec.id.as_str()))
             .map(|spec| Entry {
-                search: spec.title.clone(),
                 label: spec.title.clone(),
                 detail: String::new(),
                 command: Command::new(&spec.id),
+                order: 0,
             });
         let projects = model
             .projects_newest_first()
             .into_iter()
             .map(|project| Entry {
-                search: format!("Project {}", project.name),
                 label: project.name.clone(),
                 detail: "Project".into(),
                 command: Command::with_arg("project.select", project.id.to_string()),
+                order: 0,
             });
         let sessions = model
             .sessions_by_project_newest_first()
@@ -113,26 +113,31 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
                 sessions.into_iter().map(move |session| (project, session))
             })
             .map(|(project, session)| Entry {
-                search: format!("Session / {} {}", project.name, session.title),
                 label: session.title.clone(),
                 detail: format!("Session / {}", project.name),
                 command: Command::with_arg("session.select", session.id.to_string()),
+                order: 0,
             });
         let settings = Page::ALL
             .into_iter()
             .filter(|page| *page != Page::Accounts)
             .map(|page| Entry {
-                search: format!("Settings {}", page.title()),
                 label: page.title().into(),
                 detail: "Settings".into(),
                 command: Command::with_arg("settings.open", page.id()),
+                order: 0,
             });
         let entries: Vec<_> = commands
             .chain(projects)
             .chain(sessions)
             .chain(settings)
+            .enumerate()
+            .map(|(order, mut entry)| {
+                entry.order = order;
+                Arc::new(entry)
+            })
             .collect();
-        Arc::new(entries.into_iter().map(Arc::new).collect())
+        (Arc::new(entries), String::new(), Arc::new(Vec::new()))
     };
     if state.query.trim().is_empty() {
         *state.entries.borrow_mut() = Some(EntryCache {
@@ -146,21 +151,37 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
     }
 
     let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
-    let base = &entries;
-    let score = |(index, entry): (usize, &Entry), matcher: &mut Matcher, chars: &mut Vec<char>| {
+    let plain_fuzzy = state.query.is_ascii()
+        && !state
+            .query
+            .bytes()
+            .any(|byte| matches!(byte, b'!' | b'\'' | b'^' | b'$' | b'\\'));
+    let incremental = plain_fuzzy
+        && !previous_query.is_empty()
+        && state.query.len() > previous_query.len()
+        && state.query.starts_with(&previous_query);
+    let base = if incremental {
+        &previous_matches
+    } else {
+        &entries
+    };
+    let score = |entry: &Arc<Entry>, matcher: &mut Matcher, chars: &mut Vec<char>| {
         let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
         let rank = score(&entry.label)
             .or_else(|| score(&entry.command.id))
-            .or_else(|| score(&entry.search))?;
-        Some((index, rank))
+            .or_else(|| {
+                (!entry.detail.is_empty())
+                    .then(|| score(&format!("{} {}", entry.detail, entry.label)))
+                    .flatten()
+            })?;
+        Some((rank, entry.order))
     };
-    let mut matches: Vec<(usize, u32)> = if base.len() >= 512 {
+    let mut matches: Vec<(u32, usize)> = if base.len() >= 512 {
         base.as_slice()
             .par_iter()
-            .enumerate()
             .map_init(
                 || (Matcher::new(nucleo_matcher::Config::DEFAULT), Vec::new()),
-                |(matcher, chars), (index, entry)| score((index, entry), matcher, chars),
+                |(matcher, chars), entry| score(entry, matcher, chars),
             )
             .flatten()
             .collect()
@@ -168,15 +189,14 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
         let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
         let mut chars = Vec::new();
         base.iter()
-            .enumerate()
-            .filter_map(|(index, entry)| score((index, entry), &mut matcher, &mut chars))
+            .filter_map(|entry| score(entry, &mut matcher, &mut chars))
             .collect()
     };
-    matches.sort_by_key(|(index, rank)| (std::cmp::Reverse(*rank), *index));
+    matches.sort_by_key(|(rank, order)| (std::cmp::Reverse(*rank), *order));
     let matches = Arc::new(
         matches
             .into_iter()
-            .map(|(index, _)| base[index].clone())
+            .map(|(_, order)| entries[order].clone())
             .collect(),
     );
     *state.entries.borrow_mut() = Some(EntryCache {
@@ -361,6 +381,61 @@ mod tests {
             .collect();
         let fresh = State {
             query: "!github".into(),
+            ..State::default()
+        };
+        let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        assert_eq!(typed, fresh);
+    }
+
+    #[test]
+    fn unicode_typed_queries_match_fresh_queries() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "café-κόσμος-v2-κόσμος".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+        let registry = Registry::builtin();
+        let mut typed = State::default();
+        for c in "café-κόσμος-v2-κόσμος".chars() {
+            typed.query.push(c);
+            let _ = matches(&typed, &registry, &state.model);
+        }
+        let typed: Vec<_> = matches(&typed, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        let fresh = State {
+            query: "café-κόσμος-v2-κόσμος".into(),
+            ..State::default()
+        };
+        let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        assert_eq!(typed, fresh);
+    }
+
+    #[test]
+    fn a_plain_extended_query_matches_a_fresh_query() {
+        let state = booted(100, 30);
+        let registry = Registry::builtin();
+        let mut typed = State {
+            query: "sess".into(),
+            ..State::default()
+        };
+        let _ = matches(&typed, &registry, &state.model);
+        typed.query = "session".into();
+        let typed: Vec<_> = matches(&typed, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        let fresh = State {
+            query: "session".into(),
             ..State::default()
         };
         let fresh: Vec<_> = matches(&fresh, &registry, &state.model)

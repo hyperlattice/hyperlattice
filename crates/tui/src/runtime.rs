@@ -41,6 +41,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 
 const TICK: Duration = Duration::from_millis(200);
+const MAX_IMPORT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BATCH: usize = 512;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const INLINE_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -393,31 +394,34 @@ async fn event_loop(
                         Err(error) => Some(format!("Could not export transcript: {error}")),
                     }
                 }
-                Effect::ImportSessionFile(path) => match std::fs::read_to_string(&path) {
-                    Ok(content) => {
-                        let (title, exported_cwd, events) =
-                            crate::transcript::Transcript::from_jsonl(&content);
-                        if events.is_empty() {
-                            Some(format!("No session messages found in {}.", path.display()))
-                        } else {
-                            let title = title.unwrap_or_else(|| {
-                                path.file_stem()
-                                    .map(|s| s.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "Imported session".into())
-                            });
-                            let cwd = exported_cwd
-                                .filter(|p| p.is_dir())
-                                .or_else(|| {
-                                    path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
-                                })
-                                .or_else(|| std::env::current_dir().ok())
-                                .unwrap_or_else(|| PathBuf::from("."));
-                            let _ = actions.send(Action::SessionImported { title, cwd, events });
-                            None
+                Effect::ImportSessionFile(path) => {
+                    match read_import_file(&path, MAX_IMPORT_FILE_BYTES) {
+                        Ok(content) => {
+                            let (title, exported_cwd, events) =
+                                crate::transcript::Transcript::from_jsonl(&content);
+                            if events.is_empty() {
+                                Some(format!("No session messages found in {}.", path.display()))
+                            } else {
+                                let title = title.unwrap_or_else(|| {
+                                    path.file_stem()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "Imported session".into())
+                                });
+                                let cwd = exported_cwd
+                                    .filter(|p| p.is_dir())
+                                    .or_else(|| {
+                                        path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+                                    })
+                                    .or_else(|| std::env::current_dir().ok())
+                                    .unwrap_or_else(|| PathBuf::from("."));
+                                let _ =
+                                    actions.send(Action::SessionImported { title, cwd, events });
+                                None
+                            }
                         }
+                        Err(error) => Some(format!("Could not read {}: {error}", path.display())),
                     }
-                    Err(error) => Some(format!("Could not read {}: {error}", path.display())),
-                },
+                }
                 Effect::ReloadConfig => {
                     let prefs = Prefs::load(&paths.prefs());
                     let (keymap, keymap_warnings) = Keymap::load(&paths.keybindings());
@@ -1132,6 +1136,24 @@ async fn pump_ticks(actions: ActionSender) {
     }
 }
 
+fn read_import_file(path: &Path, limit: u64) -> io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("session imports are limited to {limit} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session imports must be UTF-8 JSONL",
+        )
+    })
+}
+
 fn run_inline_shell(cwd: &Path, command: &str) -> (String, Option<i32>) {
     run_inline_shell_bounded(cwd, command, INLINE_SHELL_TIMEOUT)
 }
@@ -1332,15 +1354,24 @@ fn run_inline_shell_bounded(
     (text, status.and_then(|status| status.code()))
 }
 
+fn create_prompt_file(initial: &str) -> Result<tempfile::TempPath, String> {
+    let mut file = tempfile::Builder::new()
+        .prefix("hyperlattice-prompt-")
+        .suffix(".md")
+        .tempfile()
+        .map_err(|err| format!("Could not create temp prompt file: {err}"))?;
+    file.write_all(initial.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|err| format!("Could not write temp prompt file: {err}"))?;
+    Ok(file.into_temp_path())
+}
+
 async fn edit_in_external_editor(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     input: &mpsc::UnboundedSender<InputControl>,
     initial: &str,
 ) -> Result<Option<String>, String> {
-    let path =
-        std::env::temp_dir().join(format!("hyperlattice-prompt-{}.md", uuid::Uuid::new_v4()));
-    std::fs::write(&path, initial)
-        .map_err(|err| format!("Could not create temp prompt file: {err}"))?;
+    let path = create_prompt_file(initial)?;
     let editor = std::env::var_os("VISUAL")
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("EDITOR").filter(|value| !value.is_empty()))
@@ -1981,6 +2012,17 @@ mod tests {
     use chrono::Duration;
 
     #[test]
+    fn import_reads_are_bounded_and_utf8_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "abc").unwrap();
+        assert_eq!(read_import_file(&path, 3).unwrap(), "abc");
+        assert!(read_import_file(&path, 2).is_err());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_import_file(&path, 3).is_err());
+    }
+
+    #[test]
     fn idle_ticks_within_the_same_minute_do_not_redraw() {
         let mut state = testing::booted(80, 24);
         for status in state.model.status.values_mut() {
@@ -2118,6 +2160,22 @@ mod tests {
         git_ok(&root, &["add", "README.md"]);
         git_ok(&root, &["commit", "-m", "initial"]);
         (dir, root)
+    }
+
+    #[test]
+    fn prompt_files_keep_the_initial_draft() {
+        let file = create_prompt_file("draft prompt").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "draft prompt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_files_are_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let file = create_prompt_file("secret draft").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
     #[test]

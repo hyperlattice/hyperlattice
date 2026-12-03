@@ -9,6 +9,8 @@ use hyperlattice::runtime;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
 
+const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EngineKind {
     #[value(alias = "live-usage")]
@@ -65,7 +67,10 @@ enum CliCommand {
         label: Option<String>,
         #[arg(long, value_enum)]
         method: Option<CliLoginMethod>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "API key (prefer the interactive prompt or HYPERLATTICE_API_KEY)"
+        )]
         api_key: Option<String>,
         #[arg(long)]
         folder: Option<PathBuf>,
@@ -130,6 +135,31 @@ async fn main() -> Result<()> {
     runtime::run(engine, paths, live, launch).await
 }
 
+fn env_api_key() -> Option<String> {
+    std::env::var(API_KEY_ENV)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+}
+
+fn cli_api_key(argument: Option<String>) -> Result<String> {
+    if let Some(key) = argument.filter(|key| !key.trim().is_empty()) {
+        eprintln!(
+            "Warning: --api-key can expose the key in shell history and process listings; prefer the interactive prompt or {API_KEY_ENV}."
+        );
+        return Ok(key);
+    }
+    if let Some(key) = env_api_key() {
+        return Ok(key);
+    }
+    if stdin().is_terminal()
+        && let Ok(key) = rpassword::prompt_password("API key: ")
+        && !key.trim().is_empty()
+    {
+        return Ok(key);
+    }
+    bail!("Run interactively to enter the key, or set {API_KEY_ENV} when using --method api-key")
+}
+
 async fn run_cli_login(
     data: PathBuf,
     adopt: bool,
@@ -146,12 +176,28 @@ async fn run_cli_login(
         LoginMethod::Token
     } else if folder.is_some() {
         LoginMethod::Folder
+    } else if env_api_key().is_some() {
+        LoginMethod::Token
     } else {
         LoginMethod::Browser
     };
+    let provider = if profiles.by_slug(&target).is_some() {
+        None
+    } else if let Some(provider) = ProviderId::parse(&target) {
+        Some(provider)
+    } else {
+        bail!(
+            "Unknown account or provider \"{target}\". Pass a provider (claude, codex, devin) or an existing slug (e.g. codex-alt)."
+        );
+    };
+    let key = if method == LoginMethod::Token {
+        Some(cli_api_key(api_key)?)
+    } else {
+        None
+    };
     let record = if let Some(existing) = profiles.by_slug(&target).cloned() {
         existing
-    } else if let Some(provider) = ProviderId::parse(&target) {
+    } else if let Some(provider) = provider {
         let label = label.unwrap_or_else(|| profiles.suggest_label(provider));
         let checked_folder = if method == LoginMethod::Folder {
             let path = folder
@@ -178,9 +224,7 @@ async fn run_cli_login(
             println!("Linked {display}.");
         }
         LoginMethod::Token => {
-            let key = api_key
-                .filter(|key| !key.trim().is_empty())
-                .ok_or_else(|| eyre!("Pass --api-key <key> when using --method api-key"))?;
+            let key = key.ok_or_else(|| eyre!("Missing API key"))?;
             accounts::save_token(&profiles, record.id, &key)
                 .await
                 .map_err(|message| eyre!(message))?;
