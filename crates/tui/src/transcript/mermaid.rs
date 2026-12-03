@@ -507,7 +507,28 @@ fn xychart_horizontal(
         let ratio = (value - y_min) / (y_max - y_min);
         plot_left as f64 + ratio * (plot_width - 1) as f64
     };
-    let mut canvases: Vec<Canvas> = (0..chart_rows + 2).map(|_| Canvas::new(width)).collect();
+    let tick = |fraction: f64, value: f64| {
+        let text = fit_text(&compact_number(value), 7);
+        let text_width = terminal_width(&text);
+        let center = plot_left + (fraction * (plot_width - 1) as f64).round() as usize;
+        let start = if fraction == 0.0 {
+            plot_left
+        } else if fraction == 1.0 {
+            plot_right + 1 - text_width
+        } else {
+            center.saturating_sub(text_width / 2)
+        }
+        .clamp(plot_left, plot_right + 1 - text_width.min(plot_width));
+        (start, start + text_width, text)
+    };
+    let lower_tick = tick(0.0, y_min);
+    let upper_tick = tick(1.0, y_max);
+    let middle_tick = tick(0.5, (y_min + y_max) / 2.0);
+    let endpoints_touch = lower_tick.1 >= upper_tick.0;
+    let tick_rows = if endpoints_touch { 2 } else { 1 };
+    let mut canvases: Vec<Canvas> = (0..chart_rows + 1 + tick_rows)
+        .map(|_| Canvas::new(width))
+        .collect();
     for canvas in canvases.iter_mut().take(chart_rows) {
         canvas.put_text(axis_x, "│");
     }
@@ -612,38 +633,18 @@ fn xychart_horizontal(
     for (row, column, mark) in line_markers {
         canvases[row].put_text(column, mark);
     }
-    let mut ticks = Vec::new();
-    for (fraction, value, middle) in [
-        (0.0, y_min, false),
-        (1.0, y_max, false),
-        (0.5, (y_min + y_max) / 2.0, true),
-    ] {
-        let tick = fit_text(&compact_number(value), 7);
-        let tick_width = terminal_width(&tick);
-        let center = plot_left + (fraction * (plot_width - 1) as f64).round() as usize;
-        let start = if fraction == 0.0 {
-            plot_left
-        } else if fraction == 1.0 {
-            plot_right + 1 - tick_width
-        } else {
-            center.saturating_sub(tick_width / 2)
-        }
-        .clamp(plot_left, plot_right + 1 - tick_width.min(plot_width));
-        ticks.push((start, start + tick_width, tick, middle));
-    }
-    let [
-        (left_start, left_end, _, _),
-        (right_start, right_end, _, _),
-        ..,
-    ] = ticks[..3]
-    else {
-        return None;
-    };
-    for (start, end, tick, middle) in ticks {
-        let overlaps_endpoint = middle
-            && ((start < left_end && end > left_start) || (start < right_end && end > right_start));
-        if !overlaps_endpoint {
-            canvases[chart_rows + 1].put_text(start, &tick);
+    if endpoints_touch {
+        canvases[chart_rows + 1].put_text(lower_tick.0, &lower_tick.2);
+        canvases[chart_rows + 2].put_text(upper_tick.0, &upper_tick.2);
+    } else {
+        canvases[chart_rows + 1].put_text(lower_tick.0, &lower_tick.2);
+        canvases[chart_rows + 1].put_text(upper_tick.0, &upper_tick.2);
+        let separate =
+            |left: (usize, usize), right: (usize, usize)| left.1 < right.0 || right.1 < left.0;
+        if separate((middle_tick.0, middle_tick.1), (lower_tick.0, lower_tick.1))
+            && separate((middle_tick.0, middle_tick.1), (upper_tick.0, upper_tick.1))
+        {
+            canvases[chart_rows + 1].put_text(middle_tick.0, &middle_tick.2);
         }
     }
     let mut rows = Vec::new();
@@ -1673,6 +1674,17 @@ mod tests {
         .unwrap();
         assert!(rows.iter().any(|row| row.contains('•')), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains('○')), "{rows:?}");
+    }
+
+    #[test]
+    fn crowded_horizontal_xy_chart_ticks_use_separate_rows() {
+        let rows = render(
+            "xychart horizontal\nx-axis [abcdefghijklmnop]\ny-axis -123456 --> 123456\nline [-123456]",
+            28,
+        )
+        .unwrap();
+        assert_eq!(rows[2].trim(), "-123456", "{rows:?}");
+        assert_eq!(rows[3].trim(), "123456", "{rows:?}");
     }
 
     #[test]
