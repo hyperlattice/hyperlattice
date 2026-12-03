@@ -30,6 +30,8 @@ pub(super) fn render(source: &str, width: usize) -> Option<Vec<String>> {
         pie(source, width)
     } else if kind == "mindmap" {
         mindmap(source, width)
+    } else if kind == "xychart" || kind == "xychart-beta" || kind == "xychart horizontal" {
+        xychart(source, width)
     } else if matches!(kind, "stateDiagram" | "stateDiagram-v2") {
         state(source).and_then(|source| flowchart(&source, width))
     } else {
@@ -337,6 +339,390 @@ fn pie(source: &str, width: usize) -> Option<Vec<String>> {
             format!("{percent:.1}%")
         };
         rows.push(format!("{label}{padding} {bar} {data}"));
+    }
+    Some(rows)
+}
+
+#[derive(Clone, Debug)]
+enum XAxis {
+    Categories(Vec<String>),
+    Range(f64, f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeriesKind {
+    Bar,
+    Line,
+}
+
+#[derive(Clone, Debug)]
+struct Series {
+    kind: SeriesKind,
+    name: Option<String>,
+    values: Vec<f64>,
+}
+
+fn split_list(text: &str) -> Option<Vec<&str>> {
+    let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                items.push(inner[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted {
+        return None;
+    }
+    items.push(inner[start..].trim());
+    Some(items)
+}
+
+fn unquote(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('"') {
+        rest.strip_suffix('"')
+    } else {
+        Some(text)
+    }
+    .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+}
+
+fn axis_title(rest: &str) -> (Option<String>, &str) {
+    let rest = rest.trim_start();
+    if let Some(quoted) = rest.strip_prefix('"')
+        && let Some(end) = quoted.find('"')
+    {
+        return (
+            unquote(&quoted[..end]).map(str::to_owned),
+            quoted[end + 1..].trim_start(),
+        );
+    }
+    if rest.starts_with('[')
+        || rest.starts_with(['-', '+', '.'])
+        || rest
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit())
+        || rest.is_empty()
+    {
+        return (None, rest);
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (
+        unquote(&rest[..end]).map(str::to_owned),
+        rest[end..].trim_start(),
+    )
+}
+
+fn number(text: &str) -> Option<f64> {
+    let value: f64 = text.trim().parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn range(text: &str) -> Option<(f64, f64)> {
+    let (start, end) = text.split_once("-->")?;
+    let (start, end) = (number(start)?, number(end)?);
+    (start < end).then_some((start, end))
+}
+
+fn values(text: &str) -> Option<Vec<f64>> {
+    split_list(text)?.into_iter().map(number).collect()
+}
+
+fn parse_series(line: &str, kind: SeriesKind) -> Option<Series> {
+    let rest = line
+        .strip_prefix(match kind {
+            SeriesKind::Bar => "bar",
+            SeriesKind::Line => "line",
+        })?
+        .trim_start();
+    let (name, rest) = axis_title(rest);
+    let values = values(rest)?;
+    (!values.is_empty()).then_some(Series { kind, name, values })
+}
+
+fn compact_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let magnitude = value.abs();
+    if magnitude >= 1_000_000.0 || magnitude < 0.01 {
+        format!("{value:.1e}")
+    } else if magnitude >= 100.0 {
+        format!("{value:.0}")
+    } else {
+        let mut text = format!("{value:.2}");
+        while text.contains('.') && text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+        text
+    }
+}
+
+fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
+    if source.len() > MAX_SOURCE_LEN || source.lines().count() > MAX_LINES || width < 28 {
+        return None;
+    }
+    let mut lines = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("%%"));
+    let header = lines.next()?;
+    if header == "xychart horizontal" || header == "xychart-beta horizontal" {
+        return None;
+    }
+    if !matches!(header, "xychart" | "xychart-beta") {
+        return None;
+    }
+    let mut title = None;
+    let mut x_axis = None;
+    let mut x_seen = false;
+    let mut x_title = None;
+    let mut y_seen = false;
+    let mut y_title = None;
+    let mut y_range = None;
+    let mut series = Vec::new();
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("title") {
+            let rest = rest.trim();
+            if title.is_some() || rest.is_empty() {
+                return None;
+            }
+            title = Some(unquote(rest)?.to_owned());
+        } else if let Some(rest) = line.strip_prefix("x-axis") {
+            if x_seen {
+                return None;
+            }
+            x_seen = true;
+            let (axis_title_text, rest) = axis_title(rest);
+            x_title = axis_title_text;
+            x_axis = if rest.is_empty() {
+                None
+            } else if rest.starts_with('[') {
+                let categories: Option<Vec<String>> = split_list(rest)?
+                    .into_iter()
+                    .map(unquote)
+                    .map(|item| item.map(str::to_owned))
+                    .collect();
+                Some(XAxis::Categories(categories?))
+            } else {
+                let (start, end) = range(rest)?;
+                Some(XAxis::Range(start, end))
+            };
+        } else if let Some(rest) = line.strip_prefix("y-axis") {
+            if y_seen {
+                return None;
+            }
+            y_seen = true;
+            let (axis_title_text, rest) = axis_title(rest);
+            y_title = axis_title_text;
+            if !rest.is_empty() {
+                y_range = Some(range(rest)?);
+            }
+        } else if line.starts_with("bar") {
+            if series.len() >= 8 {
+                return None;
+            }
+            series.push(parse_series(line, SeriesKind::Bar)?);
+        } else if line.starts_with("line") {
+            if series.len() >= 8 {
+                return None;
+            }
+            series.push(parse_series(line, SeriesKind::Line)?);
+        } else {
+            return None;
+        }
+    }
+    if series.is_empty() {
+        return None;
+    }
+    let count = series.iter().map(|plot| plot.values.len()).max()?;
+    if count == 0 || series.iter().any(|plot| plot.values.len() != count) {
+        return None;
+    }
+    if let Some(XAxis::Categories(categories)) = &x_axis
+        && categories.len() != count
+    {
+        return None;
+    }
+    let (data_min, data_max) = series
+        .iter()
+        .flat_map(|plot| plot.values.iter().copied())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), value| {
+            (min.min(value), max.max(value))
+        });
+    if !data_min.is_finite() || !data_max.is_finite() {
+        return None;
+    }
+    let (y_min, y_max) = y_range.unwrap_or_else(|| {
+        if data_min == data_max {
+            let padding = if data_min == 0.0 {
+                1.0
+            } else {
+                data_min.abs() / 2.0
+            };
+            (data_min - padding, data_max + padding)
+        } else {
+            (data_min, data_max)
+        }
+    });
+    if y_min >= y_max {
+        return None;
+    }
+    let labels: Vec<String> = match &x_axis {
+        Some(XAxis::Categories(categories)) => categories.clone(),
+        Some(XAxis::Range(start, end)) => (0..count)
+            .map(|index| {
+                let fraction = if count == 1 {
+                    0.0
+                } else {
+                    index as f64 / (count - 1) as f64
+                };
+                compact_number(start + (end - start) * fraction)
+            })
+            .collect(),
+        None => (1..=count).map(|index| index.to_string()).collect(),
+    };
+    let height = 8;
+    let tick_width = [y_min, y_max, (y_min + y_max) / 2.0]
+        .into_iter()
+        .map(|value| compact_number(value).len())
+        .max()?
+        .min(7);
+    let axis_x = tick_width + 1;
+    let plot_width = width.saturating_sub(axis_x + 2);
+    if plot_width < 12 {
+        return None;
+    }
+    let mut canvases: Vec<Canvas> = (0..height + 2).map(|_| Canvas::new(width)).collect();
+    let level = |value: f64| {
+        let ratio = (value.clamp(y_min, y_max) - y_min) / (y_max - y_min);
+        (ratio * (height - 1) as f64).round() as usize
+    };
+    let point_x = |index: usize| {
+        axis_x
+            + 1
+            + if count == 1 {
+                plot_width / 2
+            } else {
+                (index * (plot_width - 1)) / (count - 1)
+            }
+    };
+    for canvas in canvases.iter_mut().take(height) {
+        canvas.put_text(axis_x, "│");
+    }
+    for (row, value) in [
+        (0, y_max),
+        (height / 2, (y_min + y_max) / 2.0),
+        (height - 1, y_min),
+    ] {
+        let tick = fit_text(&compact_number(value), tick_width);
+        canvases[row].put_text(tick_width - terminal_width(&tick), &tick);
+    }
+    canvases[height].put_text(axis_x, "└");
+    for x in axis_x + 1..=axis_x + plot_width {
+        canvases[height].put_text(x, "─");
+    }
+    let zero_level = level(0.0);
+    let bar_count = series
+        .iter()
+        .filter(|plot| plot.kind == SeriesKind::Bar)
+        .count();
+    let mut bar_ordinal = 0;
+    for (series_index, plot) in series.iter().enumerate() {
+        match plot.kind {
+            SeriesKind::Bar => {
+                let mark = ["█", "▓", "▒", "░"][series_index % 4];
+                let slot = (plot_width / count).max(1);
+                let bar_width = (slot / (bar_count + 1)).max(1);
+                let group_width = bar_width * bar_count;
+                for (index, value) in plot.values.iter().enumerate() {
+                    let center = point_x(index);
+                    let first_x = center
+                        .saturating_sub(group_width / 2)
+                        .saturating_add(bar_ordinal * bar_width);
+                    let value_level = level(*value);
+                    let (start, end) = if value_level <= zero_level {
+                        (value_level, zero_level)
+                    } else {
+                        (zero_level, value_level)
+                    };
+                    for level in start..=end {
+                        for x in first_x..first_x + bar_width {
+                            canvases[height - 1 - level].put_text(x, mark);
+                        }
+                    }
+                }
+                bar_ordinal += 1;
+            }
+            SeriesKind::Line => {
+                let mark = ["•", "○", "◆", "×"][series_index % 4];
+                let points: Vec<_> = plot
+                    .values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| (point_x(index), height - 1 - level(*value), index))
+                    .collect();
+                for window in points.windows(2) {
+                    let [(x1, y1, _), (x2, y2, _)] = window else {
+                        continue;
+                    };
+                    for x in *x1 + 1..*x2 {
+                        let ratio = (x - *x1) as f64 / (*x2 - *x1) as f64;
+                        let y = (*y1 as f64 + (*y2 as f64 - *y1 as f64) * ratio).round() as usize;
+                        canvases[y].put_text(x, "·");
+                    }
+                }
+                for (x, y, _) in points {
+                    canvases[y].put_text(x, mark);
+                }
+            }
+        }
+    }
+    let slot = (plot_width / count).max(1);
+    for (index, label) in labels.iter().enumerate() {
+        let fitted = fit_text(label, slot);
+        let center = point_x(index);
+        let start = center.saturating_sub(terminal_width(&fitted) / 2);
+        canvases[height + 1].put_text(start, &fitted);
+    }
+    let mut rows = Vec::new();
+    if let Some(title) = title {
+        rows.push(fit_text(&title, width));
+    }
+    rows.extend(canvases.into_iter().map(|canvas| canvas.render()));
+    let legend: Vec<String> = series
+        .iter()
+        .filter_map(|plot| {
+            plot.name.as_ref().map(|name| {
+                let mark = match plot.kind {
+                    SeriesKind::Bar => "█",
+                    SeriesKind::Line => "•",
+                };
+                format!("{mark} {name}")
+            })
+        })
+        .collect();
+    if !legend.is_empty() {
+        rows.push(fit_text(&legend.join("  "), width));
+    }
+    let axis_titles = [y_title, x_title]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" / ");
+    if !axis_titles.is_empty() {
+        rows.push(fit_text(&axis_titles, width));
     }
     Some(rows)
 }
@@ -879,6 +1265,30 @@ mod tests {
         assert!(render("pie showData title Pets\n\"Q1: Sales\" : 20", 48).is_some());
         assert!(render("pie title bad\ttab\n\"x\" : 1", 48).is_none());
         assert!(render("pie\ntitle bad\ttab\n\"x\" : 1", 48).is_none());
+    }
+
+    #[test]
+    fn xy_charts_render_bars_lines_axes_and_legends() {
+        let rows = render(
+            "xychart-beta\n  title \"Revenue\"\n  x-axis \"Quarter\" [Q1, Q2, Q3, Q4]\n  y-axis \"Millions\" 0 --> 100\n  bar \"Booked\" [20, 40, 60, 80]\n  line \"Forecast\" [25, 45, 65, 85]",
+            64,
+        )
+        .unwrap();
+        assert_eq!(rows[0], "Revenue");
+        assert!(rows.iter().any(|row| row.contains('█')), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains('•')), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("100")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Q1")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Booked")), "{rows:?}");
+        assert!(rows.iter().all(|row| row.width() <= 64), "{rows:?}");
+    }
+
+    #[test]
+    fn xy_charts_auto_scale_and_reject_inconsistent_data() {
+        assert!(render("xychart\nline [+1.3, .6, 2.4, -.34]", 48).is_some());
+        assert!(render("xychart\nx-axis 0 --> 10\nline [1, 2]", 48).is_some());
+        assert!(render("xychart\nx-axis [a, b]\nline [1]", 48).is_none());
+        assert!(render("xychart horizontal\nline [1]", 48).is_none());
     }
 
     #[test]
