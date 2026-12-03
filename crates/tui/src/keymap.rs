@@ -501,7 +501,7 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("terminalFocus || paneFocus"),
     ),
-    ("alt+c", "terminal.copy", None, Some("terminalFocus")),
+    ("alt+shift+c", "terminal.copy", None, Some("terminalFocus")),
     ("ctrl+w", "terminal.close", None, Some("terminalFocus")),
     (
         "ctrl+pagedown",
