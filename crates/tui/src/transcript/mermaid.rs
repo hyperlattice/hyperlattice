@@ -294,9 +294,7 @@ fn sequence(source: &str, width: usize) -> Option<Vec<String>> {
             continue;
         };
         for id in [from, to] {
-            if id.is_empty() {
-                return None;
-            }
+            let id = clean(id)?;
             if !participants.iter().any(|known| known == id) {
                 if participants.len() >= MAX_NODES {
                     return None;
@@ -796,6 +794,13 @@ A->>B: ｶﾞｶﾞｶﾞ
 B-->>A: ﾊﾟﾊﾟ";
         let rows = render(source, 32).unwrap();
         assert!(rows.iter().all(|row| terminal_width(row) <= 32), "{rows:?}");
+    }
+
+    #[test]
+    fn sequence_diagrams_reject_control_characters_in_implicit_names() {
+        let source = "sequenceDiagram
+left\tA->>right: hello";
+        assert_eq!(render(source, 48), None);
     }
 
     #[test]
