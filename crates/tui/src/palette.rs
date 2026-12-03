@@ -53,7 +53,6 @@ const UNLISTED: [&str; 7] = [
 struct Entry {
     label: String,
     detail: String,
-    search: String,
     command: Command,
 }
 
@@ -92,7 +91,6 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
             .iter()
             .filter(|spec| spec.listed && !UNLISTED.contains(&spec.id.as_str()))
             .map(|spec| Entry {
-                search: spec.title.clone(),
                 label: spec.title.clone(),
                 detail: String::new(),
                 command: Command::new(&spec.id),
@@ -101,7 +99,6 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
             .projects_newest_first()
             .into_iter()
             .map(|project| Entry {
-                search: format!("Project {}", project.name),
                 label: project.name.clone(),
                 detail: "Project".into(),
                 command: Command::with_arg("project.select", project.id.to_string()),
@@ -113,7 +110,6 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
                 sessions.into_iter().map(move |session| (project, session))
             })
             .map(|(project, session)| Entry {
-                search: format!("Session / {} {}", project.name, session.title),
                 label: session.title.clone(),
                 detail: format!("Session / {}", project.name),
                 command: Command::with_arg("session.select", session.id.to_string()),
@@ -122,7 +118,6 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
             .into_iter()
             .filter(|page| *page != Page::Accounts)
             .map(|page| Entry {
-                search: format!("Settings {}", page.title()),
                 label: page.title().into(),
                 detail: "Settings".into(),
                 command: Command::with_arg("settings.open", page.id()),
@@ -151,7 +146,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
         let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
         let rank = score(&entry.label)
             .or_else(|| score(&entry.command.id))
-            .or_else(|| score(&entry.search))?;
+            .or_else(|| score(&format!("{} {}", entry.detail, entry.label)))?;
         Some((index, rank))
     };
     let mut matches: Vec<(usize, u32)> = if base.len() >= 512 {
