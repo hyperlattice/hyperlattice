@@ -787,10 +787,12 @@ pub(super) struct MarkdownEntry {
 pub(super) struct MarkdownCache {
     entries: HashMap<(u64, usize), MarkdownEntry>,
     order: VecDeque<(u64, usize)>,
+    bytes: usize,
 }
 
 impl MarkdownCache {
     const LIMIT: usize = 256;
+    const BYTE_LIMIT: usize = 4 * 1024 * 1024;
 
     fn lookup(&mut self, key: (u64, usize), theme: &Theme, width: u16) -> Option<MarkdownEntry> {
         let entry = self
@@ -813,17 +815,26 @@ impl MarkdownCache {
         if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
             self.order.remove(position);
         }
-        self.entries.remove(&key)
+        let entry = self.entries.remove(&key)?;
+        self.bytes = self.bytes.saturating_sub(entry.source.len());
+        Some(entry)
     }
 
     fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.source.len());
+        }
+        self.bytes += entry.source.len();
         self.entries.insert(key, entry);
         self.touch(key);
-        while self.entries.len() > Self::LIMIT {
+        while self.entries.len() > Self::LIMIT || self.bytes > Self::BYTE_LIMIT {
             if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+                if let Some(entry) = self.entries.remove(&oldest) {
+                    self.bytes = self.bytes.saturating_sub(entry.source.len());
+                }
             } else {
                 self.entries.clear();
+                self.bytes = 0;
             }
         }
     }
