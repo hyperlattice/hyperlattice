@@ -2091,12 +2091,19 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             })]
         }),
         "session.fixVerify" => command_session(state, &command).map(|session| {
-            let Some((command, output)) = state
-                .model
-                .transcripts
-                .get(&session)
-                .and_then(|transcript| transcript.latest_verification_failure())
-            else {
+            let Some(transcript) = state.model.transcripts.get(&session) else {
+                return vec![notice(
+                    NoticeLevel::Info,
+                    "Run /verify before fixing verification failures.".to_owned(),
+                )];
+            };
+            if transcript.pending_permission().is_some() {
+                return vec![notice(
+                    NoticeLevel::Info,
+                    "Answer the pending approval before fixing verification failures.".to_owned(),
+                )];
+            }
+            let Some((command, output)) = transcript.latest_verification_failure() else {
                 return vec![notice(
                     NoticeLevel::Info,
                     "Run /verify before fixing verification failures.".to_owned(),
