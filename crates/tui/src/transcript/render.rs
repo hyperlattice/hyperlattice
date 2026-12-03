@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use similar::TextDiff;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug)]
@@ -21,18 +22,68 @@ const CACHE_ENTRIES: usize = 256;
 const CACHE_MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const CACHE_ENTRY_MEMORY_LIMIT: usize = CACHE_MEMORY_LIMIT / 4;
 
-fn trim_cache<K: Clone + Eq + std::hash::Hash, V>(
-    cache: &mut HashMap<K, V>,
-    cost: impl Fn(&K, &V) -> usize,
-) {
-    let mut total: usize = cache.iter().map(|(key, value)| cost(key, value)).sum();
+type MarkdownBlockVariant = (Theme, u16, usize, u64, Rc<Vec<Row>>);
+
+static NEXT_CACHE_TICK: AtomicU64 = AtomicU64::new(1);
+
+fn cache_tick() -> u64 {
+    NEXT_CACHE_TICK.fetch_add(1, Ordering::Relaxed)
+}
+
+fn trim_timed_cache<K: Clone + Eq + std::hash::Hash, V>(cache: &mut HashMap<K, (usize, u64, V)>) {
+    let mut total: usize = cache.values().map(|(cost, _, _)| *cost).sum();
     while cache.len() > CACHE_ENTRIES || total > CACHE_MEMORY_LIMIT {
-        let Some(key) = cache.keys().next().cloned() else {
+        let Some(key) = cache
+            .iter()
+            .min_by_key(|(_, (_, tick, _))| *tick)
+            .map(|(key, _)| key.clone())
+        else {
             break;
         };
-        if let Some(value) = cache.remove(&key) {
-            total = total.saturating_sub(cost(&key, &value));
+        if let Some((cost, _, _)) = cache.remove(&key) {
+            total = total.saturating_sub(cost);
         }
+    }
+}
+
+fn markdown_block_cost(text: &str, variants: &[MarkdownBlockVariant]) -> usize {
+    text.len()
+        + variants
+            .iter()
+            .map(|(_, _, cost, _, _)| *cost)
+            .sum::<usize>()
+}
+
+fn trim_markdown_block_cache(cache: &mut HashMap<String, Vec<MarkdownBlockVariant>>) {
+    let mut total: usize = cache
+        .iter()
+        .map(|(text, variants)| markdown_block_cost(text, variants))
+        .sum();
+    while cache.len() > CACHE_ENTRIES || total > CACHE_MEMORY_LIMIT {
+        let Some((key, index, cost)) = cache
+            .iter()
+            .flat_map(|(text, variants)| {
+                variants
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, variant)| (text.clone(), index, variant.2, variant.3))
+            })
+            .min_by_key(|(_, _, _, tick)| *tick)
+            .map(|(text, index, cost, _)| (text, index, cost))
+        else {
+            break;
+        };
+        let empty = if let Some(variants) = cache.get_mut(&key) {
+            variants.remove(index);
+            variants.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            cache.remove(&key);
+            total = total.saturating_sub(key.len());
+        }
+        total = total.saturating_sub(cost);
     }
 }
 
@@ -175,15 +226,18 @@ fn safe_markdown_blocks(text: &str) -> Option<Vec<&str>> {
 fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -> Rc<Vec<Row>> {
     if let Some(cached) = state
         .markdown_block_cache
-        .borrow()
-        .get(text)
+        .borrow_mut()
+        .get_mut(text)
         .and_then(|variants| {
             variants
-                .iter()
-                .find(|(cached_theme, cached_width, _, _)| {
+                .iter_mut()
+                .find(|(cached_theme, cached_width, _, _, _)| {
                     cached_theme == theme && *cached_width == width
                 })
-                .map(|(_, _, _, rows)| Rc::clone(rows))
+                .map(|(_, _, _, tick, rows)| {
+                    *tick = cache_tick();
+                    Rc::clone(rows)
+                })
         })
     {
         return cached;
@@ -196,11 +250,10 @@ fn cached_markdown_block(state: &State, text: &str, theme: &Theme, width: u16) -
             theme.clone(),
             width,
             cost,
+            cache_tick(),
             Rc::clone(&rows),
         ));
-        trim_cache(&mut cache, |text, variants| {
-            text.len() + variants.iter().map(|(_, _, cost, _)| *cost).sum::<usize>()
-        });
+        trim_markdown_block_cache(&mut cache);
     }
     rows
 }
@@ -320,7 +373,8 @@ fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>
         return None;
     }
     let key = (source.to_owned(), display);
-    if let Some((_, cached)) = state.math_cache.borrow().get(&key) {
+    if let Some((_, tick, cached)) = state.math_cache.borrow_mut().get_mut(&key) {
+        *tick = cache_tick();
         return cached.as_ref().map(|rows| rows.as_ref().clone());
     }
     let rendered = math::render(source, display).map(Rc::new);
@@ -328,8 +382,8 @@ fn cached_math(state: &State, source: &str, display: bool) -> Option<Vec<String>
     let cost = source.len() + rendered.as_ref().map_or(0, |rows| strings_cost(rows));
     if cached_entry(cost) {
         let mut cache = state.math_cache.borrow_mut();
-        cache.insert(key, (cost, rendered));
-        trim_cache(&mut cache, |_, (cost, _)| *cost);
+        cache.insert(key, (cost, cache_tick(), rendered));
+        trim_timed_cache(&mut cache);
     }
     result
 }
@@ -339,7 +393,8 @@ fn cached_mermaid(state: &State, source: &str, width: usize) -> Option<Vec<Strin
         return None;
     }
     let key = (source.to_owned(), width);
-    if let Some((_, cached)) = state.mermaid_cache.borrow().get(&key) {
+    if let Some((_, tick, cached)) = state.mermaid_cache.borrow_mut().get_mut(&key) {
+        *tick = cache_tick();
         return cached.as_ref().map(|rows| rows.as_ref().clone());
     }
     let rendered = super::mermaid::render(source, width).map(Rc::new);
@@ -347,8 +402,8 @@ fn cached_mermaid(state: &State, source: &str, width: usize) -> Option<Vec<Strin
     let cost = source.len() + rendered.as_ref().map_or(0, |rows| strings_cost(rows));
     if cached_entry(cost) {
         let mut cache = state.mermaid_cache.borrow_mut();
-        cache.insert(key, (cost, rendered));
-        trim_cache(&mut cache, |_, (cost, _)| *cost);
+        cache.insert(key, (cost, cache_tick(), rendered));
+        trim_timed_cache(&mut cache);
     }
     result
 }
@@ -360,15 +415,16 @@ fn cached_code(
     theme: &Theme,
 ) -> Rc<Vec<Line<'static>>> {
     let key = (content.to_owned(), language.to_owned(), theme.clone());
-    if let Some((_, cached)) = state.code_cache.borrow().get(&key) {
+    if let Some((_, tick, cached)) = state.code_cache.borrow_mut().get_mut(&key) {
+        *tick = cache_tick();
         return Rc::clone(cached);
     }
     let rendered = Rc::new(code_lines(content, language, theme));
     let cost = content.len() + language.len() + theme_cost(theme) + lines_cost(&rendered);
     if cached_entry(cost) {
         let mut cache = state.code_cache.borrow_mut();
-        cache.insert(key, (cost, Rc::clone(&rendered)));
-        trim_cache(&mut cache, |_, (cost, _)| *cost);
+        cache.insert(key, (cost, cache_tick(), Rc::clone(&rendered)));
+        trim_timed_cache(&mut cache);
     }
     rendered
 }
@@ -1656,12 +1712,25 @@ mod tests {
     fn bounded_caches_evict_by_bytes() {
         let mut cache = HashMap::new();
         for index in 0..40 {
-            cache.insert(index, "x".repeat(256 * 1024));
-            trim_cache(&mut cache, |_, value| value.len());
+            cache.insert(index, (256 * 1024, cache_tick(), "x".repeat(256 * 1024)));
+            trim_timed_cache(&mut cache);
         }
-        let total: usize = cache.values().map(String::len).sum();
+        let total: usize = cache.values().map(|(cost, _, _)| *cost).sum();
         assert!(total <= CACHE_MEMORY_LIMIT, "{total}");
         assert!(cache.len() < 40);
+    }
+
+    #[test]
+    fn bounded_caches_keep_recently_used_entries() {
+        let mut cache = HashMap::new();
+        cache.insert("hot".to_owned(), (1, cache_tick(), ()));
+        for index in 0..CACHE_ENTRIES + 16 {
+            cache.get_mut("hot").unwrap().1 = cache_tick();
+            cache.insert(index.to_string(), (1, cache_tick(), ()));
+            trim_timed_cache(&mut cache);
+        }
+        assert!(cache.contains_key("hot"));
+        assert!(cache.len() <= CACHE_ENTRIES);
     }
 
     fn rendered(text: &str, width: u16) -> Vec<String> {
