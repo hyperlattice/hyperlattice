@@ -671,30 +671,35 @@ fn xychart(source: &str, width: usize) -> Option<Vec<String>> {
             }
             SeriesKind::Line => {
                 let mark = ["•", "○", "◆", "×"][series_index % 4];
-                let points: Vec<_> = plot
-                    .values
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| (point_x(index), height - 1 - level(*value), index))
-                    .collect();
-                for window in points.windows(2) {
-                    let [(x1, y1, _), (x2, y2, _)] = window else {
-                        continue;
-                    };
-                    for x in *x1 + 1..*x2 {
-                        let ratio = (x - *x1) as f64 / (*x2 - *x1) as f64;
-                        let y = (*y1 as f64 + (*y2 as f64 - *y1 as f64) * ratio).round() as usize;
+                if count > 1 {
+                    for x in axis_x + 1..=axis_x + plot_width {
+                        let position =
+                            (x - axis_x - 1) as f64 * (count - 1) as f64 / (plot_width - 1) as f64;
+                        let lower = (position.floor() as usize).min(count - 2);
+                        let upper = lower + 1;
+                        let fraction = position - lower as f64;
+                        let value = plot.values[lower]
+                            + (plot.values[upper] - plot.values[lower]) * fraction;
+                        let y = height - 1 - level(value);
                         canvases[y].put_text(x, "·");
                     }
                 }
-                for (x, y, _) in points {
-                    canvases[y].put_text(x, mark);
+                if count <= plot_width {
+                    for (index, value) in plot.values.iter().enumerate() {
+                        canvases[height - 1 - level(*value)].put_text(point_x(index), mark);
+                    }
                 }
             }
         }
     }
-    let slot = (plot_width / count).max(1);
+    let max_labels = (plot_width / 5).max(1);
+    let label_stride = count.div_ceil(max_labels);
+    let shown_labels = count.div_ceil(label_stride);
+    let slot = (plot_width / shown_labels).max(1);
     for (index, label) in labels.iter().enumerate() {
+        if index % label_stride != 0 {
+            continue;
+        }
         let fitted = fit_text(label, slot);
         let center = point_x(index);
         let start = center.saturating_sub(terminal_width(&fitted) / 2);
@@ -1312,6 +1317,22 @@ mod tests {
             assert_eq!(row.chars().nth(4), Some('│'), "{row:?}");
         }
         assert!(rows.iter().all(|row| row.width() <= 28), "{rows:?}");
+    }
+
+    #[test]
+    fn dense_xy_charts_render_without_merging_their_x_labels() {
+        let categories: Vec<String> = (0..40).map(|index| format!("c{index}")).collect();
+        let values: Vec<String> = (0..40).map(|index| index.to_string()).collect();
+        let source = format!(
+            "xychart\nx-axis [{}]\nline [{}]",
+            categories.join(", "),
+            values.join(", ")
+        );
+        let rows = render(&source, 32).unwrap();
+        let labels = rows.last().unwrap();
+        assert!(labels.contains('c'), "{labels:?}");
+        assert!(labels.matches('c').count() < 20, "{labels:?}");
+        assert!(rows.iter().all(|row| row.width() <= 32), "{rows:?}");
     }
 
     #[test]
