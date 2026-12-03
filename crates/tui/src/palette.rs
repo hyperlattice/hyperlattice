@@ -151,10 +151,11 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> Arc<Vec<Arc<Ent
     }
 
     let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
-    let plain_fuzzy = !state
-        .query
-        .bytes()
-        .any(|byte| matches!(byte, b'!' | b'\'' | b'^' | b'$' | b'\\'));
+    let plain_fuzzy = state.query.is_ascii()
+        && !state
+            .query
+            .bytes()
+            .any(|byte| matches!(byte, b'!' | b'\'' | b'^' | b'$' | b'\\'));
     let incremental = plain_fuzzy
         && !previous_query.is_empty()
         && state.query.len() > previous_query.len()
@@ -380,6 +381,36 @@ mod tests {
             .collect();
         let fresh = State {
             query: "!github".into(),
+            ..State::default()
+        };
+        let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        assert_eq!(typed, fresh);
+    }
+
+    #[test]
+    fn unicode_typed_queries_match_fresh_queries() {
+        let mut state = booted(100, 30);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "café-κόσμος-v2-κόσμος".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+        let registry = Registry::builtin();
+        let mut typed = State::default();
+        for c in "café-κόσμος-v2-κόσμος".chars() {
+            typed.query.push(c);
+            let _ = matches(&typed, &registry, &state.model);
+        }
+        let typed: Vec<_> = matches(&typed, &registry, &state.model)
+            .iter()
+            .map(|entry| (entry.label.clone(), entry.command.clone()))
+            .collect();
+        let fresh = State {
+            query: "café-κόσμος-v2-κόσμος".into(),
             ..State::default()
         };
         let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
