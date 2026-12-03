@@ -841,10 +841,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return enqueue_with_shortcuts(state, cx, text, !state.suppress_input_shortcuts);
             }
             "composer.research" => {
-                let topic = command
-                    .arg
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned());
+                let topic = if command.target.is_some() {
+                    command.arg.filter(|value| !value.trim().is_empty())
+                } else {
+                    Some(
+                        command
+                            .arg
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or_else(|| state.input.lines().join("\n").trim().to_owned()),
+                    )
+                };
                 if topic.is_empty() {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
