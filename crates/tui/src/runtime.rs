@@ -319,6 +319,17 @@ async fn event_loop(
                 Err(_) => break,
             }
         }
+        for _ in 0..TERMINAL_OUTPUT_QUEUE {
+            match terminal_inbox.try_recv() {
+                Ok(action) => {
+                    let needed = needs_redraw(state, &action);
+                    redraw |= needed;
+                    immediate_redraw |= needed && input_driven(&action);
+                    effects.extend(app::update(state, action));
+                }
+                Err(_) => break,
+            }
+        }
         for effect in effects {
             let failure = match effect {
                 Effect::Alert => write!(io::stdout(), "\x07")
@@ -573,10 +584,12 @@ struct ShellProcess {
     input: std::sync::mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl Drop for ShellProcess {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.killer.kill();
     }
 }
@@ -587,6 +600,27 @@ fn pty_size(rows: u16, cols: u16) -> PtySize {
         cols,
         pixel_width: 0,
         pixel_height: 0,
+    }
+}
+
+fn send_terminal_output(
+    output: &mpsc::Sender<Action>,
+    shutdown: &AtomicBool,
+    action: Action,
+) -> bool {
+    let mut action = action;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        match output.try_send(action) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                action = returned;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
     }
 }
 
@@ -621,17 +655,21 @@ fn open_shell(
         .map_err(|err| err.to_string())?;
     drop(pty.slave);
     let killer = child.clone_killer();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let reader_shutdown = Arc::clone(&shutdown);
 
     std::thread::spawn(move || {
         let mut bytes = [0; 8192];
         while let Ok(count) = reader.read(&mut bytes) {
             if count == 0
-                || output
-                    .blocking_send(Action::Terminal(shell::Msg::Output {
+                || !send_terminal_output(
+                    &output,
+                    &reader_shutdown,
+                    Action::Terminal(shell::Msg::Output {
                         pane,
                         bytes: bytes[..count].to_vec(),
-                    }))
-                    .is_err()
+                    }),
+                )
             {
                 break;
             }
@@ -658,6 +696,7 @@ fn open_shell(
         input,
         killer,
         master: pty.master,
+        shutdown,
     })
 }
 
