@@ -9,6 +9,8 @@ use hyperlattice::runtime;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
 
+const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EngineKind {
     #[value(alias = "live-usage")]
@@ -65,7 +67,10 @@ enum CliCommand {
         label: Option<String>,
         #[arg(long, value_enum)]
         method: Option<CliLoginMethod>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "API key (prefer the interactive prompt or HYPERLATTICE_API_KEY)"
+        )]
         api_key: Option<String>,
         #[arg(long)]
         folder: Option<PathBuf>,
@@ -130,6 +135,27 @@ async fn main() -> Result<()> {
     runtime::run(engine, paths, live, launch).await
 }
 
+fn cli_api_key(argument: Option<String>) -> Result<String> {
+    if let Some(key) = argument.filter(|key| !key.trim().is_empty()) {
+        eprintln!(
+            "Warning: --api-key can expose the key in shell history and process listings; prefer the interactive prompt or {API_KEY_ENV}."
+        );
+        return Ok(key);
+    }
+    if let Ok(key) = std::env::var(API_KEY_ENV)
+        && !key.trim().is_empty()
+    {
+        return Ok(key);
+    }
+    if stdin().is_terminal()
+        && let Ok(key) = rpassword::prompt_password("API key: ")
+        && !key.trim().is_empty()
+    {
+        return Ok(key);
+    }
+    bail!("Run interactively to enter the key, or set {API_KEY_ENV} when using --method api-key")
+}
+
 async fn run_cli_login(
     data: PathBuf,
     adopt: bool,
@@ -142,7 +168,7 @@ async fn run_cli_login(
     let mut profiles = accounts::Profiles::load(data, adopt);
     let method: LoginMethod = if let Some(method) = method {
         method.into()
-    } else if api_key.is_some() {
+    } else if api_key.is_some() || std::env::var_os(API_KEY_ENV).is_some() {
         LoginMethod::Token
     } else if folder.is_some() {
         LoginMethod::Folder
@@ -178,9 +204,7 @@ async fn run_cli_login(
             println!("Linked {display}.");
         }
         LoginMethod::Token => {
-            let key = api_key
-                .filter(|key| !key.trim().is_empty())
-                .ok_or_else(|| eyre!("Pass --api-key <key> when using --method api-key"))?;
+            let key = cli_api_key(api_key)?;
             accounts::save_token(&profiles, record.id, &key)
                 .await
                 .map_err(|message| eyre!(message))?;
