@@ -2076,7 +2076,7 @@ mod tests {
             .find(|terminal_pane| terminal_pane.id == pane)
             .and_then(|terminal_pane| terminal_pane.parser.as_ref())
             .map(|parser| parser.screen().cursor_position());
-        press(&mut state, "ctrl+shift+k");
+        press(&mut state, "alt+shift+k");
         let cursor_after = state.terminal.tabs[state.terminal.tab]
             .panes
             .iter()
