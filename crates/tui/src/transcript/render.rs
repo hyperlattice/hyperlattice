@@ -1854,6 +1854,27 @@ mod tests {
     }
 
     #[test]
+    fn streamed_inline_math_after_a_heading_matches_full_rendering() {
+        let text = "## Heading\n\\(x - 1\\) continues\n\nafter";
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let rows = |rows: &[Row]| {
+            rows.iter()
+                .map(|row| (row.line.to_string(), row.copy.as_deref().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        for end in 1..=text.len() {
+            let prefix = &text[..end];
+            assert_eq!(
+                rows(&markdown_rows(&state, &transcript, 0, prefix, &theme, 80)),
+                rows(&markdown_item_rows(&State::default(), prefix, &theme, 80)),
+                "prefix {end}"
+            );
+        }
+    }
+
+    #[test]
     fn streamed_bracket_math_matches_full_rendering() {
         let text = "before\n\n\\[\n- x + y\n\\]\n\nafter";
         let state = State::default();

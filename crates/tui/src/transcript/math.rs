@@ -34,6 +34,9 @@ pub(super) fn original_range(edits: &[DelimitEdit], range: Range<usize>) -> Rang
             if at < edit.output_start {
                 break;
             }
+            if at == edit.output_start {
+                return edit.input_start;
+            }
             if at < edit.output_end {
                 return if end {
                     edit.input_end
@@ -44,7 +47,7 @@ pub(super) fn original_range(edits: &[DelimitEdit], range: Range<usize>) -> Rang
             if at == edit.output_end {
                 return edit.input_end;
             }
-            shift = edit.input_end as isize - edit.output_end as isize;
+            shift += edit.input_end as isize - edit.output_end as isize;
         }
         (at as isize + shift).max(0) as usize
     }
