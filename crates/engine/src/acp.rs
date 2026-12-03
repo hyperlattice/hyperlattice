@@ -16,6 +16,7 @@ use std::borrow::Cow;
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamEnvelope<'a> {
+    id: Option<serde::de::IgnoredAny>,
     #[serde(borrow)]
     method: Option<Cow<'a, str>>,
     params: Option<StreamParams<'a>>,
@@ -395,6 +396,7 @@ async fn run_connected(
                         continue;
                     }
                     if let Ok(envelope) = serde_json::from_str::<StreamEnvelope<'_>>(trimmed)
+                        && envelope.id.is_none()
                         && envelope.method.as_deref() == Some("session/update")
                         && let Some(params) = envelope.params
                         && client.stream_update(params, false)
@@ -567,6 +569,7 @@ impl AcpClient {
                 continue;
             }
             if let Ok(envelope) = serde_json::from_str::<StreamEnvelope<'_>>(trimmed)
+                && envelope.id.is_none()
                 && envelope.method.as_deref() == Some("session/update")
                 && let Some(params) = envelope.params
                 && self.stream_update(params, suppress_replay)
