@@ -598,7 +598,7 @@ fn open_shell(
 
     let output = actions.clone();
     std::thread::spawn(move || {
-        let mut bytes = [0; 8192];
+        let mut bytes = [0; 65_536];
         while let Ok(count) = reader.read(&mut bytes) {
             if count == 0
                 || output
