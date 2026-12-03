@@ -15,6 +15,7 @@ use tokio::process::Child;
 use tokio::sync::mpsc;
 
 const STDERR_LINES: usize = 20;
+const MAX_STDERR_LINE_BYTES: usize = 4096;
 
 pub(crate) type BoxedReader = Pin<Box<dyn AsyncRead + Send>>;
 pub(crate) type BoxedWriter = Pin<Box<dyn AsyncWrite + Send>>;
@@ -71,6 +72,38 @@ impl<R: AsyncRead + Unpin> RpcLines<R> {
                 return String::from_utf8(bytes)
                     .map(Some)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+            }
+        }
+    }
+
+    async fn next_lossy_line(&mut self, limit: usize) -> std::io::Result<Option<String>> {
+        loop {
+            let (count, newline) = {
+                let available = self.reader.fill_buf().await?;
+                if available.is_empty() {
+                    if self.pending.is_empty() {
+                        return Ok(None);
+                    }
+                    let mut bytes = std::mem::take(&mut self.pending);
+                    if bytes.ends_with(b"\r") {
+                        bytes.pop();
+                    }
+                    return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+                }
+                let newline = memchr::memchr(b'\n', available);
+                let count = newline.map_or(available.len(), |index| index + 1);
+                let content = count - usize::from(newline.is_some());
+                let copy = content.min(limit.saturating_sub(self.pending.len()));
+                self.pending.extend_from_slice(&available[..copy]);
+                (count, newline.is_some())
+            };
+            self.reader.consume(count);
+            if newline {
+                let mut bytes = std::mem::take(&mut self.pending);
+                if bytes.ends_with(b"\r") {
+                    bytes.pop();
+                }
+                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
             }
         }
     }
@@ -245,7 +278,7 @@ fn spawn_process(command: &AgentCommand, cwd: &Path, label: &str) -> Result<Tran
         let capture = Arc::clone(&stderr_buf);
         tokio::spawn(async move {
             let mut lines = RpcLines::new(stderr);
-            while let Ok(Some(line)) = lines.next_line().await {
+            while let Ok(Some(line)) = lines.next_lossy_line(MAX_STDERR_LINE_BYTES).await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -499,5 +532,26 @@ mod tests {
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("first"));
         assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("second"));
         assert_eq!(lines.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn lossy_lines_truncate_oversized_records_and_continue() {
+        let mut input = vec![b'x'; MAX_STDERR_LINE_BYTES + 8];
+        input.extend_from_slice(b"\nnext\n");
+        let mut lines = RpcLines::new(&input[..]);
+        let first = lines
+            .next_lossy_line(MAX_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), MAX_STDERR_LINE_BYTES);
+        assert_eq!(
+            lines
+                .next_lossy_line(MAX_STDERR_LINE_BYTES)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("next")
+        );
     }
 }
