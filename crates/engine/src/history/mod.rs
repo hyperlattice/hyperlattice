@@ -1,6 +1,7 @@
 mod claude;
 mod codex;
 mod devin;
+pub mod search;
 
 use chrono::{DateTime, Utc};
 use hl_core::{

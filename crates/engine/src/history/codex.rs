@@ -169,7 +169,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     Ok(build(lines(path, markers)?))
 }
 
-fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
+pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
     let mut builder = Builder::default();
     for entry in entries {
         if entry.kind.as_deref() != Some("response_item") {
@@ -213,7 +213,7 @@ fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
 }
 
 #[derive(Default)]
-struct Record {
+pub(super) struct Record {
     kind: Option<String>,
     payload: Option<Payload>,
 }
