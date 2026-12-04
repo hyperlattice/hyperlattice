@@ -1,0 +1,280 @@
+use crate::app::{Action, UpdateCx, ViewCx};
+use crate::commands::Command;
+use crate::keymap::Keymap;
+use crate::layout::Layout;
+use crate::model::Model;
+use crate::theme::Theme;
+use crate::{paths, theme::Role, ui};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Mouse(MouseEvent),
+}
+
+const SIDEBAR_TOGGLE: &str = "≡";
+const CHAT_TOGGLE: &str = "+ Chat";
+const GAP: u16 = 2;
+const SPLIT_TOGGLE: &str = "terminal.toggle";
+
+struct Item {
+    rect: Rect,
+    line: Line<'static>,
+    command: Option<&'static str>,
+}
+
+fn usage_meter(model: &Model, theme: &Theme) -> Option<Line<'static>> {
+    let session = model.active_session()?;
+    let windows = model.usage.get(&session.account)?.windows();
+    let mut spans = Vec::new();
+    for window in windows {
+        if !spans.is_empty() {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(
+            format!("{} ", ui::window_name(&window.label)),
+            theme.fg(Role::TextFaint),
+        ));
+        spans.push(Span::styled(
+            format!("{:.0}%", window.used_pct),
+            theme.fg(ui::usage_role(window.used_pct)),
+        ));
+    }
+    (!spans.is_empty()).then(|| Line::from(spans))
+}
+
+fn split_hint(layout: &Layout, keymap: &Keymap, theme: &Theme) -> Option<Line<'static>> {
+    let key = ui::key_label(keymap, SPLIT_TOGGLE)?;
+    let what = if layout.terminal.is_some() {
+        " to close split"
+    } else {
+        " to split"
+    };
+    Some(Line::from(vec![
+        Span::styled(key, theme.fg(Role::Accent)),
+        Span::styled(what, theme.fg(Role::TextFaint)),
+    ]))
+}
+
+fn attention_meter(model: &Model, theme: &Theme) -> Option<Line<'static>> {
+    let count = model.attention_count();
+    (count > 0).then(|| {
+        Line::from(vec![
+            Span::styled("! ", theme.fg(Role::Warning)),
+            Span::styled(count.to_string(), theme.fg(Role::Warning)),
+        ])
+    })
+}
+
+fn right_items(
+    model: &Model,
+    layout: &Layout,
+    keymap: &Keymap,
+    theme: &Theme,
+    area: Rect,
+) -> Vec<Item> {
+    let mut lines: Vec<(Line<'static>, &'static str)> = attention_meter(model, theme)
+        .map(|line| (line, "session.nextAttention"))
+        .into_iter()
+        .chain(usage_meter(model, theme).map(|line| (line, "usage.open")))
+        .chain(split_hint(layout, keymap, theme).map(|line| (line, SPLIT_TOGGLE)))
+        .collect();
+    let total = |lines: &[(Line<'static>, &'static str)]| {
+        lines
+            .iter()
+            .map(|(line, _)| line.width() as u16 + GAP)
+            .sum::<u16>()
+    };
+    while total(&lines) > area.width / 2 {
+        let removable = lines
+            .iter()
+            .position(|(_, command)| *command != "session.nextAttention")
+            .unwrap_or(0);
+        lines.remove(removable);
+    }
+    let mut x = area.right() - total(&lines);
+    lines
+        .into_iter()
+        .map(|(line, command)| {
+            let width = line.width() as u16;
+            let rect = Rect::new(x, area.y, width, 1);
+            x += width + GAP;
+            Item {
+                rect,
+                line,
+                command: Some(command),
+            }
+        })
+        .collect()
+}
+
+fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: u16) -> Vec<Item> {
+    let mut items = Vec::new();
+    let mut x = area.x + 1;
+    let mut add =
+        |text: String, role: Role, bold: bool, command: Option<&'static str>, gap: u16| {
+            let width = (text.width() as u16).min(limit.saturating_sub(x));
+            if width == 0 {
+                return;
+            }
+            let mut style = theme.fg(role);
+            if bold {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            items.push(Item {
+                rect: Rect::new(x, area.y, width, 1),
+                line: Line::styled(text, style),
+                command,
+            });
+            x += width + gap;
+        };
+    if layout.header_sidebar_toggle {
+        add(
+            SIDEBAR_TOGGLE.into(),
+            Role::TextMuted,
+            false,
+            Some("sidebar.toggle"),
+            GAP,
+        );
+    }
+    if !layout.chat_shown {
+        add(
+            CHAT_TOGGLE.into(),
+            Role::Accent,
+            false,
+            Some("chat.toggle"),
+            GAP,
+        );
+    }
+    let Some(session) = model.active_session() else {
+        add("Hyperlattice".into(), Role::HeaderTitle, true, None, GAP);
+        return items;
+    };
+    add(session.title.clone(), Role::HeaderTitle, true, None, GAP);
+    if layout.show_project_badge {
+        add(
+            paths::display(&session.cwd),
+            Role::TextFaint,
+            false,
+            None,
+            GAP,
+        );
+    }
+    if let Some(branch) = &session.branch {
+        let label = if session.worktree {
+            format!("{branch} [wt]")
+        } else {
+            branch.clone()
+        };
+        add(label, Role::TextMuted, false, Some("git.branch"), GAP);
+    }
+    items
+}
+
+fn items(model: &Model, layout: &Layout, keymap: &Keymap, theme: &Theme) -> Vec<Item> {
+    let area = Rect::new(layout.header.x, layout.header.y, layout.header.width, 1);
+    let right = right_items(model, layout, keymap, theme, area);
+    let limit = right
+        .first()
+        .map_or(area.right(), |item| item.rect.x.saturating_sub(GAP));
+    let mut all = left_items(model, layout, theme, area, limit);
+    all.extend(right);
+    all
+}
+
+pub fn update(Msg::Mouse(mouse): Msg, cx: &UpdateCx) -> Vec<Action> {
+    if mouse.kind != MouseEventKind::Down(MouseButton::Left) || cx.layout.header.is_empty() {
+        return Vec::new();
+    }
+    items(cx.model, cx.layout, cx.keymap, cx.theme)
+        .into_iter()
+        .find(|item| ui::contains(item.rect, mouse.column, mouse.row))
+        .and_then(|item| item.command)
+        .map(|command| Action::Command(Command::new(command)))
+        .into_iter()
+        .collect()
+}
+
+pub fn view(cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    buf.set_style(area, cx.theme.pair(Role::TextMuted, Role::HeaderBg));
+    for item in items(cx.model, cx.layout, cx.keymap, cx.theme) {
+        buf.set_line(item.rect.x, item.rect.y, &item.line, item.rect.width);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{Action, Effect, update};
+    use crate::testing::{booted, press, render};
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    fn click(column: u16, row: u16) -> Action {
+        Action::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn the_header_toggle_reopens_the_sidebar() {
+        let mut state = booted(100, 30);
+        assert!(render(&state).starts_with(" ≡  Workspace"));
+        let effects = update(&mut state, click(1, 0));
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert!(render(&state).starts_with(" Chats"));
+        press(&mut state, "ctrl+b");
+        assert!(render(&state).starts_with(" ≡  Workspace"));
+    }
+
+    #[test]
+    fn the_usage_meter_shows_the_active_account_and_opens_the_usage_card() {
+        let mut state = booted(120, 30);
+        let screen = render(&state);
+        let header = screen.lines().next().unwrap();
+        assert!(header.contains("5h 40%  Week 55%"));
+        let meter = header.chars().take_while(|c| *c != '%').count() as u16;
+        update(&mut state, click(meter, 0));
+        let screen = render(&state);
+        assert!(screen.contains("╭ Accounts & usage"));
+        assert!(screen.contains("Tokens  612K last 5h  ·  39M last 7 days"));
+        update(&mut state, click(0, 29));
+        assert!(!render(&state).contains("╭ Accounts & usage"));
+    }
+
+    #[test]
+    fn the_header_has_no_buttons_that_repeat_keyboard_shortcuts() {
+        let state = booted(160, 30);
+        let screen = render(&state);
+        let header = screen.lines().next().unwrap();
+        assert!(header.contains("Week 55%"), "{header}");
+        for button in ["+ New", "Search", "?"] {
+            assert!(!header.contains(button), "{header}");
+        }
+    }
+
+    #[test]
+    fn the_top_right_tells_how_to_split_and_clicking_it_splits() {
+        let mut state = booted(160, 30);
+        let screen = render(&state);
+        let header = screen.lines().next().unwrap();
+        assert!(header.trim_end().ends_with("Ctrl+T to split"), "{header}");
+        let hint = header.find("Ctrl+T").unwrap() as u16;
+        update(&mut state, click(hint, 0));
+        let screen = render(&state);
+        assert!(screen.contains("[1] New chat"), "{screen}");
+        let header = screen.lines().next().unwrap();
+        assert!(
+            header.trim_end().ends_with("Ctrl+T to close split"),
+            "{header}"
+        );
+        press(&mut state, "ctrl+t");
+        assert!(!render(&state).contains("[1] New chat"));
+    }
+}
