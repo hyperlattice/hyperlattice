@@ -14,6 +14,7 @@ pub struct ToolCheck {
     pub found: bool,
     pub detail: String,
     pub install: &'static str,
+    path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,12 +42,18 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
         AccountSlot::ClaudeMain,
         AccountSlot::DevinMain,
     ];
+    let tools: Vec<_> = ["codex", "claude", "devin"].into_iter().map(tool).collect();
     let accounts = slots
         .into_iter()
         .map(|slot| {
             let id = slot.id();
-            let signed_in = profiles.credentials_present(id);
             let official_cli_sign_in = profiles.adopted(id);
+            let provider = slot.provider();
+            let path = tools
+                .iter()
+                .find(|tool| tool.name == provider.slug())
+                .and_then(|tool| tool.path.as_deref());
+            let signed_in = account_signed_in(&profiles, id, provider, official_cli_sign_in, path);
             let detail = if signed_in {
                 if profiles.adopted(id) {
                     "using the existing CLI login"
@@ -57,7 +64,7 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
                 "not signed in"
             };
             AccountCheck {
-                provider: slot.provider(),
+                provider,
                 label: slot.label(),
                 signed_in,
                 official_cli_sign_in,
@@ -68,7 +75,7 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
     SetupReport {
         config: paths.config.clone(),
         data: paths.data.clone(),
-        tools: ["codex", "claude", "devin"].into_iter().map(tool).collect(),
+        tools,
         support: ["git", "gh", "npx"].into_iter().map(tool).collect(),
         accounts,
     }
@@ -171,7 +178,15 @@ pub fn run(paths: Paths, adopt: bool, check_only: bool) -> io::Result<()> {
     };
     sign_in(account.provider)?;
     let profiles = Profiles::load(paths.data, adopt);
-    if profiles.credentials_present(main_slot(account.provider).id()) {
+    let id = main_slot(account.provider).id();
+    let path = find_executable(sign_in_command(account.provider)[0]);
+    if account_signed_in(
+        &profiles,
+        id,
+        account.provider,
+        profiles.adopted(id),
+        path.as_deref(),
+    ) {
         println!(
             "{} is connected. Run `hyperlattice` to start.",
             account.provider.name()
@@ -197,6 +212,7 @@ fn tool(name: &'static str) -> ToolCheck {
             found: false,
             detail: "not found on PATH".into(),
             install: install_hint(name),
+            path: None,
         };
     };
     ToolCheck {
@@ -204,6 +220,7 @@ fn tool(name: &'static str) -> ToolCheck {
         found: true,
         detail: version(&path).unwrap_or_else(|| format!("found at {}", path.display())),
         install: install_hint(name),
+        path: Some(path),
     }
 }
 
@@ -241,9 +258,9 @@ fn is_executable(path: &std::path::Path) -> bool {
     path.is_file()
 }
 
-fn version(path: &std::path::Path) -> Option<String> {
+fn command_output(path: &std::path::Path, args: &[&str]) -> Option<std::process::Output> {
     let mut child = Command::new(path)
-        .arg("--version")
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -252,15 +269,7 @@ fn version(path: &std::path::Path) -> Option<String> {
     let deadline = Instant::now() + VERSION_TIMEOUT;
     loop {
         match child.try_wait().ok()? {
-            Some(_) => {
-                let output = child.wait_with_output().ok()?;
-                if !output.status.success() {
-                    return None;
-                }
-                let text = String::from_utf8_lossy(&output.stdout);
-                let version = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-                return Some(format!("{} · {}", path.display(), version));
-            }
+            Some(_) => return child.wait_with_output().ok(),
             None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             None => {
                 let _ = child.kill();
@@ -268,6 +277,45 @@ fn version(path: &std::path::Path) -> Option<String> {
                 return None;
             }
         }
+    }
+}
+
+fn version(path: &std::path::Path) -> Option<String> {
+    let output = command_output(path, &["--version"])?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(format!("{} · {}", path.display(), version))
+}
+
+fn account_signed_in(
+    profiles: &Profiles,
+    id: hl_core::AccountId,
+    provider: ProviderId,
+    official: bool,
+    path: Option<&std::path::Path>,
+) -> bool {
+    profiles.credentials_present(id)
+        || official && path.is_some_and(|path| cli_signed_in(provider, path))
+}
+
+fn cli_signed_in(provider: ProviderId, path: &std::path::Path) -> bool {
+    match provider {
+        ProviderId::Codex => {
+            command_output(path, &["login", "status"]).is_some_and(|output| output.status.success())
+        }
+        ProviderId::Claude => {
+            std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|key| !key.is_empty())
+                || command_output(path, &["auth", "status", "--json"])
+                    .filter(|output| output.status.success())
+                    .and_then(|output| {
+                        serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()
+                    })
+                    .is_some_and(|status| status["loggedIn"].as_bool() == Some(true))
+        }
+        ProviderId::Devin => false,
     }
 }
 
@@ -338,6 +386,7 @@ mod tests {
                 found: false,
                 detail: "not found on PATH".into(),
                 install: "install codex",
+                path: None,
             }],
             support: Vec::new(),
             accounts: vec![AccountCheck {
@@ -352,6 +401,34 @@ mod tests {
         assert!(text.contains("install: install codex"));
         assert!(text.contains("rerun `hyperlattice setup`"));
         assert!(text.contains("connect at least one account"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_status_detects_non_file_credentials() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let codex = dir.path().join("codex");
+        std::fs::write(
+            &codex,
+            r#"#!/bin/sh
+test "$1 $2" = 'login status'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(cli_signed_in(ProviderId::Codex, &codex));
+
+        let claude = dir.path().join("claude");
+        std::fs::write(
+            &claude,
+            r#"#!/bin/sh
+test "$1 $2 $3" = 'auth status --json' && printf '{"loggedIn":true}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(cli_signed_in(ProviderId::Claude, &claude));
     }
 
     #[test]

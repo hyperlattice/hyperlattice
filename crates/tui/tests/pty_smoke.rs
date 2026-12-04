@@ -508,7 +508,7 @@ fn setup_guides_a_first_sign_in_with_the_official_cli() {
     let codex = bin.join("codex");
     fs::write(
         &codex,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 1.0.0'; exit 0; fi\nif [ \"$1\" = \"login\" ]; then mkdir -p \"$HOME/.codex\" && echo '{}' > \"$HOME/.codex/auth.json\"; exit 0; fi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 1.0.0'; exit 0; fi\nif [ \"$1\" = \"login\" ] && [ \"$2\" = \"status\" ]; then test -f \"$HOME/.codex/auth.json\"; exit $?; fi\nif [ \"$1\" = \"login\" ]; then mkdir -p \"$HOME/.codex\" && echo '{}' > \"$HOME/.codex/auth.json\"; exit 0; fi\nexit 1\n",
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
