@@ -456,7 +456,7 @@ fn compact_number(value: f64) -> String {
         return "0".into();
     }
     let magnitude = value.abs();
-    if magnitude >= 1_000_000.0 || magnitude < 0.01 {
+    if !(0.01..1_000_000.0).contains(&magnitude) {
         format!("{value:.1e}")
     } else if magnitude >= 100.0 {
         format!("{value:.0}")

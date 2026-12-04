@@ -6,6 +6,7 @@ pub struct Row {
     wrapped: bool,
     dirty: bool,
     fresh_len: u16,
+    plain: bool,
 }
 
 static EMPTY_CELL: crate::Cell = crate::Cell::empty();
@@ -17,6 +18,7 @@ impl Row {
             wrapped: false,
             dirty: false,
             fresh_len: cols,
+            plain: true,
         }
     }
 
@@ -38,6 +40,7 @@ impl Row {
             for cell in &mut self.cells {
                 cell.clear(attrs);
             }
+            self.plain = true;
         }
         self.wrapped = false;
     }
@@ -73,6 +76,7 @@ impl Row {
 
     pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::Cell> {
         self.materialize();
+        self.plain = false;
         self.cells.get_mut(usize::from(col))
     }
 
@@ -94,30 +98,44 @@ impl Row {
         let mut written = 0usize;
         if self.dirty && start > self.fresh_len.into() {
             for index in usize::from(self.fresh_len)..start {
-                self.cells[index].clear(crate::attrs::Attrs::default());
+                if self.plain {
+                    self.cells[index].clear_plain(crate::attrs::Attrs::default());
+                } else {
+                    self.cells[index].clear(crate::attrs::Attrs::default());
+                }
             }
             self.fresh_len = col;
         }
-        let valid = if self.dirty {
-            usize::from(self.fresh_len).saturating_sub(start).min(available)
-        } else {
-            available
-        };
-        while written < valid {
-            let index = start + written;
-            let cell = &self.cells[index];
-            if cell.is_wide() || cell.is_wide_continuation() {
-                break;
+        if self.plain {
+            for (cell, &byte) in self.cells[start..start + available]
+                .iter_mut()
+                .zip(&bytes[..available])
+            {
+                cell.set_plain_ascii(byte, attrs);
             }
-            let byte = bytes[written];
-            self.cells[index].set_ascii(byte, attrs);
-            written += 1;
-        }
-        if written == valid {
-            while written < available {
+            written = available;
+        } else {
+            let valid = if self.dirty {
+                usize::from(self.fresh_len).saturating_sub(start).min(available)
+            } else {
+                available
+            };
+            while written < valid {
                 let index = start + written;
-                self.cells[index].set_ascii(bytes[written], attrs);
+                let cell = &self.cells[index];
+                if cell.is_wide() || cell.is_wide_continuation() {
+                    break;
+                }
+                let byte = bytes[written];
+                self.cells[index].set_ascii(byte, attrs);
                 written += 1;
+            }
+            if written == valid {
+                while written < available {
+                    let index = start + written;
+                    self.cells[index].set_ascii(bytes[written], attrs);
+                    written += 1;
+                }
             }
         }
         if self.dirty && written > 0 {
@@ -131,6 +149,7 @@ impl Row {
 
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
         self.materialize();
+        self.plain &= cell.is_plain();
         self.cells.insert(usize::from(i), cell);
         self.wrapped = false;
     }
@@ -163,6 +182,9 @@ impl Row {
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
+        if usize::from(len) > self.cells.len() {
+            self.plain &= cell.is_plain();
+        }
         self.cells.resize(usize::from(len), cell);
         self.fresh_len = self.fresh_len.min(len);
         self.wrapped = false;

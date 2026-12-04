@@ -256,10 +256,8 @@ impl PartialEq for Cell {
     /// Note that cells with no symbol (i.e., `Cell::EMPTY`) are considered equal to cells with a
     /// single space symbol. This is to ensure that empty cells are treated uniformly,
     /// regardless of how they were created
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        // Treat None and Some(" ") as equal
-        let symbols_eq = self.symbol() == other.symbol();
-
         #[cfg(feature = "underline-color")]
         let underline_color_eq = self.underline_color == other.underline_color;
         #[cfg(not(feature = "underline-color"))]
@@ -268,13 +266,14 @@ impl PartialEq for Cell {
         #[allow(deprecated)]
         let skip_eq = self.skip == other.skip;
 
-        symbols_eq
-            && underline_color_eq
-            && skip_eq
-            && self.fg == other.fg
+        // Treat None and Some(" ") as equal
+        self.fg == other.fg
             && self.bg == other.bg
             && self.modifier == other.modifier
             && self.diff_option == other.diff_option
+            && underline_color_eq
+            && skip_eq
+            && self.symbol() == other.symbol()
     }
 }
 
