@@ -163,6 +163,7 @@ async fn main() -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
+                    scan_history: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: Some(cwd.clone()),
@@ -209,6 +210,7 @@ async fn main() -> Result<()> {
                 data: paths.data.clone(),
                 adopt: adopt_defaults,
                 workspace,
+                scan_history: true,
             }),
             true,
         ),
