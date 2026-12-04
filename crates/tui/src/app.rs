@@ -10,7 +10,7 @@ use crate::{
     composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
     terminal, transcript, tree, ui,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, LoginMethod,
     NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId, ProviderId,
@@ -20,7 +20,7 @@ use hl_core::{
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 pub type ActionSender = tokio::sync::mpsc::UnboundedSender<Action>;
@@ -261,6 +261,13 @@ pub struct AppOptions {
     pub actions: ActionSender,
 }
 
+#[derive(Clone, Debug)]
+struct PendingGlobalSearch {
+    query: String,
+    waiting: HashSet<SessionId>,
+    deadline: DateTime<Utc>,
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -298,6 +305,7 @@ pub struct AppState {
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
+    pending_global_search: Option<PendingGlobalSearch>,
 }
 
 macro_rules! cx {
@@ -372,6 +380,7 @@ impl AppState {
             last_prompts: std::collections::HashMap::new(),
             context_alerts: HashMap::new(),
             auto_verify: options.prefs.auto_verify,
+            pending_global_search: None,
         };
         state.relayout();
         state
@@ -806,7 +815,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Tick(now) => {
             state.model.now = now;
-            notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state))
+            let mut actions = notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state));
+            actions.extend(pump_pending_global_search(state, None));
+            actions
         }
         Action::Engine(event) => on_engine(state, event),
         Action::Command(command) => on_command(state, command),
@@ -1310,6 +1321,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .map_or_else(|| "A session".to_owned(), |meta| meta.title.clone())
     };
     let mut touches_active = false;
+    let history_session = match &event {
+        EngineEvent::History { session, .. } => Some(*session),
+        _ => None,
+    };
     match &event {
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -1474,6 +1489,9 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         _ => None,
     };
     state.model.apply(event);
+    if history_session.is_some() {
+        follow_ups.extend(pump_pending_global_search(state, history_session));
+    }
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
         && state.auto_verify.iter().any(|cwd| cwd == &meta.cwd)
@@ -1732,8 +1750,27 @@ fn transcript_search_snippet(
             } => {
                 search_snippet(command, lower_query).or_else(|| search_snippet(output, lower_query))
             }
+            Item::Tool(call) => search_snippet(&call.title, lower_query).or_else(|| {
+                call.content.iter().find_map(|part| match part {
+                    hl_core::ToolContent::Text(text) => search_snippet(text, lower_query),
+                    hl_core::ToolContent::Diff(diff) => search_snippet(&diff.new_text, lower_query)
+                        .or_else(|| {
+                            diff.old_text
+                                .as_deref()
+                                .and_then(|old| search_snippet(old, lower_query))
+                        }),
+                    hl_core::ToolContent::Terminal(terminal) => {
+                        search_snippet(&terminal.command, lower_query)
+                            .or_else(|| search_snippet(&terminal.output, lower_query))
+                    }
+                })
+            }),
             Item::Error(error) => search_snippet(&error.message, lower_query),
-            Item::Diff(diff) => search_snippet(&diff.new_text, lower_query),
+            Item::Diff(diff) => search_snippet(&diff.new_text, lower_query).or_else(|| {
+                diff.old_text
+                    .as_deref()
+                    .and_then(|old| search_snippet(old, lower_query))
+            }),
             _ => None,
         }
     })
@@ -1769,12 +1806,57 @@ fn global_search_results(state: &AppState, query: &str) -> Vec<picker::Item> {
         } else {
             content.push(item);
         }
-        if titles.len() + content.len() >= 200 {
-            break;
-        }
     }
     titles.extend(content);
+    titles.truncate(200);
     titles
+}
+
+fn pump_pending_global_search(state: &mut AppState, loaded: Option<SessionId>) -> Vec<Action> {
+    let ready = {
+        let Some(pending) = state.pending_global_search.as_mut() else {
+            return Vec::new();
+        };
+        if let Some(session) = loaded {
+            pending.waiting.remove(&session);
+        }
+        pending.waiting.is_empty() || state.model.now >= pending.deadline
+    };
+    if !ready {
+        return Vec::new();
+    }
+    let pending = state
+        .pending_global_search
+        .take()
+        .expect("pending global search");
+    open_global_search(state, &pending.query)
+}
+
+fn start_global_search(state: &mut AppState, query: &str) -> Vec<Action> {
+    let missing: Vec<_> = state
+        .model
+        .sessions()
+        .filter(|session| !state.model.transcripts.contains_key(&session.id))
+        .map(|session| session.id)
+        .collect();
+    if missing.is_empty() {
+        return open_global_search(state, query);
+    }
+    state.pending_global_search = Some(PendingGlobalSearch {
+        query: query.to_owned(),
+        waiting: missing.iter().copied().collect(),
+        deadline: state.model.now + Duration::seconds(2),
+    });
+    let mut actions = vec![notice(
+        NoticeLevel::Info,
+        "Loading chat history for search…",
+    )];
+    actions.extend(
+        missing
+            .into_iter()
+            .map(|session| Action::Effect(Effect::Engine(EngineCommand::LoadHistory { session }))),
+    );
+    actions
 }
 
 fn open_global_search(state: &AppState, query: &str) -> Vec<Action> {
@@ -2454,7 +2536,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         }),
         "session.prev" => step_session(-1).map(|action| vec![action]),
         "session.search" => match command.arg.as_deref().map(str::trim) {
-            Some(query) if !query.is_empty() => Some(open_global_search(state, query)),
+            Some(query) if !query.is_empty() => Some(start_global_search(state, query)),
             _ => Some(vec![Action::OpenPicker(picker::Spec {
                 title: "Search all chats".into(),
                 kind: picker::Kind::Input {
@@ -3109,7 +3191,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             }))]
         }
         Purpose::GlobalSearch if !value.trim().is_empty() => {
-            open_global_search(state, value.trim())
+            start_global_search(state, value.trim())
         }
         Purpose::GlobalSearchResult | Purpose::ResumeSession => {
             vec![Action::Command(Command::with_arg("session.select", value))]
@@ -4446,9 +4528,17 @@ mod tests {
         );
     }
 
+    fn mark_histories_loaded(state: &mut AppState) {
+        let sessions: Vec<_> = state.model.sessions().map(|session| session.id).collect();
+        for session in sessions {
+            state.model.transcripts.entry(session).or_default();
+        }
+    }
+
     #[test]
     fn search_all_finds_transcript_text_and_jumps_to_the_chat() {
         let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
         let target = state.model.sessions().nth(1).expect("target session").id;
         let title = state
             .model
@@ -4472,6 +4562,74 @@ mod tests {
 
         press(&mut state, "enter");
         assert_eq!(state.model.active, Some(target));
+    }
+
+    #[test]
+    fn search_all_waits_for_unloaded_history() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        state.model.transcripts.remove(&target);
+
+        type_text(&mut state, "/search-all zxqneedle");
+        press(&mut state, "enter");
+        assert!(!render(&state).contains("Chats matching"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: target,
+                events: vec![AgentEvent::UserMessage(
+                    "zxqneedle in unloaded history".into(),
+                )],
+            }),
+        );
+        assert!(render(&state).contains("Chats matching"));
+    }
+
+    #[test]
+    fn search_all_finds_tool_output_and_removed_diff_text() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: target,
+                event: AgentEvent::ToolCall(hl_core::ToolCall {
+                    id: hl_core::ToolCallId::new("tool"),
+                    kind: hl_core::ToolKind::Execute,
+                    title: "run".into(),
+                    status: hl_core::ToolStatus::Completed,
+                    content: vec![hl_core::ToolContent::Terminal(Box::new(
+                        hl_core::TerminalOutput {
+                            command: "printf hidden".into(),
+                            output: "terminal-zxqneedle".into(),
+                            exit_code: Some(0),
+                        },
+                    ))],
+                }),
+            }),
+        );
+        type_text(&mut state, "/search-all terminal-zxqneedle");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Chats matching"));
+        press(&mut state, "esc");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: target,
+                event: AgentEvent::Diff(hl_core::FileDiff {
+                    path: PathBuf::from("src/lib.rs"),
+                    old_text: Some("removed-zxqneedle".into()),
+                    new_text: String::new(),
+                }),
+            }),
+        );
+        type_text(&mut state, "/search-all removed-zxqneedle");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Chats matching"));
     }
 
     #[test]
