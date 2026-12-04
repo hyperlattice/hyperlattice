@@ -1852,6 +1852,61 @@ mod tests {
         assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), text);
     }
 
+    fn assert_plain_row(screen: &vt100::Screen, row: u16, expected: &str) {
+        let (_, cols) = screen.size();
+        let mut text = String::new();
+        for col in 0..cols {
+            let cell = screen.cell(row, col).unwrap();
+            assert!(!cell.is_wide(), "row {row} col {col} is wide");
+            assert!(
+                !cell.is_wide_continuation(),
+                "row {row} col {col} is a wide continuation"
+            );
+            text.push_str(if cell.has_contents() {
+                cell.contents()
+            } else {
+                " "
+            });
+        }
+        assert_eq!(text.trim_end(), expected);
+    }
+
+    #[test]
+    fn ascii_overwrites_wide_and_combining_cells_cleanly() {
+        let mut parser = vt100::Parser::new(2, 10, 0);
+        parser.process("🙂🙂e\u{301}\u{302}\u{303}\u{304}\u{305}x\rabcdefgh".as_bytes());
+        assert_plain_row(parser.screen(), 0, "abcdefgh");
+
+        let mut parser = vt100::Parser::new(2, 10, 0);
+        parser.process("🙂🙂🙂\x1b[2K\x1b[5Gz".as_bytes());
+        assert_plain_row(parser.screen(), 0, "    z");
+
+        let mut parser = vt100::Parser::new(2, 10, 0);
+        parser.process("🙂🙂🙂\x1b[44m\x1b[2K\x1b[0m\rab".as_bytes());
+        assert_plain_row(parser.screen(), 0, "ab");
+        assert_eq!(
+            parser.screen().cell(0, 2).unwrap().bgcolor(),
+            vt100::Color::Idx(4)
+        );
+    }
+
+    #[test]
+    fn recycled_scrollback_rows_drop_wide_and_combining_cells() {
+        let mut parser = vt100::Parser::new(2, 10, 2);
+        let wide = format!("🙂🙂e{}x\r\n", "\u{301}".repeat(8));
+        for _ in 0..3 {
+            parser.process(wide.as_bytes());
+        }
+        for index in 0..8 {
+            parser.process(format!("\x1b[3G{index}\r\n").as_bytes());
+        }
+        assert_plain_row(parser.screen(), 0, "  7");
+        assert_plain_row(parser.screen(), 1, "");
+        parser.screen_mut().set_scrollback(2);
+        assert_plain_row(parser.screen(), 0, "  5");
+        assert_plain_row(parser.screen(), 1, "  6");
+    }
+
     #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
         let mut state = booted(100, 30);
