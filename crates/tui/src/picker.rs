@@ -165,7 +165,50 @@ struct Open {
     spec: Spec,
     selected: usize,
     input: String,
-    filtered: Vec<usize>,
+    filter: Narrowing,
+}
+
+/// Matches for a chain of queries where each query contains the previous one,
+/// so a narrowing keystroke only rescans the previous matches.
+#[derive(Clone, Debug, Default)]
+struct Narrowing {
+    levels: Vec<Level>,
+}
+
+#[derive(Clone, Debug)]
+struct Level {
+    query: String,
+    matches: Vec<usize>,
+}
+
+impl Narrowing {
+    fn matches(&self) -> &[usize] {
+        self.levels.last().map_or(&[], |level| &level.matches)
+    }
+
+    fn update(&mut self, query: String, len: usize, mut hit: impl FnMut(usize, &str) -> bool) {
+        while self
+            .levels
+            .last()
+            .is_some_and(|level| !query.contains(level.query.as_str()))
+        {
+            self.levels.pop();
+        }
+        if self.levels.last().is_some_and(|level| level.query == query) {
+            return;
+        }
+        let matches = match self.levels.last() {
+            Some(base) => base
+                .matches
+                .iter()
+                .copied()
+                .filter(|&index| hit(index, &query))
+                .collect(),
+            None if query.is_empty() => (0..len).collect(),
+            None => (0..len).filter(|&index| hit(index, &query)).collect(),
+        };
+        self.levels.push(Level { query, matches });
+    }
 }
 
 impl Open {
@@ -178,7 +221,7 @@ impl Open {
             spec,
             selected: 0,
             input,
-            filtered: Vec::new(),
+            filter: Narrowing::default(),
         };
         open.refilter();
         open
@@ -193,21 +236,22 @@ impl Open {
 
     fn refilter(&mut self) {
         let query = self.input.to_lowercase();
-        self.filtered = self
-            .source_items()
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
-            .map(|(index, _)| index)
-            .collect();
+        let items = match &self.spec.kind {
+            Kind::List(items) | Kind::Search { items, .. } => items.as_slice(),
+            Kind::Input { .. } => &[],
+        };
+        self.filter.update(query, items.len(), |index, query| {
+            items[index].lower_label.contains(query)
+        });
     }
 
     fn len(&self) -> usize {
-        self.filtered.len()
+        self.filter.matches().len()
     }
 
     fn item(&self, index: usize) -> Option<&Item> {
-        self.filtered
+        self.filter
+            .matches()
             .get(index)
             .and_then(|source| self.source_items().get(*source))
     }
@@ -415,7 +459,8 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     let first = first_visible(open.selected, list);
     for (row, item) in (list.y..list.bottom()).zip(
-        open.filtered
+        open.filter
+            .matches()
             .iter()
             .skip(first)
             .filter_map(|index| open.source_items().get(*index)),
@@ -447,9 +492,9 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, Purpose, Spec};
+    use super::{Item, Kind, Narrowing, Purpose, Spec};
     use crate::app::{Action, Effect, update};
-    use crate::testing::{empty, press, render};
+    use crate::testing::{empty, press, render, type_text};
     use hl_core::EngineCommand;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -488,5 +533,140 @@ mod tests {
                 root: "path-19".into()
             })]
         );
+    }
+
+    fn open_search(state: &mut crate::app::AppState, labels: &[&str]) {
+        update(
+            state,
+            Action::OpenPicker(Spec {
+                title: "Find".into(),
+                kind: Kind::Search {
+                    items: labels
+                        .iter()
+                        .map(|label| Item::new(*label, *label))
+                        .collect(),
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+    }
+
+    fn shown(state: &crate::app::AppState, labels: &[&str]) -> Vec<String> {
+        let screen = render(state);
+        labels
+            .iter()
+            .filter(|label| {
+                screen
+                    .lines()
+                    .any(|line| line.split('│').any(|cell| cell.trim() == **label))
+            })
+            .map(|label| (*label).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn search_narrows_and_widens_again_on_backspace_and_clear() {
+        let labels = ["alpha", "alphabet", "Alpine", "beta"];
+        let mut state = empty(80, 12);
+        open_search(&mut state, &labels);
+        type_text(&mut state, "ALP");
+        assert_eq!(shown(&state, &labels), ["alpha", "alphabet", "Alpine"]);
+        type_text(&mut state, "hab");
+        assert_eq!(shown(&state, &labels), ["alphabet"]);
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        assert_eq!(shown(&state, &labels), ["alpha", "alphabet"]);
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        assert_eq!(shown(&state, &labels), ["alpha", "alphabet", "Alpine"]);
+        press(&mut state, "ctrl+u");
+        assert_eq!(shown(&state, &labels), labels);
+        type_text(&mut state, "et");
+        assert_eq!(shown(&state, &labels), ["alphabet", "beta"]);
+    }
+
+    #[test]
+    fn search_follows_context_sensitive_lowercasing_while_typing() {
+        // "ΑΣ" lowercases to "ας" with a final sigma, but "ΑΣΑ" lowercases to
+        // "ασα", so the longer query matches a label the shorter one rejects.
+        let labels = ["ΑΣΑ", "ας", "ΟΔΟΣ"];
+        let mut state = empty(80, 12);
+        open_search(&mut state, &labels);
+        type_text(&mut state, "ΑΣ");
+        assert_eq!(shown(&state, &labels), ["ας"]);
+        type_text(&mut state, "Α");
+        assert_eq!(shown(&state, &labels), ["ΑΣΑ"]);
+        press(&mut state, "backspace");
+        assert_eq!(shown(&state, &labels), ["ας"]);
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "ος");
+        assert_eq!(shown(&state, &labels), ["ΟΔΟΣ"]);
+    }
+
+    fn brute(labels: &[String], query: &str) -> Vec<usize> {
+        (0..labels.len())
+            .filter(|&index| labels[index].contains(query))
+            .collect()
+    }
+
+    #[test]
+    fn narrowing_queries_only_rescan_previous_matches() {
+        let labels: Vec<String> = (0..10_000)
+            .map(|index| format!("item-{index}").to_lowercase())
+            .collect();
+        let mut filter = Narrowing::default();
+        let mut scanned = 0;
+        let mut search = |filter: &mut Narrowing, query: &str| {
+            filter.update(query.to_owned(), labels.len(), |index, query| {
+                scanned += 1;
+                labels[index].contains(query)
+            });
+            assert_eq!(filter.matches(), brute(&labels, query), "query {query:?}");
+        };
+        search(&mut filter, "");
+        search(&mut filter, "item-9");
+        search(&mut filter, "item-99");
+        search(&mut filter, "item-999");
+        search(&mut filter, "item-99");
+        search(&mut filter, "item-9");
+        search(&mut filter, "");
+        drop(search);
+        assert_eq!(scanned, 10_000 + 1_111 + 111);
+    }
+
+    #[test]
+    fn incremental_filtering_matches_a_full_scan_for_any_edit_sequence() {
+        let alphabet = ['a', 'B', 'σ', 'Σ', 'ς', 'Α', 'İ', 'i', '̇', '-'];
+        let labels: Vec<Item> = [
+            "ab", "AB-ab", "ΑΣΑ", "ας", "σας", "İi", "i̇", "Bİa", "-", "ΣΣ",
+        ]
+        .iter()
+        .map(|label| Item::new(*label, *label))
+        .collect();
+        let lower: Vec<String> = labels.iter().map(|item| item.lower_label.clone()).collect();
+        let mut seed = 0x2545_f491_u32;
+        let mut filter = Narrowing::default();
+        let mut input = String::new();
+        for _ in 0..5_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            match seed % 12 {
+                0 | 1 => {
+                    input.pop();
+                }
+                2 if seed.is_multiple_of(7) => input.clear(),
+                choice => input.push(alphabet[choice as usize % alphabet.len()]),
+            }
+            if input.chars().count() > 6 {
+                input.clear();
+            }
+            let query = input.to_lowercase();
+            filter.update(query.clone(), lower.len(), |index, query| {
+                lower[index].contains(query)
+            });
+            assert_eq!(filter.matches(), brute(&lower, &query), "input {input:?}");
+        }
     }
 }
