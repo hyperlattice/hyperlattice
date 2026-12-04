@@ -84,13 +84,21 @@ enum CliCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
     match args.command {
         Some(CliCommand::Completion { shell }) => {
-            let mut command = Args::command();
-            let name = command.get_name().to_owned();
-            clap_complete::generate(shell, &mut command, name, &mut stdout());
+            let Some(completer) = dynamic_completer(shell) else {
+                bail!("unsupported completion shell");
+            };
+            completer.write_registration(
+                "COMPLETE",
+                "hyperlattice",
+                "hyperlattice",
+                "hyperlattice",
+                &mut stdout(),
+            )?;
             return Ok(());
         }
         Some(CliCommand::Login {
@@ -146,6 +154,19 @@ async fn main() -> Result<()> {
         ),
     };
     runtime::run(engine, paths, live, launch).await
+}
+
+fn dynamic_completer(
+    shell: clap_complete::Shell,
+) -> Option<&'static dyn clap_complete::env::EnvCompleter> {
+    match shell {
+        clap_complete::Shell::Bash => Some(&clap_complete::env::Bash),
+        clap_complete::Shell::Elvish => Some(&clap_complete::env::Elvish),
+        clap_complete::Shell::Fish => Some(&clap_complete::env::Fish),
+        clap_complete::Shell::PowerShell => Some(&clap_complete::env::Powershell),
+        clap_complete::Shell::Zsh => Some(&clap_complete::env::Zsh),
+        _ => None,
+    }
 }
 
 fn env_api_key() -> Option<String> {
