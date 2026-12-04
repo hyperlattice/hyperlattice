@@ -24,6 +24,8 @@ pub struct ExecOptions {
     pub attachments: Vec<Attachment>,
     pub session: Option<SessionId>,
     pub last: bool,
+    pub worktree: bool,
+    pub branch: Option<String>,
     pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -91,6 +93,9 @@ fn account_matches(account: &hl_core::Account, wanted: &str) -> bool {
 enum JsonLine<'a> {
     TurnStarted {
         session: SessionId,
+        worktree: bool,
+        branch: Option<&'a str>,
+        cwd: &'a PathBuf,
     },
     Agent {
         session: SessionId,
@@ -235,19 +240,29 @@ async fn execute(
         )
         .await?
     };
-    let session = if let Some(meta) = resume {
-        meta.id
+    let (session, session_meta) = if let Some(meta) = resume {
+        (meta.id, meta)
     } else {
         let project = history::project_id(&options.cwd);
         engine.commands.send(EngineCommand::AddProject {
             root: options.cwd.clone(),
         })?;
-        engine
-            .commands
-            .send(EngineCommand::CreateSession { account, project })?;
+        if options.worktree {
+            engine.commands.send(EngineCommand::CreateWorktreeSession {
+                account,
+                project,
+                branch: options.branch.clone(),
+            })?;
+        } else {
+            engine
+                .commands
+                .send(EngineCommand::CreateSession { account, project })?;
+        }
         let existing: std::collections::HashSet<SessionId> =
             snapshot.sessions.iter().map(|session| session.id).collect();
-        wait_for_session(&mut engine, account, project, &existing).await?
+        let meta =
+            wait_for_session(&mut engine, account, project, &existing, options.worktree).await?;
+        (meta.id, meta)
     };
     outcome.session = Some(session);
     let capabilities = snapshot
@@ -286,7 +301,12 @@ async fn execute(
         attachments: options.attachments,
     })?;
     if options.json {
-        emit(&JsonLine::TurnStarted { session })?;
+        emit(&JsonLine::TurnStarted {
+            session,
+            worktree: session_meta.worktree,
+            branch: session_meta.branch.as_deref(),
+            cwd: &session_meta.cwd,
+        })?;
     }
 
     let deadline = options
@@ -405,7 +425,8 @@ async fn wait_for_session(
     account: AccountId,
     project: ProjectId,
     existing: &std::collections::HashSet<SessionId>,
-) -> Result<SessionId> {
+    worktree: bool,
+) -> Result<hl_core::SessionMeta> {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(10) {
         match timeout(Duration::from_secs(1), engine.events.recv()).await {
@@ -414,7 +435,14 @@ async fn wait_for_session(
                     && meta.project == project
                     && !existing.contains(&meta.id) =>
             {
-                return Ok(meta.id);
+                return Ok(meta);
+            }
+            Ok(Some(EngineEvent::Notice(notice)))
+                if worktree
+                    && matches!(notice.level, NoticeLevel::Warning | NoticeLevel::Error)
+                    && notice.text.contains("worktree") =>
+            {
+                bail!(notice.text);
             }
             Ok(Some(_)) => {}
             Ok(None) => bail!("engine stopped while creating the session"),

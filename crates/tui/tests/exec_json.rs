@@ -182,6 +182,58 @@ fn session_option_rejects_unknown_conflicting_and_cwd_uses() {
 }
 
 #[test]
+fn worktree_option_creates_a_branch_scoped_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--worktree",
+            "--branch",
+            "agent/token-refresh",
+            "explain the token refresh",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = lines(&output);
+    assert_eq!(lines[0]["type"], "turn_started");
+    assert_eq!(lines[0]["worktree"], true);
+    assert_eq!(lines[0]["branch"], "agent/token-refresh");
+    assert!(
+        lines[0]["cwd"]
+            .as_str()
+            .unwrap()
+            .contains(".worktrees/agent-token-refresh"),
+        "{:?}",
+        lines[0]
+    );
+    assert_eq!(lines.last().unwrap()["type"], "result");
+    assert_eq!(lines.last().unwrap()["success"], true);
+}
+
+#[test]
+fn worktree_options_reject_conflicting_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["--json", "--worktree", "--last", "hello"][..],
+        &["--json", "--branch", "agent/test", "hello"][..],
+    ] {
+        let output = exec(dir.path(), args);
+        assert_eq!(output.status.code(), Some(1));
+        let lines = lines(&output);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["type"], "result");
+        assert_eq!(lines[0]["success"], false);
+        assert!(!lines[0]["error"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn exec_accepts_image_and_file_attachments() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("pixel.png");

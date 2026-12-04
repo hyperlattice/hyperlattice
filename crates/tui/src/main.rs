@@ -87,6 +87,10 @@ enum CliCommand {
             help = "Continue the most recent session"
         )]
         last: bool,
+        #[arg(long, help = "Run the prompt in a new Git worktree")]
+        worktree: bool,
+        #[arg(long, help = "Branch name for --worktree")]
+        branch: Option<String>,
         #[arg(long)]
         account: Option<String>,
         #[arg(long)]
@@ -138,6 +142,8 @@ async fn main() -> Result<()> {
             prompt,
             session,
             last,
+            worktree,
+            branch,
             account,
             cwd,
             model,
@@ -168,6 +174,12 @@ async fn main() -> Result<()> {
                     .transpose()?;
                 if (session.is_some() || last) && cwd.is_some() {
                     bail!("--cwd cannot be used with --session or --last; the existing session keeps its working directory");
+                }
+                if worktree && (session.is_some() || last) {
+                    bail!("--worktree cannot be used with --session or --last");
+                }
+                if branch.is_some() && !worktree {
+                    bail!("--branch requires --worktree");
                 }
                 let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
                 if !cwd.is_dir() {
@@ -205,6 +217,8 @@ async fn main() -> Result<()> {
                     attachments,
                     session,
                     last,
+                    worktree,
+                    branch,
                     account,
                     model,
                     effort,
