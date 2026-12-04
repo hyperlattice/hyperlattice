@@ -13,7 +13,7 @@ use hl_core::{
     ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig, SessionGoal, SessionId,
     SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -24,6 +24,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
 const OPTIONS_FILE: &str = "agent-options.json";
+const ARCHIVED_FILE: &str = "archived-sessions.json";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
 
@@ -56,6 +57,13 @@ fn load_options(data: &Path, capabilities: &mut HashMap<AccountId, Capabilities>
             caps.efforts = options.efforts;
         }
     }
+}
+
+fn load_archived(data: &Path) -> BTreeSet<String> {
+    std::fs::read_to_string(data.join(ARCHIVED_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 pub struct LiveOptions {
@@ -134,6 +142,7 @@ struct Live {
     goals: HashMap<SessionId, SessionGoal>,
     projects: HashMap<ProjectId, Project>,
     owners: BTreeMap<String, String>,
+    archived: BTreeSet<String>,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
     steered: HashSet<SessionId>,
@@ -408,6 +417,7 @@ async fn run(
         goals: HashMap::new(),
         projects: HashMap::new(),
         owners,
+        archived: load_archived(&options.data),
         launches: HashMap::new(),
         agents: HashMap::new(),
         steered: HashSet::new(),
@@ -640,7 +650,10 @@ impl Live {
             cwd: found.cwd,
             branch: None,
             updated_at: found.updated_at,
-            archived: previous.is_some_and(|meta| meta.archived),
+            archived: previous.map_or_else(
+                || self.archived.contains(&found.native_id),
+                |meta| meta.archived,
+            ),
             worktree: previous.is_some_and(|meta| meta.worktree),
             parent: previous.and_then(|meta| meta.parent),
         };
@@ -673,6 +686,28 @@ impl Live {
             change(&mut entry.meta);
             let meta = entry.meta.clone();
             self.emit(EngineEvent::SessionUpserted(meta));
+        }
+    }
+
+    fn set_archived(&mut self, session: SessionId, archived: bool) {
+        if let Some(native) = self
+            .sessions
+            .get(&session)
+            .and_then(|entry| entry.native.clone())
+        {
+            self.remember_archived(native, archived);
+        }
+        self.update(session, |meta| meta.archived = archived);
+    }
+
+    fn remember_archived(&mut self, native: String, archived: bool) {
+        let changed = if archived {
+            self.archived.insert(native)
+        } else {
+            self.archived.remove(&native)
+        };
+        if changed && let Ok(text) = serde_json::to_string_pretty(&self.archived) {
+            let _ = write_atomic(&self.profiles.data.join(ARCHIVED_FILE), &text);
         }
     }
 
@@ -1054,12 +1089,8 @@ impl Live {
             EngineCommand::RenameSession { session, title } => {
                 self.update(session, |meta| meta.title = title);
             }
-            EngineCommand::ArchiveSession { session } => {
-                self.update(session, |meta| meta.archived = true);
-            }
-            EngineCommand::UnarchiveSession { session } => {
-                self.update(session, |meta| meta.archived = false);
-            }
+            EngineCommand::ArchiveSession { session } => self.set_archived(session, true),
+            EngineCommand::UnarchiveSession { session } => self.set_archived(session, false),
             EngineCommand::DeleteSession { session } => {
                 self.close_agent(session);
                 self.reverting.remove(&session);
@@ -1605,10 +1636,12 @@ impl Live {
     fn handle_notice(&mut self, notice: SessionNotice) {
         match notice {
             SessionNotice::Bound { session, native_id } => {
+                let mut archived = None;
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = Some(native_id.clone());
                     entry.fork = None;
                     let account = entry.account;
+                    archived = entry.meta.archived.then(|| native_id.clone());
                     if account != AccountSlot::DevinMain.id()
                         && let Some(record) = self.profiles.get(account)
                     {
@@ -1617,6 +1650,9 @@ impl Live {
                             let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
                         }
                     }
+                }
+                if let Some(native) = archived {
+                    self.remember_archived(native, true);
                 }
                 if let Some(pending) = self.reverting.remove(&session) {
                     if let Some(entry) = self.sessions.get(&session) {
@@ -2683,6 +2719,7 @@ mod tests {
             goals: HashMap::new(),
             projects: HashMap::new(),
             owners: BTreeMap::new(),
+            archived: BTreeSet::new(),
             launches: HashMap::new(),
             agents: HashMap::new(),
             steered: HashSet::new(),
@@ -3041,6 +3078,97 @@ mod tests {
             matches!(quiet, Err(_) | Ok(None)),
             "a warm start must not touch the chat: {quiet:?}"
         );
+    }
+
+    async fn snapshot_after_start(data: &Path) -> (EngineHandle, Snapshot) {
+        let mut engine = spawn_with(
+            LiveOptions {
+                data: data.to_owned(),
+                adopt: false,
+                workspace: None,
+            },
+            pending_connector(),
+        );
+        let Some(EngineEvent::Snapshot(snapshot)) = engine.events.recv().await else {
+            panic!("expected a snapshot first");
+        };
+        (engine, snapshot)
+    }
+
+    async fn upserted(engine: &mut EngineHandle, session: SessionId) -> SessionMeta {
+        loop {
+            match engine.events.recv().await {
+                Some(EngineEvent::SessionUpserted(meta)) if meta.id == session => return meta,
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn archived_chats_stay_archived_across_restarts_until_unarchived() {
+        let data = tempfile::tempdir().unwrap();
+        let home = Profiles::load(data.path().to_owned(), false)
+            .directory(AccountSlot::CodexMain.id())
+            .unwrap();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        for native in ["keep", "hide"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let archived = |snapshot: &Snapshot| -> Vec<(String, bool)> {
+            let mut sessions: Vec<_> = snapshot
+                .sessions
+                .iter()
+                .map(|meta| (meta.id.to_string(), meta.archived))
+                .collect();
+            sessions.sort();
+            sessions
+        };
+        let session_of = |snapshot: &Snapshot, native: &str| {
+            let slug = Profiles::load(data.path().to_owned(), false)
+                .get(AccountSlot::CodexMain.id())
+                .unwrap()
+                .slug
+                .clone();
+            let id = history::session_id(&slug, native);
+            assert!(snapshot.sessions.iter().any(|meta| meta.id == id));
+            id
+        };
+
+        let (mut engine, snapshot) = snapshot_after_start(data.path()).await;
+        assert_eq!(snapshot.sessions.len(), 2);
+        assert!(snapshot.sessions.iter().all(|meta| !meta.archived));
+        let hide = session_of(&snapshot, "hide");
+        let keep = session_of(&snapshot, "keep");
+        engine
+            .commands
+            .send(EngineCommand::ArchiveSession { session: hide })
+            .unwrap();
+        assert!(upserted(&mut engine, hide).await.archived);
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        drop(engine);
+
+        let (mut engine, snapshot) = snapshot_after_start(data.path()).await;
+        let mut expected = vec![(hide.to_string(), true), (keep.to_string(), false)];
+        expected.sort();
+        assert_eq!(archived(&snapshot), expected);
+        engine
+            .commands
+            .send(EngineCommand::UnarchiveSession { session: hide })
+            .unwrap();
+        assert!(!upserted(&mut engine, hide).await.archived);
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        drop(engine);
+
+        let (_engine, snapshot) = snapshot_after_start(data.path()).await;
+        assert!(snapshot.sessions.iter().all(|meta| !meta.archived));
     }
 
     #[test]
