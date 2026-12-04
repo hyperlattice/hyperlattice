@@ -190,7 +190,17 @@ fn backup_file(path: &Path, label: &str) -> Result<Option<PathBuf>> {
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let target = if path.is_symlink() {
-        path.canonicalize()?
+        path.canonicalize().or_else(|_| {
+            let target = std::fs::read_link(path)?;
+            if target.is_absolute() {
+                Ok::<PathBuf, std::io::Error>(target)
+            } else {
+                let parent = path.parent().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing parent")
+                })?;
+                Ok::<PathBuf, std::io::Error>(parent.join(target))
+            }
+        })?
     } else {
         path.to_path_buf()
     };

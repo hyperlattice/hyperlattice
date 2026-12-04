@@ -68,3 +68,29 @@ fn zsh_install_preserves_profile_symlinks_and_permissions() {
             .contains("Hyperlattice completions")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn zsh_install_writes_through_dangling_profile_symlinks() {
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg");
+    let real = home.path().join("real-zshrc");
+    std::os::unix::fs::symlink(&real, home.path().join(".zshrc")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .args(["completion", "zsh", "--install"])
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(home.path().join(".zshrc").is_symlink());
+    assert!(
+        std::fs::read_to_string(&real)
+            .unwrap()
+            .contains("Hyperlattice completions")
+    );
+}
