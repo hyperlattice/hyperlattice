@@ -54,8 +54,7 @@ if command -v curl >/dev/null 2>&1; then
 elif command -v wget >/dev/null 2>&1; then
     download() { wget -q -O "$2" "$1"; }
 else
-    echo "Install curl or wget, then rerun this installer." >&2
-    exit 1
+    download() { return 1; }
 fi
 
 tmp=$(mktemp -d)
@@ -91,7 +90,7 @@ if download_with_gh || { download "$base_url/$asset" "$tmp/$asset" && download "
     cp "$tmp/hyperlattice" "$install_dir/hyperlattice"
     chmod 755 "$install_dir/hyperlattice"
 else
-    echo "The release download failed. For this private repository, sign in with GitHub CLI first: gh auth login" >&2
+    echo "The release download failed. For this private repository, sign in with GitHub CLI first: gh auth login. Direct downloads need curl or wget." >&2
     if ! command -v cargo >/dev/null 2>&1; then
         echo "No prebuilt release was available, and Cargo is not installed." >&2
         echo "Install Rust from https://rustup.rs/ and rerun this installer." >&2
