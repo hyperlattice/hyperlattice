@@ -531,12 +531,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             state.cursor = Some(Row::Session(session.id));
                         }
                     } else {
-                        if !state.collapsed.remove(&project) {
-                            state.collapsed.insert(project);
+                        if state.filter.is_empty() {
+                            if !state.collapsed.remove(&project) {
+                                state.collapsed.insert(project);
+                            }
+                            state.shape_revision += 1;
+                            state.cursor = Some(Row::Project(project));
+                            return vec![Action::Effect(Effect::SavePrefs)];
                         }
-                        state.shape_revision += 1;
-                        state.cursor = Some(Row::Project(project));
-                        return vec![Action::Effect(Effect::SavePrefs)];
                     }
                 }
             }
@@ -1122,6 +1124,43 @@ mod tests {
         press(&mut state, "enter");
         assert!(render(&state).contains("pricing-table"));
         assert!(render(&state).contains("deploy-preview"));
+    }
+
+    #[test]
+    fn expanding_a_filtered_project_does_not_change_hidden_collapse_state() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap();
+        let project = session.project.to_string();
+        assert!(render(&state).contains("pricing-table"));
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "sidebar.expand",
+                project.clone(),
+            )),
+        );
+        assert!(!render(&state).contains("pricing-table"));
+
+        type_text(&mut state, "/filter-text pricing");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("pricing-table"));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "sidebar.expand",
+                project,
+            )),
+        );
+
+        type_text(&mut state, "/clear-filter");
+        press(&mut state, "enter");
+        assert!(!render(&state).contains("pricing-table"));
     }
 
     #[test]
