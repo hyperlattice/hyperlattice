@@ -17,8 +17,8 @@ pub use agent::{
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use ids::{AccountId, ProjectId, RequestId, SessionId, ToolCallId};
 pub use protocol::{
-    Attachment, EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, PromptCommand,
-    SessionSetting, Snapshot,
+    Attachment, EngineCommand, EngineEvent, HistorySearchHit, NativeLaunch, Notice, NoticeLevel,
+    PromptCommand, SessionSetting, Snapshot,
 };
 pub use session::{Project, SessionConfig, SessionMeta, SessionStatus};
 pub use usage::{TokenSpend, UsageState, UsageWindow};

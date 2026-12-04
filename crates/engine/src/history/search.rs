@@ -1,6 +1,6 @@
 use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, devin};
 use chrono::{DateTime, Utc};
-use hl_core::{AgentEvent, SessionId, ToolContent};
+use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
@@ -11,14 +11,7 @@ const CHECK_WINDOW: u64 = 4096;
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
 const SNIPPET_CONTEXT: usize = 48;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchHit {
-    pub session: SessionId,
-    pub title: String,
-    pub updated_at: DateTime<Utc>,
-    pub title_match: bool,
-    pub snippet: Option<String>,
-}
+pub type SearchHit = HistorySearchHit;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RefreshStats {

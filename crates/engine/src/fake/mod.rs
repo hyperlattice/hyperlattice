@@ -7,9 +7,10 @@ pub use script::{after_permission, after_plan, after_question, review_events, tu
 use crate::EngineHandle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
-    AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, McpServerStatus, McpState,
-    Notice, NoticeLevel, PlanDecision, Project, SessionConfig, SessionGoal, SessionId, SessionMeta,
-    SessionSetting, SessionStatus, StopReason, SubagentInfo, TokenUsage, ToolStatus, UsageState,
+    AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
+    McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, SessionConfig,
+    SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason, SubagentInfo,
+    TokenUsage, ToolStatus, UsageState,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -128,6 +129,114 @@ async fn run(
         }
         world.handle(command);
     }
+}
+
+fn push_event_text(out: &mut String, event: &AgentEvent) {
+    match event {
+        AgentEvent::UserMessage(text)
+        | AgentEvent::TextDelta(text)
+        | AgentEvent::ThoughtDelta(text)
+        | AgentEvent::StatusNote(text) => {
+            out.push_str(text);
+            out.push('\n');
+        }
+        AgentEvent::ShellOutput {
+            command, output, ..
+        } => {
+            out.push_str(command);
+            out.push('\n');
+            out.push_str(output);
+            out.push('\n');
+        }
+        AgentEvent::ToolCall(call) => {
+            out.push_str(&call.title);
+            out.push('\n');
+            for content in &call.content {
+                match content {
+                    hl_core::ToolContent::Text(text) => out.push_str(text),
+                    hl_core::ToolContent::Terminal(terminal) => {
+                        out.push_str(&terminal.command);
+                        out.push('\n');
+                        out.push_str(&terminal.output);
+                    }
+                    hl_core::ToolContent::Diff(diff) => {
+                        if let Some(old) = &diff.old_text {
+                            out.push_str(old);
+                            out.push('\n');
+                        }
+                        out.push_str(&diff.new_text);
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        AgentEvent::ToolUpdate(update) => {
+            if let Some(title) = &update.title {
+                out.push_str(title);
+                out.push('\n');
+            }
+        }
+        AgentEvent::Error(error) => {
+            out.push_str(&error.message);
+            out.push('\n');
+        }
+        _ => {}
+    }
+}
+
+fn search_snippet(text: &str, query: &str) -> Option<String> {
+    let lowered = text.to_lowercase();
+    let at = lowered.find(query)?;
+    let end = (at + query.len()).min(lowered.len());
+    let mut start = at.saturating_sub(48);
+    while !lowered.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut stop = (end + 48).min(lowered.len());
+    while stop < lowered.len() && !lowered.is_char_boundary(stop) {
+        stop += 1;
+    }
+    Some(
+        lowered[start..stop]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn search_fake_histories(
+    sessions: &[SessionMeta],
+    histories: &HashMap<SessionId, Vec<AgentEvent>>,
+    query: &str,
+    limit: usize,
+) -> Vec<HistorySearchHit> {
+    let folded = query.to_lowercase();
+    let mut hits: Vec<_> = sessions
+        .iter()
+        .filter_map(|session| {
+            let title_match = session.title.to_lowercase().contains(&folded);
+            let mut text = String::new();
+            for event in histories.get(&session.id).into_iter().flatten() {
+                push_event_text(&mut text, event);
+            }
+            let snippet = search_snippet(&text, &folded);
+            (title_match || snippet.is_some()).then(|| HistorySearchHit {
+                session: session.id,
+                title: session.title.clone(),
+                updated_at: session.updated_at,
+                title_match,
+                snippet,
+            })
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        b.title_match
+            .cmp(&a.title_match)
+            .then(b.updated_at.cmp(&a.updated_at))
+            .then(a.session.cmp(&b.session))
+    });
+    hits.truncate(limit);
+    hits
 }
 
 impl World {
@@ -861,6 +970,10 @@ impl World {
                     text: format!("{name} connected via {}.", method.short_label()),
                 }));
             }
+            EngineCommand::SearchHistory { query, limit } => {
+                let hits = search_fake_histories(&self.sessions, &self.histories, &query, limit);
+                self.emit(EngineEvent::HistorySearch { query, hits });
+            }
             EngineCommand::LoadHistory { session } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();
@@ -1323,6 +1436,44 @@ mod tests {
             )
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn search_history_matches_fixture_transcripts() {
+        let mut engine = spawn(options());
+        let EngineEvent::Snapshot(snapshot) = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::Snapshot(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let target = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.title == "perf-pass")
+            .expect("perf-pass session")
+            .id;
+
+        engine
+            .commands
+            .send(EngineCommand::SearchHistory {
+                query: "slow allocations".into(),
+                limit: 10,
+            })
+            .unwrap();
+        let EngineEvent::HistorySearch { hits, .. } = next_matching(&mut engine, |event| {
+            matches!(event, EngineEvent::HistorySearch { .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert!(
+            hits.iter()
+                .any(|hit| hit.session == target && hit.snippet.is_some()),
+            "{hits:?}"
+        );
     }
 
     #[tokio::test]

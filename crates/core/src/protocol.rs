@@ -154,6 +154,10 @@ pub enum EngineCommand {
     LoadHistory {
         session: SessionId,
     },
+    SearchHistory {
+        query: String,
+        limit: usize,
+    },
     OpenInCli {
         session: SessionId,
     },
@@ -196,6 +200,15 @@ pub enum SessionSetting {
 pub enum Attachment {
     Image { mime: String, data: Vec<u8> },
     File(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistorySearchHit {
+    pub session: SessionId,
+    pub title: String,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub title_match: bool,
+    pub snippet: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,6 +263,10 @@ pub enum EngineEvent {
     HistoryError {
         session: SessionId,
         error: String,
+    },
+    HistorySearch {
+        query: String,
+        hits: Vec<HistorySearchHit>,
     },
     Agent {
         session: SessionId,
