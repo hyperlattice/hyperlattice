@@ -398,25 +398,12 @@ fn tool(name: &'static str) -> ToolCheck {
 }
 
 fn executable_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    if let Some(path) = hl_engine::process::path_with_user_bins() {
+        return std::env::split_paths(&path).collect();
+    }
+    std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    let mut candidates = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local").join("bin"));
-        candidates.push(home.join("bin"));
-    }
-    #[cfg(not(windows))]
-    {
-        candidates.push("/opt/homebrew/bin".into());
-        candidates.push("/usr/local/bin".into());
-    }
-    for candidate in candidates {
-        if !dirs.contains(&candidate) {
-            dirs.push(candidate);
-        }
-    }
-    dirs
+        .unwrap_or_default()
 }
 
 fn find_executable(name: &str) -> Option<PathBuf> {
