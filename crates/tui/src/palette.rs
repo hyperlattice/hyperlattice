@@ -762,16 +762,16 @@ mod tests {
         let _ = render(&state);
         let first = {
             let cache = state.palette.entries.borrow();
-            Arc::as_ptr(&cache.as_ref().expect("cache").entries)
+            Arc::clone(&cache.as_ref().expect("cache").entries)
         };
         press(&mut state, "esc");
         press(&mut state, "ctrl+p");
         let _ = render(&state);
         let second = {
             let cache = state.palette.entries.borrow();
-            Arc::as_ptr(&cache.as_ref().expect("cache").entries)
+            Arc::clone(&cache.as_ref().expect("cache").entries)
         };
-        assert_eq!(first, second);
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
