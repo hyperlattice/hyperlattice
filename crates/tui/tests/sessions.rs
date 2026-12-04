@@ -141,6 +141,47 @@ fn sessions_rejects_blank_searches_and_invalid_job_counts() {
 }
 
 #[test]
+fn sessions_filters_by_recency_and_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json", "--since", "1h"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert_eq!(rows[0]["title"], "Workspace");
+    assert_eq!(rows[1]["title"], "fix-auth-bug");
+
+    let output = sessions(dir.path(), &["--json", "--limit", "1"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0]["title"], "Workspace");
+}
+
+#[test]
+fn sessions_rejects_invalid_recency_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--since", "yesterday-ish"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("invalid --since"), "{stderr}");
+
+    let output = sessions(dir.path(), &["--limit", "0"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--limit must be at least 1"), "{stderr}");
+}
+
+#[test]
 fn sessions_rejects_an_unknown_account() {
     let dir = tempfile::tempdir().unwrap();
     let output = sessions(dir.path(), &["--json", "--account", "missing"]);
