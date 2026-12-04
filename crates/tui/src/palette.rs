@@ -334,10 +334,9 @@ fn choose(state: &mut State, entries: MatchList, index: usize) -> Vec<Action> {
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) if command.id == "palette.open" => {
-            *state = State {
-                open: true,
-                ..State::default()
-            };
+            state.open = true;
+            state.query.clear();
+            state.selected = 0;
         }
         Msg::Command(_) => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -469,6 +468,7 @@ mod tests {
     use crate::commands::Registry;
     use crate::testing::{booted, press, render, type_text};
     use std::collections::HashSet;
+    use std::sync::Arc;
 
     #[test]
     fn an_extended_query_matches_a_fresh_query() {
@@ -672,6 +672,25 @@ mod tests {
                 .contains(" Default account ")
         );
     }
+    #[test]
+    fn reopening_the_palette_reuses_its_entry_cache() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+p");
+        let _ = render(&state);
+        let first = {
+            let cache = state.palette.entries.borrow();
+            Arc::as_ptr(&cache.as_ref().expect("cache").entries)
+        };
+        press(&mut state, "esc");
+        press(&mut state, "ctrl+p");
+        let _ = render(&state);
+        let second = {
+            let cache = state.palette.entries.borrow();
+            Arc::as_ptr(&cache.as_ref().expect("cache").entries)
+        };
+        assert_eq!(first, second);
+    }
+
     #[test]
     fn palette_entries_refresh_after_session_upserts() {
         let mut state = booted(100, 30);
