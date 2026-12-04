@@ -107,7 +107,7 @@ Type `/accounts`, press `Ctrl+U`, or click the usage meter to open **Accounts & 
 
 For Devin Alt, the CLI method moves your Devin Main login aside while `devin auth login` runs. When it finishes, Hyperlattice moves the new login into the Alt profile and restores Main. If Hyperlattice stops in the middle, it restores Main the next time it starts.
 
-You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt` from your shell. That command prints the sign-in link. Run `hyperlattice usage` to print every account's quota windows without opening the UI; add `--json` for newline-delimited JSON or `--account <name>` to filter by account or provider.
+You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt` from your shell. That command prints the sign-in link. Run `hyperlattice usage` to print every account's quota windows without opening the UI; add `--json` for newline-delimited JSON, `--account <name>` to filter by account or provider, or `--spend` to include tokens used in the last 5 hours and 7 days.
 
 **Accounts & usage** shows each signed-in account with its plan, its usage windows, reset times and the tokens it used in the last 5 hours and 7 days. Press `Enter` to sign in again, `X` to sign out, `D` to remove an added account and `R` to refresh. The sidebar shows each account's highest usage percentage and when that limit resets. A tilde marks a stale reading. A reset time appears only when the window has usage and the provider reports when it resets. Usage refreshes every five minutes.
 

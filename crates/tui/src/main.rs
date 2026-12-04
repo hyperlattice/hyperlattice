@@ -82,6 +82,8 @@ enum CliCommand {
         json: bool,
         #[arg(long, help = "Only print usage for an account or provider")]
         account: Option<String>,
+        #[arg(long, help = "Include tokens spent in the last 5 hours and 7 days")]
+        spend: bool,
     },
 }
 
@@ -109,7 +111,11 @@ async fn main() -> Result<()> {
             )
             .await;
         }
-        Some(CliCommand::Usage { json, account }) => {
+        Some(CliCommand::Usage {
+            json,
+            account,
+            spend: include_spend,
+        }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {
@@ -161,32 +167,43 @@ async fn main() -> Result<()> {
                 })
                 .collect();
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !pending.is_empty() {
+            let collect_spend = include_spend
+                && accounts
+                    .iter()
+                    .any(|account| account.provider != ProviderId::Devin);
+            let spend_deadline = Instant::now() + Duration::from_secs(2);
+            let mut spend_grace = None;
+            let mut token_spend = std::collections::HashMap::new();
+            loop {
                 let now = Instant::now();
-                if now >= deadline {
+                let waiting_for_spend =
+                    collect_spend && now < spend_grace.unwrap_or(spend_deadline);
+                if pending.is_empty() && !waiting_for_spend {
+                    break;
+                }
+                if now >= deadline && !pending.is_empty() {
                     for account in pending.drain() {
                         usage.insert(
                             account,
                             UsageState::Unavailable("Usage check timed out".into()),
                         );
                     }
-                    break;
+                    continue;
                 }
-                match timeout(deadline - now, engine.events.recv()).await {
+                match timeout(Duration::from_millis(100), engine.events.recv()).await {
                     Ok(Some(EngineEvent::Usage { account, state })) => {
                         pending.remove(&account);
                         usage.insert(account, state);
                     }
+                    Ok(Some(EngineEvent::TokenSpend { account, spend })) => {
+                        if collect_spend && spend_grace.is_none() {
+                            spend_grace = Some(Instant::now() + Duration::from_millis(50));
+                        }
+                        token_spend.insert(account, spend);
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => bail!("engine stopped while checking usage"),
-                    Err(_) => {
-                        for account in pending.drain() {
-                            usage.insert(
-                                account,
-                                UsageState::Unavailable("Usage check timed out".into()),
-                            );
-                        }
-                    }
+                    Err(_) => {}
                 }
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
@@ -215,7 +232,7 @@ async fn main() -> Result<()> {
                             })
                         })
                         .collect();
-                    let row = serde_json::json!({
+                    let mut row = serde_json::json!({
                         "account": account.slug(),
                         "provider": account.provider.slug(),
                         "display_name": account.display_name(),
@@ -224,6 +241,16 @@ async fn main() -> Result<()> {
                         "as_of": as_of,
                         "error": error,
                     });
+                    if include_spend {
+                        let spend = token_spend.get(&account.id);
+                        row.as_object_mut().unwrap().insert(
+                            "tokens".into(),
+                            serde_json::json!({
+                                "five_hours": spend.map(|spend| spend.five_hours),
+                                "week": spend.map(|spend| spend.week),
+                            }),
+                        );
+                    }
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;
                 } else {
@@ -249,14 +276,32 @@ async fn main() -> Result<()> {
                         UsageState::Unavailable(error) => error.clone(),
                         _ => windows,
                     };
-                    writeln!(
-                        out,
-                        "{}\t{}\t{}\t{}",
-                        account.slug(),
-                        account.provider.slug(),
-                        state_name,
-                        detail
-                    )?;
+                    if include_spend {
+                        let tokens = token_spend.get(&account.id).map_or_else(
+                            || "tokens_5h=-;tokens_7d=-".into(),
+                            |spend| {
+                                format!("tokens_5h={};tokens_7d={}", spend.five_hours, spend.week)
+                            },
+                        );
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}\t{}",
+                            account.slug(),
+                            account.provider.slug(),
+                            state_name,
+                            detail,
+                            tokens
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}",
+                            account.slug(),
+                            account.provider.slug(),
+                            state_name,
+                            detail
+                        )?;
+                    }
                 }
             }
             out.flush()?;

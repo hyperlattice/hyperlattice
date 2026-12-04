@@ -65,6 +65,35 @@ fn usage_account_filter_accepts_provider_names() {
 }
 
 #[test]
+fn usage_spend_includes_token_totals_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = usage(dir.path(), &["--json", "--spend"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = rows(&output);
+    let work = rows
+        .iter()
+        .find(|row| row["account"] == "codex-work")
+        .unwrap();
+    assert_eq!(work["tokens"]["five_hours"], 612_000);
+    assert_eq!(work["tokens"]["week"], 38_900_000);
+    let personal = rows
+        .iter()
+        .find(|row| row["account"] == "codex-personal")
+        .unwrap();
+    assert_eq!(personal["tokens"]["five_hours"], 0);
+    assert_eq!(personal["tokens"]["week"], 2_450_000);
+    let devin = rows
+        .iter()
+        .find(|row| row["account"] == "devin-team-a")
+        .unwrap();
+    assert!(devin["tokens"]["five_hours"].is_null());
+}
+
+#[test]
 fn usage_human_output_is_tab_separated() {
     let dir = tempfile::tempdir().unwrap();
     let output = usage(dir.path(), &[]);
