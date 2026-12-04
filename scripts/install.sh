@@ -125,7 +125,7 @@ configure_path() {
             path_line="set -gx PATH \"$escaped\" \$PATH"
             begin_marker="# >>> Hyperlattice installer >>>"
             end_marker="# <<< Hyperlattice installer <<<"
-            if [ -f "$path_profile" ] && grep -F "$path_line" "$path_profile" >/dev/null 2>&1; then
+            if [ -f "$path_profile" ] && grep -Fx "$path_line" "$path_profile" >/dev/null 2>&1; then
                 path_action=configured
             elif [ -f "$path_profile" ] && grep -F "$begin_marker" "$path_profile" >/dev/null 2>&1 && grep -F "$end_marker" "$path_profile" >/dev/null 2>&1; then
                 rewrite_path_block "$begin_marker" "$end_marker" "$path_line" "$path_profile"
@@ -149,7 +149,7 @@ configure_path() {
     path_line="export PATH=\"$escaped\$PATH\""
 
     if [ -f "$path_profile" ] && grep -F "$begin_marker" "$path_profile" >/dev/null 2>&1; then
-        if grep -F "$path_line" "$path_profile" >/dev/null 2>&1; then
+        if grep -Fx "$path_line" "$path_profile" >/dev/null 2>&1; then
             path_action=configured
             return
         fi
