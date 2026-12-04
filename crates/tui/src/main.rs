@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, ToolContent};
 use hl_engine::accounts;
@@ -7,8 +7,8 @@ use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
 use hyperlattice::setup;
-use std::io::{IsTerminal, stdin, stdout};
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write, stdin, stdout};
+use std::path::{Path, PathBuf};
 use tokio::time::{Duration, timeout};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
@@ -68,6 +68,13 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(about = "Print shell completions", visible_alias = "completions")]
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+        #[arg(long, help = "Install completions for bash, fish, or zsh")]
+        install: bool,
+    },
     #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
         target: String,
@@ -120,6 +127,7 @@ enum CliCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -133,6 +141,23 @@ async fn main() -> Result<()> {
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let live_engine = matches!(args.engine, EngineKind::Live);
     match args.command {
+        Some(CliCommand::Completion { shell, install }) => {
+            let Some(completer) = dynamic_completer(shell) else {
+                bail!("unsupported completion shell");
+            };
+            if install {
+                install_completion(shell, completer)?;
+            } else {
+                completer.write_registration(
+                    "COMPLETE",
+                    "hyperlattice",
+                    "hyperlattice",
+                    "hyperlattice",
+                    &mut stdout(),
+                )?;
+            }
+            return Ok(());
+        }
         Some(CliCommand::Login {
             target,
             label,
@@ -546,6 +571,223 @@ fn guided_setup_report(paths: &Paths, adopt: bool) -> Option<setup::SetupReport>
     }
     let report = setup::collect(paths, adopt);
     (!report.accounts.iter().any(|account| account.signed_in)).then_some(report)
+}
+
+fn backup_file(path: &Path, label: &str) -> Result<Option<PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let Some(file_name) = path.file_name() else {
+        bail!("{label} path has no file name");
+    };
+    let mut backup_name = file_name.to_os_string();
+    backup_name.push(".backup");
+    let backup = (0..100)
+        .map(|index| {
+            if index == 0 {
+                path.with_file_name(backup_name.clone())
+            } else {
+                let mut numbered = backup_name.clone();
+                numbered.push(format!(".{index}"));
+                path.with_file_name(numbered)
+            }
+        })
+        .find(|path| !path.exists())
+        .ok_or_else(|| eyre!("too many {label} backups"))?;
+    std::fs::copy(path, &backup)?;
+    eprintln!("Backed up the existing {label} to {}.", backup.display());
+    Ok(Some(backup))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let target = if path.is_symlink() {
+        path.canonicalize().or_else(|_| {
+            let target = std::fs::read_link(path)?;
+            if target.is_absolute() {
+                Ok::<PathBuf, std::io::Error>(target)
+            } else {
+                let parent = path.parent().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing parent")
+                })?;
+                Ok::<PathBuf, std::io::Error>(parent.join(target))
+            }
+        })?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target.parent().ok_or_else(|| eyre!("path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(&target)
+            .map(|metadata| metadata.permissions())
+            .unwrap_or_else(|_| std::fs::Permissions::from_mode(0o644));
+        file.as_file().set_permissions(permissions)?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(&target).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn zsh_quote(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+}
+
+fn zsh_completion_block(path: &Path) -> String {
+    format!(
+        "# >>> Hyperlattice completions >>>\nif (( ! ${{+functions[compdef]}} )); then\n  autoload -Uz compinit\n  compinit\nfi\nsource \"{}\"\n# <<< Hyperlattice completions <<<\n",
+        zsh_quote(path)
+    )
+}
+
+fn update_zsh_profile(profile: &Path, completion: &Path) -> Result<bool> {
+    const BEGIN: &str = "# >>> Hyperlattice completions >>>";
+    const END: &str = "# <<< Hyperlattice completions <<<";
+    let block = zsh_completion_block(completion);
+    let existing = match std::fs::read_to_string(profile) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if existing.contains(&block) {
+        return Ok(false);
+    }
+    let mut out = Vec::new();
+    let mut lines = existing.lines();
+    let mut replaced = false;
+    while let Some(line) = lines.next() {
+        if line != BEGIN {
+            out.push(line.to_owned());
+            continue;
+        }
+        if replaced {
+            bail!(
+                "multiple Hyperlattice completion blocks in {}",
+                profile.display()
+            );
+        }
+        out.extend(block.lines().map(str::to_owned));
+        let mut closed = false;
+        for following in lines.by_ref() {
+            if following == END {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            bail!(
+                "unfinished Hyperlattice completion block in {}",
+                profile.display()
+            );
+        }
+        replaced = true;
+    }
+    if !replaced {
+        if !out.is_empty() && out.last().is_some_and(|line| !line.is_empty()) {
+            out.push(String::new());
+        }
+        out.extend(block.lines().map(str::to_owned));
+    }
+    let mut updated = out.join("\n");
+    updated.push('\n');
+    if updated == existing {
+        return Ok(false);
+    }
+    backup_file(profile, "shell profile")?;
+    atomic_write(profile, updated.as_bytes())?;
+    Ok(true)
+}
+
+fn install_completion(
+    shell: clap_complete::Shell,
+    completer: &'static dyn clap_complete::env::EnvCompleter,
+) -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        bail!("home folder unavailable");
+    };
+    let xdg_data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("share"));
+    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let path = match shell {
+        clap_complete::Shell::Bash => std::env::var_os("BASH_COMPLETION_USER_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| xdg_data.join("bash-completion"))
+            .join("completions")
+            .join("hyperlattice"),
+        clap_complete::Shell::Fish => xdg_config
+            .join("fish")
+            .join("completions")
+            .join("hyperlattice.fish"),
+        clap_complete::Shell::Zsh => xdg_data
+            .join("zsh")
+            .join("site-functions")
+            .join("_hyperlattice"),
+        _ => bail!("automatic completion installation is available for bash, fish, and zsh"),
+    };
+    let mut registration = Vec::new();
+    completer.write_registration(
+        "COMPLETE",
+        "hyperlattice",
+        "hyperlattice",
+        "hyperlattice",
+        &mut registration,
+    )?;
+    if let Ok(existing) = std::fs::read(&path)
+        && existing != registration
+    {
+        backup_file(&path, "completions")?;
+    }
+    atomic_write(&path, &registration)?;
+    let profile = if shell == clap_complete::Shell::Zsh {
+        let zdotdir = std::env::var_os("ZDOTDIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(home);
+        let profile = zdotdir.join(".zshrc");
+        update_zsh_profile(&profile, &path)?;
+        Some(profile)
+    } else {
+        None
+    };
+    if let Some(profile) = profile {
+        println!(
+            "Installed completions at {} and registered them in {}. Open a new shell to use them.",
+            path.display(),
+            profile.display()
+        );
+    } else {
+        println!(
+            "Installed completions at {}. Open a new shell to use them.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn dynamic_completer(
+    shell: clap_complete::Shell,
+) -> Option<&'static dyn clap_complete::env::EnvCompleter> {
+    match shell {
+        clap_complete::Shell::Bash => Some(&clap_complete::env::Bash),
+        clap_complete::Shell::Elvish => Some(&clap_complete::env::Elvish),
+        clap_complete::Shell::Fish => Some(&clap_complete::env::Fish),
+        clap_complete::Shell::PowerShell => Some(&clap_complete::env::Powershell),
+        clap_complete::Shell::Zsh => Some(&clap_complete::env::Zsh),
+        _ => None,
+    }
 }
 
 fn env_api_key() -> Option<String> {
