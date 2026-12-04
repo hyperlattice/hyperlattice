@@ -128,6 +128,25 @@ fn export_all_can_be_limited_to_explicit_sessions() {
 }
 
 #[test]
+fn export_all_rejects_missing_sessions_and_invalid_job_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let missing = "00000000-0000-0000-0000-00000000ffff";
+    let output = export_all(dir.path(), &output_dir, &[missing]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no session matches"), "{stderr}");
+
+    let output = export_all(dir.path(), &output_dir, &["--jobs", "0"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("--jobs must be between 1 and 32"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn export_all_honors_the_requested_format() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().join("backup");
