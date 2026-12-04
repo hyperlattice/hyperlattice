@@ -20,7 +20,7 @@ iex (gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.ps1 --h
 
 The installer authenticates release downloads with GitHub CLI, picks the correct build for your machine, verifies its checksum, installs Hyperlattice for your user, and adds a marked PATH entry to your shell profile when needed. Rerun the installer to update. If no prebuilt release exists for your machine, the macOS and Linux installer falls back to building with Cargo through your GitHub credentials.
 
-On macOS and Linux, the installer accepts `--version`, `--install-dir`, `--repo`, `--release-base` and `--no-path`; run it with `--help` for details. The same settings remain available through `HYPERLATTICE_VERSION`, `HYPERLATTICE_INSTALL_DIR`, `HYPERLATTICE_REPO`, `HYPERLATTICE_RELEASE_BASE` and `HYPERLATTICE_UPDATE_PATH=0`.
+On macOS and Linux, the installer accepts `--version`, `--install-dir`, `--repo`, `--release-base` and `--no-path`; run it with `--help` for details. The Windows installer accepts matching parameters, including `-NoPath`. The same settings remain available through `HYPERLATTICE_VERSION`, `HYPERLATTICE_INSTALL_DIR`, `HYPERLATTICE_REPO`, `HYPERLATTICE_RELEASE_BASE` and `HYPERLATTICE_UPDATE_PATH=0`.
 
 To build from source instead, install Rust 1.95 or newer and run this from the repository root:
 

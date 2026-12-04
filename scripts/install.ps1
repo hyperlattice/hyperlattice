@@ -2,7 +2,8 @@ param(
     [string]$Version = "latest",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Hyperlattice\bin"),
     [string]$Repo = "hyperlattice/hyperlattice-cli",
-    [string]$ReleaseBase = ""
+    [string]$ReleaseBase = "",
+    [switch]$NoPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -66,15 +67,17 @@ try {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item (Join-Path $packageDir "hyperlattice.exe") (Join-Path $InstallDir "hyperlattice.exe") -Force
 
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $entries = @()
-    if ($userPath) { $entries = $userPath -split ";" }
-    if ($entries -notcontains $InstallDir) {
-        $newPath = if ($userPath) { "$userPath;$InstallDir" } else { $InstallDir }
-        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    }
-    if (($env:Path -split ";") -notcontains $InstallDir) {
-        $env:Path = "$InstallDir;$env:Path"
+    if (-not $NoPath) {
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        $entries = @()
+        if ($userPath) { $entries = $userPath -split ";" }
+        if ($entries -notcontains $InstallDir) {
+            $newPath = if ($userPath) { "$userPath;$InstallDir" } else { $InstallDir }
+            [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        }
+        if (($env:Path -split ";") -notcontains $InstallDir) {
+            $env:Path = "$InstallDir;$env:Path"
+        }
     }
 
     & (Join-Path $InstallDir 'hyperlattice.exe') --version | Out-Null
