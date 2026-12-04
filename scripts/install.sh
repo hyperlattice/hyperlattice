@@ -5,6 +5,7 @@ repo=${HYPERLATTICE_REPO:-hyperlattice/hyperlattice-cli}
 version=${HYPERLATTICE_VERSION:-latest}
 install_dir=${HYPERLATTICE_INSTALL_DIR:-"$HOME/.local/bin"}
 release_base=${HYPERLATTICE_RELEASE_BASE:-}
+update_path=${HYPERLATTICE_UPDATE_PATH:-1}
 
 usage() {
     cat <<'EOF'
@@ -15,6 +16,7 @@ Options:
   --install-dir DIR       Install into DIR (default: ~/.local/bin)
   --repo OWNER/REPO       Download releases from another repository
   --release-base URL      Download release assets directly from URL
+  --no-path               Do not change shell PATH configuration
   -h, --help              Show this help
 
 Environment variables with the same names as in README.md are also supported.
@@ -64,6 +66,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --release-base=*)
             release_base=${1#*=}
+            shift
+            ;;
+        --no-path)
+            update_path=0
             shift
             ;;
         -h|--help)
@@ -294,7 +300,11 @@ if ! "$install_dir/hyperlattice" --version >/dev/null 2>&1; then
     exit 1
 fi
 
-configure_path
+if [ "$update_path" != 0 ]; then
+    configure_path
+else
+    path_action=skipped
+fi
 
 echo "Hyperlattice is installed at $install_dir/hyperlattice"
 case "$path_action" in
