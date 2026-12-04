@@ -31,6 +31,8 @@ fn sessions_lists_imported_chats_as_json_lines() {
     assert_eq!(rows[0]["title"], "Workspace");
     assert_eq!(rows[0]["account"], "codex-work");
     assert_eq!(rows[0]["provider"], "codex");
+    assert_eq!(rows[0]["project_name"], "hyperlattice");
+    assert!(rows[0]["project_root"].is_string());
     assert_eq!(rows[0]["archived"], false);
     assert!(rows.iter().all(|row| row["cwd"].is_string()));
     assert!(rows.iter().all(|row| row["updated_at"].is_string()));

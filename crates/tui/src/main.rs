@@ -213,12 +213,18 @@ async fn main() -> Result<()> {
                     .iter()
                     .find(|account| account.id == session.account);
                 if json {
+                    let project = snapshot
+                        .projects
+                        .iter()
+                        .find(|project| project.id == session.project);
                     let row = serde_json::json!({
                         "session": session.id,
                         "title": session.title,
                         "account": account.map(|account| account.slug()),
                         "provider": account.map(|account| account.provider.slug()),
                         "project": session.project,
+                        "project_name": project.map(|project| project.name.clone()),
+                        "project_root": project.map(|project| project.root.clone()),
                         "cwd": session.cwd,
                         "branch": session.branch,
                         "updated_at": session.updated_at,
