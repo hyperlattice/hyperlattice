@@ -14,10 +14,10 @@ fn main() {
     let session = state.model.active.expect("fixture has an active session");
     let transcript = state.model.transcripts.entry(session).or_default();
     for index in 0..80 {
-        transcript.apply(&AgentEvent::UserMessage(format!(
+        transcript.apply_owned(AgentEvent::UserMessage(format!(
             "Implement subsystem {index} and explain the tradeoffs."
         )));
-        transcript.apply(&AgentEvent::TextDelta(format!(
+        transcript.apply_owned(AgentEvent::TextDelta(format!(
             "## Subsystem {index}\n\nUse a small immutable state update. \\(x^2 + y^2\\) stays inline.\n\n```rust\nfn update(state: &mut State, event: Event) -> Vec<Effect> {{\n    let started = Instant::now();\n    state.apply(event);\n    vec![Effect::Refresh {{ elapsed: started.elapsed() }}]\n}}\n```\n\n```mermaid\nflowchart LR\n    input --> update --> render --> terminal\n```\n\n- keep the hot path allocation-free\n- cache work that does not change\n- measure before and after\n\n"
         )));
     }
@@ -40,7 +40,7 @@ fn main() {
             .transcripts
             .entry(session)
             .or_default()
-            .apply(&AgentEvent::TextDelta(format!(" streamed-{index}")));
+            .apply_owned(AgentEvent::TextDelta(format!(" streamed-{index}")));
         let _ = render(&state);
     }
     let elapsed = started.elapsed();

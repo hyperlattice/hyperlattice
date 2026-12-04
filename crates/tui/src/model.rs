@@ -261,11 +261,8 @@ impl Model {
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History { session, events } => {
-                let mut transcript = Transcript::default();
-                for event in &events {
-                    transcript.apply(event);
-                }
-                self.transcripts.insert(session, transcript);
+                self.transcripts
+                    .insert(session, Transcript::from_events(events));
                 self.refresh_attention(session);
             }
             EngineEvent::Launch(_) | EngineEvent::LoginLink { .. } => {}
@@ -283,8 +280,12 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let is_error = matches!(&event, AgentEvent::Error(_));
+                self.transcripts
+                    .entry(session)
+                    .or_default()
+                    .apply_owned(event);
+                if is_error {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
