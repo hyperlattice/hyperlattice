@@ -97,6 +97,10 @@ enum CliCommand {
         output_last_message: Option<PathBuf>,
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
+        #[arg(long, help = "Attach an image to the prompt")]
+        image: Vec<PathBuf>,
+        #[arg(long, help = "Attach a file to the prompt")]
+        file: Vec<PathBuf>,
     },
 }
 
@@ -135,6 +139,8 @@ async fn main() -> Result<()> {
             timeout,
             output_last_message,
             json,
+            image,
+            file,
         }) => {
             let prepared = async {
                 let paths = Paths::resolve(args.config_dir, args.data_dir)?;
@@ -160,10 +166,11 @@ async fn main() -> Result<()> {
                 if !cwd.is_dir() {
                     bail!("{} is not a folder", cwd.display());
                 }
-                Ok((paths, prompt, cwd, session))
+                let attachments = headless::load_attachments(&image, &file)?;
+                Ok((paths, prompt, attachments, cwd, session))
             }
             .await;
-            let (paths, prompt, cwd, session) = match prepared {
+            let (paths, prompt, attachments, cwd, session) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
                     let code = headless::emit_result(None, "", Some(&report.to_string()))?;
@@ -188,6 +195,7 @@ async fn main() -> Result<()> {
                 headless::ExecOptions {
                     cwd,
                     prompt,
+                    attachments,
                     session,
                     account,
                     model,

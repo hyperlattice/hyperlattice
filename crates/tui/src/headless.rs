@@ -1,8 +1,8 @@
 use crate::prefs::Prefs;
 use eyre::{Result, bail};
 use hl_core::{
-    AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, Notice, NoticeLevel,
-    PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, UsageState,
+    AccountId, AgentEvent, Attachment, Capabilities, EngineCommand, EngineEvent, Notice,
+    NoticeLevel, PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, UsageState,
 };
 use hl_engine::{EngineHandle, history};
 use serde::Serialize;
@@ -21,6 +21,7 @@ pub enum Permission {
 pub struct ExecOptions {
     pub cwd: PathBuf,
     pub prompt: String,
+    pub attachments: Vec<Attachment>,
     pub session: Option<SessionId>,
     pub account: Option<String>,
     pub model: Option<String>,
@@ -30,6 +31,52 @@ pub struct ExecOptions {
     pub output_last_message: Option<PathBuf>,
     pub json: bool,
     pub prefs_path: PathBuf,
+}
+
+fn image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if data.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if data.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+        return Some("image/tiff");
+    }
+    None
+}
+
+pub fn load_attachments(images: &[PathBuf], files: &[PathBuf]) -> Result<Vec<Attachment>> {
+    let mut attachments = Vec::new();
+    for path in images {
+        let data = std::fs::read(path)
+            .map_err(|error| eyre::eyre!("cannot read image {}: {error}", path.display()))?;
+        let mime = image_mime(&data)
+            .ok_or_else(|| eyre::eyre!("{} is not a supported image", path.display()))?;
+        attachments.push(Attachment::Image {
+            mime: mime.into(),
+            data,
+        });
+    }
+    for path in files {
+        let path = path
+            .canonicalize()
+            .map_err(|error| eyre::eyre!("cannot read file {}: {error}", path.display()))?;
+        if !path.is_file() {
+            bail!("{} is not a file", path.display());
+        }
+        attachments.push(Attachment::File(path));
+    }
+    Ok(attachments)
 }
 
 #[derive(Serialize)]
@@ -178,14 +225,20 @@ async fn execute(
         wait_for_session(&mut engine, account, project, &existing).await?
     };
     outcome.session = Some(session);
-    let permission = permission_mode(
-        snapshot
-            .capabilities
-            .iter()
-            .find_map(|(id, capabilities)| (*id == account).then_some(capabilities)),
-        options.permission,
-    )
-    .ok_or_else(|| eyre::eyre!("the selected account does not support that permission mode"))?;
+    let capabilities = snapshot
+        .capabilities
+        .iter()
+        .find_map(|(id, capabilities)| (*id == account).then_some(capabilities));
+    if options
+        .attachments
+        .iter()
+        .any(|attachment| matches!(attachment, Attachment::Image { .. }))
+        && !capabilities.is_some_and(|capabilities| capabilities.images)
+    {
+        bail!("the selected account does not accept images");
+    }
+    let permission = permission_mode(capabilities, options.permission)
+        .ok_or_else(|| eyre::eyre!("the selected account does not support that permission mode"))?;
     engine.commands.send(EngineCommand::SetSessionConfig {
         session,
         setting: SessionSetting::Permission(permission),
@@ -205,7 +258,7 @@ async fn execute(
     engine.commands.send(EngineCommand::Prompt {
         session,
         text: options.prompt,
-        attachments: Vec::new(),
+        attachments: options.attachments,
     })?;
     if options.json {
         emit(&JsonLine::TurnStarted { session })?;
@@ -465,5 +518,33 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
         Permission::FullAccess if has("full-access") => Some("full-access".into()),
         Permission::FullAccess if has("bypass") => Some("bypass".into()),
         Permission::Auto | Permission::ReadOnly | Permission::FullAccess => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{image_mime, load_attachments};
+
+    #[test]
+    fn image_mime_reads_common_magic_bytes() {
+        assert_eq!(image_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(image_mime(b"\xff\xd8\xffrest"), Some("image/jpeg"));
+        assert_eq!(image_mime(b"GIF89a rest"), Some("image/gif"));
+        assert_eq!(image_mime(b"RIFF\0\0\0\0WEBP rest"), Some("image/webp"));
+        assert_eq!(image_mime(b"BM rest"), Some("image/bmp"));
+        assert_eq!(image_mime(b"II*\0rest"), Some("image/tiff"));
+        assert_eq!(image_mime(b"plain text"), None);
+    }
+
+    #[test]
+    fn load_attachments_reads_images_and_canonicalizes_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.bin");
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&image, b"\xff\xd8\xffrest").unwrap();
+        std::fs::write(&file, "notes").unwrap();
+        let attachments = load_attachments(&[image], std::slice::from_ref(&file)).unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert!(attachments[1] == hl_core::Attachment::File(file.canonicalize().unwrap()));
     }
 }

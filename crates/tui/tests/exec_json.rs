@@ -148,6 +148,49 @@ fn session_option_rejects_unknown_conflicting_and_cwd_uses() {
 }
 
 #[test]
+fn exec_accepts_image_and_file_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("pixel.png");
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+    std::fs::write(&file, "token refresh notes").unwrap();
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--image",
+            image.to_str().unwrap(),
+            "--file",
+            file.to_str().unwrap(),
+            "describe these inputs",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let lines = lines(&output);
+    assert_eq!(lines.last().unwrap()["type"], "result");
+    assert_eq!(lines.last().unwrap()["success"], true);
+}
+
+#[test]
+fn exec_rejects_missing_or_unsupported_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.txt");
+    let unsupported = dir.path().join("notes.txt");
+    std::fs::write(&unsupported, "plain text").unwrap();
+    for args in [
+        &["--json", "--file", missing.to_str().unwrap(), "hello"][..],
+        &["--json", "--image", unsupported.to_str().unwrap(), "hello"][..],
+    ] {
+        let output = exec(dir.path(), args);
+        assert_eq!(output.status.code(), Some(1));
+        let lines = lines(&output);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["type"], "result");
+        assert_eq!(lines[0]["success"], false);
+    }
+}
+
+#[test]
 fn human_mode_prints_only_the_reply_text() {
     let dir = tempfile::tempdir().unwrap();
     let saved = dir.path().join("answer.md");
