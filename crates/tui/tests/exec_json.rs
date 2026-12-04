@@ -1,0 +1,152 @@
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn exec(dir: &Path, args: &[&str]) -> Output {
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(&workspace)
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("exec")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn lines(output: &Output) -> Vec<Value> {
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(stdout.ends_with('\n'), "{stdout}");
+    stdout
+        .lines()
+        .map(|line| {
+            let value: Value = serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("not JSON: {line:?}: {error}"));
+            assert!(value.is_object(), "{line}");
+            assert!(value["type"].is_string(), "{line}");
+            value
+        })
+        .collect()
+}
+
+fn text_deltas(lines: &[Value]) -> String {
+    lines
+        .iter()
+        .filter_map(|line| line["event"]["TextDelta"].as_str())
+        .collect()
+}
+
+#[test]
+fn json_mode_streams_events_then_a_result_and_saves_the_last_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("answer.md");
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--output-last-message",
+            saved.to_str().unwrap(),
+            "explain the token refresh",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let lines = lines(&output);
+    assert_eq!(lines[0]["type"], "turn_started");
+    let session = lines[0]["session"].as_str().unwrap().to_owned();
+    let result = lines.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["success"], true);
+    assert!(result["error"].is_null());
+    assert_eq!(result["session"], session.as_str());
+    let agent = &lines[1..lines.len() - 1];
+    assert!(agent.iter().all(|line| line["type"] == "agent"));
+    assert!(agent.iter().all(|line| line["session"] == session.as_str()));
+    assert_eq!(agent.last().unwrap()["event"]["TurnEnded"], "EndTurn");
+    let first_text = agent
+        .iter()
+        .position(|line| line["event"]["TextDelta"].is_string())
+        .unwrap();
+    let first_tool = agent
+        .iter()
+        .position(|line| line["event"]["ToolCall"].is_object())
+        .unwrap();
+    assert!(first_text < first_tool);
+    let response = text_deltas(agent);
+    assert!(!response.is_empty());
+    assert_eq!(result["response"], response.as_str());
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), response);
+}
+
+#[test]
+fn human_mode_prints_only_the_reply_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("answer.md");
+    let output = exec(
+        dir.path(),
+        &[
+            "--output-last-message",
+            saved.to_str().unwrap(),
+            "explain the token refresh",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let response = std::fs::read_to_string(&saved).unwrap();
+    assert!(response.starts_with("I'll start by reading"), "{response}");
+    assert_eq!(stdout, format!("{response}\n"));
+    assert!(stdout.lines().all(|line| !line.starts_with('{')));
+}
+
+#[test]
+fn a_failed_turn_ends_with_a_failed_result_and_a_nonzero_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("answer.md");
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--output-last-message",
+            saved.to_str().unwrap(),
+            "make the deploy fail",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let lines = lines(&output);
+    assert_eq!(lines[0]["type"], "turn_started");
+    let error = lines
+        .iter()
+        .position(|line| line["event"]["Error"]["message"].is_string())
+        .unwrap();
+    let result = lines.last().unwrap();
+    assert!(error < lines.len() - 1);
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["success"], false);
+    assert_eq!(result["session"], lines[0]["session"]);
+    assert_eq!(result["error"], lines[error]["event"]["Error"]["message"]);
+    assert_eq!(result["response"], text_deltas(&lines).as_str());
+    assert!(!saved.exists());
+}
+
+#[test]
+fn a_startup_failure_is_a_json_result() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["--json", "--account", "nobody", "hello"][..],
+        &["--json", "   "][..],
+    ] {
+        let output = exec(dir.path(), args);
+        assert_eq!(output.status.code(), Some(1));
+        let lines = lines(&output);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["type"], "result");
+        assert_eq!(lines[0]["success"], false);
+        assert!(lines[0]["session"].is_null());
+        assert_eq!(lines[0]["response"], "");
+        assert!(!lines[0]["error"].as_str().unwrap().is_empty());
+    }
+}

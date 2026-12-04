@@ -1,10 +1,11 @@
 use crate::prefs::Prefs;
 use eyre::{Result, bail};
 use hl_core::{
-    AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, NoticeLevel, PermissionKind,
-    ProjectId, SessionId, SessionSetting, SessionStatus, UsageState,
+    AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, Notice, NoticeLevel,
+    PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, UsageState,
 };
 use hl_engine::{EngineHandle, history};
+use serde::Serialize;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,7 +31,71 @@ pub struct ExecOptions {
     pub prefs_path: PathBuf,
 }
 
-pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> {
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum JsonLine<'a> {
+    TurnStarted {
+        session: SessionId,
+    },
+    Agent {
+        session: SessionId,
+        event: &'a AgentEvent,
+    },
+    Notice {
+        notice: &'a Notice,
+    },
+    Result {
+        success: bool,
+        response: &'a str,
+        session: Option<SessionId>,
+        error: Option<&'a str>,
+    },
+}
+
+fn emit(line: &JsonLine) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, line)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn emit_result(session: Option<SessionId>, response: &str, error: Option<&str>) -> Result<i32> {
+    emit(&JsonLine::Result {
+        success: error.is_none(),
+        response,
+        session,
+        error,
+    })?;
+    Ok(if error.is_none() { 0 } else { 1 })
+}
+
+#[derive(Default)]
+struct Outcome {
+    session: Option<SessionId>,
+    answer: String,
+    failed: Option<String>,
+}
+
+pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
+    let json = options.json;
+    let mut outcome = Outcome::default();
+    let result = execute(engine, options, &mut outcome).await;
+    if !json {
+        return result;
+    }
+    let error = match result {
+        Ok(_) => outcome.failed,
+        Err(report) => Some(report.to_string()),
+    };
+    emit_result(outcome.session, &outcome.answer, error.as_deref())
+}
+
+async fn execute(
+    mut engine: EngineHandle,
+    options: ExecOptions,
+    outcome: &mut Outcome,
+) -> Result<i32> {
     let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
         Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
         Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
@@ -56,6 +121,7 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
     let existing: std::collections::HashSet<SessionId> =
         snapshot.sessions.iter().map(|session| session.id).collect();
     let session = wait_for_session(&mut engine, account, project, &existing).await?;
+    outcome.session = Some(session);
     let permission = permission_mode(
         snapshot
             .capabilities
@@ -86,18 +152,14 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         attachments: Vec::new(),
     })?;
     if options.json {
-        println!(
-            "{}",
-            serde_json::json!({"type":"turn_started","session":session})
-        );
+        emit(&JsonLine::TurnStarted { session })?;
     }
 
     let deadline = options
         .timeout_seconds
         .map(|seconds| Instant::now() + Duration::from_secs(seconds));
-    let mut failed = None;
+    let Outcome { answer, failed, .. } = outcome;
     let mut ends_with_newline = true;
-    let mut answer = String::new();
     loop {
         let next = if let Some(deadline) = deadline {
             let now = Instant::now();
@@ -122,89 +184,84 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
             bail!("engine stopped during the run");
         };
         match event {
-            EngineEvent::Agent { session: id, event } if id == session => match event {
-                AgentEvent::TextItemStarted => answer.clear(),
-                AgentEvent::TextDelta(text) => {
-                    answer.push_str(&text);
-                    if options.json {
-                        println!(
-                            "{}",
-                            serde_json::json!({"type":"text_delta","text":text.as_str()})
-                        );
-                    } else {
-                        print!("{text}");
-                        io::stdout().flush()?;
-                        ends_with_newline = text.ends_with('\n');
-                    }
+            EngineEvent::Agent { session: id, event } if id == session => {
+                if options.json {
+                    emit(&JsonLine::Agent {
+                        session,
+                        event: &event,
+                    })?;
                 }
-                AgentEvent::Error(error) => {
-                    if options.json {
-                        println!(
-                            "{}",
-                            serde_json::json!({"type":"error","message":error.message.as_str()})
-                        );
+                match event {
+                    AgentEvent::TextItemStarted => answer.clear(),
+                    AgentEvent::TextDelta(text) => {
+                        answer.push_str(&text);
+                        if !options.json {
+                            print!("{text}");
+                            io::stdout().flush()?;
+                            ends_with_newline = text.ends_with('\n');
+                        }
                     }
-                    eprintln!("{}", error.message);
-                    failed = Some(error.message);
-                }
-                AgentEvent::PermissionRequest { id, options, .. } => {
-                    if let Some(reject) = options.iter().find_map(|option| {
-                        matches!(
-                            option.kind,
-                            PermissionKind::RejectOnce | PermissionKind::RejectAlways
-                        )
-                        .then(|| option.id.clone())
-                    }) {
-                        engine.commands.send(EngineCommand::RespondPermission {
-                            session,
-                            request: id,
-                            option: reject,
-                        })?;
-                    } else {
+                    AgentEvent::Error(error) => {
+                        eprintln!("{}", error.message);
+                        *failed = Some(error.message);
+                    }
+                    AgentEvent::PermissionRequest { id, options, .. } => {
+                        if let Some(reject) = options.iter().find_map(|option| {
+                            matches!(
+                                option.kind,
+                                PermissionKind::RejectOnce | PermissionKind::RejectAlways
+                            )
+                            .then(|| option.id.clone())
+                        }) {
+                            engine.commands.send(EngineCommand::RespondPermission {
+                                session,
+                                request: id,
+                                option: reject,
+                            })?;
+                        } else {
+                            let _ = engine.commands.send(EngineCommand::CancelTurn { session });
+                            *failed = Some("headless run cannot answer a permission prompt".into());
+                        }
+                    }
+                    AgentEvent::QuestionRequest { .. } | AgentEvent::PlanProposal(_) => {
                         let _ = engine.commands.send(EngineCommand::CancelTurn { session });
-                        failed = Some("headless run cannot answer a permission prompt".into());
+                        *failed = Some("headless run cannot answer an interactive prompt".into());
                     }
+                    AgentEvent::TurnEnded(_) => break,
+                    _ => {}
                 }
-                AgentEvent::QuestionRequest { .. } | AgentEvent::PlanProposal(_) => {
-                    let _ = engine.commands.send(EngineCommand::CancelTurn { session });
-                    failed = Some("headless run cannot answer an interactive prompt".into());
-                }
-                AgentEvent::TurnEnded(_) => break,
-                _ => {}
-            },
+            }
             EngineEvent::SessionStatus {
                 session: id,
                 status,
             } if id == session => {
                 if status == SessionStatus::Failed {
                     if failed.is_none() {
-                        failed = Some("agent turn failed".into());
+                        *failed = Some("agent turn failed".into());
                     }
                     break;
                 }
             }
             EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
+                if options.json {
+                    emit(&JsonLine::Notice { notice: &notice })?;
+                }
                 eprintln!("{}", notice.text);
                 if failed.is_none() {
-                    failed = Some(notice.text);
+                    *failed = Some(notice.text);
                 }
             }
             _ => {}
         }
     }
     let _ = engine.commands.send(EngineCommand::Shutdown);
-    if options.json {
-        println!(
-            "{}",
-            serde_json::json!({"type":"turn_complete","status":if failed.is_some(){"failed"}else{"success"}})
-        );
-    } else if !ends_with_newline {
+    if !options.json && !ends_with_newline {
         println!();
     }
     if failed.is_none()
         && let Some(path) = options.output_last_message
     {
-        std::fs::write(path, answer)?;
+        std::fs::write(path, &*answer)?;
     }
     Ok(if failed.is_some() { 1 } else { 0 })
 }

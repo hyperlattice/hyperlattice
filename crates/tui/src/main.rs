@@ -133,19 +133,31 @@ async fn main() -> Result<()> {
             output_last_message,
             json,
         }) => {
-            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-            let prompt = if prompt == "-" {
-                read_stdin_prompt(timeout).await?
-            } else {
-                prompt
+            let prepared = async {
+                let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+                let prompt = if prompt == "-" {
+                    read_stdin_prompt(timeout).await?
+                } else {
+                    prompt
+                };
+                if prompt.trim().is_empty() {
+                    bail!("the prompt is empty");
+                }
+                let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
+                if !cwd.is_dir() {
+                    bail!("{} is not a folder", cwd.display());
+                }
+                Ok((paths, prompt, cwd))
+            }
+            .await;
+            let (paths, prompt, cwd) = match prepared {
+                Ok(prepared) => prepared,
+                Err(report) if json => {
+                    let code = headless::emit_result(None, "", Some(&report.to_string()))?;
+                    std::process::exit(code);
+                }
+                Err(report) => return Err(report),
             };
-            if prompt.trim().is_empty() {
-                bail!("the prompt is empty");
-            }
-            let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
-            if !cwd.is_dir() {
-                bail!("{} is not a folder", cwd.display());
-            }
             let engine = match args.engine {
                 EngineKind::Live => live::spawn(LiveOptions {
                     data: paths.data.clone(),
