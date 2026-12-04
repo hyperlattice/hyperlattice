@@ -1,11 +1,15 @@
 use crate::paths::Paths;
+use crate::prefs::Prefs;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 const FORMAT: &str = "hyperlattice-settings-v1";
+const MAX_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Bundle {
@@ -32,14 +36,17 @@ pub fn export(paths: &Paths, output: &Path, force: bool) -> io::Result<usize> {
         Path::new("config/keybindings.toml"),
         &mut files,
     )?;
-    collect_file(&paths.prefs(), Path::new("data/prefs.toml"), &mut files)?;
+    collect_prefs(&paths.prefs(), &mut files)?;
     collect_file(
         &paths.data.join("agent-options.json"),
         Path::new("data/agent-options.json"),
         &mut files,
     )?;
     let themes = paths.config.join("themes");
-    if themes.is_dir() {
+    if fs::symlink_metadata(&themes)
+        .map(|metadata| metadata.file_type().is_dir())
+        .unwrap_or(false)
+    {
         collect_themes(&themes, Path::new("config/themes"), &mut files)?;
     }
     let count = files.len();
@@ -54,8 +61,8 @@ pub fn export(paths: &Paths, output: &Path, force: bool) -> io::Result<usize> {
 }
 
 pub fn import(paths: &Paths, input: &Path, force: bool) -> io::Result<usize> {
-    let text = fs::read_to_string(input)?;
-    let bundle: Bundle = serde_json::from_str(&text)
+    let bytes = read_limited(input, MAX_BUNDLE_BYTES)?;
+    let bundle: Bundle = serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if bundle.format != FORMAT {
         return Err(io::Error::new(
@@ -64,41 +71,77 @@ pub fn import(paths: &Paths, input: &Path, force: bool) -> io::Result<usize> {
         ));
     }
     let mut decoded = Vec::new();
+    let mut targets = HashSet::new();
     for file in bundle.files {
         let target = target_path(paths, &file.path)?;
-        if target.exists() && !force {
+        if !targets.insert(target.clone()) {
             return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} exists; pass --force to replace exported settings",
-                    target.display()
-                ),
+                io::ErrorKind::InvalidData,
+                format!("duplicate export path {}", file.path),
             ));
+        }
+        if let Ok(metadata) = fs::symlink_metadata(&target) {
+            if metadata.file_type().is_symlink() {
+                return Err(unsafe_path());
+            }
+            if !force {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} exists; pass --force to replace exported settings",
+                        target.display()
+                    ),
+                ));
+            }
         }
         let contents = base64::engine::general_purpose::STANDARD
             .decode(file.contents)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if contents.len() as u64 > MAX_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} exceeds the settings size limit", file.path),
+            ));
+        }
+        let contents = portable_contents(&file.path, contents)?;
         decoded.push((target, contents));
     }
-    for (target, contents) in &decoded {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(target, contents)?;
-    }
+    write_with_rollback(&decoded)?;
     Ok(decoded.len())
 }
 
 fn collect_file(source: &Path, relative: &Path, files: &mut Vec<File>) -> io::Result<()> {
-    let Ok(metadata) = fs::symlink_metadata(source) else {
-        return Ok(());
-    };
-    if !metadata.file_type().is_file() {
+    if !source.is_file() {
         return Ok(());
     }
+    push_file(source, relative, files)
+}
+
+fn collect_prefs(source: &Path, files: &mut Vec<File>) -> io::Result<()> {
+    if !source.is_file() {
+        return Ok(());
+    }
+    let contents = read_limited(source, MAX_FILE_BYTES)?;
+    let Ok(mut prefs) = toml::from_str::<Prefs>(&String::from_utf8_lossy(&contents)) else {
+        return Ok(());
+    };
+    prefs.collapsed_projects.clear();
+    prefs.pinned_sessions.clear();
+    prefs.last_session = None;
+    prefs.auto_verify.clear();
+    let text = toml::to_string(&prefs).map_err(io::Error::other)?;
+    files.push(File {
+        path: "data/prefs.toml".into(),
+        contents: base64::engine::general_purpose::STANDARD.encode(text),
+    });
+    Ok(())
+}
+
+fn push_file(source: &Path, relative: &Path, files: &mut Vec<File>) -> io::Result<()> {
     files.push(File {
         path: relative.to_string_lossy().replace('\\', "/"),
-        contents: base64::engine::general_purpose::STANDARD.encode(fs::read(source)?),
+        contents: base64::engine::general_purpose::STANDARD
+            .encode(read_limited(source, MAX_FILE_BYTES)?),
     });
     Ok(())
 }
@@ -116,10 +159,41 @@ fn collect_themes(source: &Path, relative: &Path, files: &mut Vec<File>) -> io::
                 .extension()
                 .is_some_and(|extension| extension == "toml")
         {
-            collect_file(&path, &next, files)?;
+            push_file(&path, &next, files)?;
         }
     }
     Ok(())
+}
+
+fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds the settings size limit", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn portable_contents(path: &str, contents: Vec<u8>) -> io::Result<Vec<u8>> {
+    if path != "data/prefs.toml" {
+        return Ok(contents);
+    }
+    let text = String::from_utf8(contents)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut prefs: Prefs =
+        toml::from_str(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    prefs.collapsed_projects.clear();
+    prefs.pinned_sessions.clear();
+    prefs.last_session = None;
+    prefs.auto_verify.clear();
+    toml::to_string(&prefs)
+        .map(String::into_bytes)
+        .map_err(io::Error::other)
 }
 
 fn target_path(paths: &Paths, exported: &str) -> io::Result<PathBuf> {
@@ -131,19 +205,85 @@ fn target_path(paths: &Paths, exported: &str) -> io::Result<PathBuf> {
     {
         return Err(unsafe_path());
     }
-    if let Ok(rest) = relative.strip_prefix("config") {
-        if rest.as_os_str().is_empty() {
+    let (root, rest) = if relative == Path::new("config/keybindings.toml") {
+        (&paths.config, Path::new("keybindings.toml"))
+    } else if relative == Path::new("data/prefs.toml") {
+        (&paths.data, Path::new("prefs.toml"))
+    } else if relative == Path::new("data/agent-options.json") {
+        (&paths.data, Path::new("agent-options.json"))
+    } else if relative.starts_with("config/themes")
+        && relative
+            .extension()
+            .is_some_and(|extension| extension == "toml")
+    {
+        (
+            &paths.config,
+            relative.strip_prefix("config").map_err(|_| unsafe_path())?,
+        )
+    } else {
+        return Err(unsafe_path());
+    };
+    if rest.as_os_str().is_empty() {
+        return Err(unsafe_path());
+    }
+    let mut current = root.clone();
+    for component in rest.components() {
+        current.push(component.as_os_str());
+        if fs::symlink_metadata(&current)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
             return Err(unsafe_path());
         }
-        return Ok(paths.config.join(rest));
     }
-    if let Ok(rest) = relative.strip_prefix("data") {
-        if rest.as_os_str().is_empty() {
-            return Err(unsafe_path());
+    Ok(root.join(rest))
+}
+
+fn write_with_rollback(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
+    let backups_dir = tempfile::tempdir()?;
+    let mut backups = Vec::new();
+    for (index, (target, _)) in files.iter().enumerate() {
+        let backup = if fs::symlink_metadata(target).is_ok() {
+            let backup = backups_dir.path().join(index.to_string());
+            fs::copy(target, &backup)?;
+            Some(backup)
+        } else {
+            None
+        };
+        backups.push((target, backup));
+    }
+    let result = files.iter().try_for_each(|(target, contents)| {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
         }
-        return Ok(paths.data.join(rest));
+        write_replacing(target, contents)
+    });
+    if result.is_err() {
+        for (target, backup) in backups.iter().rev() {
+            if let Some(backup) = backup {
+                let _ = fs::copy(backup, target);
+            } else {
+                let _ = fs::remove_file(target);
+            }
+        }
     }
-    Err(unsafe_path())
+    result
+}
+
+fn write_replacing(target: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::other("settings path has no parent"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(contents)?;
+    temporary.as_file().sync_all()?;
+    if fs::symlink_metadata(target).is_ok() {
+        fs::remove_file(target)?;
+    }
+    temporary.persist(target).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn unsafe_path() -> io::Error {
@@ -171,7 +311,11 @@ mod tests {
         fs::write(source_paths.config.join("keybindings.toml"), "binds").unwrap();
         fs::write(source_paths.config.join("themes/nested/dark.toml"), "theme").unwrap();
         fs::write(source_paths.config.join("themes/notes.txt"), "not a theme").unwrap();
-        fs::write(source_paths.data.join("prefs.toml"), "prefs").unwrap();
+        fs::write(
+            source_paths.data.join("prefs.toml"),
+            "theme = \"dark\"\npinned_sessions = [\"00000000-0000-0000-0000-00000000000b\"]\nlast_session = \"00000000-0000-0000-0000-000000000009\"\nauto_verify = [\"/project\"]\n",
+        )
+        .unwrap();
         fs::write(source_paths.data.join("accounts.toml"), "secrets").unwrap();
         let bundle_path = source.path().join("settings.json");
 
@@ -191,10 +335,40 @@ mod tests {
             fs::read_to_string(target_paths.config.join("themes/nested/dark.toml")).unwrap(),
             "theme"
         );
-        assert_eq!(
-            fs::read_to_string(target_paths.data.join("prefs.toml")).unwrap(),
-            "prefs"
+        let prefs = Prefs::load(&target_paths.data.join("prefs.toml"));
+        assert_eq!(prefs.theme.as_deref(), Some("dark"));
+        assert!(prefs.pinned_sessions.is_empty());
+        assert!(prefs.last_session.is_none());
+        assert!(prefs.auto_verify.is_empty());
+    }
+
+    #[test]
+    fn import_rejects_account_profiles_and_rollback_restores_overwrites() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let contents = base64::engine::general_purpose::STANDARD.encode("secrets");
+        let bundle = root.path().join("accounts.json");
+        fs::write(
+            &bundle,
+            format!(
+                r#"{{"format":"{FORMAT}","files":[{{"path":"data/accounts.toml","contents":"{contents}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(import(&paths, &bundle, true).is_err());
+
+        let first = root.path().join("first");
+        let blocker = root.path().join("blocker");
+        fs::write(&first, "old").unwrap();
+        fs::write(&blocker, "not a directory").unwrap();
+        assert!(
+            write_with_rollback(&[
+                (first.clone(), b"new".to_vec()),
+                (blocker.join("child"), b"bad".to_vec()),
+            ])
+            .is_err()
         );
+        assert_eq!(fs::read_to_string(first).unwrap(), "old");
     }
 
     #[cfg(unix)]
@@ -209,6 +383,48 @@ mod tests {
         let output = root.path().join("settings.json");
         export(&paths, &output, false).unwrap();
         assert!(!fs::read_to_string(output).unwrap().contains("secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_settings_symlinks_export_but_linked_theme_roots_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::create_dir_all(&paths.data).unwrap();
+        let real_keys = root.path().join("real-keybindings.toml");
+        fs::write(&real_keys, "binds").unwrap();
+        std::os::unix::fs::symlink(&real_keys, paths.config.join("keybindings.toml")).unwrap();
+        let shared = root.path().join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("other.toml"), "unrelated").unwrap();
+        std::os::unix::fs::symlink(&shared, paths.config.join("themes")).unwrap();
+        let output = root.path().join("settings.json");
+        assert_eq!(export(&paths, &output, false).unwrap(), 1);
+        let exported = fs::read_to_string(output).unwrap();
+        assert!(!exported.contains("unrelated"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_rejects_symlinked_theme_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&paths.config).unwrap();
+        std::os::unix::fs::symlink(&outside, paths.config.join("themes")).unwrap();
+        let contents = base64::engine::general_purpose::STANDARD.encode("theme");
+        let bundle = root.path().join("theme.json");
+        fs::write(
+            &bundle,
+            format!(
+                r#"{{"format":"{FORMAT}","files":[{{"path":"config/themes/evil.toml","contents":"{contents}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(import(&paths, &bundle, true).is_err());
+        assert!(!outside.join("evil.toml").exists());
     }
 
     #[test]
