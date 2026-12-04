@@ -3092,7 +3092,16 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             }
         }
         Purpose::AddTagInput(session) => apply_tag_input(state, session, &value, false),
-        Purpose::UntagSession(session) => apply_tag_input(state, session, &value, true),
+        Purpose::UntagSession(session) => {
+            if state.model.remove_tag(session, &value) {
+                vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notice(NoticeLevel::Info, format!("Removed tag #{value}.")),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
         Purpose::FilterTag => vec![Action::Command(Command::with_arg(
             "sidebar.filterTag",
             value,
@@ -5187,5 +5196,20 @@ mod tests {
         };
         update(&mut state, reload);
         assert_eq!(state.model.session_tags(replacement.id), &["release"]);
+    }
+
+    #[test]
+    fn untag_picker_removes_exact_leading_dash_tag() {
+        let mut state = booted(120, 30);
+        let active = state.model.active.unwrap();
+        assert!(state.model.add_tag(active, "-dev".into()));
+        assert!(state.model.add_tag(active, "dev".into()));
+
+        type_text(&mut state, "/untag");
+        press(&mut state, "enter");
+        type_text(&mut state, "#-dev");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(state.model.session_tags(active), &["dev"]);
     }
 }
