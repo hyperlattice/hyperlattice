@@ -770,6 +770,7 @@ name = "hyperlattice"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64",
  "chrono",
  "clap",
  "crossterm",

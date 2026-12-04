@@ -92,6 +92,16 @@ The pill at the bottom left names the focused pane, and the hints next to it lis
 
 Use `--config-dir` and `--data-dir` to keep a demo run separate from your usual settings. To set your own keyboard shortcuts, edit `keybindings.toml` in the config directory.
 
+Move settings to another machine without copying credentials:
+
+```sh
+hyperlattice export-settings settings.json
+# copy settings.json to the other machine
+hyperlattice import-settings settings.json
+```
+
+The export contains keybindings, preferences, themes and cached agent options; it never includes account profiles or credentials. Existing files are not replaced unless you pass `--force`.
+
 ## Connect usage accounts
 
 Hyperlattice has five built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt and Claude Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir` starts with separate profiles.

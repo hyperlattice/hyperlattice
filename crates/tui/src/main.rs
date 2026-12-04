@@ -6,6 +6,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
+use hyperlattice::settings_transfer;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
 
@@ -60,6 +61,18 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(about = "Export machine-independent settings without credentials")]
+    ExportSettings {
+        output: Option<PathBuf>,
+        #[arg(long, help = "Replace an existing export file")]
+        force: bool,
+    },
+    #[command(about = "Import settings exported on another machine")]
+    ImportSettings {
+        input: PathBuf,
+        #[arg(long, help = "Replace existing settings")]
+        force: bool,
+    },
     #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
         target: String,
@@ -81,25 +94,40 @@ enum CliCommand {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
-    if let Some(CliCommand::Login {
-        target,
-        label,
-        method,
-        api_key,
-        folder,
-    }) = args.command
-    {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-        return run_cli_login(
-            paths.data,
-            adopt_defaults,
+    match args.command {
+        Some(CliCommand::ExportSettings { output, force }) => {
+            let output = output.unwrap_or_else(|| PathBuf::from("hyperlattice-settings.json"));
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let count = settings_transfer::export(&paths, &output, force)?;
+            println!("Exported {count} settings files to {}", output.display());
+            return Ok(());
+        }
+        Some(CliCommand::ImportSettings { input, force }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let count = settings_transfer::import(&paths, &input, force)?;
+            println!("Imported {count} settings files. Restart Hyperlattice to use them.");
+            return Ok(());
+        }
+        Some(CliCommand::Login {
             target,
             label,
             method,
             api_key,
             folder,
-        )
-        .await;
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return run_cli_login(
+                paths.data,
+                adopt_defaults,
+                target,
+                label,
+                method,
+                api_key,
+                folder,
+            )
+            .await;
+        }
+        None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");

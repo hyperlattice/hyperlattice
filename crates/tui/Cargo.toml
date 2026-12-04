@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 arboard.workspace = true
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 eyre.workspace = true
