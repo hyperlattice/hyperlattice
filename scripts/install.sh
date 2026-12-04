@@ -118,19 +118,25 @@ configure_path() {
 
     case "${SHELL:-}" in
         */fish)
-            path_profile="$HOME/.config/fish/conf.d/hyperlattice.fish"
+            config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+            path_profile="$config_home/fish/conf.d/hyperlattice.fish"
             mkdir -p "${path_profile%/*}"
             escaped=$(printf '%s' "$install_dir" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g')
             path_line="set -gx PATH \"$escaped\" \$PATH"
-            if [ -f "$path_profile" ] && [ "$(cat "$path_profile")" = "$path_line" ]; then
+            begin_marker="# >>> Hyperlattice installer >>>"
+            end_marker="# <<< Hyperlattice installer <<<"
+            if [ -f "$path_profile" ] && grep -F "$path_line" "$path_profile" >/dev/null 2>&1; then
                 path_action=configured
+            elif [ -f "$path_profile" ] && grep -F "$begin_marker" "$path_profile" >/dev/null 2>&1 && grep -F "$end_marker" "$path_profile" >/dev/null 2>&1; then
+                rewrite_path_block "$begin_marker" "$end_marker" "$path_line" "$path_profile"
+                path_action=updated
             else
                 if [ -f "$path_profile" ]; then
                     path_action=updated
                 else
                     path_action=added
                 fi
-                printf '%s\n' "$path_line" >"$path_profile"
+                append_path_block "$begin_marker" "$end_marker" "$path_line" "$path_profile"
             fi
             return
             ;;
