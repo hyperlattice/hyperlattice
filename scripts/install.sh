@@ -61,7 +61,15 @@ fi
 pick_profile() {
     case "$system:${SHELL:-}" in
         Darwin:*/zsh) printf '%s\n' "$HOME/.zprofile" ;;
-        Darwin:*/bash) printf '%s\n' "$HOME/.bash_profile" ;;
+        Darwin:*/bash)
+            for profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+                if [ -e "$profile" ]; then
+                    printf '%s\n' "$profile"
+                    return
+                fi
+            done
+            printf '%s\n' "$HOME/.bash_profile"
+            ;;
         Linux:*/zsh) printf '%s\n' "$HOME/.zshrc" ;;
         Linux:*/bash) printf '%s\n' "$HOME/.bashrc" ;;
         *) printf '%s\n' "$HOME/.profile" ;;
@@ -106,6 +114,26 @@ configure_path() {
     path_profile=
     case ":$PATH:" in
         *":$install_dir:"*) return ;;
+    esac
+
+    case "${SHELL:-}" in
+        */fish)
+            path_profile="$HOME/.config/fish/conf.d/hyperlattice.fish"
+            mkdir -p "${path_profile%/*}"
+            escaped=$(printf '%s' "$install_dir" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g')
+            path_line="set -gx PATH \"$escaped\" \$PATH"
+            if [ -f "$path_profile" ] && [ "$(cat "$path_profile")" = "$path_line" ]; then
+                path_action=configured
+            else
+                if [ -f "$path_profile" ]; then
+                    path_action=updated
+                else
+                    path_action=added
+                fi
+                printf '%s\n' "$path_line" >"$path_profile"
+            fi
+            return
+            ;;
     esac
 
     path_profile=$(pick_profile)
