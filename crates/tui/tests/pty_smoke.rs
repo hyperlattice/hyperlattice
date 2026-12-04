@@ -498,3 +498,96 @@ fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
     let _ = fs::remove_dir_all(&home);
     checks.unwrap();
 }
+
+#[test]
+fn prompt_history_survives_restarting_the_binary() {
+    let home = std::env::temp_dir().join(format!("hl-pty-history-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(home.join("config")).unwrap();
+    fs::create_dir_all(home.join("data")).unwrap();
+    fs::create_dir_all(home.join("workspace")).unwrap();
+    let launch = || {
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: ROWS,
+                cols: COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("a pseudo terminal");
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+        command.cwd(home.join("workspace"));
+        command.arg("--config-dir");
+        command.arg(home.join("config"));
+        command.arg("--data-dir");
+        command.arg(home.join("data"));
+        command.args(["--engine", "fake"]);
+        let child = pty.slave.spawn_command(command).expect("the binary starts");
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader().unwrap();
+        let (sender, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            while let Ok(count) = reader.read(&mut buffer) {
+                if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let screen = Screen {
+            output,
+            input: pty.master.take_writer().unwrap(),
+            parser: vt100::Parser::new(ROWS, COLS, 0),
+            raw: Vec::new(),
+        };
+        (pty.master, child, screen)
+    };
+    let quit = |mut child: Box<dyn portable_pty::Child + Send + Sync>| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break Some(status),
+                None if Instant::now() > deadline => {
+                    let _ = child.kill();
+                    break None;
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    };
+    let prompt = "remember this prompt across restarts";
+
+    let (_master, child, mut screen) = launch();
+    let first = (|| {
+        screen.wait_for("Hyperlattice")?;
+        screen.send(prompt.as_bytes());
+        screen.wait_for_prompt(prompt)?;
+        screen.send(b"\r");
+        screen.wait_until("an empty prompt", |text| {
+            !text.contains(&format!("│ {prompt}"))
+        })?;
+        screen.send(&[0x11]);
+        Ok::<(), String>(())
+    })();
+    let status = quit(child);
+    let saved = fs::read_to_string(home.join("data/prompt-history.jsonl")).unwrap_or_default();
+
+    let (_master, child, mut screen) = launch();
+    let second = (|| {
+        screen.wait_for("Hyperlattice")?;
+        screen.send(&[0x12]);
+        screen.wait_for("Reverse search prompt history")?;
+        screen.send(b"across rest");
+        screen.wait_for(prompt)?;
+        screen.send(b"\r");
+        screen.wait_for_prompt(prompt)?;
+        screen.send(&[0x11]);
+        Ok::<(), String>(())
+    })();
+    let restarted = quit(child);
+    let _ = fs::remove_dir_all(&home);
+    first.unwrap();
+    assert!(status.is_some_and(|status| status.success()));
+    assert!(saved.contains(prompt), "saved history: {saved}");
+    second.unwrap();
+    assert!(restarted.is_some_and(|status| status.success()));
+}

@@ -29,6 +29,10 @@ impl Paths {
     pub fn prefs(&self) -> PathBuf {
         self.data.join("prefs.toml")
     }
+
+    pub fn prompt_history(&self) -> PathBuf {
+        self.data.join("prompt-history.jsonl")
+    }
 }
 
 pub fn is_system_dir(path: &Path) -> bool {

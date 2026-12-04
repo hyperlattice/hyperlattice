@@ -466,6 +466,21 @@ impl Model {
             .count()
     }
 
+    pub fn attention_inbox(&self) -> Vec<(Attention, &SessionMeta)> {
+        let mut inbox: Vec<_> = self
+            .sessions()
+            .filter(|session| !session.archived)
+            .filter(|session| Some(session.id) != self.active)
+            .filter_map(|session| self.attention(session.id).map(|need| (need, session)))
+            .collect();
+        inbox.sort_by(|(a, left), (b, right)| {
+            a.cmp(b)
+                .then(right.updated_at.cmp(&left.updated_at))
+                .then(left.title.cmp(&right.title))
+        });
+        inbox
+    }
+
     pub fn acknowledge_failure(&mut self, session: SessionId) {
         if self.status_of(session) == SessionStatus::Failed {
             self.acknowledged_failures.insert(session);
