@@ -248,7 +248,17 @@ fn target_path(paths: &Paths, exported: &str) -> io::Result<PathBuf> {
 fn write_with_rollback(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
     let mut backups = Vec::new();
     for (target, _) in files {
-        backups.push((target, backup_file(target)?));
+        match backup_file(target) {
+            Ok(backup) => backups.push((target, backup)),
+            Err(error) => {
+                for (previous, backup) in backups.into_iter().rev() {
+                    if let Some(backup) = backup {
+                        let _ = fs::rename(backup, previous);
+                    }
+                }
+                return Err(error);
+            }
+        }
     }
     let mut changed = vec![false; files.len()];
     let result = (|| {
@@ -261,31 +271,39 @@ fn write_with_rollback(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
         }
         Ok::<(), io::Error>(())
     })();
-    if result.is_err() {
-        for (index, (target, backup)) in backups.into_iter().enumerate().rev() {
-            if !changed[index] {
-                continue;
-            }
-            if let Some(backup) = backup {
-                let _ = backup.persist(target);
-            } else {
+    for (index, (target, backup)) in backups.into_iter().enumerate().rev() {
+        let Some(backup) = backup else {
+            if result.is_err() && changed[index] {
                 let _ = fs::remove_file(target);
             }
+            continue;
+        };
+        if result.is_ok() {
+            let _ = fs::remove_file(backup);
+        } else if changed[index] {
+            if fs::symlink_metadata(target).is_ok() {
+                let _ = fs::remove_file(target);
+            }
+            let _ = fs::rename(backup, target);
+        } else {
+            let _ = fs::rename(backup, target);
         }
     }
     result
 }
 
-fn backup_file(target: &Path) -> io::Result<Option<tempfile::NamedTempFile>> {
+fn backup_file(target: &Path) -> io::Result<Option<PathBuf>> {
     if fs::symlink_metadata(target).is_err() {
         return Ok(None);
     }
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::other("settings path has no parent"))?;
-    let backup = tempfile::NamedTempFile::new_in(parent)?;
-    fs::copy(target, backup.path())?;
-    backup.as_file().sync_all()?;
+    let backup = parent.join(format!(
+        ".hyperlattice-backup-{}",
+        uuid::Uuid::new_v4().as_simple()
+    ));
+    fs::rename(target, &backup)?;
     Ok(Some(backup))
 }
 
@@ -405,6 +423,30 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_to_string(first).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_preserves_hard_links() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let link = root.path().join("link");
+        let blocker = root.path().join("blocker");
+        fs::write(&first, "old").unwrap();
+        fs::hard_link(&first, &link).unwrap();
+        let inode = fs::metadata(&first).unwrap().ino();
+        fs::write(&blocker, "not a directory").unwrap();
+        assert!(
+            write_with_rollback(&[
+                (first.clone(), b"new".to_vec()),
+                (blocker.join("child"), b"bad".to_vec()),
+            ])
+            .is_err()
+        );
+        assert_eq!(fs::metadata(&first).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(&link).unwrap().ino(), inode);
     }
 
     #[cfg(unix)]
