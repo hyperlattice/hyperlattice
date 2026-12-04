@@ -165,7 +165,13 @@ struct Open {
     spec: Spec,
     selected: usize,
     input: String,
-    filtered: Vec<usize>,
+    matches: Vec<Matches>,
+}
+
+#[derive(Clone, Debug)]
+struct Matches {
+    query: String,
+    indices: Vec<usize>,
 }
 
 impl Open {
@@ -178,7 +184,7 @@ impl Open {
             spec,
             selected: 0,
             input,
-            filtered: Vec::new(),
+            matches: Vec::new(),
         };
         open.refilter();
         open
@@ -193,21 +199,41 @@ impl Open {
 
     fn refilter(&mut self) {
         let query = self.input.to_lowercase();
-        self.filtered = self
-            .source_items()
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
-            .map(|(index, _)| index)
-            .collect();
+        while self
+            .matches
+            .last()
+            .is_some_and(|base| !query.contains(base.query.as_str()))
+        {
+            self.matches.pop();
+        }
+        if self.matches.last().is_some_and(|base| base.query == query) {
+            return;
+        }
+        let items = match &self.spec.kind {
+            Kind::List(items) | Kind::Search { items, .. } => items.as_slice(),
+            Kind::Input { .. } => &[],
+        };
+        let keep = |index: &usize| items[*index].lower_label.contains(query.as_str());
+        let indices = match self.matches.last() {
+            Some(base) => base.indices.iter().copied().filter(keep).collect(),
+            None if query.is_empty() => (0..items.len()).collect(),
+            None => (0..items.len()).filter(keep).collect(),
+        };
+        self.matches.push(Matches { query, indices });
+    }
+
+    fn filtered(&self) -> &[usize] {
+        self.matches
+            .last()
+            .map_or(&[], |matches| matches.indices.as_slice())
     }
 
     fn len(&self) -> usize {
-        self.filtered.len()
+        self.filtered().len()
     }
 
     fn item(&self, index: usize) -> Option<&Item> {
-        self.filtered
+        self.filtered()
             .get(index)
             .and_then(|source| self.source_items().get(*source))
     }
@@ -415,7 +441,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     let first = first_visible(open.selected, list);
     for (row, item) in (list.y..list.bottom()).zip(
-        open.filtered
+        open.filtered()
             .iter()
             .skip(first)
             .filter_map(|index| open.source_items().get(*index)),
@@ -448,8 +474,8 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{Item, Kind, Purpose, Spec};
-    use crate::app::{Action, Effect, update};
-    use crate::testing::{empty, press, render};
+    use crate::app::{Action, AppState, Effect, update};
+    use crate::testing::{empty, press, render, type_text};
     use hl_core::EngineCommand;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -486,6 +512,248 @@ mod tests {
             ),
             vec![Effect::Engine(EngineCommand::AddProject {
                 root: "path-19".into()
+            })]
+        );
+    }
+
+    const LABELS: [&str; 14] = [
+        "alpha",
+        "Alphabet",
+        "ALPS",
+        "beta",
+        "ΟΔΟΣ",
+        "ΟΔΟΣΑ",
+        "Σοφία",
+        "İstanbul",
+        "istanbul",
+        "Straße",
+        "STRASSE",
+        "KELVIN",
+        "kelvin",
+        "café",
+    ];
+
+    fn open_search(state: &mut AppState, labels: &[String], initial: &str) {
+        let items = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| Item::new(label, label).detail(format!("#{index:02}")))
+            .collect();
+        update(
+            state,
+            Action::OpenPicker(Spec {
+                title: "Find".into(),
+                kind: Kind::Search {
+                    items,
+                    initial: initial.into(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+    }
+
+    fn shown(state: &AppState, count: usize) -> Vec<usize> {
+        let screen = render(state);
+        (0..count)
+            .filter(|index| screen.contains(&format!("#{index:02}")))
+            .collect()
+    }
+
+    fn expected(labels: &[String], input: &str) -> Vec<usize> {
+        let query = input.to_lowercase();
+        labels
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| label.to_lowercase().contains(&query))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn labels() -> Vec<String> {
+        LABELS.iter().map(|label| label.to_string()).collect()
+    }
+
+    #[test]
+    fn typing_backspacing_and_clearing_match_a_full_search() {
+        let labels = labels();
+        let mut state = empty(100, 30);
+        open_search(&mut state, &labels, "");
+        let mut input = String::new();
+        let mut check = |state: &mut AppState, step: &str| {
+            match step {
+                "backspace" => {
+                    press(state, "backspace");
+                    input.pop();
+                }
+                "ctrl+u" => {
+                    press(state, "ctrl+u");
+                    input.clear();
+                }
+                text => {
+                    type_text(state, text);
+                    input.push_str(text);
+                }
+            }
+            assert_eq!(
+                shown(state, labels.len()),
+                expected(&labels, &input),
+                "after {step:?} the query is {input:?}"
+            );
+        };
+        for step in [
+            "a",
+            "l",
+            "p",
+            "h",
+            "backspace",
+            "backspace",
+            "s",
+            "backspace",
+            "x",
+            "backspace",
+            "backspace",
+            "backspace",
+            "backspace",
+            "ctrl+u",
+            "Ο",
+            "Δ",
+            "Ο",
+            "Σ",
+            "Α",
+            "backspace",
+            "backspace",
+            "Σ",
+            "backspace",
+            "ctrl+u",
+            "İ",
+            "s",
+            "backspace",
+            "backspace",
+            "i",
+            "s",
+            "t",
+            "ctrl+u",
+            "STRA",
+            "ß",
+            "backspace",
+            "S",
+            "S",
+            "ctrl+u",
+            "K",
+            "E",
+            "L",
+            "V",
+            "backspace",
+            "ctrl+u",
+            "caf",
+            "É",
+            "backspace",
+            "é",
+            "backspace",
+            "backspace",
+        ] {
+            check(&mut state, step);
+        }
+    }
+
+    #[test]
+    fn a_final_sigma_does_not_hide_a_longer_greek_match() {
+        let labels = labels();
+        let mut state = empty(100, 30);
+        open_search(&mut state, &labels, "");
+        type_text(&mut state, "ΟΔΟΣ");
+        assert_eq!(shown(&state, labels.len()), vec![4]);
+        type_text(&mut state, "Α");
+        assert_eq!(shown(&state, labels.len()), vec![5]);
+        press(&mut state, "backspace");
+        assert_eq!(shown(&state, labels.len()), vec![4]);
+    }
+
+    #[test]
+    fn an_initial_query_and_a_paste_filter_like_typing() {
+        let labels = labels();
+        let mut state = empty(100, 30);
+        open_search(&mut state, &labels, "AL");
+        assert_eq!(shown(&state, labels.len()), expected(&labels, "AL"));
+        update(&mut state, Action::Paste("pha\n".into()));
+        assert_eq!(shown(&state, labels.len()), expected(&labels, "ALpha"));
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        assert_eq!(shown(&state, labels.len()), expected(&labels, "AL"));
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        assert_eq!(shown(&state, labels.len()), expected(&labels, ""));
+    }
+
+    #[test]
+    fn random_edits_match_a_full_search() {
+        let alphabet: Vec<char> = "aAlLpPsSıIİiΣσςΟοΑß é".chars().collect();
+        let labels = labels();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for _ in 0..40 {
+            let mut state = empty(100, 30);
+            open_search(&mut state, &labels, "");
+            let mut input = String::new();
+            for _ in 0..30 {
+                match next(10) {
+                    0..=2 => {
+                        press(&mut state, "backspace");
+                        input.pop();
+                    }
+                    3 => {
+                        press(&mut state, "ctrl+u");
+                        input.clear();
+                    }
+                    _ => {
+                        let c = alphabet[next(alphabet.len())];
+                        type_text(&mut state, &c.to_string());
+                        input.push(c);
+                    }
+                }
+                assert_eq!(
+                    shown(&state, labels.len()),
+                    expected(&labels, &input),
+                    "the query is {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_list_narrows_widens_and_picks_the_right_item() {
+        let labels: Vec<String> = (0..20_000).map(|index| format!("item-{index}")).collect();
+        let mut state = empty(100, 30);
+        open_search(&mut state, &labels, "");
+        type_text(&mut state, "item-1999");
+        let screen = render(&state);
+        assert!(screen.contains("item-1999 "));
+        assert!(screen.contains("item-19999"));
+        assert!(!screen.contains("item-0 "));
+        type_text(&mut state, "9");
+        assert!(render(&state).contains("item-19999"));
+        assert!(!render(&state).contains("item-1999 "));
+        type_text(&mut state, "9");
+        assert!(render(&state).contains("No options"));
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        let screen = render(&state);
+        assert!(screen.contains("item-199 "));
+        assert!(screen.contains("item-1990"));
+        press(&mut state, "ctrl+u");
+        assert!(render(&state).contains("item-0 "));
+        type_text(&mut state, "ITEM-12345");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::AddProject {
+                root: "item-12345".into()
             })]
         );
     }
