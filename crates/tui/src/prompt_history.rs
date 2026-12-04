@@ -71,11 +71,21 @@ pub fn append(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut line = serde_json::to_string(&Line {
-        text: text.to_owned(),
-    })?;
-    line.push('\n');
     let mut file = private_append(path)?;
+    let len = file.metadata()?.len();
+    let mut line = String::new();
+    if len > 0 {
+        let mut last = [0u8];
+        file.seek(SeekFrom::Start(len - 1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            line.push('\n');
+        }
+    }
+    line.push_str(&serde_json::to_string(&Line {
+        text: text.to_owned(),
+    })?);
+    line.push('\n');
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
     if file.metadata()?.len() > MAX_FILE_BYTES {
@@ -122,6 +132,7 @@ fn private_append(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .mode(0o600)
         .open(path)?;
@@ -134,7 +145,11 @@ fn private_append(path: &Path) -> io::Result<File> {
 
 #[cfg(not(unix))]
 fn private_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
 }
 
 #[cfg(test)]
@@ -162,6 +177,14 @@ mod tests {
         assert!(load(&path).is_empty());
         std::fs::write(&path, "{\"text\":\"kept\"}\nnot json\n{\"text\":").unwrap();
         assert_eq!(load(&path), vec!["kept"]);
+    }
+
+    #[test]
+    fn a_torn_last_line_does_not_swallow_the_next_prompt() {
+        let (_dir, path) = temp_path();
+        std::fs::write(&path, "{\"text\":\"kept\"}\n{\"text\":\"tor").unwrap();
+        append(&path, "after the crash").unwrap();
+        assert_eq!(load(&path), vec!["kept", "after the crash"]);
     }
 
     #[test]
