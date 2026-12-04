@@ -22,8 +22,8 @@ fn main() {
         .nth(2)
         .and_then(|value| value.parse().ok())
         .unwrap_or(60);
-    let root = std::env::temp_dir().join(format!("hl-history-search-bench-{count}-{turns}"));
-    let _ = fs::remove_dir_all(&root);
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
     let codex = root.join("codex");
     let codex_day = codex.join("sessions/2026/01/01");
     let claude = root.join("claude");
@@ -91,10 +91,20 @@ fn main() {
         }
     });
 
+    let codex_paths: Vec<_> = found
+        .iter()
+        .filter_map(|item| match &item.source {
+            Source::Codex(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let targets = codex_paths.len().min(5);
     let mut samples = Vec::new();
     for round in 0..5 {
-        for index in 0..5 {
-            append_codex(&codex_day, index * 7 + round);
+        for slot in 0..targets {
+            append_codex(
+                &codex_paths[(slot * codex_paths.len() / targets + round) % codex_paths.len()],
+            );
         }
         let found = scan(&stores);
         let start = Instant::now();
@@ -103,11 +113,11 @@ fn main() {
             std::hint::black_box(index.search(query, 200));
         }
         samples.push(ms(start));
-        assert_eq!(stats.appended, 5);
+        assert_eq!(stats.appended, targets);
         assert_eq!(stats.rebuilt, 0);
         if round == 4 {
             println!(
-                "after append_5_sessions read_kb={:.1}",
+                "after append_{targets}_sessions read_kb={:.1}",
                 stats.bytes_read as f64 / 1024.0
             );
             for query in QUERIES.iter().copied().chain(["appended follow-up"]) {
@@ -119,8 +129,10 @@ fn main() {
             }
         }
     }
-    print_samples("after append_5_sessions_refresh_plus_queries", &mut samples);
-    let _ = fs::remove_dir_all(&root);
+    print_samples(
+        &format!("after append_{targets}_sessions_refresh_plus_queries"),
+        &mut samples,
+    );
 }
 
 fn naive(found: &[Found], query: &str) -> usize {
@@ -224,11 +236,8 @@ fn write_codex(dir: &Path, index: usize, turns: usize) {
     .unwrap();
 }
 
-fn append_codex(dir: &Path, index: usize) {
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(dir.join(format!("rollout-2026-01-01T00-00-00-{index:05}.jsonl")))
-        .unwrap();
+fn append_codex(path: &Path) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
     let answer = json("An appended follow-up mentions retry backoff again.");
     writeln!(file, "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{answer}}}]}}}}").unwrap();
 }
