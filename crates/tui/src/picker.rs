@@ -165,7 +165,14 @@ struct Open {
     spec: Spec,
     selected: usize,
     input: String,
+    /// Lowercased query that `filtered` currently answers.
+    query: String,
     filtered: Vec<usize>,
+    /// Exact results for strict prefixes of `query`, shortest first, so narrowing
+    /// rescans only prior matches and backspacing restores them without a scan.
+    narrowed_from: Vec<(String, Vec<usize>)>,
+    #[cfg(test)]
+    scanned: usize,
 }
 
 impl Open {
@@ -177,10 +184,14 @@ impl Open {
         let mut open = Self {
             spec,
             selected: 0,
+            query: input.to_lowercase(),
             input,
             filtered: Vec::new(),
+            narrowed_from: Vec::new(),
+            #[cfg(test)]
+            scanned: 0,
         };
-        open.refilter();
+        open.filtered = open.scan(None);
         open
     }
 
@@ -191,15 +202,57 @@ impl Open {
         }
     }
 
+    /// Matches `self.query` against `base` (indices already known to match a
+    /// prefix of it) or, without a base, against every source item.
+    fn scan(&mut self, base: Option<&[usize]>) -> Vec<usize> {
+        let items = self.source_items();
+        let query = self.query.as_str();
+        let matches = |index: &usize| query.is_empty() || items[*index].lower_label.contains(query);
+        let filtered: Vec<usize> = match base {
+            Some(base) => base.iter().copied().filter(matches).collect(),
+            None => (0..items.len()).filter(matches).collect(),
+        };
+        #[cfg(test)]
+        {
+            self.scanned += base.map_or(self.source_items().len(), <[usize]>::len);
+        }
+        filtered
+    }
+
     fn refilter(&mut self) {
         let query = self.input.to_lowercase();
-        self.filtered = self
-            .source_items()
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
-            .map(|(index, _)| index)
-            .collect();
+        if query == self.query {
+            return;
+        }
+        // Any label containing `query` also contains each of its prefixes, so a
+        // prefix's matches are a superset of ours. Comparing lowercased strings
+        // keeps context-sensitive mappings (e.g. final sigma) correct: if
+        // lowercasing does not preserve the prefix, we fall back further.
+        let previous = std::mem::replace(&mut self.query, query);
+        let previous_filtered = std::mem::take(&mut self.filtered);
+        if self.query.starts_with(&previous) {
+            self.narrowed_from.push((previous, previous_filtered));
+        }
+        while self
+            .narrowed_from
+            .last()
+            .is_some_and(|(prefix, _)| !self.query.starts_with(prefix.as_str()))
+        {
+            self.narrowed_from.pop();
+        }
+        let exact = self
+            .narrowed_from
+            .last()
+            .is_some_and(|(prefix, _)| *prefix == self.query);
+        self.filtered = match self.narrowed_from.pop() {
+            Some((_, filtered)) if exact => filtered,
+            Some((prefix, base)) => {
+                let filtered = self.scan(Some(&base));
+                self.narrowed_from.push((prefix, base));
+                filtered
+            }
+            None => self.scan(None),
+        };
     }
 
     fn len(&self) -> usize {
@@ -447,9 +500,9 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, Purpose, Spec};
+    use super::{Item, Kind, Open, Purpose, Spec};
     use crate::app::{Action, Effect, update};
-    use crate::testing::{empty, press, render};
+    use crate::testing::{empty, press, render, type_text};
     use hl_core::EngineCommand;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -486,6 +539,169 @@ mod tests {
             ),
             vec![Effect::Engine(EngineCommand::AddProject {
                 root: "path-19".into()
+            })]
+        );
+    }
+
+    fn search(labels: &[&str]) -> Open {
+        Open::new(Spec {
+            title: "Search".into(),
+            kind: Kind::Search {
+                items: labels
+                    .iter()
+                    .map(|label| Item::new(*label, *label))
+                    .collect(),
+                initial: String::new(),
+            },
+            purpose: Purpose::ResumeSession,
+        })
+    }
+
+    fn expected(open: &Open) -> Vec<usize> {
+        let query = open.input.to_lowercase();
+        open.source_items()
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.label.to_lowercase().contains(&query))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn scanned_by(open: &mut Open, edit: impl FnOnce(&mut String)) -> usize {
+        let before = open.scanned;
+        open.edit_input(edit);
+        assert_eq!(open.filtered, expected(open), "query {:?}", open.input);
+        open.scanned - before
+    }
+
+    #[test]
+    fn narrowing_a_large_list_only_rescans_previous_matches() {
+        let labels: Vec<String> = (0..10_000)
+            .map(|index| match index % 1000 {
+                0 => format!("Needle-{index}"),
+                1..=9 => format!("nest-{index}"),
+                _ => format!("item-{index}"),
+            })
+            .collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let mut open = search(&labels);
+
+        assert_eq!(scanned_by(&mut open, |input| input.push('n')), 10_000);
+        assert_eq!(open.len(), 100);
+        assert_eq!(scanned_by(&mut open, |input| input.push('E')), 100);
+        assert_eq!(scanned_by(&mut open, |input| input.push('e')), 100);
+        assert_eq!(open.len(), 10);
+        assert_eq!(scanned_by(&mut open, |input| input.push_str("dle-9")), 10);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open.item(0).unwrap().label, "Needle-9000");
+    }
+
+    #[test]
+    fn backspace_and_clear_restore_results_without_rescanning() {
+        let mut open = search(&["alpha", "alphabet", "beta", "Alphorn", "gamma"]);
+        for c in "alph".chars() {
+            scanned_by(&mut open, |input| input.push(c));
+        }
+        scanned_by(&mut open, |input| input.push('a'));
+        assert_eq!(open.filtered, vec![0, 1]);
+
+        assert_eq!(
+            scanned_by(&mut open, |input| {
+                input.pop();
+            }),
+            0
+        );
+        assert_eq!(open.filtered, vec![0, 1, 3]);
+        assert_eq!(
+            scanned_by(&mut open, |input| {
+                input.pop();
+            }),
+            0
+        );
+        assert_eq!(open.filtered, vec![0, 1, 3]);
+        assert_eq!(scanned_by(&mut open, |input| input.push_str("HO")), 3);
+        assert_eq!(open.filtered, vec![3]);
+        assert_eq!(scanned_by(&mut open, String::clear), 0);
+        assert_eq!(open.filtered, vec![0, 1, 2, 3, 4]);
+        assert_eq!(scanned_by(&mut open, |input| input.push_str("ET")), 5);
+        assert_eq!(open.filtered, vec![1, 2]);
+    }
+
+    #[test]
+    fn unicode_case_mapping_matches_a_full_rescan_after_every_edit() {
+        let mut open = search(&[
+            "ΟΔΟΣ",
+            "οδος",
+            "οδοσβ",
+            "ΟΔΟΣΒ",
+            "İstanbul",
+            "istanbul",
+            "\u{212A}elvin",
+            "kelvin",
+            "STRASSE",
+            "straße",
+        ]);
+        let edits: [&dyn Fn(&mut String); 16] = [
+            &|input| input.push_str("ΟΔΟ"),
+            &|input| input.push('Σ'),
+            &|input| input.push('Β'),
+            &|input| {
+                input.pop();
+            },
+            &|input| {
+                input.pop();
+            },
+            &|input| input.push('ς'),
+            &String::clear,
+            &|input| input.push('İ'),
+            &|input| input.push('s'),
+            &|input| {
+                input.pop();
+            },
+            &|input| {
+                input.pop();
+            },
+            &|input| input.push('\u{212A}'),
+            &|input| input.push('E'),
+            &String::clear,
+            &|input| input.push_str("STRA"),
+            &|input| input.push('ß'),
+        ];
+        for edit in edits {
+            scanned_by(&mut open, edit);
+        }
+        assert_eq!(open.filtered, vec![9]);
+    }
+
+    #[test]
+    fn typing_through_the_app_filters_and_picks_the_narrowed_item() {
+        let mut state = empty(80, 12);
+        let items = (0..500)
+            .map(|index| {
+                let label = format!("session-{index}");
+                Item::new(index.to_string(), label)
+            })
+            .collect();
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose a path".into(),
+                kind: Kind::Search {
+                    items,
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+        type_text(&mut state, "SESSION-49");
+        press(&mut state, "backspace");
+        type_text(&mut state, "99");
+        assert!(render(&state).contains("session-499"));
+        assert!(!render(&state).contains("session-49 "));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::AddProject {
+                root: "499".into()
             })]
         );
     }
