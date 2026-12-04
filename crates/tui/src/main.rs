@@ -162,7 +162,7 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|requested| !requested.is_empty())
-                .map(str::to_ascii_lowercase);
+                .map(str::to_lowercase);
             if let Some(wanted) = &wanted {
                 let matches = |account: &hl_core::Account| {
                     account.slug() == *wanted
@@ -257,9 +257,7 @@ async fn main() -> Result<()> {
                             pending.remove(&session);
                             let matches = events
                                 .iter()
-                                .filter(|event| {
-                                    event_search_text(event).to_lowercase().contains(&query)
-                                })
+                                .filter(|event| event_matches_search(event, &query))
                                 .count();
                             if matches > 0 {
                                 match_counts.insert(session, matches);
@@ -380,6 +378,12 @@ fn content_search_text(out: &mut String, content: &[ToolContent]) {
             }
         }
     }
+}
+
+fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
+    event_search_text(event)
+        .to_lowercase()
+        .contains(&query.to_lowercase())
 }
 
 fn event_search_text(event: &AgentEvent) -> String {
@@ -616,4 +620,15 @@ fn run_claude_cli_login(
         bail!("Claude sign-in did not finish");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_search_normalizes_unicode_case_on_both_sides() {
+        let event = AgentEvent::UserMessage("une école publique".into());
+        assert!(event_matches_search(&event, "ÉCOLE"));
+    }
 }
