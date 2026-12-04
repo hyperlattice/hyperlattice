@@ -97,6 +97,10 @@ enum CliCommand {
         format: Option<export::ExportFormat>,
         #[arg(long, help = "Include archived sessions")]
         archived: bool,
+        #[arg(long, help = "Only export sessions for an account or provider")]
+        account: Option<String>,
+        #[arg(long, help = "Only export sessions for a project name, id, or folder")]
+        project: Option<String>,
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
         #[arg(
@@ -137,6 +141,8 @@ async fn main() -> Result<()> {
             sessions,
             format,
             archived,
+            account,
+            project,
             json,
             jobs,
         }) => {
@@ -162,6 +168,46 @@ async fn main() -> Result<()> {
                 Ok(None) => bail!("engine stopped before startup completed"),
                 Err(_) => bail!("engine startup timed out"),
             };
+            let wanted_accounts: std::collections::HashSet<hl_core::AccountId> = account
+                .as_deref()
+                .map(|wanted| {
+                    snapshot
+                        .accounts
+                        .iter()
+                        .filter(|account| {
+                            account.slug().eq_ignore_ascii_case(wanted)
+                                || account.provider.slug().eq_ignore_ascii_case(wanted)
+                        })
+                        .map(|account| account.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if account.is_some() && wanted_accounts.is_empty() {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                bail!("no account matches {}", account.unwrap());
+            }
+            let wanted_projects: std::collections::HashSet<hl_core::ProjectId> = project
+                .as_deref()
+                .map(|wanted| {
+                    let wanted_path = std::path::Path::new(wanted)
+                        .canonicalize()
+                        .unwrap_or_else(|_| std::path::PathBuf::from(wanted));
+                    snapshot
+                        .projects
+                        .iter()
+                        .filter(|project| {
+                            project.id.to_string().eq_ignore_ascii_case(wanted)
+                                || project.name.eq_ignore_ascii_case(wanted)
+                                || project.root == wanted_path
+                        })
+                        .map(|project| project.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if project.is_some() && wanted_projects.is_empty() {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                bail!("no project matches {}", project.unwrap());
+            }
             let wanted: std::collections::HashSet<SessionId> = sessions
                 .iter()
                 .map(|session| {
@@ -182,6 +228,12 @@ async fn main() -> Result<()> {
                 .iter()
                 .filter(|session| !wanted.is_empty() || archived || !session.archived)
                 .filter(|session| wanted.is_empty() || wanted.contains(&session.id))
+                .filter(|session| {
+                    wanted_accounts.is_empty() || wanted_accounts.contains(&session.account)
+                })
+                .filter(|session| {
+                    wanted_projects.is_empty() || wanted_projects.contains(&session.project)
+                })
                 .cloned()
                 .collect();
             let mut selected = selected;

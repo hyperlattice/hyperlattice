@@ -128,6 +128,21 @@ fn export_all_can_be_limited_to_explicit_sessions() {
 }
 
 #[test]
+fn export_all_filters_by_project_and_rejects_unknown_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let output = export_all(dir.path(), &output_dir, &["--project", "api"]);
+    assert_eq!(output.status.code(), Some(0));
+    let files = std::fs::read_dir(&output_dir).unwrap().count();
+    assert_eq!(files, 3);
+
+    let output = export_all(dir.path(), &output_dir, &["--project", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no project matches missing"), "{stderr}");
+}
+
+#[test]
 fn export_all_rejects_missing_sessions_and_invalid_job_counts() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().join("backup");
