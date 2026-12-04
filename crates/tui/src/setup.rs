@@ -201,9 +201,8 @@ pub fn run(
     if let Some(error) = install_error {
         return Err(io::Error::other(error));
     }
-    strict_result(&report, strict)?;
     if check_only || !stdin().is_terminal() || !stdout().is_terminal() {
-        return Ok(());
+        return strict_result(&report, strict);
     }
     let choices: Vec<&AccountCheck> = report
         .accounts
@@ -218,7 +217,7 @@ pub fn run(
         })
         .collect();
     if choices.is_empty() {
-        return Ok(());
+        return strict_result(&report, strict);
     }
     println!("\nConnect an account now, or press Enter to finish:");
     for (index, account) in choices.iter().enumerate() {
@@ -235,11 +234,11 @@ pub fn run(
     stdin().read_line(&mut answer)?;
     let answer = answer.trim();
     if answer.is_empty() {
-        return Ok(());
+        return strict_result(&report, strict);
     }
     let Ok(index) = answer.parse::<usize>() else {
         println!("Setup finished without connecting an account.");
-        return Ok(());
+        return strict_result(&report, strict);
     };
     let Some(account) = index
         .checked_sub(1)
@@ -249,16 +248,12 @@ pub fn run(
         return Ok(());
     };
     sign_in(account.provider)?;
-    let profiles = Profiles::load(paths.data, adopt);
-    let id = main_slot(account.provider).id();
-    let path = find_executable(sign_in_command(account.provider)[0]);
-    if account_signed_in(
-        &profiles,
-        id,
-        account.provider,
-        profiles.adopted(id),
-        path.as_deref(),
-    ) {
+    let refreshed = collect(&paths, adopt);
+    if refreshed
+        .accounts
+        .iter()
+        .any(|check| check.provider == account.provider && check.signed_in)
+    {
         println!(
             "{} is connected. Run `hyperlattice` to start.",
             account.provider.name()
@@ -269,7 +264,7 @@ pub fn run(
             account.provider.name()
         );
     }
-    Ok(())
+    strict_result(&refreshed, strict)
 }
 
 fn install_agent(name: &str) -> Result<(), String> {
@@ -338,20 +333,17 @@ fn strict_result(report: &SetupReport, strict: bool) -> io::Result<()> {
     if !strict {
         return Ok(());
     }
-    let missing: Vec<&str> = report
-        .tools
-        .iter()
-        .filter(|tool| !tool.found)
-        .map(|tool| tool.name)
-        .collect();
-    if !missing.is_empty() {
-        return Err(io::Error::other(format!(
-            "missing agent CLIs: {}",
-            missing.join(", ")
-        )));
-    }
-    if !report.accounts.iter().any(|account| account.signed_in) {
-        return Err(io::Error::other("no agent accounts are signed in"));
+    let ready = report.accounts.iter().any(|account| {
+        account.signed_in
+            && report
+                .tools
+                .iter()
+                .any(|tool| tool.name == account.provider.slug() && tool.found)
+    });
+    if !ready {
+        return Err(io::Error::other(
+            "no signed-in agent account has its CLI installed",
+        ));
     }
     Ok(())
 }
@@ -527,14 +519,6 @@ fn install_hint(name: &str) -> &'static str {
             "npx" => "install Node.js from https://nodejs.org/",
             _ => "install the tool and reopen the terminal",
         }
-    }
-}
-
-fn main_slot(provider: ProviderId) -> AccountSlot {
-    match provider {
-        ProviderId::Codex => AccountSlot::CodexMain,
-        ProviderId::Claude => AccountSlot::ClaudeMain,
-        ProviderId::Devin => AccountSlot::DevinMain,
     }
 }
 
