@@ -853,7 +853,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 .transcripts
                 .entry(session)
                 .or_default()
-                .apply(&AgentEvent::StatusNote(note));
+                .ingest(AgentEvent::StatusNote(note));
             vec![Action::Transcript(transcript::Msg::Follow)]
         }
         Action::SelectSession(session) => select_session(state, session),
@@ -962,7 +962,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
                 .transcripts
                 .entry(session)
                 .or_default()
-                .apply(&AgentEvent::ShellOutput {
+                .ingest(AgentEvent::ShellOutput {
                     command,
                     output,
                     exit_code,

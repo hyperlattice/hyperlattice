@@ -70,7 +70,7 @@ fn main() {
             .transcripts
             .get_mut(&session)
             .expect("transcript")
-            .apply(&AgentEvent::TextDelta(text[offset..end].to_owned()));
+            .ingest(AgentEvent::TextDelta(text[offset..end].to_owned()));
         apply_elapsed += apply_start.elapsed();
         let render_start = Instant::now();
         terminal
