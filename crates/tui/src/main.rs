@@ -205,7 +205,11 @@ async fn main() -> Result<()> {
                     Err(_) => {}
                 }
             }
+            let spend_timed_out = collect_spend && !spend_complete;
             let _ = engine.commands.send(EngineCommand::Shutdown);
+            if spend_timed_out {
+                bail!("token spend scan timed out after 10 seconds");
+            }
             let mut out = std::io::stdout().lock();
             use std::io::Write;
             for account in accounts {
