@@ -303,11 +303,22 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::ReplaceSearch { purpose, items } => {
             if let Some(open) = &mut state.open
                 && open.spec.purpose == purpose
-                && let Kind::Search { items: old, .. } = &mut open.spec.kind
+                && matches!(open.spec.kind, Kind::Search { .. })
             {
-                *old = items;
+                let selected = open.item(open.selected).map(|item| item.value.clone());
+                if let Kind::Search { items: old, .. } = &mut open.spec.kind {
+                    *old = items;
+                }
                 open.refilter(false);
-                open.selected = open.selected.min(open.len().saturating_sub(1));
+                open.selected = selected
+                    .and_then(|value| {
+                        open.filtered.iter().position(|index| {
+                            open.source_items()
+                                .get(*index)
+                                .is_some_and(|item| item.value == value)
+                        })
+                    })
+                    .unwrap_or_else(|| open.selected.min(open.len().saturating_sub(1)));
             }
         }
         Msg::Paste(text) => {

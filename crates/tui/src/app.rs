@@ -4677,6 +4677,54 @@ mod tests {
     }
 
     #[test]
+    fn search_all_late_matches_do_not_displace_the_selected_chat() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let first = state.model.sessions().nth(1).expect("first session").id;
+        let late = state.model.sessions().nth(2).expect("late session").id;
+        state.model.transcripts.remove(&first);
+        state.model.transcripts.remove(&late);
+
+        type_text(&mut state, "/search-all zxqneedle");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: first,
+                events: vec![AgentEvent::UserMessage("zxqneedle content match".into())],
+            }),
+        );
+        let expired = state.model.now + Duration::seconds(3);
+        update(&mut state, Action::Tick(expired));
+        assert!(render(&state).contains("Chats matching"));
+
+        let mut late_meta = state.model.session(late).expect("late session").clone();
+        late_meta.updated_at = state.model.now + Duration::minutes(1);
+        state.model.apply(EngineEvent::SessionUpserted(late_meta));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: late,
+                events: vec![AgentEvent::UserMessage("zxqneedle newer content".into())],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Tick(expired + Duration::milliseconds(200)),
+        );
+        assert!(render(&state).contains("zxqneedle newer content"));
+
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::LoadHistory { session }) if *session == first
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn search_all_finds_tool_output_and_removed_diff_text() {
         let mut state = booted(120, 30);
         mark_histories_loaded(&mut state);
