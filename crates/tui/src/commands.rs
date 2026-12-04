@@ -131,6 +131,56 @@ mod tests {
     }
 
     #[test]
+    fn modules_own_their_command_namespaces() {
+        let module_commands: &[(&str, Vec<CommandSpec>)] = &[
+            ("sidebar", sidebar::commands()),
+            ("transcript", transcript::commands()),
+            ("composer", composer::commands()),
+            ("dialog", dialog::commands()),
+            ("inspector", inspector::commands()),
+            ("palette", palette::commands()),
+            ("terminal", terminal::commands()),
+            ("settings", settings::commands()),
+            ("review", review::commands()),
+            ("notices", notices::commands()),
+            ("help", help::commands()),
+            ("tree", tree::commands()),
+        ];
+        for (namespace, specs) in module_commands {
+            for spec in specs {
+                if *namespace == "tree" && spec.id == "session.tree" {
+                    continue;
+                }
+                assert_eq!(
+                    spec.id.split('.').next(),
+                    Some(*namespace),
+                    "{} is registered outside its owning module",
+                    spec.id
+                );
+            }
+        }
+        let app_namespaces = [
+            "app",
+            "chat",
+            "session",
+            "git",
+            "project",
+            "turn",
+            "permission",
+            "focus",
+            "usage",
+            "accounts",
+        ];
+        for spec in app::commands() {
+            assert!(
+                app_namespaces.contains(&spec.id.split('.').next().unwrap_or_default()),
+                "app.rs registered foreign command {}",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
     fn every_default_key_points_at_a_registered_command() {
         let registry = Registry::builtin();
         for binding in Keymap::defaults().bindings() {
