@@ -127,11 +127,11 @@ original Markdown table.
 
 The pill at the bottom left names the focused pane, and the hints next to it list that pane's keys. The focused pane also has a highlighted edge.
 
-Use `--config-dir` and `--data-dir` to keep a demo run separate from your usual settings. To set your own keyboard shortcuts, edit `keybindings.toml` in the config directory.
+Use `--config-dir` and `--data-dir` to keep a demo run separate from your usual settings. For a repeatable setup across machines, pass `--home` with one absolute folder that holds both config and data, or set `HYPERLATTICE_HOME`; `HYPERLATTICE_CONFIG_DIR` and `HYPERLATTICE_DATA_DIR` can override the two folders individually. Command-line flags take precedence over environment variables. To set your own keyboard shortcuts, edit `keybindings.toml` in the config directory.
 
 ## Connect usage accounts
 
-Hyperlattice has five built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt and Claude Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir` starts with separate profiles.
+Hyperlattice has five built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt and Claude Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir`, `--home`, `HYPERLATTICE_DATA_DIR` or `HYPERLATTICE_HOME` starts with separate profiles.
 
 Type `/accounts`, press `Ctrl+U`, or click the usage meter to open **Accounts & usage**. To connect a signed-out slot, choose **+ Add account**. Signed-out slots are listed at the top as "Sign in to …". Choose one of these ways to connect:
 

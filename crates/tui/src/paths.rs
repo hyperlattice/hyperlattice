@@ -8,13 +8,48 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn resolve(config: Option<PathBuf>, data: Option<PathBuf>) -> io::Result<Self> {
+    pub fn resolve(
+        config: Option<PathBuf>,
+        data: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        if let Some(home) = &home
+            && !home.is_absolute()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--home must be an absolute path",
+            ));
+        }
+        let config_env = if config.is_none() {
+            env_path("HYPERLATTICE_CONFIG_DIR")?
+        } else {
+            None
+        };
+        let data_env = if data.is_none() {
+            env_path("HYPERLATTICE_DATA_DIR")?
+        } else {
+            None
+        };
+        let needs_home =
+            (config.is_none() && config_env.is_none()) || (data.is_none() && data_env.is_none());
+        let home = if needs_home {
+            match home {
+                Some(home) => Some(home),
+                None => env_path("HYPERLATTICE_HOME")?,
+            }
+        } else {
+            None
+        };
         let paths = Self {
-            config: config
-                .or_else(|| base("XDG_CONFIG_HOME", ".config"))
-                .ok_or_else(no_home)?,
-            data: data
-                .or_else(|| base("XDG_DATA_HOME", ".local/share"))
+            config: choose(
+                config,
+                config_env,
+                home.clone(),
+                base("XDG_CONFIG_HOME", ".config"),
+            )
+            .ok_or_else(no_home)?,
+            data: choose(data, data_env, home, base("XDG_DATA_HOME", ".local/share"))
                 .ok_or_else(no_home)?,
         };
         std::fs::create_dir_all(&paths.config)?;
@@ -109,6 +144,29 @@ pub fn display(path: &Path) -> String {
     text.into_owned()
 }
 
+fn choose(
+    explicit: Option<PathBuf>,
+    environment: Option<PathBuf>,
+    home: Option<PathBuf>,
+    default: Option<PathBuf>,
+) -> Option<PathBuf> {
+    explicit.or(environment).or(home).or(default)
+}
+
+fn env_path(name: &str) -> io::Result<Option<PathBuf>> {
+    let Some(path) = std::env::var_os(name).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if path.is_absolute() {
+        Ok(Some(path))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} must be an absolute path"),
+        ))
+    }
+}
+
 fn base(xdg_variable: &str, home_relative: &str) -> Option<PathBuf> {
     let root = if cfg!(windows) {
         dirs::data_dir()
@@ -150,6 +208,40 @@ mod tests {
         assert_eq!(
             launch_dir(Some(project.path().to_owned())),
             Launch::Workspace(project.path().to_owned())
+        );
+    }
+
+    #[test]
+    fn path_overrides_keep_their_precedence() {
+        let explicit = PathBuf::from("/explicit");
+        let environment = PathBuf::from("/environment");
+        let home = PathBuf::from("/home");
+        let default = PathBuf::from("/default");
+        assert_eq!(
+            choose(
+                Some(explicit.clone()),
+                Some(environment.clone()),
+                Some(home.clone()),
+                Some(default.clone())
+            ),
+            Some(explicit)
+        );
+        assert_eq!(
+            choose(
+                None,
+                Some(environment.clone()),
+                Some(home.clone()),
+                Some(default.clone())
+            ),
+            Some(environment)
+        );
+        assert_eq!(
+            choose(None, None, Some(home.clone()), Some(default.clone())),
+            Some(home)
+        );
+        assert_eq!(
+            choose(None, None, None, Some(default.clone())),
+            Some(default)
         );
     }
 
