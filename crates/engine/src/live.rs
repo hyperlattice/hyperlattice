@@ -428,20 +428,22 @@ async fn run(
     if options.adopt {
         live.recover_devin_swap();
     }
-    if options.scan_history {
+    let found = if options.scan_history {
         let stores = live.stores(None);
         let cache = options.data.join("history-scan");
-        live.tasks.spawn(async move {
-            let found = tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
-                .await
-                .unwrap_or_default();
-            Job::Rescan { found, after: None }
-        });
-    }
+        tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let workspace = options
         .workspace
         .as_deref()
         .map(|dir| live.project_for(dir));
+    for item in found {
+        live.insert(item, true);
+    }
     let mut sessions: Vec<SessionMeta> = live
         .sessions
         .values()
