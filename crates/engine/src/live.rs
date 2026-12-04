@@ -59,11 +59,16 @@ fn load_options(data: &Path, capabilities: &mut HashMap<AccountId, Capabilities>
     }
 }
 
+fn read_archived(data: &Path) -> std::io::Result<BTreeSet<String>> {
+    match std::fs::read_to_string(data.join(ARCHIVED_FILE)) {
+        Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error),
+    }
+}
+
 fn load_archived(data: &Path) -> BTreeSet<String> {
-    std::fs::read_to_string(data.join(ARCHIVED_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    read_archived(data).unwrap_or_default()
 }
 
 pub struct LiveOptions {
@@ -701,16 +706,22 @@ impl Live {
     }
 
     fn remember_archived(&mut self, native: String, archived: bool) {
-        let mut saved = load_archived(&self.profiles.data);
-        let changed = if archived {
-            saved.insert(native)
-        } else {
-            saved.remove(&native)
+        let saved = read_archived(&self.profiles.data);
+        let (mut set, readable) = match saved {
+            Ok(saved) => (saved, true),
+            Err(_) => (std::mem::take(&mut self.archived), false),
         };
-        self.archived = saved;
-        if changed
-            && let Ok(text) = serde_json::to_string_pretty(&self.archived)
-            && write_atomic(&self.profiles.data.join(ARCHIVED_FILE), &text).is_err()
+        let changed = if archived {
+            set.insert(native)
+        } else {
+            set.remove(&native)
+        };
+        self.archived = set;
+        if !readable
+            || changed
+                && serde_json::to_string_pretty(&self.archived).is_ok_and(|text| {
+                    write_atomic(&self.profiles.data.join(ARCHIVED_FILE), &text).is_err()
+                })
         {
             self.notice(
                 NoticeLevel::Warning,
@@ -3218,6 +3229,51 @@ mod tests {
 
         let (_engine, snapshot) = snapshot_after_start(data.path()).await;
         assert!(snapshot.sessions.iter().all(|meta| meta.archived));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_archive_file_is_not_overwritten() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-11-29T10-00-00-only.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"only","cwd":"/code/api"}}"#,
+        )
+        .unwrap();
+        let file = data.path().join(ARCHIVED_FILE);
+        std::fs::write(&file, "[\"other\"").unwrap();
+        let session = history::session_id(&slug, "only");
+
+        let (mut engine, _) = snapshot_after_start(data.path()).await;
+        for command in [
+            EngineCommand::ArchiveSession { session },
+            EngineCommand::UnarchiveSession { session },
+        ] {
+            engine.commands.send(command).unwrap();
+            loop {
+                match engine.events.recv().await {
+                    Some(EngineEvent::Notice(notice)) => {
+                        assert_eq!(notice.level, NoticeLevel::Warning);
+                        break;
+                    }
+                    Some(EngineEvent::SessionUpserted(meta)) if meta.id == session => {
+                        panic!("changed the archive without reporting the unreadable file")
+                    }
+                    Some(_) => {}
+                    None => panic!("the engine stopped"),
+                }
+            }
+            upserted(&mut engine, session).await;
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[\"other\"");
     }
 
     #[tokio::test]
