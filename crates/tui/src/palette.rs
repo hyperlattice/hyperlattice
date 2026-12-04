@@ -1,6 +1,7 @@
-use crate::app::{Action, UpdateCx, ViewCx};
+use crate::app::{Action, Effect, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::model::Model;
+use crate::prefs::{CommandUse, Prefs};
 use crate::settings::Page;
 use crate::theme::Role;
 use crate::ui;
@@ -22,6 +23,67 @@ pub struct State {
     query: String,
     selected: usize,
     entries: RefCell<Option<EntryCache>>,
+    recent: Vec<CommandUse>,
+}
+
+const RECENT_LIMIT: usize = 32;
+
+pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
+    state.recent.clear();
+    for used in &prefs.palette_recent {
+        if state.recent.len() == RECENT_LIMIT {
+            break;
+        }
+        if !used.command.is_empty()
+            && !state
+                .recent
+                .iter()
+                .any(|recent| recent.command == used.command)
+        {
+            state.recent.push(used.clone());
+        }
+    }
+    *state.entries.get_mut() = None;
+}
+
+pub fn write_prefs(state: &State, prefs: &mut Prefs) {
+    prefs.palette_recent = state.recent.clone();
+}
+
+fn record(state: &mut State, command: &Command) -> bool {
+    if command.arg.is_some() {
+        return false;
+    }
+    let count = match state
+        .recent
+        .iter()
+        .position(|recent| recent.command == command.id)
+    {
+        Some(index) => state.recent.remove(index).count,
+        None => 0,
+    };
+    state.recent.insert(
+        0,
+        CommandUse {
+            command: command.id.clone(),
+            count: count.saturating_add(1),
+        },
+    );
+    state.recent.truncate(RECENT_LIMIT);
+    true
+}
+
+fn recency(recent: &[CommandUse]) -> impl Fn(&Entry) -> (std::cmp::Reverse<u32>, usize) + '_ {
+    move |entry| {
+        if entry.command.arg.is_none()
+            && let Some(index) = recent
+                .iter()
+                .position(|used| used.command == entry.command.id)
+        {
+            return (std::cmp::Reverse(recent[index].count), index);
+        }
+        (std::cmp::Reverse(0), usize::MAX)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -222,7 +284,12 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         (entries, String::new(), true, matches)
     };
     if state.query.trim().is_empty() {
-        let matches = MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
+        let mut indices: Vec<usize> = (0..entries.len()).collect();
+        if !state.recent.is_empty() {
+            let boost = recency(&state.recent);
+            indices.sort_by_cached_key(|index| boost(&entries[*index]));
+        }
+        let matches = MatchList::new(Arc::clone(&entries), indices);
         *state.entries.borrow_mut() = Some(EntryCache {
             commands: command_revision,
             sessions: session_revision,
@@ -296,7 +363,14 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
                 .collect()
         };
     }
-    matches.sort_by_key(|(rank, order)| (std::cmp::Reverse(*rank), *order));
+    if state.recent.is_empty() {
+        matches.sort_by_key(|(rank, order)| (std::cmp::Reverse(*rank), *order));
+    } else {
+        let boost = recency(&state.recent);
+        matches.sort_by_cached_key(|(rank, order)| {
+            (std::cmp::Reverse(*rank), boost(&entries[*order]), *order)
+        });
+    }
     let matches = MatchList::new(
         Arc::clone(&entries),
         matches.into_iter().map(|(_, order)| order).collect(),
@@ -328,7 +402,12 @@ fn choose(state: &mut State, entries: MatchList, index: usize) -> Vec<Action> {
         return Vec::new();
     };
     state.open = false;
-    vec![Action::Command(entry.command.clone())]
+    let command = entry.command.clone();
+    if record(state, &command) {
+        vec![Action::Command(command), Action::Effect(Effect::SavePrefs)]
+    } else {
+        vec![Action::Command(command)]
+    }
 }
 
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
@@ -336,6 +415,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Command(command) if command.id == "palette.open" => {
             *state = State {
                 open: true,
+                recent: std::mem::take(&mut state.recent),
                 ..State::default()
             };
         }
@@ -465,10 +545,136 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, matches};
+    use super::{RECENT_LIMIT, State, matches};
+    use crate::app::{Action, AppState, update};
     use crate::commands::Registry;
-    use crate::testing::{booted, press, render, type_text};
+    use crate::prefs::{CommandUse, Prefs};
+    use crate::testing::{booted, booted_with_prefs, press, render, type_text};
     use std::collections::HashSet;
+
+    const VERSION: &str = "Show Hyperlattice version and feature summary";
+    const HELP: &str = "Help: show keyboard shortcuts";
+
+    fn run_from_palette(state: &mut AppState, query: &str) {
+        press(state, "ctrl+p");
+        type_text(state, query);
+        press(state, "enter");
+        press(state, "esc");
+    }
+
+    fn first_result(state: &mut AppState, query: &str) -> String {
+        press(state, "ctrl+p");
+        type_text(state, query);
+        let screen = render(state);
+        press(state, "esc");
+        let mut lines = screen.lines().skip_while(|line| !line.contains("> "));
+        lines.next();
+        lines.next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn recent_commands_rank_first_among_equal_matches() {
+        let mut state = booted(100, 30);
+        assert!(!first_result(&mut state, "").contains(VERSION));
+        assert!(!first_result(&mut state, "session:").contains("Session: open a side chat"));
+        run_from_palette(&mut state, VERSION);
+        assert!(first_result(&mut state, "").contains(VERSION));
+        run_from_palette(&mut state, "Session: open a side chat");
+        assert!(first_result(&mut state, "session:").contains("Session: open a side chat"));
+        assert!(first_result(&mut state, "").contains("Session: open a side chat"));
+        run_from_palette(&mut state, VERSION);
+        run_from_palette(&mut state, "Session: open a side chat");
+        run_from_palette(&mut state, VERSION);
+        assert!(first_result(&mut state, "").contains(VERSION));
+    }
+
+    #[test]
+    fn direct_matches_stay_ahead_of_recent_commands() {
+        let mut state = booted(100, 30);
+        for _ in 0..5 {
+            run_from_palette(&mut state, HELP);
+        }
+        assert!(first_result(&mut state, "").contains(HELP));
+        assert!(first_result(&mut state, "show").contains(VERSION));
+        assert!(first_result(&mut state, "quit").contains("Quit Hyperlattice"));
+    }
+
+    #[test]
+    fn command_recency_survives_a_restart_and_a_reload() {
+        let mut state = booted(100, 30);
+        run_from_palette(&mut state, VERSION);
+        let path =
+            std::env::temp_dir().join(format!("hl-palette-{}.toml", hl_core::SessionId::random()));
+        state.prefs().save(&path).unwrap();
+        let prefs = Prefs::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let mut restarted = booted_with_prefs(100, 30, prefs.clone());
+        assert!(first_result(&mut restarted, "").contains(VERSION));
+
+        let mut reloaded = booted(100, 30);
+        let (keymap, theme, themes) = (
+            reloaded.keymap.clone(),
+            reloaded.theme.clone(),
+            reloaded.themes.clone(),
+        );
+        update(
+            &mut reloaded,
+            Action::ConfigReloaded {
+                keymap,
+                theme,
+                themes,
+                prefs,
+            },
+        );
+        assert!(first_result(&mut reloaded, "").contains(VERSION));
+    }
+
+    #[test]
+    fn stored_command_recency_stays_bounded_and_unique() {
+        let mut prefs = Prefs::default();
+        for index in 0..RECENT_LIMIT * 2 {
+            for _ in 0..2 {
+                prefs.palette_recent.push(CommandUse {
+                    command: format!("custom.command{index}"),
+                    count: 1,
+                });
+            }
+        }
+        let mut state = booted_with_prefs(100, 30, prefs);
+        assert_eq!(state.prefs().palette_recent.len(), RECENT_LIMIT);
+        run_from_palette(&mut state, VERSION);
+        run_from_palette(&mut state, VERSION);
+        let recent = state.prefs().palette_recent;
+        assert_eq!(recent.len(), RECENT_LIMIT);
+        assert_eq!(recent[0].count, 2);
+        let unique: HashSet<_> = recent.iter().map(|used| &used.command).collect();
+        assert_eq!(unique.len(), RECENT_LIMIT);
+    }
+
+    #[test]
+    fn command_recency_never_stores_typed_text_or_arguments() {
+        let mut state = booted(100, 30);
+        type_text(&mut state, "my private prompt draft");
+        run_from_palette(&mut state, "show hyperlattice version");
+        run_from_palette(&mut state, "rfctdb");
+        run_from_palette(&mut state, "settings theme");
+        let prefs = state.prefs();
+        let commands: Vec<_> = prefs
+            .palette_recent
+            .iter()
+            .map(|used| used.command.as_str())
+            .collect();
+        assert_eq!(commands, ["app.changelog"]);
+        let text = toml::to_string(&prefs).unwrap();
+        for leaked in [
+            "private prompt",
+            "show hyperlattice",
+            "rfctdb",
+            "settings theme",
+        ] {
+            assert!(!text.contains(leaked), "{leaked}");
+        }
+    }
 
     #[test]
     fn an_extended_query_matches_a_fresh_query() {

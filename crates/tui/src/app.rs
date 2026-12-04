@@ -334,6 +334,8 @@ impl AppState {
         composer::apply_prefs(&mut idle_composer, &options.prefs);
         let mut terminal = terminal::State::new(options.actions);
         terminal::apply_prefs(&mut terminal, &options.prefs);
+        let mut palette = palette::State::default();
+        palette::apply_prefs(&mut palette, &options.prefs);
         let chat_open = options.prefs.chat_open;
         let mut state = Self {
             model: Model::new(options.now),
@@ -349,7 +351,7 @@ impl AppState {
             composer,
             dialog: dialog::State::default(),
             inspector: inspector::State::default(),
-            palette: palette::State::default(),
+            palette,
             picker: picker::State::default(),
             terminal,
             settings,
@@ -394,6 +396,7 @@ impl AppState {
         composer::write_prefs(&self.composer, &mut prefs);
         transcript::write_prefs(&self.transcript, &mut prefs);
         terminal::write_prefs(&self.terminal, &mut prefs);
+        palette::write_prefs(&self.palette, &mut prefs);
         prefs
     }
 
@@ -1061,6 +1064,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             composer::apply_prefs(&mut state.idle_composer, &prefs);
             transcript::apply_prefs(&mut state.transcript, &prefs);
             terminal::apply_prefs(&mut state.terminal, &prefs);
+            palette::apply_prefs(&mut state.palette, &prefs);
             state.chat_open = prefs.chat_open;
             state.auto_verify = prefs.auto_verify;
             vec![notice(

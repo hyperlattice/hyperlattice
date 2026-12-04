@@ -16,6 +16,12 @@ pub struct Preset {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandUse {
+    pub command: String,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
     pub sidebar_open: bool,
@@ -35,6 +41,7 @@ pub struct Prefs {
     pub scoped_models: Vec<String>,
     pub status_line: Option<Vec<String>>,
     pub presets: Vec<Preset>,
+    pub palette_recent: Vec<CommandUse>,
 }
 
 impl Default for Prefs {
@@ -57,6 +64,7 @@ impl Default for Prefs {
             scoped_models: Vec::new(),
             status_line: None,
             presets: Vec::new(),
+            palette_recent: Vec::new(),
         }
     }
 }
@@ -131,6 +139,10 @@ mod tests {
                 mode: None,
                 permission: None,
                 fast: false,
+            }],
+            palette_recent: vec![CommandUse {
+                command: "help.open".into(),
+                count: 3,
             }],
         };
         prefs.save(&path).unwrap();
