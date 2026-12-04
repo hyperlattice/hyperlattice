@@ -305,7 +305,14 @@ fn confirm_archive_read(state: &State, cx: &UpdateCx) -> Vec<Action> {
         ),
         kind: picker::Kind::List(vec![
             picker::Item::new("cancel", "Cancel"),
-            picker::Item::new("archive", "Archive them"),
+            picker::Item::new(
+                candidates
+                    .iter()
+                    .map(SessionId::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "Archive them",
+            ),
         ]),
         purpose: Purpose::Module {
             owner: "sidebar",
@@ -314,8 +321,15 @@ fn confirm_archive_read(state: &State, cx: &UpdateCx) -> Vec<Action> {
     })]
 }
 
-fn archive_read(state: &State, cx: &UpdateCx) -> Vec<Action> {
-    let candidates = read_idle_chats(state, cx);
+fn archive_read(state: &State, cx: &UpdateCx, confirmed: &str) -> Vec<Action> {
+    let confirmed: HashSet<SessionId> = confirmed
+        .split(',')
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    let candidates: Vec<_> = read_idle_chats(state, cx)
+        .into_iter()
+        .filter(|session| confirmed.contains(session))
+        .collect();
     if candidates.is_empty() {
         return no_read_idle_chats();
     }
@@ -592,8 +606,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             _ => {}
         },
         Msg::Picked { tag, value } => {
-            if tag == ARCHIVE_READ && value == "archive" {
-                return archive_read(state, cx);
+            if tag == ARCHIVE_READ && value != "cancel" {
+                return archive_read(state, cx, &value);
             }
         }
         Msg::Reveal(session) => {
@@ -1505,6 +1519,30 @@ mod tests {
         set_status(&mut state, became_running, hl_core::SessionStatus::Running);
         candidates.remove(&became_unread);
         candidates.remove(&became_running);
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert_eq!(archived_by(&effects), candidates);
+    }
+
+    #[test]
+    fn archive_read_skips_chats_that_became_eligible_after_the_prompt() {
+        let ArchiveReadSetup {
+            mut state,
+            candidates,
+            ..
+        } = archive_read_setup();
+        let late = state
+            .model
+            .sessions()
+            .map(|meta| meta.id)
+            .find(|&session| state.model.status_of(session) == hl_core::SessionStatus::Running)
+            .unwrap();
+        update(
+            &mut state,
+            Action::Command(Command::new("sidebar.archiveRead")),
+        );
+        set_status(&mut state, late, hl_core::SessionStatus::Idle);
+        state.model.unread.remove(&late);
         press(&mut state, "down");
         let effects = press(&mut state, "enter");
         assert_eq!(archived_by(&effects), candidates);
