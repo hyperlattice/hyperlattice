@@ -138,8 +138,8 @@ original Markdown table.
 | `Alt+P` and `Shift+Tab` | Open the model or permission picker |
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
 | `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |
-| `Ctrl+T` | Open or close the split screen |
-| `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space |
+| `/spawn [command]` | Add a shell or agent pane. The command can be any agent CLI, for example `/spawn codex --model codex-small` |
+| `Ctrl+Shift+G` or `/grid <count>` | Split the right side into a grid of chats sized to the available space. `/orchestrate [pane]` marks a pane as the controller |
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
 | `/research <topic>` | Ask for a research brief using LaTeX and diagrams where useful |
@@ -194,9 +194,11 @@ The bottom row inside the prompt box shows the model, reasoning effort and speed
 
 ## Split screen
 
-`Ctrl+T` opens a split on the right half of the window. The top right corner of the header says so, and clicking that hint does the same. Each new pane is a Hyperlattice chat with only its conversation and prompt. Type in an empty pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
+`/spawn` opens a shell pane on the right half of the window; `/spawn <command>` starts any CLI or coding agent there, such as `/spawn codex --model codex-small` or `/spawn claude --model sonnet`. The top right corner of the header shows the `/spawn` hint, and clicking it does the same. `/terminal` remains a shorthand for a plain shell. Type in an empty Hyperlattice chat pane to start a new chat there, or pick a chat in the sidebar to open it in the pane you focused last. Drag the line between the main chat and the panes to resize them. Narrow windows place the split below the chat instead.
 
-Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `Ctrl+Alt+D`, the **+ Shell** button or `/terminal` opens a shell instead. Drag a divider between panes to resize them. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Alt+Shift+F` searches shell scrollback, `Ctrl+Shift+C` copies the visible shell text, and `Ctrl+Shift+K` clears the focused shell buffer. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
+Split the focused pane to the right with `Ctrl+D` or below with `Ctrl+Shift+D`. `Ctrl+Shift+G` asks how many chats you want and arranges them in a grid. `/spawn` is not limited to the number of panes that fit comfortably; dense grids shrink to the available space. `Ctrl+Alt+D` or the **+ Shell** button opens a shell instead. Drag a divider between panes to resize them. Use `Ctrl+Alt+Arrow` to move between neighboring panes. `Ctrl+Shift+Z` zooms the focused pane or restores the layout. `Ctrl+W` closes the focused shell. `Alt+Shift+F` searches shell scrollback, `Ctrl+Shift+C` copies the visible shell text, and `Ctrl+Shift+K` clears the focused shell buffer. `Ctrl+Shift+B` hides the main chat so the panes fill the window.
+
+`/orchestrate` marks the focused pane as the orchestrator, `/orchestrate <number>` chooses a pane, and `/orchestrate off` clears the role. When the orchestrator is a shell, its keystrokes and pasted input fan out to the other shell panes. `/broadcast <command>` sends one command to every worker shell in every terminal tab while skipping the orchestrator. When the orchestrator is a Hyperlattice chat, prompts submitted to it are also sent to the other chat panes in that split. Focus any chat pane and use `/model <name>` to change only that pane's model; shell panes can launch a different model directly through `/spawn <agent-command>`.
 
 ## Review Git changes
 

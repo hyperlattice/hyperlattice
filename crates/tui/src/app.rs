@@ -904,6 +904,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
+            let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
             state
                 .last_prompts
                 .insert(session, (text.clone(), attachments.clone()));
@@ -916,9 +917,26 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.model.status.insert(session, SessionStatus::Running);
             effects.push(Effect::Engine(EngineCommand::Prompt {
                 session,
-                text,
-                attachments,
+                text: text.clone(),
+                attachments: attachments.clone(),
             }));
+            for worker in orchestrated {
+                state
+                    .last_prompts
+                    .insert(worker, (text.clone(), attachments.clone()));
+                state
+                    .model
+                    .transcripts
+                    .entry(worker)
+                    .or_default()
+                    .push_user(&text);
+                state.model.status.insert(worker, SessionStatus::Running);
+                effects.push(Effect::Engine(EngineCommand::Prompt {
+                    session: worker,
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                }));
+            }
             if state.model.active == Some(session) {
                 vec![Action::Transcript(transcript::Msg::Follow)]
             } else {
@@ -5535,7 +5553,10 @@ mod tests {
         let mut state = booted(150, 32);
         press(&mut state, "ctrl+b");
         let workspace = state.model.active.unwrap();
-        let effects = press(&mut state, "ctrl+t");
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
         assert!(!effects.iter().any(|e| matches!(e, Effect::Terminal(_))));
         let screen = render(&state);
         assert!(screen.contains("[1] New chat"), "{screen}");
@@ -5550,7 +5571,7 @@ mod tests {
         }
         press(&mut state, "enter");
         assert_eq!(state.model.active_session().unwrap().title, "fix-auth-bug");
-        assert!(render(&state).contains("[1] fix-auth-bug · Claude main"));
+        assert!(render(&state).contains("[1] fix-auth-bug · claude-large · Claude main"));
         assert_eq!(state.prefs().last_session, Some(workspace));
 
         let composer = state.layout.composer;
@@ -5558,7 +5579,7 @@ mod tests {
         assert_eq!(state.model.active, Some(workspace));
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("paneFocus"));
-        assert!(render(&state).contains("[1] fix-auth-bug · Claude main"));
+        assert!(render(&state).contains("[1] fix-auth-bug · claude-large · Claude main"));
     }
 
     #[test]
@@ -5567,7 +5588,10 @@ mod tests {
         press(&mut state, "alt+4");
         type_text(&mut state, "/statusline model effort speed");
         assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
-        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
         let screen = render(&state);
         assert!(!screen.contains("ctx 51%"), "{screen}");
     }
@@ -5575,7 +5599,10 @@ mod tests {
     #[test]
     fn dragging_the_divider_resizes_the_split_and_saves_it() {
         let mut state = booted(150, 32);
-        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
         let terminal = state.layout.terminal.unwrap();
         assert_eq!(state.layout.transcript.width, 75);
         let mouse = |kind, column| {
@@ -5603,7 +5630,10 @@ mod tests {
     #[test]
     fn dragging_a_pane_divider_resizes_neighboring_panes() {
         let mut state = booted(150, 32);
-        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
         press(&mut state, "ctrl+alt+d");
         let before = terminal::panes(&state.terminal, &state.layout);
         assert_eq!(before.len(), 2);
@@ -5663,7 +5693,10 @@ mod tests {
     fn typing_in_an_empty_pane_starts_a_chat_there_and_a_shell_is_one_key_away() {
         let mut state = booted(150, 32);
         let workspace = state.model.active.unwrap();
-        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
         type_text(&mut state, "hello");
         let effects = press(&mut state, "enter");
         let [Effect::Engine(EngineCommand::CreateSession { account, project })] = effects[..]

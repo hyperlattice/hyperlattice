@@ -1756,7 +1756,9 @@ fn truncate_text(text: &mut String, limit: usize) {
     text.truncate(end);
 }
 
-fn spawn_inline_shell(mut cmd: std::process::Command) -> io::Result<Box<dyn ChildWrapper>> {
+fn spawn_inline_shell(cmd: std::process::Command) -> io::Result<Box<dyn ChildWrapper>> {
+    #[cfg(not(windows))]
+    let mut cmd = cmd;
     #[cfg(windows)]
     {
         let mut wrapped = process_wrap::std::CommandWrap::from(cmd);

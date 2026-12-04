@@ -23,7 +23,7 @@ const MIN_PANE_HEIGHT: u16 = 5;
 const SCROLLBACK: usize = 2000;
 const SCROLLBACK_BUDGET: usize = 16_384;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PaneId(u64);
 
 impl PaneId {
@@ -97,6 +97,7 @@ struct Tab {
     active: usize,
     splits: Splits<PaneId>,
     zoomed: bool,
+    orchestrator: Option<PaneId>,
 }
 
 struct Pane {
@@ -107,7 +108,7 @@ struct Pane {
     cwd: Option<PathBuf>,
     parser: Option<vt100::Parser<Replies>>,
     ended: bool,
-    pending_input: Option<String>,
+    pending_input: Vec<String>,
 }
 
 #[derive(Default)]
@@ -161,7 +162,7 @@ impl State {
             cwd: cx.model.active_session().map(|session| session.cwd.clone()),
             parser: None,
             ended: false,
-            pending_input: None,
+            pending_input: Vec::new(),
         }
     }
 
@@ -173,6 +174,7 @@ impl State {
             panes: vec![pane],
             active: 0,
             zoomed: false,
+            orchestrator: None,
         });
     }
 
@@ -234,7 +236,11 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         (
             "terminal.spawn",
-            "Terminal: spawn a new pane running a CLI or command",
+            "Terminal: spawn a pane running any shell or agent command",
+        ),
+        (
+            "terminal.orchestrate",
+            "Terminal: choose the pane that controls worker panes",
         ),
         ("terminal.focusPane", "Terminal: focus pane by number (1-9)"),
         ("terminal.renamePane", "Terminal: label the active pane"),
@@ -317,6 +323,33 @@ pub fn active_pane(state: &State) -> Option<(PaneId, PaneKind)> {
     let tab = state.tabs.get(state.tab).filter(|_| state.open)?;
     let pane = tab.panes.get(tab.active)?;
     Some((pane.id, pane.kind))
+}
+
+pub fn orchestrated_sessions(state: &State, orchestrator_session: SessionId) -> Vec<SessionId> {
+    let mut workers = Vec::new();
+    for tab in &state.tabs {
+        let orchestrates = tab.orchestrator.is_some_and(|id| {
+            tab.panes.iter().any(|pane| {
+                pane.id == id
+                    && pane.kind == PaneKind::Chat
+                    && pane.session == Some(orchestrator_session)
+            })
+        });
+        if !orchestrates {
+            continue;
+        }
+        for session in tab
+            .panes
+            .iter()
+            .filter(|pane| pane.kind == PaneKind::Chat)
+            .filter_map(|pane| pane.session)
+        {
+            if session != orchestrator_session && !workers.contains(&session) {
+                workers.push(session);
+            }
+        }
+    }
+    workers
 }
 
 pub fn panes(state: &State, layout: &Layout) -> Vec<PaneView> {
@@ -418,7 +451,7 @@ fn estimated_terminal_area(state: &State, cx: &UpdateCx) -> Rect {
 }
 
 fn scrollback_for_panes(pane_count: usize) -> usize {
-    (SCROLLBACK_BUDGET / pane_count.max(1)).clamp(100, SCROLLBACK)
+    (SCROLLBACK_BUDGET / pane_count.max(1)).clamp(16, SCROLLBACK)
 }
 
 fn grid_dimensions(area: Rect) -> (usize, usize) {
@@ -449,6 +482,41 @@ fn split_capacity(state: &State, cx: &UpdateCx) -> usize {
     pane_capacity(estimated_terminal_area(state, cx))
 }
 
+fn reconcile_splits(tab: &mut Tab) {
+    fn ordered(splits: &Splits<PaneId>, panes: &[Pane], index: &mut usize) -> bool {
+        match splits {
+            Splits::Pane(id) => {
+                let matches = panes.get(*index).is_some_and(|pane| pane.id == *id);
+                *index += 1;
+                matches
+            }
+            Splits::Pair { first, second, .. } => {
+                ordered(first, panes, index) && ordered(second, panes, index)
+            }
+        }
+    }
+    let mut index = 0;
+    if ordered(&tab.splits, &tab.panes, &mut index) && index == tab.panes.len() {
+        return;
+    }
+    let expected: Vec<PaneId> = tab.panes.iter().map(|pane| pane.id).collect();
+    let mut layout_ids = Vec::new();
+    tab.splits.ids(&mut layout_ids);
+    let unique_layout: std::collections::HashSet<_> = layout_ids.iter().copied().collect();
+    let valid = layout_ids.len() == unique_layout.len()
+        && unique_layout.len() == tab.panes.len()
+        && tab
+            .panes
+            .iter()
+            .all(|pane| unique_layout.contains(&pane.id));
+    if valid {
+        return;
+    }
+    if let Some(splits) = Splits::grid(&expected) {
+        tab.splits = splits;
+    }
+}
+
 fn sync_layout(
     state: &mut State,
     area: Option<Rect>,
@@ -458,6 +526,7 @@ fn sync_layout(
     let (Some(tab), Some(area)) = (state.tabs.get_mut(state.tab), area) else {
         return Vec::new();
     };
+    reconcile_splits(tab);
     let pane_count = tab.panes.len();
     let zoomed = tab.zoomed;
     let regions = terminal_regions(
@@ -467,11 +536,37 @@ fn sync_layout(
         zoomed,
         has_left_border(dock, chat_shown),
     );
+    let ordered = regions.panes.len() == tab.panes.len()
+        && regions
+            .panes
+            .iter()
+            .zip(&tab.panes)
+            .all(|((id, _), pane)| *id == pane.id);
+    let positions = (!ordered).then(|| {
+        tab.panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| (pane.id, index))
+            .collect::<std::collections::HashMap<_, _>>()
+    });
     let mut actions = Vec::new();
-    for (id, place) in regions.panes {
-        let Some(pane) = tab.panes.iter_mut().find(|pane| pane.id == id) else {
+    for (region_index, (id, place)) in regions.panes.into_iter().enumerate() {
+        let pane_index = if ordered {
+            region_index
+        } else {
+            let Some(index) = positions.as_ref().and_then(|positions| positions.get(&id)) else {
+                continue;
+            };
+            *index
+        };
+        let Some(pane) = tab.panes.get_mut(pane_index) else {
             continue;
         };
+        if let Some(parser) = &mut pane.parser {
+            parser
+                .screen_mut()
+                .set_scrollback_len(scrollback_for_panes(pane_count));
+        }
         let content = pane_content(pane.kind, pane_count, zoomed, place);
         if content.is_empty() || pane.kind == PaneKind::Chat {
             continue;
@@ -499,7 +594,7 @@ fn sync_layout(
                 rows,
                 cols,
             }));
-            if let Some(cmd) = pane.pending_input.take() {
+            for cmd in std::mem::take(&mut pane.pending_input) {
                 actions.push(effect(Operation::Write {
                     pane: pane.id,
                     bytes: format!("{cmd}\r").into_bytes(),
@@ -528,7 +623,10 @@ fn arrange_grid(state: &mut State, count: usize, cx: &UpdateCx) {
             .iter()
             .rposition(|pane| pane.kind == PaneKind::Chat && pane.session.is_none())
     {
-        tab.panes.remove(index);
+        let removed = tab.panes.remove(index);
+        if tab.orchestrator == Some(removed.id) {
+            tab.orchestrator = None;
+        }
     }
     tab.active = tab.active.min(tab.panes.len() - 1);
     let ids: Vec<PaneId> = tab.panes.iter().map(|pane| pane.id).collect();
@@ -687,7 +785,9 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
 }
 
 fn terminal_hint() -> Action {
-    Action::StatusNote("/terminal opens a regular terminal window".into())
+    Action::StatusNote(
+        "/spawn opens a shell or agent pane; /orchestrate controls worker panes".into(),
+    )
 }
 
 fn close_pane_at(
@@ -701,6 +801,9 @@ fn close_pane_at(
     }
     let tab = &mut state.tabs[tab_index];
     let pane = tab.panes.remove(pane_index);
+    if tab.orchestrator == Some(pane.id) {
+        tab.orchestrator = None;
+    }
     actions.push(effect(Operation::Close(pane.id)));
     if tab.panes.is_empty() {
         let selected_tab = state.tab;
@@ -768,6 +871,76 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 text: format!("{panes} chats on the right. Ctrl+Shift+B hides the main chat."),
             }));
         }
+        "terminal.orchestrate" => {
+            let arg = command.arg.as_deref().map(str::trim).unwrap_or("");
+            if matches!(arg.to_ascii_lowercase().as_str(), "off" | "clear" | "none") {
+                for tab in &mut state.tabs {
+                    tab.orchestrator = None;
+                }
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Terminal orchestrator cleared.".into(),
+                })];
+            }
+            let current = state.tab;
+            let Some((index, id, label, kind, was_orchestrator)) =
+                state.tabs.get(current).and_then(|tab| {
+                    let index = if arg.is_empty() {
+                        Some(tab.active)
+                    } else {
+                        match arg.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
+                            Some(index) if index < tab.panes.len() => Some(index),
+                            _ => None,
+                        }
+                    }?;
+                    let pane = &tab.panes[index];
+                    Some((
+                        index,
+                        pane.id,
+                        pane.label
+                            .clone()
+                            .unwrap_or_else(|| format!("pane {}", index + 1)),
+                        pane.kind,
+                        tab.orchestrator == Some(pane.id),
+                    ))
+                })
+            else {
+                return vec![Action::Notify(Notice {
+                    level: if state.tabs.is_empty() {
+                        NoticeLevel::Info
+                    } else {
+                        NoticeLevel::Warning
+                    },
+                    text: if state.tabs.is_empty() {
+                        "Open a terminal pane before choosing an orchestrator.".into()
+                    } else {
+                        "Use /orchestrate, /orchestrate <pane-number>, or /orchestrate off.".into()
+                    },
+                })];
+            };
+            let clearing = arg.is_empty() && was_orchestrator;
+            for (tab_index, tab) in state.tabs.iter_mut().enumerate() {
+                tab.orchestrator = (tab_index == current && !clearing).then_some(id);
+                if tab_index == current {
+                    tab.active = index;
+                }
+            }
+            state.open = true;
+            actions.push(Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: if clearing {
+                    format!("{label} is no longer the orchestrator.")
+                } else {
+                    if kind == PaneKind::Chat {
+                        format!("{label} is the orchestrator. Its prompts also go to the other chat panes.")
+                    } else {
+                        format!(
+                            "{label} is the orchestrator. Its terminal input goes to the other shell panes."
+                        )
+                    }
+                },
+            }));
+        }
         "terminal.broadcast" => {
             if let Some(cmd) = command
                 .arg
@@ -790,9 +963,12 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     })];
                 }
                 let mut sent = 0usize;
-                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                for tab in &mut state.tabs {
                     for pane in &mut tab.panes {
-                        if pane.ended || pane.kind == PaneKind::Chat {
+                        if pane.ended
+                            || pane.kind == PaneKind::Chat
+                            || tab.orchestrator == Some(pane.id)
+                        {
                             continue;
                         }
                         if pane.parser.is_some() {
@@ -801,7 +977,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                                 bytes: format!("{cmd}\r").into_bytes(),
                             }));
                         } else {
-                            pane.pending_input = Some(cmd.to_owned());
+                            pane.pending_input.push(cmd.to_owned());
                         }
                         sent += 1;
                     }
@@ -809,7 +985,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 actions.push(Action::Notify(Notice {
                     level: NoticeLevel::Info,
                     text: if sent == 0 {
-                        "Open terminals first (e.g. /grid 4) before broadcasting.".into()
+                        "Open worker terminals first (e.g. /spawn) before broadcasting.".into()
                     } else {
                         format!("Broadcasted `{cmd}` to {sent} pane(s).")
                     },
@@ -841,34 +1017,33 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             if state.tabs.is_empty() {
                 let mut pane = state.pane(cx, PaneKind::Shell);
                 pane.label = label;
-                pane.pending_input = cmd;
+                pane.pending_input = cmd.into_iter().collect();
                 state.tab = 0;
                 state.tabs.push(Tab {
                     splits: Splits::Pane(pane.id),
                     panes: vec![pane],
                     active: 0,
                     zoomed: false,
+                    orchestrator: None,
                 });
-            } else if state.tabs[state.tab].panes.len() < split_capacity(state, cx) {
+            } else {
+                let area = estimated_terminal_area(state, cx);
                 let mut pane = state.pane(cx, PaneKind::Shell);
                 pane.label = label;
-                pane.pending_input = cmd;
+                pane.pending_input = cmd.into_iter().collect();
                 let tab = &mut state.tabs[state.tab];
                 tab.panes.push(pane);
                 tab.active = tab.panes.len() - 1;
                 let ids: Vec<PaneId> = tab.panes.iter().map(|p| p.id).collect();
-                if let Some(splits) = Splits::grid(&ids) {
+                let splits = if ids.len() <= pane_capacity(area) {
+                    Splits::grid(&ids)
+                } else {
+                    Splits::grid_with_columns(&ids, fitted_grid_columns(ids.len(), area))
+                };
+                if let Some(splits) = splits {
                     tab.splits = splits;
                 }
                 tab.zoomed = false;
-            } else {
-                actions.push(Action::Notify(Notice {
-                    level: NoticeLevel::Warning,
-                    text: format!(
-                        "Maximum of {} panes that fit this terminal reached in this tab.",
-                        split_capacity(state, cx)
-                    ),
-                }));
             }
             actions.push(Action::Effect(Effect::SavePrefs));
         }
@@ -1059,6 +1234,9 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     };
                     let tab = &mut state.tabs[tab_index];
                     let pane = tab.panes.remove(pane_index);
+                    if tab.orchestrator == Some(pane.id) {
+                        tab.orchestrator = None;
+                    }
                     actions.push(effect(Operation::Close(pane.id)));
                     if tab.panes.is_empty() {
                         state.tabs.remove(tab_index);
@@ -1257,6 +1435,60 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
     actions
 }
 
+fn fanout_input(
+    state: &mut State,
+    encode: impl Fn(&mut vt100::Parser<Replies>) -> Option<Vec<u8>>,
+) -> Option<Vec<Action>> {
+    let active = state
+        .tabs
+        .get(state.tab)
+        .and_then(|tab| tab.panes.get(tab.active))
+        .map(|pane| (pane.id, pane.kind));
+    let orchestrating = active.is_some_and(|(id, kind)| {
+        kind == PaneKind::Shell
+            && state
+                .tabs
+                .get(state.tab)
+                .is_some_and(|tab| tab.orchestrator == Some(id))
+    });
+    if !state.broadcast && !orchestrating {
+        return None;
+    }
+    let current = state.tab;
+    let mut actions = Vec::new();
+    for (tab_index, tab) in state.tabs.iter_mut().enumerate() {
+        if orchestrating && !state.broadcast && tab_index != current {
+            continue;
+        }
+        for pane in &mut tab.panes {
+            if pane.ended || pane.kind == PaneKind::Chat || tab.orchestrator == Some(pane.id) {
+                continue;
+            }
+            let Some(parser) = &mut pane.parser else {
+                continue;
+            };
+            if let Some(bytes) = encode(parser) {
+                parser.screen_mut().set_scrollback(0);
+                actions.push(effect(Operation::Write {
+                    pane: pane.id,
+                    bytes,
+                }));
+            }
+        }
+    }
+    if actions.is_empty()
+        && orchestrating
+        && let Some((id, _)) = active
+        && let Some(pane) = state.by_id(id)
+        && let Some(parser) = &mut pane.parser
+        && let Some(bytes) = encode(parser)
+    {
+        parser.screen_mut().set_scrollback(0);
+        actions.push(effect(Operation::Write { pane: id, bytes }));
+    }
+    Some(actions)
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(cmd) => return command(state, &cmd, cx),
@@ -1298,13 +1530,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 pane.cwd = Some(dir);
             }
             pane.label = command.split_whitespace().next().map(str::to_owned);
-            pane.pending_input = Some(command);
+            pane.pending_input = vec![command];
             state.tab = state.tabs.len();
             state.tabs.push(Tab {
                 splits: Splits::Pane(pane.id),
                 panes: vec![pane],
                 active: 0,
                 zoomed: false,
+                orchestrator: None,
             });
             let mut actions = sync_layout(
                 state,
@@ -1354,23 +1587,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Key(key) => {
-            if state.broadcast {
-                let mut actions = Vec::new();
-                if let Some(tab) = state.tabs.get_mut(state.tab) {
-                    for pane in &mut tab.panes {
-                        if !pane.ended
-                            && let Some(parser) = &mut pane.parser
-                            && let Some(bytes) =
-                                key_bytes(key, parser.screen().application_cursor())
-                        {
-                            parser.screen_mut().set_scrollback(0);
-                            actions.push(effect(Operation::Write {
-                                pane: pane.id,
-                                bytes,
-                            }));
-                        }
-                    }
-                }
+            if let Some(actions) = fanout_input(state, |parser| {
+                key_bytes(key, parser.screen().application_cursor())
+            }) {
                 return actions;
             }
             if let Some(pane) = state.active()
@@ -1386,26 +1605,14 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Paste(text) => {
-            if state.broadcast {
-                let mut actions = Vec::new();
-                if let Some(tab) = state.tabs.get_mut(state.tab) {
-                    for pane in &mut tab.panes {
-                        if !pane.ended
-                            && let Some(parser) = &mut pane.parser
-                        {
-                            let bytes = if parser.screen().bracketed_paste() {
-                                format!("\x1b[200~{text}\x1b[201~").into_bytes()
-                            } else {
-                                text.as_bytes().to_vec()
-                            };
-                            parser.screen_mut().set_scrollback(0);
-                            actions.push(effect(Operation::Write {
-                                pane: pane.id,
-                                bytes,
-                            }));
-                        }
-                    }
-                }
+            let text = text.as_str();
+            if let Some(actions) = fanout_input(state, |parser| {
+                Some(if parser.screen().bracketed_paste() {
+                    format!("\x1b[200~{text}\x1b[201~").into_bytes()
+                } else {
+                    text.as_bytes().to_vec()
+                })
+            }) {
                 return actions;
             }
             if let Some(pane) = state.active()
@@ -1415,7 +1622,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 let bytes = if parser.screen().bracketed_paste() {
                     format!("\x1b[200~{text}\x1b[201~").into_bytes()
                 } else {
-                    text.into_bytes()
+                    text.as_bytes().to_vec()
                 };
                 parser.screen_mut().set_scrollback(0);
                 return vec![effect(Operation::Write {
@@ -1598,9 +1805,20 @@ fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
         PaneKind::Chat => {
             let session = pane.session.and_then(|id| cx.model.session(id));
             let title = session.map_or_else(|| "New chat".to_owned(), |s| s.title.clone());
-            match session.and_then(|s| cx.model.account(s.account)) {
-                Some(account) => format!("{title} · {}", account.display_name()),
-                None => title,
+            let model = session.and_then(|s| {
+                cx.model
+                    .configs
+                    .get(&s.id)
+                    .and_then(|config| config.model.as_deref())
+            });
+            let account = session.and_then(|s| cx.model.account(s.account));
+            match (model, account) {
+                (Some(model), Some(account)) => {
+                    format!("{title} · {model} · {}", account.display_name())
+                }
+                (Some(model), None) => format!("{title} · {model}"),
+                (None, Some(account)) => format!("{title} · {}", account.display_name()),
+                (None, None) => title,
             }
         }
     }
@@ -1699,9 +1917,14 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let status = if shell.ended { " · Exited" } else { "" };
     let zoom = if tab.zoomed { " · Zoomed" } else { "" };
     let sync = if state.broadcast { " · SYNC" } else { "" };
+    let orchestrator = if tab.orchestrator == Some(shell.id) {
+        " · ORCH"
+    } else {
+        ""
+    };
     let active_label = pane_name(shell, cx);
     let title = format!(
-        " Terminal {}/{}{zoom}{sync}{status} · {active_label} · {} pane(s) ",
+        " Terminal {}/{}{zoom}{sync}{orchestrator}{status} · {active_label} · {} pane(s) ",
         state.tab + 1,
         state.tabs.len(),
         tab.panes.len()
@@ -1774,11 +1997,19 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
         }
     }
+    let positions: std::collections::HashMap<PaneId, usize> = tab
+        .panes
+        .iter()
+        .enumerate()
+        .map(|(index, pane)| (pane.id, index))
+        .collect();
     for (id, rect) in regions.panes {
         if rect.is_empty() {
             continue;
         }
-        let Some((pane_index, pane)) = tab.panes.iter().enumerate().find(|(_, pane)| pane.id == id)
+        let Some((pane_index, pane)) = positions
+            .get(&id)
+            .and_then(|index| tab.panes.get(*index).map(|pane| (*index, pane)))
         else {
             continue;
         };
@@ -1793,7 +2024,9 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             };
             let name = pane_name(pane, cx);
             let ended_note = if pane.ended { " · exited" } else { "" };
-            let sync_note = if state.broadcast && !pane.ended {
+            let sync_note = if tab.orchestrator == Some(pane.id) {
+                " · orchestrator"
+            } else if state.broadcast && !pane.ended {
                 " · sync"
             } else {
                 ""
@@ -1836,6 +2069,7 @@ mod tests {
     use super::{Msg, Operation, PaneId, PaneKind, Replies, search_scrollback};
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
+    use hl_core::EngineCommand;
 
     #[test]
     fn vt100_cells_preserve_unicode_and_combining_content() {
@@ -2318,12 +2552,18 @@ mod tests {
                 bytes: b"keep me".to_vec(),
             }),
         );
-        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
         update(
             &mut state,
             Action::Command(crate::commands::Command::new("terminal.clear")),
         );
-        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
         let effects = update(
             &mut state,
             Action::Command(crate::commands::Command::new("terminal.copy")),
@@ -2412,7 +2652,7 @@ mod tests {
         assert_eq!(super::scrollback_for_panes(1), super::SCROLLBACK);
         assert_eq!(super::scrollback_for_panes(8), super::SCROLLBACK);
         assert_eq!(super::scrollback_for_panes(32), 512);
-        assert_eq!(super::scrollback_for_panes(1024), 100);
+        assert_eq!(super::scrollback_for_panes(1024), 16);
     }
 
     #[test]
@@ -2490,5 +2730,400 @@ mod tests {
         press(&mut state, "ctrl+shift+b");
         assert!(state.layout.chat_shown);
         assert!(render(&state).contains("Ask Codex work anything"));
+    }
+
+    fn spawn_shell(state: &mut crate::app::AppState) -> PaneId {
+        let effects = update(
+            state,
+            Action::Command(crate::commands::Command::new("terminal.spawn")),
+        );
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("spawn did not start a shell: {effects:?}"))
+    }
+
+    fn writes(effects: &[Effect]) -> Vec<(PaneId, Vec<u8>)> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Terminal(Operation::Write { pane, bytes }) => Some((*pane, bytes.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn orchestrator_shell_fans_input_out_and_broadcast_skips_it_across_tabs() {
+        let mut state = booted(160, 34);
+        let orchestrator = spawn_shell(&mut state);
+        let worker = spawn_shell(&mut state);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.orchestrate",
+                "1",
+            )),
+        );
+        assert_eq!(
+            writes(&press(&mut state, "x")),
+            vec![(worker, b"x".to_vec())]
+        );
+        assert!(render(&state).contains("orchestrator"));
+
+        let new_tab = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.newShell")),
+        );
+        let other_tab_worker = new_tab
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("new shell tab did not spawn");
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.broadcast",
+                "echo hi",
+            )),
+        );
+        let write_batch = writes(&effects);
+        assert!(
+            write_batch
+                .iter()
+                .any(|(pane, bytes)| *pane == worker && bytes == b"echo hi\r"),
+            "{write_batch:?}"
+        );
+        assert!(
+            write_batch
+                .iter()
+                .any(|(pane, bytes)| *pane == other_tab_worker && bytes == b"echo hi\r"),
+            "{write_batch:?}"
+        );
+        assert!(
+            !write_batch.iter().any(|(pane, _)| *pane == orchestrator),
+            "{write_batch:?}"
+        );
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.orchestrate",
+                "off",
+            )),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.broadcast",
+                "echo all",
+            )),
+        );
+        let panes: Vec<_> = writes(&effects).into_iter().map(|(pane, _)| pane).collect();
+        for shell in [orchestrator, worker, other_tab_worker] {
+            assert!(panes.contains(&shell), "{panes:?}");
+        }
+    }
+
+    #[test]
+    fn broadcast_reaches_shells_created_by_nested_splits() {
+        let mut state = booted(160, 34);
+        let first = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("first split shell did not spawn");
+        let second = press(&mut state, "ctrl+alt+d")
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .expect("second split shell did not spawn");
+        press(&mut state, "ctrl+shift+d");
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.broadcast",
+                "printf ok",
+            )),
+        );
+        let panes: Vec<_> = writes(&effects).into_iter().map(|(pane, _)| pane).collect();
+        assert!(panes.contains(&first), "{panes:?}");
+        assert!(panes.contains(&second), "{panes:?}");
+    }
+
+    #[test]
+    fn spawn_is_not_capped_by_the_visible_grid_capacity() {
+        let mut state = booted(100, 30);
+        for _ in 0..30 {
+            update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("terminal.spawn")),
+            );
+        }
+        let tab = &state.terminal.tabs[state.terminal.tab];
+        assert_eq!(tab.panes.len(), 30);
+        assert!(tab.panes.iter().all(|pane| pane.kind == PaneKind::Shell));
+    }
+
+    #[test]
+    fn a_chat_orchestrator_fans_prompts_out_and_each_pane_keeps_its_own_model() {
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg("terminal.grid", "3")),
+        );
+        let sessions: Vec<_> = state
+            .model
+            .sessions()
+            .map(|session| session.id)
+            .take(3)
+            .collect();
+        assert_eq!(sessions.len(), 3);
+        {
+            let tab = &mut state.terminal.tabs[state.terminal.tab];
+            for (pane, session) in tab.panes.iter_mut().zip(sessions.iter().copied()) {
+                pane.session = Some(session);
+            }
+        }
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.orchestrate",
+                "1",
+            )),
+        );
+        let effects = update(
+            &mut state,
+            Action::SubmitPrompt {
+                session: sessions[0],
+                text: "compare approaches".into(),
+                attachments: Vec::new(),
+            },
+        );
+        let mut prompted: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Engine(EngineCommand::Prompt { session, .. }) => Some(*session),
+                _ => None,
+            })
+            .collect();
+        prompted.sort();
+        let mut expected = sessions.clone();
+        expected.sort();
+        assert_eq!(prompted, expected);
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "terminal.focusPane",
+                "2",
+            )),
+        );
+        type_text(&mut state, "/model codex-small");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session: sessions[1],
+                setting: hl_core::SessionSetting::Model("codex-small".into()),
+            })),
+            "{effects:?}"
+        );
+        assert!(
+            !effects.contains(&Effect::Engine(EngineCommand::SetSessionConfig {
+                session: sessions[0],
+                setting: hl_core::SessionSetting::Model("codex-small".into()),
+            }))
+        );
+    }
+
+    #[test]
+    fn scrollback_length_can_be_trimmed_for_dense_grids() {
+        let mut parser = vt100::Parser::new(2, 10, 20);
+        for row in 0..20 {
+            parser.process(format!("row {row}\r\n").as_bytes());
+        }
+        parser.screen_mut().set_scrollback_len(3);
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert_eq!(parser.screen().scrollback(), 3);
+    }
+
+    fn rss_bytes() -> Option<usize> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kb = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().next())?
+            .parse::<usize>()
+            .ok()?;
+        Some(kb * 1024)
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_terminal_parse_profile() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 200, Replies::default());
+        let line = b"ordinary agent output with enough text to fill a terminal row 123456789\r\n";
+        let mut chunk = Vec::new();
+        for _ in 0..1024 {
+            chunk.extend_from_slice(line);
+        }
+        for _ in 0..2048 {
+            parser.process(&chunk);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_terminal_parse_render_spawn_and_memory() {
+        let start = std::time::Instant::now();
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 200, Replies::default());
+        let line = b"ordinary agent output with enough text to fill a terminal row 123456789\r\n";
+        let mut chunk = Vec::new();
+        for _ in 0..1024 {
+            chunk.extend_from_slice(line);
+        }
+        for _ in 0..32 {
+            parser.process(&chunk);
+        }
+        let parsed_bytes = chunk.len() * 32;
+        let parse_elapsed = start.elapsed();
+        println!(
+            "parse: {:.2} MB/s ({parsed_bytes} bytes in {parse_elapsed:?})",
+            parsed_bytes as f64 / parse_elapsed.as_secs_f64() / 1_000_000.0
+        );
+
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        let start = std::time::Instant::now();
+        let frames = 1000;
+        for _ in 0..frames {
+            super::render_screen(
+                parser.screen(),
+                area,
+                &mut buffer,
+                true,
+                ratatui::style::Style::default(),
+            );
+        }
+        let render_elapsed = start.elapsed();
+        println!(
+            "render: {:.2} fps ({frames} 80x24 frames in {render_elapsed:?})",
+            frames as f64 / render_elapsed.as_secs_f64()
+        );
+
+        let before = rss_bytes();
+        let mut parsers = Vec::new();
+        for _ in 0..64 {
+            let mut parser = vt100::Parser::new_with_callbacks(
+                24,
+                80,
+                super::scrollback_for_panes(1024),
+                Replies::default(),
+            );
+            for _ in 0..4 {
+                parser.process(&chunk);
+            }
+            parsers.push(parser);
+        }
+        let after = rss_bytes();
+        println!(
+            "memory: {:?} total RSS delta for 64 80x24 adaptive-scrollback parsers ({:?}/pane), len {}",
+            before
+                .zip(after)
+                .map(|(before, after)| after.saturating_sub(before)),
+            before
+                .zip(after)
+                .map(|(before, after)| after.saturating_sub(before) / 64),
+            parsers.len()
+        );
+
+        let mut state = booted(160, 34);
+        let rss_before = rss_bytes();
+        let start = std::time::Instant::now();
+        let spawns = 160;
+        for _ in 0..spawns {
+            update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("terminal.spawn")),
+            );
+        }
+        let spawn_elapsed = start.elapsed();
+        let rss_after = rss_bytes();
+        println!(
+            "spawn: {:.2} spawns/s ({spawns} in {spawn_elapsed:?}), RSS delta {:?}",
+            spawns as f64 / spawn_elapsed.as_secs_f64(),
+            rss_before
+                .zip(rss_after)
+                .map(|(before, after)| after.saturating_sub(before))
+        );
+
+        let panes = (1..=2000)
+            .map(|id| super::Pane {
+                id: PaneId::from_number(id),
+                kind: PaneKind::Shell,
+                session: None,
+                label: None,
+                cwd: None,
+                parser: None,
+                ended: false,
+                pending_input: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let ids = panes.iter().map(|pane| pane.id).collect::<Vec<_>>();
+        let mut terminal_state = super::State {
+            open: true,
+            side_chat_width: None,
+            dragging: false,
+            split_drag: None,
+            broadcast: false,
+            tabs: vec![super::Tab {
+                panes,
+                active: 0,
+                splits: crate::layout::Splits::grid(&ids).unwrap(),
+                zoomed: false,
+                orchestrator: None,
+            }],
+            tab: 0,
+            next_id: 2001,
+        };
+        let area = ratatui::layout::Rect::new(0, 0, 160, 34);
+        let start = std::time::Instant::now();
+        let syncs = 20;
+        for _ in 0..syncs {
+            super::sync_layout(
+                &mut terminal_state,
+                Some(area),
+                crate::layout::TerminalDock::Right,
+                true,
+            );
+        }
+        let sync_elapsed = start.elapsed();
+        println!(
+            "dense-sync: {:.2} syncs/s ({syncs} syncs with 2000 logical panes in {sync_elapsed:?})",
+            syncs as f64 / sync_elapsed.as_secs_f64()
+        );
+
+        let backend = ratatui::backend::TestBackend::new(160, 34);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let start = std::time::Instant::now();
+        let frames = 100;
+        for _ in 0..frames {
+            terminal
+                .draw(|frame| crate::app::view(&state, frame))
+                .unwrap();
+        }
+        let dense_elapsed = start.elapsed();
+        println!(
+            "dense-render: {:.2} fps ({frames} frames with {spawns} logical panes in {dense_elapsed:?})",
+            frames as f64 / dense_elapsed.as_secs_f64()
+        );
     }
 }
