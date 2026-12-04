@@ -301,6 +301,7 @@ fn install_script(
         .arg(format!("curl -fsSL {unix} | {shell}"))
         .env("CI", "1")
         .env("CODEX_NON_INTERACTIVE", "1")
+        .stdin(std::process::Stdio::null())
         .output()
 }
 
@@ -315,6 +316,7 @@ fn install_script(
         .arg(format!("irm {windows} | iex"))
         .env("CI", "1")
         .env("CODEX_NON_INTERACTIVE", "1")
+        .stdin(std::process::Stdio::null())
         .output()
 }
 
