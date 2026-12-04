@@ -1689,6 +1689,7 @@ fn inbox_items(state: &AppState) -> Vec<picker::Item> {
                 format!("{tag:<11} {}", session.title),
             )
             .detail(detail.join(" · "))
+            .search(&session.title)
         })
         .collect()
 }
@@ -4179,6 +4180,11 @@ mod tests {
             !screen.contains("Failed      Inbox failed chat"),
             "{screen}"
         );
+        type_text(&mut state, "permission");
+        assert!(render(&state).contains("No options"));
+        for _ in "permission".chars() {
+            press(&mut state, "backspace");
+        }
         type_text(&mut state, "older");
         press(&mut state, "enter");
         assert_eq!(state.model.active, Some(older));
