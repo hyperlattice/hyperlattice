@@ -1,3 +1,4 @@
+use crate::prefs::Prefs;
 use eyre::{Result, bail};
 use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, NoticeLevel, PermissionKind,
@@ -25,6 +26,7 @@ pub struct ExecOptions {
     pub permission: Permission,
     pub timeout_seconds: Option<u64>,
     pub output_last_message: Option<PathBuf>,
+    pub prefs_path: PathBuf,
 }
 
 pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> {
@@ -34,7 +36,14 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         Ok(None) => bail!("engine stopped before startup completed"),
         Err(_) => bail!("engine startup timed out"),
     };
-    let account = select_account(&mut engine, &snapshot, options.account.as_deref()).await?;
+    let default_account = Prefs::load(&options.prefs_path).default_account;
+    let account = select_account(
+        &mut engine,
+        &snapshot,
+        options.account.as_deref(),
+        default_account,
+    )
+    .await?;
     let project = history::project_id(&options.cwd);
     engine.commands.send(EngineCommand::AddProject {
         root: options.cwd.clone(),
@@ -199,20 +208,25 @@ async fn select_account(
     engine: &mut EngineHandle,
     snapshot: &hl_core::Snapshot,
     requested: Option<&str>,
+    default_account: Option<AccountId>,
 ) -> Result<AccountId> {
     let accounts = &snapshot.accounts;
-    if let Some(requested) = requested {
+    let requested = if let Some(requested) = requested {
         let wanted = requested.trim().to_ascii_lowercase();
-        return accounts
-            .iter()
-            .find(|account| {
-                account.slug() == wanted
-                    || account.display_name().eq_ignore_ascii_case(&wanted)
-                    || account.provider.slug() == wanted
-            })
-            .map(|account| account.id)
-            .ok_or_else(|| eyre::eyre!("no account matches {requested}"));
-    }
+        Some(
+            accounts
+                .iter()
+                .find(|account| {
+                    account.slug() == wanted
+                        || account.display_name().eq_ignore_ascii_case(&wanted)
+                        || account.provider.slug() == wanted
+                })
+                .map(|account| account.id)
+                .ok_or_else(|| eyre::eyre!("no account matches {requested}"))?,
+        )
+    } else {
+        None
+    };
     let mut usage: std::collections::HashMap<AccountId, UsageState> =
         snapshot.usage.iter().cloned().collect();
     let started = Instant::now();
@@ -229,6 +243,18 @@ async fn select_account(
             Ok(None) => bail!("engine stopped while checking accounts"),
             Err(_) => break,
         }
+    }
+    if let Some(account) = requested {
+        if matches!(usage.get(&account), Some(UsageState::SignedOut)) {
+            bail!("the selected account is signed out; run hyperlattice login first");
+        }
+        return Ok(account);
+    }
+    if let Some(account) = default_account
+        && accounts.iter().any(|candidate| candidate.id == account)
+        && !matches!(usage.get(&account), Some(UsageState::SignedOut))
+    {
+        return Ok(account);
     }
     accounts
         .iter()

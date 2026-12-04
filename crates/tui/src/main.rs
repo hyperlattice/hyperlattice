@@ -165,6 +165,7 @@ async fn main() -> Result<()> {
                     permission,
                     timeout_seconds: timeout,
                     output_last_message,
+                    prefs_path: paths.prefs(),
                 },
             )
             .await?;
