@@ -1723,17 +1723,8 @@ fn find_template(templates: &[Template], name: &str) -> Option<usize> {
         .position(|template| template_key(&template.name) == key)
 }
 
-const TEMPLATE_NAME_LIMIT: usize = 40;
-
 fn save_template(state: &mut State, name: &str, text: String) -> Vec<Action> {
-    let name: String = name
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(TEMPLATE_NAME_LIMIT)
-        .collect();
-    let name = name.trim_end().to_owned();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let notice = match find_template(&state.templates, &name) {
         Some(index) => {
             state.templates[index] = Template {
@@ -5311,5 +5302,25 @@ mod tests {
         type_text(&mut restarted, "/delete-template TRIAGE");
         assert_eq!(press(&mut restarted, "enter"), vec![Effect::SavePrefs]);
         assert!(templates(&restarted).is_empty());
+    }
+
+    #[test]
+    fn long_template_names_sharing_a_prefix_stay_separate() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let prefix = "a".repeat(45);
+        for (suffix, text) in [("one", "First body"), ("two", "Second body")] {
+            type_text(&mut state, &format!("/save-template {prefix}{suffix}"));
+            press(&mut state, "alt+enter");
+            type_text(&mut state, text);
+            assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        }
+        assert_eq!(
+            templates(&state),
+            vec![
+                (format!("{prefix}one"), "First body".into()),
+                (format!("{prefix}two"), "Second body".into()),
+            ]
+        );
     }
 }
