@@ -1,6 +1,7 @@
 use unicode_width::UnicodeWidthChar as _;
 
-// chosen to make the size of the cell struct 32 bytes
+const INLINE_CONTENT_BYTES: usize = 4;
+// chosen to preserve the maximum inline content length accepted before this representation change
 const CONTENT_BYTES: usize = 22;
 
 const IS_WIDE: u8 = 0b1000_0000;
@@ -10,11 +11,12 @@ const LEN_BITS: u8 = 0b0001_1111;
 /// Represents a single terminal cell.
 #[derive(Clone, Debug, Eq)]
 pub struct Cell {
-    contents: [u8; CONTENT_BYTES],
-    len: u8,
     attrs: crate::attrs::Attrs,
+    contents: [u8; INLINE_CONTENT_BYTES],
+    len: u8,
+    overflow: Option<Box<[u8; CONTENT_BYTES]>>,
 }
-const _: () = assert!(std::mem::size_of::<Cell>() == 32);
+const _: () = assert!(std::mem::size_of::<Cell>() == 24);
 
 impl PartialEq<Self> for Cell {
     fn eq(&self, other: &Self) -> bool {
@@ -24,17 +26,17 @@ impl PartialEq<Self> for Cell {
         if self.attrs != other.attrs {
             return false;
         }
-        let len = self.len();
-        self.contents[..len] == other.contents[..len]
+        self.bytes() == other.bytes()
     }
 }
 
 impl Cell {
     pub(crate) const fn empty() -> Self {
         Self {
-            contents: [0; CONTENT_BYTES],
-            len: 0,
             attrs: crate::attrs::Attrs::empty(),
+            contents: [0; INLINE_CONTENT_BYTES],
+            len: 0,
+            overflow: None,
         }
     }
 
@@ -46,8 +48,27 @@ impl Cell {
         usize::from(self.len & LEN_BITS)
     }
 
+    fn bytes(&self) -> &[u8] {
+        if let Some(overflow) = &self.overflow {
+            &overflow[..self.len()]
+        } else {
+            &self.contents[..self.len()]
+        }
+    }
+
+    fn overflow_bytes(&mut self) -> &mut [u8; CONTENT_BYTES] {
+        if self.overflow.is_none() {
+            let mut overflow = Box::new([0; CONTENT_BYTES]);
+            let len = self.len().min(INLINE_CONTENT_BYTES);
+            overflow[..len].copy_from_slice(&self.contents[..len]);
+            self.overflow = Some(overflow);
+        }
+        self.overflow.as_mut().unwrap()
+    }
+
     pub(crate) fn set(&mut self, c: char, a: crate::attrs::Attrs) {
         self.len = 0;
+        self.overflow = None;
         self.append_char(0, c);
         // strings in this context should always be an arbitrary character
         // followed by zero or more zero-width characters, so we should only
@@ -60,6 +81,9 @@ impl Cell {
         self.contents[0] = c;
         self.len = 1;
         self.attrs = a;
+        if self.overflow.is_some() {
+            self.overflow = None;
+        }
     }
 
     pub(crate) fn append(&mut self, c: char) {
@@ -79,13 +103,21 @@ impl Cell {
     // Writes bytes representing c at start
     // Requires caller to verify start <= CODEPOINTS_IN_CELL * 4
     fn append_char(&mut self, start: usize, c: char) {
-        c.encode_utf8(&mut self.contents[start..]);
-        self.len += u8::try_from(c.len_utf8()).unwrap();
+        let len = c.len_utf8();
+        if self.overflow.is_none() && start + len <= INLINE_CONTENT_BYTES {
+            c.encode_utf8(&mut self.contents[start..]);
+        } else {
+            c.encode_utf8(&mut self.overflow_bytes()[start..]);
+        }
+        self.len += u8::try_from(len).unwrap();
     }
 
     pub(crate) fn clear(&mut self, attrs: crate::attrs::Attrs) {
         self.len = 0;
         self.attrs = attrs;
+        if self.overflow.is_some() {
+            self.overflow = None;
+        }
     }
 
     /// Returns the text contents of the cell.
@@ -97,7 +129,7 @@ impl Cell {
     #[allow(clippy::missing_panics_doc)]
     #[must_use]
     pub fn contents(&self) -> &str {
-        std::str::from_utf8(&self.contents[..self.len()]).unwrap()
+        std::str::from_utf8(self.bytes()).unwrap()
     }
 
     /// Returns whether the cell contains any text data.
