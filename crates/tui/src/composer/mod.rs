@@ -827,7 +827,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         text: format!("No prompt template named \"{query}\"."),
                     })];
                 }
-                let items = state
+                let items: Vec<_> = state
                     .templates
                     .iter()
                     .map(|template| {
@@ -846,7 +846,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         "Insert prompt template".into()
                     },
                     kind: Kind::Search {
-                        items,
+                        items: items.into_iter().collect(),
                         initial: query.to_owned(),
                     },
                     purpose: Purpose::Module {
