@@ -106,7 +106,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
             return Ok(builder);
         }
     }
-    Ok(build(lines(path, markers)?))
+    Ok(build(lines::<Value>(path, markers)?))
 }
 
 fn build(entries: impl IntoIterator<Item = Value>) -> Builder {

@@ -86,6 +86,23 @@ impl Cell {
         }
     }
 
+    pub(crate) fn set_plain_ascii(&mut self, c: u8, a: crate::attrs::Attrs) {
+        debug_assert!(self.is_plain());
+        self.contents[0] = c;
+        self.len = 1;
+        self.attrs = a;
+    }
+
+    pub(crate) fn clear_plain(&mut self, attrs: crate::attrs::Attrs) {
+        debug_assert!(self.is_plain());
+        self.len = 0;
+        self.attrs = attrs;
+    }
+
+    pub(crate) fn is_plain(&self) -> bool {
+        self.overflow.is_none() && self.len & (IS_WIDE | IS_WIDE_CONTINUATION) == 0
+    }
+
     pub(crate) fn append(&mut self, c: char) {
         let len = self.len();
         if len >= CONTENT_BYTES - 4 {

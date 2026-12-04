@@ -61,7 +61,31 @@ fn measure(query: &str) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0 / (iterations as f64)
 }
 
+fn measure_open() -> f64 {
+    let mut state = seeded();
+    type_text(&mut state, "/resume");
+    let start = Instant::now();
+    press(&mut state, "enter");
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+fn measure_reopen() -> f64 {
+    let mut state = seeded();
+    type_text(&mut state, "/resume");
+    press(&mut state, "enter");
+    press(&mut state, "esc");
+    type_text(&mut state, "/resume");
+    let start = Instant::now();
+    press(&mut state, "enter");
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
 fn main() {
+    println!(
+        "open_ms={:.3} reopen_ms={:.3}",
+        measure_open(),
+        measure_reopen()
+    );
     for query in ["", "9999"] {
         let mut samples: Vec<f64> = (0..5).map(|_| measure(query)).collect();
         samples.sort_by(f64::total_cmp);

@@ -459,11 +459,41 @@ impl Model {
     }
 
     pub fn attention_count(&self) -> usize {
-        self.sessions()
+        let mut candidates = HashSet::new();
+        candidates.extend(self.attention_pending.iter().copied());
+        candidates.extend(self.unread.iter().copied());
+        candidates.extend(self.status.iter().filter_map(|(&session, status)| {
+            matches!(
+                status,
+                SessionStatus::WaitingPermission | SessionStatus::Failed
+            )
+            .then_some(session)
+        }));
+        candidates
+            .into_iter()
+            .filter(|&session| {
+                self.session(session).is_some_and(|meta| {
+                    !meta.archived
+                        && Some(session) != self.active
+                        && self.attention(session).is_some()
+                })
+            })
+            .count()
+    }
+
+    pub fn attention_inbox(&self) -> Vec<(Attention, &SessionMeta)> {
+        let mut inbox: Vec<_> = self
+            .sessions()
             .filter(|session| !session.archived)
             .filter(|session| Some(session.id) != self.active)
-            .filter(|session| self.attention(session.id).is_some())
-            .count()
+            .filter_map(|session| self.attention(session.id).map(|need| (need, session)))
+            .collect();
+        inbox.sort_by(|(a, left), (b, right)| {
+            a.cmp(b)
+                .then(right.updated_at.cmp(&left.updated_at))
+                .then(left.title.cmp(&right.title))
+        });
+        inbox
     }
 
     pub fn acknowledge_failure(&mut self, session: SessionId) {

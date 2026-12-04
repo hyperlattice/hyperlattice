@@ -1,0 +1,60 @@
+use chrono::Utc;
+use hl_core::{AccountId, ProjectId, SessionId, SessionMeta};
+use hyperlattice::testing::booted;
+use std::hint::black_box;
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn main() {
+    let iterations = std::env::args()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let mut state = booted(120, 40);
+    let model = &mut state.model;
+    let sessions = (0..10_000u128)
+        .map(|i| SessionMeta {
+            id: SessionId::from_u128(i + 1),
+            account: AccountId::from_u128(1),
+            project: ProjectId::from_u128(1),
+            title: format!("session-{i}"),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: Utc::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        })
+        .collect();
+    model.apply(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
+        accounts: Vec::new(),
+        projects: Vec::new(),
+        sessions,
+        usage: Vec::new(),
+        capabilities: Vec::new(),
+        workspace: None,
+    }));
+    let mut old_total = 0.0;
+    let mut new_total = 0.0;
+    for _ in 0..iterations {
+        let start = Instant::now();
+        black_box(
+            model
+                .sessions()
+                .filter(|session| !session.archived)
+                .filter(|session| Some(session.id) != model.active)
+                .filter(|session| model.attention(session.id).is_some())
+                .count(),
+        );
+        old_total += start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        black_box(model.attention_count());
+        new_total += start.elapsed().as_secs_f64();
+    }
+    println!(
+        "iterations={iterations} old_avg_us={:.3} new_avg_us={:.3} ratio={:.3}",
+        old_total * 1e6 / iterations as f64,
+        new_total * 1e6 / iterations as f64,
+        new_total / old_total,
+    );
+}
