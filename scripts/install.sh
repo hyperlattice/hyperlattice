@@ -106,6 +106,11 @@ else
     install_dir="${CARGO_HOME:-$HOME/.cargo}/bin"
 fi
 
+if ! "$install_dir/hyperlattice" --version >/dev/null 2>&1; then
+    echo "The installed Hyperlattice binary could not run on this machine." >&2
+    exit 1
+fi
+
 echo "Hyperlattice is installed at $install_dir/hyperlattice"
 case ":$PATH:" in
     *":$install_dir:"*) ;;

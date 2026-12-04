@@ -77,6 +77,11 @@ try {
         $env:Path = "$InstallDir;$env:Path"
     }
 
+    & (Join-Path $InstallDir 'hyperlattice.exe') --version | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "The installed Hyperlattice binary could not run on this machine."
+    }
+
     Write-Host "Hyperlattice is installed at $(Join-Path $InstallDir 'hyperlattice.exe')"
     Write-Host "Open a new terminal, then run: hyperlattice"
 } finally {
