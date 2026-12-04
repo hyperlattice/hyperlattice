@@ -911,6 +911,24 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         None
     }
 
+    pub fn last_error(&self) -> Option<&ProviderError> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Error(error) => Some(error),
+            _ => None,
+        })
+    }
+
+    pub fn last_stop(&self) -> Option<StopReason> {
+        for item in self.items.iter().rev() {
+            match item {
+                Item::TurnEnd(reason) => return Some(*reason),
+                Item::User(_) => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn answer_plan(&mut self, request: &RequestId, decision: PlanDecision) {
         self.revision += 1;
         for item in &mut self.items {
