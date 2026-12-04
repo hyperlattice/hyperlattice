@@ -999,6 +999,7 @@ impl Client {
                 self.emit(AgentEvent::TextDelta("\n\n".into()));
             }
             self.last_text = Some(item.to_owned());
+            self.emit(AgentEvent::TextItemStarted);
         }
         self.emit(AgentEvent::TextDelta(delta.to_owned()));
     }
@@ -1994,6 +1995,7 @@ mod tests {
             watch.agent().await,
             AgentEvent::ThoughtDelta("thinking".into())
         );
+        assert_eq!(watch.agent().await, AgentEvent::TextItemStarted);
         assert_eq!(watch.agent().await, AgentEvent::TextDelta("On it.".into()));
         let AgentEvent::ToolCall(call) = watch.agent().await else {
             panic!("expected the command tool call");
@@ -2075,6 +2077,7 @@ mod tests {
                 },
             ])
         );
+        assert_eq!(watch.agent().await, AgentEvent::TextItemStarted);
         assert_eq!(watch.agent().await, AgentEvent::TextDelta("Done.".into()));
         assert_eq!(
             watch.agent().await,

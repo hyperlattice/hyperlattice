@@ -115,6 +115,7 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         };
         match event {
             EngineEvent::Agent { session: id, event } if id == session => match event {
+                AgentEvent::TextItemStarted => answer.clear(),
                 AgentEvent::TextDelta(text) => {
                     answer.push_str(&text);
                     print!("{text}");
