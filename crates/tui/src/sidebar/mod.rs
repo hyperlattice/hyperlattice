@@ -535,12 +535,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             state.cursor = Some(Row::Session(session.id));
                         }
                     } else {
+                        state.cursor = Some(Row::Project(project));
                         if state.filter.is_empty() {
                             if !state.collapsed.remove(&project) {
                                 state.collapsed.insert(project);
                             }
                             state.shape_revision += 1;
-                            state.cursor = Some(Row::Project(project));
                             return vec![Action::Effect(Effect::SavePrefs)];
                         }
                     }
@@ -1052,7 +1052,7 @@ mod tests {
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
-    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
     #[test]
     fn verification_results_show_a_session_badge() {
@@ -1182,6 +1182,30 @@ mod tests {
         type_text(&mut state, "/clear-filter");
         press(&mut state, "enter");
         assert!(!render(&state).contains("pricing-table"));
+    }
+
+    #[test]
+    fn left_on_a_filtered_chat_selects_its_parent_project() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        type_text(&mut state, "/filter-text pricing");
+        press(&mut state, "enter");
+        state.focus = crate::app::Focus::Sidebar;
+        let chat = rows(&state.sidebar, &state.model)
+            .iter()
+            .position(|row| matches!(row, Row::Session(_)))
+            .expect("a filtered chat row");
+        state.sidebar.cursor = rows(&state.sidebar, &state.model).get(chat).copied();
+
+        update(
+            &mut state,
+            Action::Sidebar(super::Msg::Key(KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::NONE,
+            ))),
+        );
+
+        assert!(matches!(state.sidebar.cursor, Some(Row::Project(_))));
     }
 
     #[test]
