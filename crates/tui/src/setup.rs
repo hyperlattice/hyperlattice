@@ -247,7 +247,7 @@ pub fn run(
             report = updated;
             print!("{}", render(&report));
             if let Some(error) = error {
-                return Err(io::Error::other(error));
+                eprintln!("{error}. Continuing with the CLIs that are available.");
             }
         }
     }
