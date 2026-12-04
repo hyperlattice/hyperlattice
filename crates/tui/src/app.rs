@@ -3888,19 +3888,12 @@ fn export_content(
     let Some(transcript) = state.model.transcripts.get(&session) else {
         return String::new();
     };
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("html" | "htm") => transcript.to_html(title),
-        Some("jsonl" | "ndjson") => transcript.to_jsonl_with_cwd(
-            title,
-            state.model.session(session).map(|meta| meta.cwd.as_path()),
-        ),
-        _ => transcript.to_markdown(title),
-    }
+    crate::export::transcript_content(
+        transcript,
+        title,
+        state.model.session(session).map(|meta| meta.cwd.as_path()),
+        path,
+    )
 }
 
 pub fn view(state: &AppState, frame: &mut Frame) {

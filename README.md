@@ -77,6 +77,19 @@ hyperlattice sessions --json
 
 The plain output is tab-separated: session id, account slug, then title. `--json` prints one object per line with the id, title, account, provider, project id/name/root, folder, branch, update time, and archive state. Add `--archived` to include archived chats. Use `--account <slug-or-provider>` to list only chats owned by one account or provider, and `--project <name-id-or-folder>` to list chats in one project. `--search <text>` case-insensitively searches transcript contents concurrently (`--jobs 1..32`, default 8) and includes a match count in JSON rows.
 
+Export a chat without opening the interface:
+
+```sh
+hyperlattice export <session-id> transcript.md
+hyperlattice export <session-id> transcript.html
+hyperlattice export <session-id> transcript.jsonl
+hyperlattice export <session-id> -  # Markdown on standard output
+```
+
+The output extension selects Markdown, HTML, or JSON Lines, matching the interactive `/export` command. Use `@last` instead of a session id to export the most recently updated chat. Add `--format markdown`, `--format html`, or `--format jsonl` to override the extension, especially when writing to standard output.
+
+Export every non-archived chat into a folder with `hyperlattice export-all <folder>`, or list session ids after the folder to export only those chats (including archived chats selected explicitly). It loads up to eight transcripts at a time by default (`--jobs` adjusts the limit), names files from the title and session id, and prints tab-separated `session id`/`path` rows; add `--json` for machine-readable rows, `--format html` or `--format jsonl` for another format, `--archived` to include archived chats, and `--account` or `--project` to filter by the same case-insensitive account/provider and project/id/folder selectors as `hyperlattice sessions`.
+
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,
 `$\alpha_i^2$` displays as αᵢ² and `$e^x$` as eˣ. The transcript draws Greek letters, operators, arrows,

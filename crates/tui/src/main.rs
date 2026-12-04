@@ -1,16 +1,16 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    AccountId, AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, ToolContent,
-    UsageState,
+    AccountId, AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId,
+    ToolContent, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
-use hyperlattice::runtime;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
+use hyperlattice::{export, runtime};
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 use tokio::time::{Duration, Instant, timeout};
@@ -160,6 +160,40 @@ enum CliCommand {
         account: Option<String>,
         #[arg(long, help = "Include tokens spent in the last 5 hours and 7 days")]
         spend: bool,
+    },
+    #[command(about = "Export an imported session transcript")]
+    Export {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        output: PathBuf,
+        #[arg(
+            long,
+            value_enum,
+            help = "Override the format inferred from the output extension"
+        )]
+        format: Option<export::ExportFormat>,
+    },
+    #[command(about = "Export imported session transcripts to a folder")]
+    ExportAll {
+        output_dir: PathBuf,
+        #[arg(help = "Only export these session ids")]
+        sessions: Vec<String>,
+        #[arg(long, value_enum, help = "Export format (defaults to Markdown)")]
+        format: Option<export::ExportFormat>,
+        #[arg(long, help = "Include archived sessions")]
+        archived: bool,
+        #[arg(long, help = "Only export sessions for an account or provider")]
+        account: Option<String>,
+        #[arg(long, help = "Only export sessions for a project name, id, or folder")]
+        project: Option<String>,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(
+            long,
+            default_value_t = 8,
+            help = "Number of transcripts to load at once (1-32)"
+        )]
+        jobs: usize,
     },
 }
 
@@ -792,6 +826,247 @@ async fn main() -> Result<()> {
                 }
             }
             out.flush()?;
+            return Ok(());
+        }
+        Some(CliCommand::ExportAll {
+            output_dir,
+            sessions,
+            format,
+            archived,
+            account,
+            project,
+            json,
+            jobs,
+        }) => {
+            if !(1..=32).contains(&jobs) {
+                bail!("--jobs must be between 1 and 32");
+            }
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let wanted_accounts: std::collections::HashSet<hl_core::AccountId> = account
+                .as_deref()
+                .map(|wanted| {
+                    snapshot
+                        .accounts
+                        .iter()
+                        .filter(|account| {
+                            account.slug().eq_ignore_ascii_case(wanted)
+                                || account.provider.slug().eq_ignore_ascii_case(wanted)
+                        })
+                        .map(|account| account.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if account.is_some() && wanted_accounts.is_empty() {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                bail!("no account matches {}", account.unwrap());
+            }
+            let wanted_projects: std::collections::HashSet<hl_core::ProjectId> = project
+                .as_deref()
+                .map(|wanted| {
+                    let wanted_path = std::path::Path::new(wanted)
+                        .canonicalize()
+                        .unwrap_or_else(|_| std::path::PathBuf::from(wanted));
+                    snapshot
+                        .projects
+                        .iter()
+                        .filter(|project| {
+                            project.id.to_string().eq_ignore_ascii_case(wanted)
+                                || project.name.eq_ignore_ascii_case(wanted)
+                                || project.root == wanted_path
+                        })
+                        .map(|project| project.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if project.is_some() && wanted_projects.is_empty() {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                bail!("no project matches {}", project.unwrap());
+            }
+            let wanted: std::collections::HashSet<SessionId> = sessions
+                .iter()
+                .map(|session| {
+                    session
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {session}"))
+                })
+                .collect::<Result<_>>()?;
+            if let Some(missing) = wanted
+                .iter()
+                .find(|id| !snapshot.sessions.iter().any(|session| session.id == **id))
+            {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                bail!("no session matches {missing}");
+            }
+            let selected: Vec<_> = snapshot
+                .sessions
+                .iter()
+                .filter(|session| !wanted.is_empty() || archived || !session.archived)
+                .filter(|session| wanted.is_empty() || wanted.contains(&session.id))
+                .filter(|session| {
+                    wanted_accounts.is_empty() || wanted_accounts.contains(&session.account)
+                })
+                .filter(|session| {
+                    wanted_projects.is_empty() || wanted_projects.contains(&session.project)
+                })
+                .cloned()
+                .collect();
+            let mut selected = selected;
+            selected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            let mut queue: std::collections::VecDeque<_> = selected.iter().cloned().collect();
+            let mut pending = std::collections::HashMap::new();
+            for _ in 0..jobs {
+                let Some(meta) = queue.pop_front() else { break };
+                engine
+                    .commands
+                    .send(EngineCommand::LoadHistory { session: meta.id })?;
+                pending.insert(meta.id, meta);
+            }
+            std::fs::create_dir_all(&output_dir)?;
+            let format = format.unwrap_or(export::ExportFormat::Markdown);
+            let mut results = std::collections::HashMap::new();
+            while !pending.is_empty() {
+                match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                    Ok(Some(EngineEvent::History { session, events })) => {
+                        let Some(meta) = pending.remove(&session) else {
+                            continue;
+                        };
+                        let content =
+                            export::content_as(&events, &meta.title, Some(&meta.cwd), format);
+                        let bytes = content.len();
+                        let path = output_dir.join(export::filename(&meta.title, session, format));
+                        std::fs::write(&path, content)?;
+                        results.insert(session, (path, bytes));
+                        if let Some(next) = queue.pop_front() {
+                            engine
+                                .commands
+                                .send(EngineCommand::LoadHistory { session: next.id })?;
+                            pending.insert(next.id, next);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while exporting sessions"),
+                    Err(_) => bail!("exporting sessions timed out"),
+                }
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            for meta in &selected {
+                let Some((path, bytes)) = results.get(&meta.id) else {
+                    continue;
+                };
+                if json {
+                    let row = serde_json::json!({
+                        "session": meta.id,
+                        "title": meta.title,
+                        "path": path,
+                        "format": format.name(),
+                        "bytes": bytes,
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    writeln!(out, "{}\t{}", meta.id, path.display())?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        Some(CliCommand::Export {
+            session,
+            output,
+            format,
+        }) => {
+            let last = session == "@last";
+            let session = (!last)
+                .then(|| {
+                    session
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {session}"))
+                })
+                .transpose()?;
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let meta = if last {
+                snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
+            } else {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|meta| Some(meta.id) == session)
+            };
+            let Some(meta) = meta else {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                if last {
+                    bail!("no sessions are available to export");
+                }
+                bail!("no session matches {}", session.unwrap());
+            };
+            let meta = meta.clone();
+            engine
+                .commands
+                .send(EngineCommand::LoadHistory { session: meta.id })?;
+            let events = loop {
+                let next = timeout(Duration::from_secs(30), engine.events.recv()).await;
+                match next {
+                    Ok(Some(EngineEvent::History {
+                        session: id,
+                        events,
+                    })) if id == meta.id => break events,
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while loading the session"),
+                    Err(_) => bail!("loading the session timed out"),
+                }
+            };
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
+            let content = export::content_as(&events, &meta.title, Some(&meta.cwd), format);
+            if output.as_os_str() == "-" {
+                print!("{content}");
+            } else {
+                if let Some(parent) = output.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&output, content)?;
+                println!("Exported {} to {}", meta.title, output.display());
+            }
             return Ok(());
         }
         None => {}
