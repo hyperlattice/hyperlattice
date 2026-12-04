@@ -7,6 +7,7 @@ use hl_core::{
     AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
     ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
+use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, Visitor};
 use serde_json::Value;
@@ -385,33 +386,38 @@ fn prune_scan_cache(cache_dir: &Path) {
 }
 
 fn scan_key(stores: &Stores) -> String {
-    let mut text = String::new();
+    let mut hash = Sha256::new();
     let mut files = Vec::new();
     for (account, home) in &stores.codex {
-        text.push_str(&format!("codex:{}:{}\n", account.id, home.display()));
+        hash.update(format!("codex:{}:{}\n", account.id, home.display()));
         files.push(home.join("session_index.jsonl"));
         collect_fingerprint_tree(&home.join("sessions"), 0, 4, &mut files, &|name| {
             name.starts_with("rollout-") && name.ends_with(".jsonl")
         });
     }
     for (account, home) in &stores.claude {
-        text.push_str(&format!("claude:{}:{}\n", account.id, home.display()));
+        hash.update(format!("claude:{}:{}\n", account.id, home.display()));
         collect_fingerprint_tree(&home.join("projects"), 0, 2, &mut files, &|name| {
             name.ends_with(".jsonl") && !name.starts_with("agent-")
         });
     }
     if let Some((account, db)) = &stores.devin {
-        text.push_str(&format!("devin:{}:{}\n", account.id, db.display()));
+        hash.update(format!("devin:{}:{}\n", account.id, db.display()));
         files.push(db.clone());
         let mut wal = db.as_os_str().to_os_string();
         wal.push("-wal");
         files.push(PathBuf::from(wal));
     }
-    for path in &files {
-        text.push_str(&fingerprint_file(path));
+    let chunks: Vec<String> = if files.len() < 512 {
+        vec![fingerprint_chunk(&files)]
+    } else {
+        files.par_chunks(256).map(fingerprint_chunk).collect()
+    };
+    for chunk in chunks {
+        hash.update(chunk);
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(text.as_bytes());
+    let digest = hash.finalize();
     let mut key = String::with_capacity(digest.len() * 2);
     for byte in digest {
         key.push(HEX[usize::from(byte >> 4)] as char);
@@ -430,10 +436,14 @@ fn collect_fingerprint_tree(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for path in paths {
-        let is_dir = path.is_dir();
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::path);
+    for entry in entries {
+        let path = entry.path();
+        let is_dir = entry.file_type().map_or_else(
+            |_| path.is_dir(),
+            |kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()),
+        );
         if is_dir && depth < max_depth {
             collect_fingerprint_tree(&path, depth + 1, max_depth, files, wanted);
         } else if !is_dir
@@ -447,17 +457,29 @@ fn collect_fingerprint_tree(
     }
 }
 
-fn fingerprint_file(path: &Path) -> String {
+fn fingerprint_chunk(paths: &[PathBuf]) -> String {
+    let mut out = String::with_capacity(paths.len() * 96);
+    for path in paths {
+        write_fingerprint(&mut out, path);
+    }
+    out
+}
+
+fn write_fingerprint(out: &mut String, path: &Path) {
+    use std::fmt::Write as _;
     let Some(fingerprint) = FileFingerprint::at(path) else {
-        return format!("missing:{}\n", path.display());
+        writeln!(out, "missing:{}", path.display()).unwrap();
+        return;
     };
-    format!(
-        "file:{}:{}:{}:{}\n",
+    writeln!(
+        out,
+        "file:{}:{}:{}:{}",
         path.display(),
         fingerprint.len,
         fingerprint.modified_secs,
         fingerprint.modified_nanos
     )
+    .unwrap();
 }
 
 pub fn scan(stores: &Stores) -> Vec<Found> {

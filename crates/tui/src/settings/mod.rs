@@ -105,7 +105,7 @@ fn show(state: &mut State, page: Page, cx: &UpdateCx) -> Vec<Action> {
         Page::Theme => cx
             .themes
             .iter()
-            .position(|name| *name == cx.theme.name)
+            .position(|name| name.as_str() == cx.theme.name.as_ref())
             .unwrap_or(0),
         Page::Defaults => cx
             .model
@@ -336,7 +336,7 @@ fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
             .themes
             .iter()
             .map(|name| {
-                if *name == cx.theme.name {
+                if name.as_str() == cx.theme.name.as_ref() {
                     format!("{name}  ·  Active")
                 } else {
                     name.clone()

@@ -52,7 +52,7 @@ impl Row {
         }
     }
 
-    fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
+    pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
         let dirty = self.dirty;
         let fresh_len = usize::from(self.fresh_len);
         self.cells.iter().enumerate().map(move |(index, cell)| {

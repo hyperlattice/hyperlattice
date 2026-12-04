@@ -1,6 +1,7 @@
 use crate::app::{self, Action, ActionSender, AppOptions, AppState, Effect, GitAction};
 use crate::clipboard;
 use crate::keymap::Keymap;
+use crate::output::BatchBackend;
 use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
@@ -9,12 +10,13 @@ use crate::{composer, inspector, notices, review, settings, terminal as shell, t
 use chrono::Utc;
 use eyre::Result;
 use futures_util::StreamExt;
-use hl_core::{EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId};
+use hl_core::{
+    AgentEvent, EngineCommand, EngineEvent, NativeLaunch, Notice, NoticeLevel, ProviderId,
+};
 use hl_engine::EngineHandle;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use process_wrap::std::ChildWrapper;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -57,9 +59,9 @@ const VERIFICATION_SHELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+pub(crate) fn enter_terminal() -> io::Result<Terminal<BatchBackend<Stdout>>> {
     enter_modes()?;
-    Terminal::new(CrosstermBackend::new(stdout()))
+    Terminal::new(BatchBackend::new(stdout()))
 }
 
 fn enter_modes() -> io::Result<()> {
@@ -252,7 +254,7 @@ fn needs_redraw(state: &AppState, action: &Action) -> bool {
 }
 
 async fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<BatchBackend<Stdout>>,
     state: &mut AppState,
     inbox: &mut mpsc::UnboundedReceiver<Action>,
     channels: Channels<'_>,
@@ -527,7 +529,7 @@ async fn event_loop(
                 },
                 Effect::LoadTheme(name) => {
                     let (theme, warnings) = Theme::load(&paths.config, Some(&name));
-                    if theme.name == name {
+                    if theme.name.as_ref() == name {
                         let _ = actions.send(Action::ThemeLoaded {
                             name,
                             theme: theme.for_terminal(color_depth),
@@ -617,6 +619,7 @@ async fn event_loop(
 struct ShellFlowState {
     credit: usize,
     closed: bool,
+    buffers: Vec<Vec<u8>>,
 }
 
 struct ShellFlow {
@@ -630,6 +633,7 @@ impl ShellFlow {
             state: Mutex::new(ShellFlowState {
                 credit: SHELL_OUTPUT_CREDIT,
                 closed: false,
+                buffers: Vec::new(),
             }),
             available: Condvar::new(),
         }
@@ -647,9 +651,24 @@ impl ShellFlow {
         true
     }
 
-    fn restore(&self, bytes: usize) {
+    fn buffer(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .buffers
+            .pop()
+            .unwrap_or_else(|| vec![0; IO_CHUNK_BYTES])
+    }
+
+    fn finish(&self, bytes: Vec<u8>) {
         let mut state = self.state.lock().unwrap();
-        state.credit = (state.credit + bytes).min(SHELL_OUTPUT_CREDIT);
+        state.credit = (state.credit + bytes.len()).min(SHELL_OUTPUT_CREDIT);
+        if bytes.len() == IO_CHUNK_BYTES
+            && bytes.capacity() >= IO_CHUNK_BYTES
+            && state.buffers.len() < SHELL_OUTPUT_CREDIT / IO_CHUNK_BYTES
+        {
+            state.buffers.push(bytes);
+        }
         drop(state);
         self.available.notify_all();
     }
@@ -746,14 +765,18 @@ fn open_shell(
     let flow = Arc::new(ShellFlow::new());
     let reading = Arc::clone(&flow);
     std::thread::spawn(move || {
-        let mut bytes = [0; IO_CHUNK_BYTES];
-        while let Ok(count) = reader.read(&mut bytes) {
+        loop {
+            let mut bytes = reading.buffer();
+            let Ok(count) = reader.read(&mut bytes) else {
+                break;
+            };
             if count == 0
-                || !reading.take(count)
+                || !reading.take(bytes.len())
                 || output
                     .send(Action::Terminal(shell::Msg::Output {
                         pane,
-                        bytes: bytes[..count].to_vec(),
+                        bytes,
+                        len: count,
                     }))
                     .is_err()
             {
@@ -825,7 +848,7 @@ fn shell_operation(
         }
         shell::Operation::Acknowledge { pane, bytes } => {
             if let Some(shell) = shells.get(&pane) {
-                shell.flow.restore(bytes);
+                shell.flow.finish(bytes);
             }
             None
         }
@@ -1416,7 +1439,7 @@ fn launch_command(launch: &NativeLaunch) -> tokio::process::Command {
 }
 
 async fn hand_off(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<BatchBackend<Stdout>>,
     input: &mpsc::UnboundedSender<InputControl>,
     launch: &NativeLaunch,
 ) -> Result<bool, String> {
@@ -1446,10 +1469,57 @@ async fn hand_off(
     }
 }
 
+fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<EngineEvent> {
+    match (current, next) {
+        (
+            EngineEvent::Agent {
+                session,
+                event: AgentEvent::TextDelta(text),
+            },
+            EngineEvent::Agent {
+                session: next_session,
+                event: AgentEvent::TextDelta(next_text),
+            },
+        ) if session == &next_session => {
+            text.push_str(&next_text);
+            None
+        }
+        (
+            EngineEvent::Agent {
+                session,
+                event: AgentEvent::ThoughtDelta(text),
+            },
+            EngineEvent::Agent {
+                session: next_session,
+                event: AgentEvent::ThoughtDelta(next_text),
+            },
+        ) if session == &next_session => {
+            text.push_str(&next_text);
+            None
+        }
+        (_, next) => Some(next),
+    }
+}
+
 async fn pump_engine(mut events: mpsc::UnboundedReceiver<EngineEvent>, actions: ActionSender) {
-    while let Some(event) = events.recv().await {
-        if actions.send(Action::Engine(event)).is_err() {
-            break;
+    while let Some(first) = events.recv().await {
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH {
+            let Ok(next) = events.try_recv() else {
+                break;
+            };
+            if let Some(last) = batch.last_mut() {
+                if let Some(next) = merge_engine_event(last, next) {
+                    batch.push(next);
+                } else {
+                    continue;
+                }
+            }
+        }
+        for event in batch {
+            if actions.send(Action::Engine(event)).is_err() {
+                return;
+            }
         }
     }
 }
@@ -1759,7 +1829,7 @@ fn create_prompt_file(initial: &str) -> Result<tempfile::TempPath, String> {
 }
 
 async fn edit_in_external_editor(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<BatchBackend<Stdout>>,
     input: &mpsc::UnboundedSender<InputControl>,
     initial: &str,
 ) -> Result<Option<String>, String> {
@@ -2603,6 +2673,34 @@ mod tests {
 
     use hl_core::SessionId;
 
+    #[test]
+    fn adjacent_stream_deltas_coalesce() {
+        let session = SessionId::random();
+        let mut current = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta("hello".into()),
+        };
+        let next = EngineEvent::Agent {
+            session,
+            event: AgentEvent::TextDelta(" world".into()),
+        };
+        assert!(merge_engine_event(&mut current, next).is_none());
+        let EngineEvent::Agent {
+            event: AgentEvent::TextDelta(text),
+            ..
+        } = &current
+        else {
+            panic!("text delta remains");
+        };
+        assert_eq!(text, "hello world");
+
+        let other = EngineEvent::Agent {
+            session,
+            event: AgentEvent::ThoughtDelta("thinking".into()),
+        };
+        assert!(merge_engine_event(&mut current, other).is_some());
+    }
+
     fn git_ok(cwd: &Path, args: &[&str]) {
         let output = git_command(cwd).args(args).output().unwrap();
         assert!(
@@ -2687,7 +2785,7 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(25));
         assert!(waiting.try_recv().is_err());
-        flow.restore(1);
+        flow.finish(vec![0; IO_CHUNK_BYTES]);
         waiting
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();

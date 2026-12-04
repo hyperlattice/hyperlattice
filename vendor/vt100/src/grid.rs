@@ -555,39 +555,62 @@ impl Grid {
     }
 
     pub fn scroll_up(&mut self, count: u16) {
-        for _ in 0..(count.min(self.size.rows - self.scroll_top)) {
-            let removed = self.rows.remove(usize::from(self.scroll_top));
-            let mut blank = if self.scrollback_len > 0 && !self.scroll_region_active() {
-                self.scrollback.push_back(removed);
-                if self.scrollback.len() > self.scrollback_len {
-                    self.scrollback
-                        .pop_front()
-                        .unwrap_or_else(|| self.new_row())
+        let top = usize::from(self.scroll_top);
+        let bottom = usize::from(self.scroll_bottom);
+        if top > bottom || bottom >= self.rows.len() {
+            return;
+        }
+        let region_len = bottom - top + 1;
+        let count = usize::from(count).min(region_len);
+        if count == 0 {
+            return;
+        }
+        let keep_scrollback = self.scrollback_len > 0 && !self.scroll_region_active();
+        self.rows[top..=bottom].rotate_left(count);
+        let first_removed = bottom + 1 - count;
+        if keep_scrollback {
+            for index in first_removed..=bottom {
+                let mut blank = if self.scrollback.len() == self.scrollback_len {
+                    self.scrollback.pop_front().unwrap_or_else(|| self.new_row())
                 } else {
                     self.new_row()
-                }
-            } else {
-                removed
-            };
-            blank.resize(self.size.cols, crate::Cell::new());
-            blank.clear(crate::attrs::Attrs::default());
-            self.rows.insert(usize::from(self.scroll_bottom), blank);
-            if self.scrollback_len > 0 && !self.scroll_region_active() && self.scrollback_offset > 0
-            {
-                self.scrollback_offset =
-                    self.scrollback.len().min(self.scrollback_offset + 1);
+                };
+                blank.resize(self.size.cols, crate::Cell::new());
+                blank.clear(crate::attrs::Attrs::default());
+                let removed = std::mem::replace(&mut self.rows[index], blank);
+                self.scrollback.push_back(removed);
+            }
+            if self.scrollback_offset > 0 {
+                self.scrollback_offset = self
+                    .scrollback
+                    .len()
+                    .min(self.scrollback_offset + count);
+            }
+        } else {
+            for index in first_removed..=bottom {
+                let row = &mut self.rows[index];
+                row.resize(self.size.cols, crate::Cell::new());
+                row.clear(crate::attrs::Attrs::default());
             }
         }
     }
 
     pub fn scroll_down(&mut self, count: u16) {
-        for _ in 0..count {
-            let mut blank = self.rows.remove(usize::from(self.scroll_bottom));
-            blank.clear(crate::attrs::Attrs::default());
-            self.rows.insert(usize::from(self.scroll_top), blank);
-            // self.scroll_bottom is maintained to always be a valid row
-            self.rows[usize::from(self.scroll_bottom)].wrap(false);
+        let top = usize::from(self.scroll_top);
+        let bottom = usize::from(self.scroll_bottom);
+        if top > bottom || bottom >= self.rows.len() {
+            return;
         }
+        let region_len = bottom - top + 1;
+        let count = usize::from(count).min(region_len);
+        if count == 0 {
+            return;
+        }
+        self.rows[top..=bottom].rotate_right(count);
+        for index in top..top + count {
+            self.rows[index].clear(crate::attrs::Attrs::default());
+        }
+        self.rows[bottom].wrap(false);
     }
 
     pub fn set_scroll_region(&mut self, top: u16, bottom: u16) {
