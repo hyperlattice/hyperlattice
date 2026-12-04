@@ -207,8 +207,14 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         }
         return rows;
     }
-    for (project, sessions) in model.sessions_by_project_newest_first() {
-        let sessions = pinned_first(state, sessions);
+    let groups = model.sessions_by_project_newest_first();
+    rows.reserve(
+        groups
+            .iter()
+            .map(|(_, sessions)| 1 + sessions.len().min(INITIAL_SESSIONS + 1))
+            .sum(),
+    );
+    for (project, sessions) in groups {
         if filtering {
             let matching: Vec<_> = sessions
                 .into_iter()
@@ -225,10 +231,16 @@ fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
         if state.collapsed.contains(&project.id) {
             continue;
         }
-        let pinned = sessions
-            .iter()
-            .take_while(|session| state.pinned.contains(&session.id))
-            .count();
+        let (sessions, pinned) = if state.pinned.is_empty() {
+            (sessions, 0)
+        } else {
+            let sessions = pinned_first(state, sessions);
+            let pinned = sessions
+                .iter()
+                .take_while(|session| state.pinned.contains(&session.id))
+                .count();
+            (sessions, pinned)
+        };
         let initial = pinned.max(INITIAL_SESSIONS);
         let show_more = sessions.len() > initial && !state.expanded.contains(&project.id);
         let limit = if show_more { initial } else { sessions.len() };
@@ -1273,6 +1285,27 @@ mod tests {
         );
 
         assert_eq!(state.sidebar.cursor, Some(Row::Account(account)));
+    }
+
+    #[test]
+    fn an_upserted_session_moves_its_project_and_row_to_the_top() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let _ = render(&state);
+        let order = sessions_in_order(&state.sidebar, &state.model);
+        let last = *order.last().unwrap();
+        let mut bumped = state.model.session(last).unwrap().clone();
+        bumped.updated_at = state.model.now + chrono::Duration::minutes(1);
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(bumped.clone()));
+
+        let visible = rows(&state.sidebar, &state.model);
+        assert_eq!(
+            &visible[..2],
+            &[Row::Project(bumped.project), Row::Session(last)]
+        );
+        assert_eq!(sessions_in_order(&state.sidebar, &state.model)[0], last);
     }
 
     #[test]

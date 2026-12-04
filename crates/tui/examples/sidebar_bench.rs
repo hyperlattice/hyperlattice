@@ -20,7 +20,7 @@ fn main() {
             name: format!("project-{i}"),
         })
         .collect();
-    let sessions = (0..10_000u128)
+    let sessions: Vec<SessionMeta> = (0..10_000u128)
         .map(|i| SessionMeta {
             id: SessionId::from_u128(i + 10_000),
             account,
@@ -39,7 +39,7 @@ fn main() {
         .apply(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
             accounts: state.model.accounts.clone(),
             projects,
-            sessions,
+            sessions: sessions.clone(),
             usage: state.model.usage.clone().into_iter().collect(),
             capabilities: state.model.capabilities.clone().into_iter().collect(),
             workspace: state.model.workspace,
@@ -55,6 +55,25 @@ fn main() {
     let elapsed = start.elapsed();
     println!(
         "sidebar_sessions=10000 projects=1000 iterations={iterations} total_ms={:.3} avg_ms={:.3} best_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / (iterations as f64),
+        best * 1000.0
+    );
+    let start = Instant::now();
+    let mut best = f64::INFINITY;
+    for i in 0..iterations {
+        let frame = Instant::now();
+        let mut session = sessions[(i * 7919) % sessions.len()].clone();
+        session.updated_at = now + Duration::seconds(i as i64 + 1);
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(session));
+        let _ = render(&state);
+        best = best.min(frame.elapsed().as_secs_f64());
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "sidebar_upserts=10000 projects=1000 iterations={iterations} total_ms={:.3} avg_ms={:.3} best_ms={:.3}",
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1000.0 / (iterations as f64),
         best * 1000.0
