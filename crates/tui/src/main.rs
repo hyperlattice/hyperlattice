@@ -80,6 +80,8 @@ enum CliCommand {
     Setup {
         #[arg(long, help = "Print diagnostics without prompting")]
         check: bool,
+        #[arg(long, help = "Print machine-readable diagnostics without prompting")]
+        json: bool,
     },
 }
 
@@ -107,9 +109,9 @@ async fn main() -> Result<()> {
             )
             .await;
         }
-        Some(CliCommand::Setup { check }) => {
+        Some(CliCommand::Setup { check, json }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-            return Ok(setup::run(paths, adopt_defaults, check)?);
+            return Ok(setup::run(paths, adopt_defaults, check, json)?);
         }
         None => {}
     }

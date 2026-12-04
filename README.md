@@ -32,6 +32,8 @@ On a new machine, run the setup wizard first. It shows where Hyperlattice keeps 
 hyperlattice setup
 ```
 
+Use `hyperlattice setup --json` for machine-readable diagnostics in bootstrap scripts.
+
 Use `hyperlattice setup --check` for the same diagnostics without prompts.
 
 Pick an earlier chat in the sidebar to read it, or type a message and press `Enter` to continue it in its CLI. Press `?` on an empty prompt to see every shortcut. Use `/quit` to leave.

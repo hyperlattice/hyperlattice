@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ToolCheck {
     pub name: &'static str,
     pub found: bool,
@@ -17,7 +17,7 @@ pub struct ToolCheck {
     path: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AccountCheck {
     pub provider: ProviderId,
     pub label: &'static str,
@@ -26,7 +26,7 @@ pub struct AccountCheck {
     pub detail: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SetupReport {
     pub config: PathBuf,
     pub data: PathBuf,
@@ -127,8 +127,13 @@ pub fn render(report: &SetupReport) -> String {
     out
 }
 
-pub fn run(paths: Paths, adopt: bool, check_only: bool) -> io::Result<()> {
+pub fn run(paths: Paths, adopt: bool, check_only: bool, json: bool) -> io::Result<()> {
     let report = collect(&paths, adopt);
+    if json {
+        let text = serde_json::to_string_pretty(&report).map_err(io::Error::other)?;
+        println!("{text}");
+        return Ok(());
+    }
     print!("{}", render(&report));
     if check_only || !stdin().is_terminal() || !stdout().is_terminal() {
         return Ok(());
