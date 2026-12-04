@@ -83,6 +83,71 @@ fn json_mode_streams_events_then_a_result_and_saves_the_last_message() {
 }
 
 #[test]
+fn session_option_continues_the_existing_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let perf_pass = "00000000-0000-0000-0000-000000000c03";
+    for account in ["codex-personal", "codex"] {
+        let output = exec(
+            dir.path(),
+            &[
+                "--json",
+                "--session",
+                perf_pass,
+                "--account",
+                account,
+                "explain the token refresh",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        let lines = lines(&output);
+        assert_eq!(lines[0]["type"], "turn_started");
+        assert_eq!(lines[0]["session"], perf_pass);
+        assert_eq!(lines.last().unwrap()["type"], "result");
+        assert_eq!(lines.last().unwrap()["success"], true);
+        assert_eq!(lines.last().unwrap()["session"], perf_pass);
+    }
+}
+
+#[test]
+fn session_option_rejects_unknown_conflicting_and_cwd_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let perf_pass = "00000000-0000-0000-0000-000000000c03";
+    for args in [
+        &[
+            "--json",
+            "--session",
+            "00000000-0000-0000-0000-00000000dead",
+            "hello",
+        ][..],
+        &[
+            "--json",
+            "--session",
+            perf_pass,
+            "--account",
+            "codex-work",
+            "hello",
+        ][..],
+        &[
+            "--json",
+            "--session",
+            perf_pass,
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "hello",
+        ][..],
+    ] {
+        let output = exec(dir.path(), args);
+        assert_eq!(output.status.code(), Some(1));
+        let lines = lines(&output);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["type"], "result");
+        assert_eq!(lines[0]["success"], false);
+        assert!(!lines[0]["error"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn human_mode_prints_only_the_reply_text() {
     let dir = tempfile::tempdir().unwrap();
     let saved = dir.path().join("answer.md");

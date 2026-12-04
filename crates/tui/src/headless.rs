@@ -21,6 +21,7 @@ pub enum Permission {
 pub struct ExecOptions {
     pub cwd: PathBuf,
     pub prompt: String,
+    pub session: Option<SessionId>,
     pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -102,25 +103,80 @@ async fn execute(
         Ok(None) => bail!("engine stopped before startup completed"),
         Err(_) => bail!("engine startup timed out"),
     };
+    let resume = if let Some(session) = options.session {
+        let meta = snapshot
+            .sessions
+            .iter()
+            .find(|meta| meta.id == session)
+            .ok_or_else(|| eyre::eyre!("no session matches {session}"))?
+            .clone();
+        outcome.session = Some(session);
+        if meta.archived {
+            bail!("that session is archived; unarchive it before continuing");
+        }
+        if let Some(requested) = options.account.as_deref() {
+            let wanted = requested.trim().to_ascii_lowercase();
+            let matches = |account: &hl_core::Account| {
+                account.slug() == wanted
+                    || account.display_name().eq_ignore_ascii_case(&wanted)
+                    || account.provider.slug() == wanted
+            };
+            if !snapshot.accounts.iter().any(&matches) {
+                bail!("no account matches {requested}");
+            }
+            let matches_session = snapshot
+                .accounts
+                .iter()
+                .find(|account| account.id == meta.account)
+                .is_some_and(matches);
+            if !matches_session {
+                bail!("session {session} belongs to a different account");
+            }
+        }
+        Some(meta)
+    } else {
+        None
+    };
     let default_account = Prefs::load(&options.prefs_path).default_account;
-    let account = select_account(
-        &mut engine,
-        &snapshot,
-        options.account.as_deref(),
-        default_account,
-        options.permission,
-    )
-    .await?;
-    let project = history::project_id(&options.cwd);
-    engine.commands.send(EngineCommand::AddProject {
-        root: options.cwd.clone(),
-    })?;
-    engine
-        .commands
-        .send(EngineCommand::CreateSession { account, project })?;
-    let existing: std::collections::HashSet<SessionId> =
-        snapshot.sessions.iter().map(|session| session.id).collect();
-    let session = wait_for_session(&mut engine, account, project, &existing).await?;
+    let account = if let Some(meta) = &resume {
+        let slug = snapshot
+            .accounts
+            .iter()
+            .find(|account| account.id == meta.account)
+            .map(|account| account.slug())
+            .ok_or_else(|| eyre::eyre!("the session's account is not available"))?;
+        select_account(
+            &mut engine,
+            &snapshot,
+            Some(&slug),
+            None,
+            options.permission,
+        )
+        .await?
+    } else {
+        select_account(
+            &mut engine,
+            &snapshot,
+            options.account.as_deref(),
+            default_account,
+            options.permission,
+        )
+        .await?
+    };
+    let session = if let Some(meta) = resume {
+        meta.id
+    } else {
+        let project = history::project_id(&options.cwd);
+        engine.commands.send(EngineCommand::AddProject {
+            root: options.cwd.clone(),
+        })?;
+        engine
+            .commands
+            .send(EngineCommand::CreateSession { account, project })?;
+        let existing: std::collections::HashSet<SessionId> =
+            snapshot.sessions.iter().map(|session| session.id).collect();
+        wait_for_session(&mut engine, account, project, &existing).await?
+    };
     outcome.session = Some(session);
     let permission = permission_mode(
         snapshot

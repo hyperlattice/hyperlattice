@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use hl_core::{LoginMethod, ProviderId};
+use hl_core::{LoginMethod, ProviderId, SessionId};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
@@ -79,6 +79,8 @@ enum CliCommand {
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
         prompt: String,
+        #[arg(long, help = "Continue an existing session instead of creating one")]
+        session: Option<String>,
         #[arg(long)]
         account: Option<String>,
         #[arg(long)]
@@ -124,6 +126,7 @@ async fn main() -> Result<()> {
         }
         Some(CliCommand::Exec {
             prompt,
+            session,
             account,
             cwd,
             model,
@@ -143,14 +146,24 @@ async fn main() -> Result<()> {
                 if prompt.trim().is_empty() {
                     bail!("the prompt is empty");
                 }
+                let session = session
+                    .map(|value| {
+                        value
+                            .parse::<SessionId>()
+                            .map_err(|_| eyre!("invalid session id {value}"))
+                    })
+                    .transpose()?;
+                if session.is_some() && cwd.is_some() {
+                    bail!("--cwd cannot be used with --session; the existing session keeps its working directory");
+                }
                 let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
                 if !cwd.is_dir() {
                     bail!("{} is not a folder", cwd.display());
                 }
-                Ok((paths, prompt, cwd))
+                Ok((paths, prompt, cwd, session))
             }
             .await;
-            let (paths, prompt, cwd) = match prepared {
+            let (paths, prompt, cwd, session) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
                     let code = headless::emit_result(None, "", Some(&report.to_string()))?;
@@ -163,7 +176,7 @@ async fn main() -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
-                    scan_history: false,
+                    scan_history: session.is_some(),
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: Some(cwd.clone()),
@@ -175,6 +188,7 @@ async fn main() -> Result<()> {
                 headless::ExecOptions {
                     cwd,
                     prompt,
+                    session,
                     account,
                     model,
                     effort,
