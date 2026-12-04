@@ -617,6 +617,7 @@ async fn event_loop(
 struct ShellFlowState {
     credit: usize,
     closed: bool,
+    buffers: Vec<Vec<u8>>,
 }
 
 struct ShellFlow {
@@ -630,6 +631,7 @@ impl ShellFlow {
             state: Mutex::new(ShellFlowState {
                 credit: SHELL_OUTPUT_CREDIT,
                 closed: false,
+                buffers: Vec::new(),
             }),
             available: Condvar::new(),
         }
@@ -647,9 +649,24 @@ impl ShellFlow {
         true
     }
 
-    fn restore(&self, bytes: usize) {
+    fn buffer(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .buffers
+            .pop()
+            .unwrap_or_else(|| vec![0; IO_CHUNK_BYTES])
+    }
+
+    fn finish(&self, bytes: Vec<u8>) {
         let mut state = self.state.lock().unwrap();
-        state.credit = (state.credit + bytes).min(SHELL_OUTPUT_CREDIT);
+        state.credit = (state.credit + bytes.len()).min(SHELL_OUTPUT_CREDIT);
+        if bytes.len() == IO_CHUNK_BYTES
+            && bytes.capacity() >= IO_CHUNK_BYTES
+            && state.buffers.len() < SHELL_OUTPUT_CREDIT / IO_CHUNK_BYTES
+        {
+            state.buffers.push(bytes);
+        }
         drop(state);
         self.available.notify_all();
     }
@@ -746,14 +763,18 @@ fn open_shell(
     let flow = Arc::new(ShellFlow::new());
     let reading = Arc::clone(&flow);
     std::thread::spawn(move || {
-        let mut bytes = [0; IO_CHUNK_BYTES];
-        while let Ok(count) = reader.read(&mut bytes) {
+        loop {
+            let mut bytes = reading.buffer();
+            let Ok(count) = reader.read(&mut bytes) else {
+                break;
+            };
             if count == 0
-                || !reading.take(count)
+                || !reading.take(bytes.len())
                 || output
                     .send(Action::Terminal(shell::Msg::Output {
                         pane,
-                        bytes: bytes[..count].to_vec(),
+                        bytes,
+                        len: count,
                     }))
                     .is_err()
             {
@@ -825,7 +846,7 @@ fn shell_operation(
         }
         shell::Operation::Acknowledge { pane, bytes } => {
             if let Some(shell) = shells.get(&pane) {
-                shell.flow.restore(bytes);
+                shell.flow.finish(bytes);
             }
             None
         }
@@ -2687,7 +2708,7 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(25));
         assert!(waiting.try_recv().is_err());
-        flow.restore(1);
+        flow.finish(vec![0; IO_CHUNK_BYTES]);
         waiting
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();

@@ -76,7 +76,7 @@ pub enum Operation {
     },
     Acknowledge {
         pane: PaneId,
-        bytes: usize,
+        bytes: Vec<u8>,
     },
     Close(PaneId),
 }
@@ -203,6 +203,7 @@ pub enum Msg {
     Output {
         pane: PaneId,
         bytes: Vec<u8>,
+        len: usize,
     },
     Exited(PaneId),
     Drained(PaneId),
@@ -1314,15 +1315,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             actions.push(Action::Focus(Focus::Terminal));
             return actions;
         }
-        Msg::Output { pane, bytes } => {
+        Msg::Output { pane, bytes, len } => {
             if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
-                let consumed = bytes.len();
-                parser.process(&bytes);
+                let consumed = len.min(bytes.len());
+                parser.process(&bytes[..consumed]);
                 let replies = std::mem::take(&mut parser.callbacks_mut().0);
-                let mut actions = vec![effect(Operation::Acknowledge {
-                    pane,
-                    bytes: consumed,
-                })];
+                let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
                         pane,
@@ -1769,17 +1767,24 @@ mod tests {
         let output = |bytes: &[u8]| {
             Action::Terminal(Msg::Output {
                 pane,
+                len: bytes.len(),
                 bytes: bytes.to_vec(),
             })
         };
         assert_eq!(
             update(&mut state, output(b"abc\x1b[6")),
-            vec![Effect::Terminal(Operation::Acknowledge { pane, bytes: 6 })]
+            vec![Effect::Terminal(Operation::Acknowledge {
+                pane,
+                bytes: b"abc\x1b[6".to_vec(),
+            })]
         );
         assert_eq!(
             update(&mut state, output(b"n")),
             vec![
-                Effect::Terminal(Operation::Acknowledge { pane, bytes: 1 }),
+                Effect::Terminal(Operation::Acknowledge {
+                    pane,
+                    bytes: b"n".to_vec(),
+                }),
                 Effect::Terminal(Operation::Write {
                     pane,
                     bytes: b"\x1b[1;4R".to_vec(),
@@ -1855,6 +1860,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 15,
                 bytes: b"finished output".to_vec(),
             }),
         );
@@ -1886,6 +1892,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: output.len(),
                 bytes: output.into_bytes(),
             }),
         );
@@ -2045,6 +2052,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 7,
                 bytes: b"copy me".to_vec(),
             }),
         );
@@ -2085,6 +2093,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 8,
                 bytes: b"clear me".to_vec(),
             }),
         );
@@ -2125,6 +2134,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 14,
                 bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
             }),
         );
@@ -2153,6 +2163,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 7,
                 bytes: b"keep me".to_vec(),
             }),
         );
@@ -2186,6 +2197,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 9 + wrapped.len(),
                 bytes: format!("copy me\r\n{wrapped}").into_bytes(),
             }),
         );
