@@ -61,6 +61,8 @@ pub enum Purpose {
         project: ProjectId,
     },
     ResumeSession,
+    GlobalSearch,
+    GlobalSearchResult,
     UnarchiveSession,
     RenameSession(SessionId),
     DeleteSession(SessionId),

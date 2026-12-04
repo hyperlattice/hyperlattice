@@ -628,6 +628,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "Session: next chat needing attention",
         ),
         ("session.resume", "Session: resume"),
+        ("session.search", "Session: search all chats"),
         ("session.prev", "Session: previous"),
         ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
@@ -1689,6 +1690,111 @@ fn confirm(title: String, value: &str, label: &str, purpose: Purpose) -> Action 
     })
 }
 
+fn search_snippet(text: &str, lower_query: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let at = lower.find(lower_query)?;
+    let match_end = at + lower_query.len();
+    let start = lower[..at]
+        .char_indices()
+        .rev()
+        .nth(30)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let end = lower[match_end..]
+        .char_indices()
+        .nth(60)
+        .map(|(index, _)| match_end + index)
+        .unwrap_or(lower.len());
+    let source = text.get(start..end).unwrap_or(&lower[start..end]);
+    let mut snippet = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < lower.len() {
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
+fn transcript_search_snippet(
+    transcript: &transcript::Transcript,
+    lower_query: &str,
+) -> Option<String> {
+    transcript.items.iter().find_map(|item| {
+        use transcript::Item;
+        match item {
+            Item::User(text)
+            | Item::Assistant(text)
+            | Item::Thought(text)
+            | Item::StatusNote(text) => search_snippet(text, lower_query),
+            Item::Shell {
+                command, output, ..
+            } => {
+                search_snippet(command, lower_query).or_else(|| search_snippet(output, lower_query))
+            }
+            Item::Error(error) => search_snippet(&error.message, lower_query),
+            Item::Diff(diff) => search_snippet(&diff.new_text, lower_query),
+            _ => None,
+        }
+    })
+}
+
+fn global_search_results(state: &AppState, query: &str) -> Vec<picker::Item> {
+    let lower_query = query.to_lowercase();
+    let mut sessions: Vec<_> = state.model.sessions().collect();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+    let mut content = Vec::new();
+    let mut titles = Vec::new();
+    for session in sessions {
+        let project = state
+            .model
+            .project(session.project)
+            .map(|project| project.name.as_str())
+            .unwrap_or("unknown project");
+        let detail = if session.title.to_lowercase().contains(&lower_query) {
+            Some(format!("title match · {project}"))
+        } else {
+            state
+                .model
+                .transcripts
+                .get(&session.id)
+                .and_then(|transcript| transcript_search_snippet(transcript, &lower_query))
+                .map(|snippet| format!("{project} · {snippet}"))
+        };
+        let Some(detail) = detail else { continue };
+        let title_match = detail.starts_with("title match");
+        let item = picker::Item::new(session.id.to_string(), &session.title).detail(detail);
+        if title_match {
+            titles.push(item);
+        } else {
+            content.push(item);
+        }
+        if titles.len() + content.len() >= 200 {
+            break;
+        }
+    }
+    titles.extend(content);
+    titles
+}
+
+fn open_global_search(state: &AppState, query: &str) -> Vec<Action> {
+    let items = global_search_results(state, query);
+    if items.is_empty() {
+        return vec![notice(
+            NoticeLevel::Info,
+            format!("No chats match {query:?}."),
+        )];
+    }
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!("Chats matching {query:?}"),
+        kind: picker::Kind::Search {
+            items,
+            initial: String::new(),
+        },
+        purpose: Purpose::GlobalSearchResult,
+    })]
+}
+
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
     let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
@@ -2347,6 +2453,16 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
         }),
         "session.prev" => step_session(-1).map(|action| vec![action]),
+        "session.search" => match command.arg.as_deref().map(str::trim) {
+            Some(query) if !query.is_empty() => Some(open_global_search(state, query)),
+            _ => Some(vec![Action::OpenPicker(picker::Spec {
+                title: "Search all chats".into(),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::GlobalSearch,
+            })]),
+        },
         "session.resume" => {
             let items = sessions()
                 .into_iter()
@@ -2992,7 +3108,12 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 title: value,
             }))]
         }
-        Purpose::ResumeSession => vec![Action::Command(Command::with_arg("session.select", value))],
+        Purpose::GlobalSearch if !value.trim().is_empty() => {
+            open_global_search(state, value.trim())
+        }
+        Purpose::GlobalSearchResult | Purpose::ResumeSession => {
+            vec![Action::Command(Command::with_arg("session.select", value))]
+        }
         Purpose::UnarchiveSession => value
             .parse::<SessionId>()
             .ok()
@@ -3150,7 +3271,8 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::RemoveAccount(account) if value == "remove" => {
             engine(EngineCommand::RemoveAccount { account })
         }
-        Purpose::RenameSession(_)
+        Purpose::GlobalSearch
+        | Purpose::RenameSession(_)
         | Purpose::DeleteSession(_)
         | Purpose::AddProject
         | Purpose::RemoveProject(_)
@@ -4322,6 +4444,34 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::RunVerification { .. })),
             "{effects:?}"
         );
+    }
+
+    #[test]
+    fn search_all_finds_transcript_text_and_jumps_to_the_chat() {
+        let mut state = booted(120, 30);
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        let title = state
+            .model
+            .session(target)
+            .expect("target session")
+            .title
+            .clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: target,
+                event: AgentEvent::TextDelta("a needle in another chat".into()),
+            }),
+        );
+
+        type_text(&mut state, "/search-all needle");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("Chats matching"));
+        assert!(screen.contains(&title));
+
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(target));
     }
 
     #[test]
