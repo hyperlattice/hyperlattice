@@ -239,6 +239,12 @@ pub fn run(
         })
         .collect();
     if choices.is_empty() {
+        if report.tools.iter().any(|tool| !tool.found) {
+            print!("Install an agent CLI above, then press Enter to open Hyperlattice: ");
+            io::Write::flush(&mut stdout())?;
+            let mut answer = String::new();
+            stdin().read_line(&mut answer)?;
+        }
         return strict_result(&report, strict);
     }
     println!("\nConnect an account now, or press Enter to finish:");
