@@ -701,11 +701,13 @@ impl Live {
     }
 
     fn remember_archived(&mut self, native: String, archived: bool) {
+        let mut saved = load_archived(&self.profiles.data);
         let changed = if archived {
-            self.archived.insert(native)
+            saved.insert(native)
         } else {
-            self.archived.remove(&native)
+            saved.remove(&native)
         };
+        self.archived = saved;
         if changed && let Ok(text) = serde_json::to_string_pretty(&self.archived) {
             let _ = write_atomic(&self.profiles.data.join(ARCHIVED_FILE), &text);
         }
@@ -3169,6 +3171,47 @@ mod tests {
 
         let (_engine, snapshot) = snapshot_after_start(data.path()).await;
         assert!(snapshot.sessions.iter().all(|meta| !meta.archived));
+    }
+
+    #[tokio::test]
+    async fn two_engines_sharing_a_data_dir_keep_each_others_archives() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        for native in ["first", "second"] {
+            std::fs::write(
+                day.join(format!("rollout-2026-11-29T10-00-00-{native}.jsonl")),
+                format!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{native}","cwd":"/code/api"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let first = history::session_id(&slug, "first");
+        let second = history::session_id(&slug, "second");
+
+        let (mut one, _) = snapshot_after_start(data.path()).await;
+        let (mut two, _) = snapshot_after_start(data.path()).await;
+        one.commands
+            .send(EngineCommand::ArchiveSession { session: first })
+            .unwrap();
+        assert!(upserted(&mut one, first).await.archived);
+        two.commands
+            .send(EngineCommand::ArchiveSession { session: second })
+            .unwrap();
+        assert!(upserted(&mut two, second).await.archived);
+        drop(one);
+        drop(two);
+
+        let (_engine, snapshot) = snapshot_after_start(data.path()).await;
+        assert!(snapshot.sessions.iter().all(|meta| meta.archived));
     }
 
     #[test]
