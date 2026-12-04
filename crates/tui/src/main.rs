@@ -90,6 +90,8 @@ enum CliCommand {
     #[command(about = "Export every imported session transcript to a folder")]
     ExportAll {
         output_dir: PathBuf,
+        #[arg(help = "Only export these session ids")]
+        sessions: Vec<String>,
         #[arg(long, value_enum, help = "Export format (defaults to Markdown)")]
         format: Option<export::ExportFormat>,
         #[arg(long, help = "Include archived sessions")]
@@ -125,6 +127,7 @@ async fn main() -> Result<()> {
         }
         Some(CliCommand::ExportAll {
             output_dir,
+            sessions,
             format,
             archived,
             json,
@@ -148,10 +151,26 @@ async fn main() -> Result<()> {
                 Ok(None) => bail!("engine stopped before startup completed"),
                 Err(_) => bail!("engine startup timed out"),
             };
+            let wanted: std::collections::HashSet<SessionId> = sessions
+                .iter()
+                .map(|session| {
+                    session
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {session}"))
+                })
+                .collect::<Result<_>>()?;
+            if let Some(missing) = wanted
+                .iter()
+                .find(|id| !snapshot.sessions.iter().any(|session| session.id == **id))
+            {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                bail!("no session matches {missing}");
+            }
             let selected: Vec<_> = snapshot
                 .sessions
                 .iter()
                 .filter(|session| archived || !session.archived)
+                .filter(|session| wanted.is_empty() || wanted.contains(&session.id))
                 .cloned()
                 .collect();
             let mut queue: std::collections::VecDeque<_> = selected.iter().cloned().collect();

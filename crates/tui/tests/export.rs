@@ -91,6 +91,24 @@ fn export_all_writes_every_session_as_json_lines() {
 }
 
 #[test]
+fn export_all_can_be_limited_to_explicit_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let first = "00000000-0000-0000-0000-000000000c01";
+    let second = "00000000-0000-0000-0000-000000000c02";
+    let output = export_all(dir.path(), &output_dir, &[first, second, "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 2);
+
+    let output = export_all(dir.path(), &output_dir, &["not-a-session"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("invalid session id"), "{stderr}");
+}
+
+#[test]
 fn export_all_honors_the_requested_format() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().join("backup");
