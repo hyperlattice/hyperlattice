@@ -8,10 +8,11 @@ use crate::history::{self, AccountRef, Found, Source, Stores};
 use crate::{acp, codex_app, spend};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
-    AccountId, AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, LoginMethod,
-    McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch, Notice, NoticeLevel, Project,
-    ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig, SessionGoal, SessionId,
-    SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
+    AccountId, AccountSlot, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
+    LoginMethod, McpServerStatus, McpState, ModeInfo, ModelInfo, NativeLaunch, Notice, NoticeLevel,
+    Project, ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig, SessionGoal,
+    SessionId, SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend,
+    UsageState,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -133,6 +134,11 @@ enum Job {
         after: Option<(SessionId, DateTime<Utc>)>,
     },
     Spend(Vec<(AccountId, TokenSpend)>),
+    Search {
+        query: String,
+        index: history::search::SearchIndex,
+        hits: Vec<HistorySearchHit>,
+    },
 }
 
 struct PendingRevert {
@@ -162,6 +168,7 @@ struct Live {
     connector: Connector,
     ledger: std::sync::Arc<std::sync::Mutex<spend::Ledger>>,
     spend: HashMap<AccountId, TokenSpend>,
+    search_index: history::search::SearchIndex,
     tasks: JoinSet<Job>,
     next_ticket: u64,
     signing_in: Option<AccountId>,
@@ -461,6 +468,7 @@ async fn run(
             &options.data.join("token-spend.json"),
         ))),
         spend: HashMap::new(),
+        search_index: history::search::SearchIndex::new(),
         tasks: JoinSet::new(),
         next_ticket: 0,
         signing_in: None,
@@ -1177,6 +1185,7 @@ impl Live {
             }
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
+            EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
                 let ids: Vec<AccountId> = self
@@ -1954,6 +1963,27 @@ impl Live {
         self.tally();
     }
 
+    fn search_history(&mut self, query: String, limit: usize) {
+        let stores = self.stores(None);
+        let cache = self.data.join("history-scan");
+        let mut index = std::mem::take(&mut self.search_index);
+        let allowed: HashSet<SessionId> = self.sessions.keys().copied().collect();
+        self.tasks.spawn(async move {
+            let search_query = query.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let found = history::scan_cached(&stores, &cache);
+                index.refresh(&found);
+                let mut hits = index.search(&search_query, limit.min(500));
+                hits.retain(|hit| allowed.contains(&hit.session));
+                (index, hits)
+            })
+            .await;
+            let (index, hits) =
+                result.unwrap_or_else(|_| (history::search::SearchIndex::new(), Vec::new()));
+            Job::Search { query, index, hits }
+        });
+    }
+
     fn tally(&mut self) {
         let stores = self.stores(None);
         let ledger = std::sync::Arc::clone(&self.ledger);
@@ -2354,6 +2384,10 @@ impl Live {
                 if self.sessions.contains_key(&session) {
                     self.emit(EngineEvent::PromptCommands { session, commands });
                 }
+            }
+            Job::Search { query, index, hits } => {
+                self.search_index = index;
+                self.emit(EngineEvent::HistorySearch { query, hits });
             }
             Job::Spend(readings) => {
                 for (account, spend) in readings {
@@ -2805,6 +2839,7 @@ mod tests {
             connector,
             ledger: std::sync::Arc::default(),
             spend: HashMap::new(),
+            search_index: history::search::SearchIndex::new(),
             tasks: JoinSet::new(),
             next_ticket: 0,
             signing_in: None,

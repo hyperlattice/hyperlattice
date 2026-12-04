@@ -277,13 +277,6 @@ pub fn captures_input(state: &State) -> bool {
     state.open.is_some()
 }
 
-pub(crate) fn has_open_purpose(state: &State, purpose: &Purpose) -> bool {
-    state
-        .open
-        .as_ref()
-        .is_some_and(|open| open.spec.purpose == *purpose)
-}
-
 fn bounds(open: &Open, area: Rect) -> Rect {
     let rows = match &open.spec.kind {
         Kind::List(items) => items.len().max(1),

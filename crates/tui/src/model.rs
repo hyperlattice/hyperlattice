@@ -354,7 +354,8 @@ impl Model {
             }
             EngineEvent::Launch(_)
             | EngineEvent::LoginLink { .. }
-            | EngineEvent::HistoryError { .. } => {}
+            | EngineEvent::HistoryError { .. }
+            | EngineEvent::HistorySearch { .. } => {}
             EngineEvent::Agent { session, event } => {
                 let needs_input = matches!(
                     &event,
