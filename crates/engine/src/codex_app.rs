@@ -12,6 +12,26 @@ use hl_core::{
     ToolUpdate,
 };
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamEnvelope<'a> {
+    #[serde(borrow)]
+    method: Option<Cow<'a, str>>,
+    params: Option<StreamParams<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamParams<'a> {
+    #[serde(borrow)]
+    thread_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    item_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    delta: Option<Cow<'a, str>>,
+}
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -509,7 +529,14 @@ impl Client {
             tokio::select! {
                 line = self.lines.next_line() => match line {
                     Ok(Some(raw)) => {
-                        if let Ok(message) = serde_json::from_str::<Value>(raw.trim()) {
+                        let trimmed = raw.trim();
+                        if let Ok(envelope) = serde_json::from_str::<StreamEnvelope<'_>>(trimmed)
+                            && let (Some(method), Some(params)) = (envelope.method, envelope.params)
+                            && self.stream_notification(&method, &params)
+                        {
+                            continue;
+                        }
+                        if let Ok(message) = serde_json::from_str::<Value>(trimmed) {
                             self.handle(message).await?;
                         }
                     }
@@ -786,6 +813,60 @@ impl Client {
             _ => {}
         }
         Ok(())
+    }
+
+    fn stream_notification(&mut self, method: &str, params: &StreamParams<'_>) -> bool {
+        if !matches!(
+            method,
+            "item/agentMessage/delta"
+                | "item/reasoning/summaryTextDelta"
+                | "item/reasoning/textDelta"
+                | "item/commandExecution/outputDelta"
+        ) {
+            return false;
+        }
+        if params
+            .thread_id
+            .as_deref()
+            .is_some_and(|thread| thread != self.thread)
+        {
+            return true;
+        }
+        match method {
+            "item/agentMessage/delta" => {
+                let item = params.item_id.as_deref().unwrap_or_default();
+                if !self.streamed.contains(item) {
+                    self.streamed.insert(item.to_owned());
+                }
+                self.text(item, params.delta.as_deref().unwrap_or_default());
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let delta = params.delta.as_deref().unwrap_or_default();
+                if !delta.is_empty() {
+                    self.emit(AgentEvent::ThoughtDelta(delta.to_owned()));
+                }
+            }
+            "item/commandExecution/outputDelta" => {
+                let item = params.item_id.as_deref().unwrap_or_default();
+                let delta = params.delta.as_deref().unwrap_or_default();
+                if let Some((command, output)) = self.tools.get_mut(item) {
+                    output.push_str(delta);
+                    let content = vec![ToolContent::Terminal {
+                        command: command.clone(),
+                        output: clip_tail(output, MAX_TOOL_OUTPUT),
+                        exit_code: None,
+                    }];
+                    self.emit(AgentEvent::ToolUpdate(ToolUpdate {
+                        id: ToolCallId::new(item),
+                        status: None,
+                        title: None,
+                        content: Some(content),
+                    }));
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     async fn notification(&mut self, method: &str, params: &Value) -> Result<(), String> {
