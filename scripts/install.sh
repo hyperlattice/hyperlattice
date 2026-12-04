@@ -97,7 +97,8 @@ rewrite_path_block() {
         { print }
         END { if (in_block != 0) exit 1 }
     ' "$4" >"$tmp_profile"
-    mv "$tmp_profile" "$4"
+    cat "$tmp_profile" >"$4"
+    rm -f "$tmp_profile"
 }
 
 configure_path() {
