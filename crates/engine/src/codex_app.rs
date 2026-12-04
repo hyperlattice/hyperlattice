@@ -755,11 +755,11 @@ impl Client {
 
     async fn handle(&mut self, message: Value) -> Result<(), String> {
         if let Some(method) = message.get("method").and_then(Value::as_str) {
-            let method = method.to_owned();
-            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            static NULL: Value = Value::Null;
+            let params = message.get("params").unwrap_or(&NULL);
             return match message.get("id").cloned() {
-                Some(rpc) => self.server_request(rpc, &method, &params).await,
-                None => self.notification(&method, &params).await,
+                Some(rpc) => self.server_request(rpc, method, params).await,
+                None => self.notification(method, params).await,
             };
         }
         let Some(call) = message["id"].as_u64().and_then(|id| self.calls.remove(&id)) else {
@@ -913,10 +913,12 @@ impl Client {
         if delta.is_empty() {
             return;
         }
-        if self.last_text.as_deref().is_some_and(|last| last != item) {
-            self.emit(AgentEvent::TextDelta("\n\n".into()));
+        if self.last_text.as_deref() != Some(item) {
+            if self.last_text.is_some() {
+                self.emit(AgentEvent::TextDelta("\n\n".into()));
+            }
+            self.last_text = Some(item.to_owned());
         }
-        self.last_text = Some(item.to_owned());
         self.emit(AgentEvent::TextDelta(delta.to_owned()));
     }
 
