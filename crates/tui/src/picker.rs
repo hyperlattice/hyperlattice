@@ -166,6 +166,9 @@ struct Open {
     selected: usize,
     input: String,
     filtered: Vec<usize>,
+    filtered_query: String,
+    #[cfg(test)]
+    scanned: usize,
 }
 
 impl Open {
@@ -179,8 +182,11 @@ impl Open {
             selected: 0,
             input,
             filtered: Vec::new(),
+            filtered_query: String::new(),
+            #[cfg(test)]
+            scanned: 0,
         };
-        open.refilter();
+        open.refilter_all(open.input.to_lowercase());
         open
     }
 
@@ -193,13 +199,49 @@ impl Open {
 
     fn refilter(&mut self) {
         let query = self.input.to_lowercase();
-        self.filtered = self
-            .source_items()
+        if query == self.filtered_query {
+            return;
+        }
+        // Lowercasing is context-sensitive for some scripts (e.g. Greek final
+        // sigma), so compare the lowercased queries rather than the raw input:
+        // only a lowercased extension guarantees the matches are a subset.
+        if !self.filtered_query.is_empty() && query.starts_with(&self.filtered_query) {
+            self.refilter_narrowed(query);
+        } else {
+            self.refilter_all(query);
+        }
+    }
+
+    fn refilter_all(&mut self, query: String) {
+        let items = match &self.spec.kind {
+            Kind::List(items) | Kind::Search { items, .. } => items.as_slice(),
+            Kind::Input { .. } => &[],
+        };
+        #[cfg(test)]
+        {
+            self.scanned += items.len();
+        }
+        self.filtered = items
             .iter()
             .enumerate()
             .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
             .map(|(index, _)| index)
             .collect();
+        self.filtered_query = query;
+    }
+
+    fn refilter_narrowed(&mut self, query: String) {
+        let items = match &self.spec.kind {
+            Kind::List(items) | Kind::Search { items, .. } => items.as_slice(),
+            Kind::Input { .. } => &[],
+        };
+        #[cfg(test)]
+        {
+            self.scanned += self.filtered.len();
+        }
+        self.filtered
+            .retain(|&index| items[index].lower_label.contains(&query));
+        self.filtered_query = query;
     }
 
     fn len(&self) -> usize {
@@ -447,7 +489,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, Purpose, Spec};
+    use super::{Item, Kind, Open, Purpose, Spec};
     use crate::app::{Action, Effect, update};
     use crate::testing::{empty, press, render};
     use hl_core::EngineCommand;
@@ -488,5 +530,204 @@ mod tests {
                 root: "path-19".into()
             })]
         );
+    }
+
+    fn search(labels: &[&str], initial: &str) -> Open {
+        Open::new(Spec {
+            title: "Search".into(),
+            kind: Kind::Search {
+                items: labels
+                    .iter()
+                    .map(|label| Item::new(*label, *label))
+                    .collect(),
+                initial: initial.into(),
+            },
+            purpose: Purpose::ResumeSession,
+        })
+    }
+
+    fn labels(open: &Open) -> Vec<&str> {
+        (0..open.len())
+            .filter_map(|index| open.item(index))
+            .map(|item| item.label.as_str())
+            .collect()
+    }
+
+    fn type_str(open: &mut Open, text: &str) {
+        for c in text.chars() {
+            open.edit_input(|input| input.push(c));
+        }
+    }
+
+    fn backspace(open: &mut Open) {
+        open.edit_input(|input| {
+            input.pop();
+        });
+    }
+
+    fn expected(source: &[String], query: &str) -> Vec<String> {
+        let query = query.to_lowercase();
+        source
+            .iter()
+            .filter(|label| label.to_lowercase().contains(&query))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn narrowing_an_ascii_query_only_rescans_the_previous_matches() {
+        let source: Vec<String> = (0..10_000)
+            .map(|index| match index % 4 {
+                0 => format!("Alpha-{index}"),
+                1 => format!("alpine-{index}"),
+                2 => format!("beta-{index}"),
+                _ => format!("ALPS-{index}"),
+            })
+            .collect();
+        let refs: Vec<&str> = source.iter().map(String::as_str).collect();
+        let mut open = search(&refs, "");
+        assert_eq!(open.len(), source.len());
+
+        open.scanned = 0;
+        type_str(&mut open, "a");
+        assert_eq!(open.scanned, source.len());
+        let after_a = open.len();
+
+        open.scanned = 0;
+        type_str(&mut open, "L");
+        assert_eq!(open.scanned, after_a);
+        let after_al = open.len();
+
+        open.scanned = 0;
+        type_str(&mut open, "p");
+        assert_eq!(open.scanned, after_al);
+        let after_alp = open.len();
+
+        open.scanned = 0;
+        type_str(&mut open, "h");
+        assert_eq!(open.scanned, after_alp);
+        assert_eq!(labels(&open), expected(&source, "aLph"));
+        assert_eq!(open.len(), 2_500);
+    }
+
+    #[test]
+    fn backspacing_and_clearing_restore_wider_matches() {
+        let source: Vec<String> = ["Alpha", "alpine", "Beta", "ALPS", "gamma", "Alphabet"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let refs: Vec<&str> = source.iter().map(String::as_str).collect();
+        let mut open = search(&refs, "");
+
+        type_str(&mut open, "alpha");
+        assert_eq!(labels(&open), ["Alpha", "Alphabet"]);
+        backspace(&mut open);
+        backspace(&mut open);
+        assert_eq!(labels(&open), ["Alpha", "alpine", "ALPS", "Alphabet"]);
+        backspace(&mut open);
+        assert_eq!(labels(&open), expected(&source, "al"));
+        type_str(&mut open, "pS");
+        assert_eq!(labels(&open), ["ALPS"]);
+        type_str(&mut open, "x");
+        assert!(labels(&open).is_empty());
+        backspace(&mut open);
+        assert_eq!(labels(&open), ["ALPS"]);
+        open.edit_input(String::clear);
+        assert_eq!(labels(&open), refs);
+        type_str(&mut open, "ma");
+        assert_eq!(labels(&open), ["gamma"]);
+    }
+
+    #[test]
+    fn an_initial_search_query_filters_and_narrows() {
+        let mut open = search(&["main", "maintenance", "feature/main-ui", "dev"], "MAIN");
+        assert_eq!(labels(&open), ["main", "maintenance", "feature/main-ui"]);
+        type_str(&mut open, "t");
+        assert_eq!(labels(&open), ["maintenance"]);
+        backspace(&mut open);
+        backspace(&mut open);
+        assert_eq!(labels(&open), ["main", "maintenance", "feature/main-ui"]);
+    }
+
+    #[test]
+    fn context_sensitive_unicode_lowercasing_still_matches_correctly() {
+        // "ΑΣ" lowercases to "ας" (final sigma) but "ΑΣΑ" to "ασα", so the
+        // longer query is not a narrowing of the shorter one.
+        let source: Vec<String> = ["ΑΣ", "ΑΣΑ", "Straße", "STRASSE", "İstanbul", "ǅemal"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let refs: Vec<&str> = source.iter().map(String::as_str).collect();
+        let mut open = search(&refs, "");
+
+        type_str(&mut open, "ΑΣ");
+        assert_eq!(labels(&open), expected(&source, "ΑΣ"));
+        assert_eq!(labels(&open), ["ΑΣ"]);
+        type_str(&mut open, "Α");
+        assert_eq!(labels(&open), expected(&source, "ΑΣΑ"));
+        assert_eq!(labels(&open), ["ΑΣΑ"]);
+        backspace(&mut open);
+        assert_eq!(labels(&open), ["ΑΣ"]);
+
+        open.edit_input(String::clear);
+        for query in ["STRA", "straß", "İ", "i̇st", "Ǆ", "ǆe"] {
+            open.edit_input(String::clear);
+            type_str(&mut open, query);
+            assert_eq!(labels(&open), expected(&source, query), "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn typing_matches_a_full_rescan_after_every_edit() {
+        let source: Vec<String> = (0..300)
+            .map(|index| {
+                format!(
+                    "Item-{index:03}-{}",
+                    ["Σa", "ßx", "Kelvin K", "zz"][index % 4]
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = source.iter().map(String::as_str).collect();
+        let mut open = search(&refs, "");
+        let edits: &[Option<char>] = &[
+            Some('i'),
+            Some('T'),
+            Some('e'),
+            Some('m'),
+            Some('-'),
+            Some('0'),
+            None,
+            None,
+            Some('-'),
+            Some('1'),
+            Some('2'),
+            None,
+            Some('3'),
+            Some('-'),
+            Some('Σ'),
+            None,
+            Some('k'),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some('σ'),
+            Some('A'),
+        ];
+        for edit in edits {
+            match edit {
+                Some(c) => type_str(&mut open, &c.to_string()),
+                None => backspace(&mut open),
+            }
+            assert_eq!(
+                labels(&open),
+                expected(&source, &open.input),
+                "query {:?}",
+                open.input
+            );
+        }
     }
 }
