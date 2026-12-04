@@ -2968,6 +2968,20 @@ mod tests {
 
     #[test]
     #[ignore = "benchmark"]
+    fn bench_terminal_parse_profile() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 200, Replies::default());
+        let line = b"ordinary agent output with enough text to fill a terminal row 123456789\r\n";
+        let mut chunk = Vec::new();
+        for _ in 0..1024 {
+            chunk.extend_from_slice(line);
+        }
+        for _ in 0..2048 {
+            parser.process(&chunk);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
     fn bench_terminal_parse_render_spawn_and_memory() {
         let start = std::time::Instant::now();
         let mut parser = vt100::Parser::new_with_callbacks(24, 80, 200, Replies::default());
