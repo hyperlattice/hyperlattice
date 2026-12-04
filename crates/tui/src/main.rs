@@ -84,6 +84,11 @@ enum CliCommand {
         json: bool,
         #[arg(long, help = "Install missing agent CLIs before connecting accounts")]
         install: bool,
+        #[arg(
+            long,
+            help = "Fail unless an agent CLI and signed-in account are ready"
+        )]
+        strict: bool,
     },
 }
 
@@ -115,9 +120,17 @@ async fn main() -> Result<()> {
             check,
             json,
             install,
+            strict,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-            return Ok(setup::run(paths, adopt_defaults, check, json, install)?);
+            return Ok(setup::run(
+                paths,
+                adopt_defaults,
+                check,
+                json,
+                install,
+                strict,
+            )?);
         }
         None => {}
     }

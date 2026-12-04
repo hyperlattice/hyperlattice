@@ -36,7 +36,7 @@ Use `hyperlattice setup --install` to run the official installers for missing ag
 
 Use `hyperlattice setup --json` for machine-readable diagnostics in bootstrap scripts.
 
-Use `hyperlattice setup --check` for the same diagnostics without prompts.
+Use `hyperlattice setup --check` for the same diagnostics without prompts, and add `--strict` when automation should fail unless an agent CLI and signed-in account are ready.
 
 Pick an earlier chat in the sidebar to read it, or type a message and press `Enter` to continue it in its CLI. Press `?` on an empty prompt to see every shortcut. Use `/quit` to leave.
 

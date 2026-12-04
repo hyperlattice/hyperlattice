@@ -144,6 +144,7 @@ pub fn run(
     check_only: bool,
     json: bool,
     install: bool,
+    strict: bool,
 ) -> io::Result<()> {
     let mut report = collect(&paths, adopt);
     let mut install_error = None;
@@ -191,16 +192,16 @@ pub fn run(
     if json {
         let text = serde_json::to_string_pretty(&report).map_err(io::Error::other)?;
         println!("{text}");
-        return if let Some(error) = install_error {
-            Err(io::Error::other(error))
-        } else {
-            Ok(())
-        };
+        if let Some(error) = install_error {
+            return Err(io::Error::other(error));
+        }
+        return strict_result(&report, strict);
     }
     print!("{}", render(&report));
     if let Some(error) = install_error {
         return Err(io::Error::other(error));
     }
+    strict_result(&report, strict)?;
     if check_only || !stdin().is_terminal() || !stdout().is_terminal() {
         return Ok(());
     }
@@ -331,6 +332,28 @@ fn install_script(
         .env("CODEX_NON_INTERACTIVE", "1")
         .stdin(std::process::Stdio::null())
         .output()
+}
+
+fn strict_result(report: &SetupReport, strict: bool) -> io::Result<()> {
+    if !strict {
+        return Ok(());
+    }
+    let missing: Vec<&str> = report
+        .tools
+        .iter()
+        .filter(|tool| !tool.found)
+        .map(|tool| tool.name)
+        .collect();
+    if !missing.is_empty() {
+        return Err(io::Error::other(format!(
+            "missing agent CLIs: {}",
+            missing.join(", ")
+        )));
+    }
+    if !report.accounts.iter().any(|account| account.signed_in) {
+        return Err(io::Error::other("no agent accounts are signed in"));
+    }
+    Ok(())
 }
 
 fn line(out: &mut String, ok: bool, name: &str, detail: &str) {
