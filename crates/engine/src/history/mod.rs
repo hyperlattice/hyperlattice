@@ -9,7 +9,7 @@ use hl_core::{
 };
 use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{MapAccess, Visitor};
+use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -551,10 +551,10 @@ fn capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result
     }
 }
 
-fn lines(
+fn lines<T: DeserializeOwned>(
     path: &Path,
     markers: &'static [&'static str],
-) -> Result<impl Iterator<Item = Value>, String> {
+) -> Result<impl Iterator<Item = T>, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut bytes = Vec::new();
@@ -581,7 +581,7 @@ fn lines(
     }))
 }
 
-fn tail_record(bytes: &[u8], markers: &'static [&'static str]) -> Option<Value> {
+fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static str]) -> Option<T> {
     if markers
         .iter()
         .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
@@ -592,10 +592,10 @@ fn tail_record(bytes: &[u8], markers: &'static [&'static str]) -> Option<Value> 
     }
 }
 
-fn tail_values(
+fn tail_values<T: DeserializeOwned>(
     path: &Path,
     markers: &'static [&'static str],
-) -> Result<Option<Vec<Value>>, String> {
+) -> Result<Option<Vec<T>>, String> {
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let length = file
@@ -609,13 +609,14 @@ fn tail_values(
     let mut fragments: Vec<Vec<u8>> = Vec::new();
     let mut records = Vec::new();
     let mut scanned = 0u64;
+    let mut buffer = vec![0; TAIL_CHUNK.min(length as usize)];
     'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records.len() < LOAD_TAIL_RECORDS {
         let size = position.min(TAIL_CHUNK as u64) as usize;
         position -= size as u64;
         scanned += size as u64;
-        let mut chunk = vec![0; size];
+        let chunk = &mut buffer[..size];
         file.seek(SeekFrom::Start(position))
-            .and_then(|_| file.read_exact(&mut chunk))
+            .and_then(|_| file.read_exact(chunk))
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let mut cursor = chunk.len();
         while let Some(newline) = memchr::memrchr(b'\n', &chunk[..cursor]) {
@@ -1006,7 +1007,7 @@ mod tests {
         data.extend_from_slice(b"\n{\"response_item\":{}}\n");
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), data).unwrap();
-        let mut entries = lines(file.path(), &["\"response_item\""]).unwrap();
+        let mut entries = lines::<Value>(file.path(), &["\"response_item\""]).unwrap();
         assert!(entries.next().is_some());
         assert!(entries.next().is_none());
     }
@@ -1203,7 +1204,9 @@ mod tests {
             lines.push(format!("{{\"marker\":\"yes\",\"index\":{index}}}"));
         }
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
-        let values = tail_values(&path, &["\"marker\""]).unwrap().unwrap();
+        let values = tail_values::<Value>(&path, &["\"marker\""])
+            .unwrap()
+            .unwrap();
         let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
         assert_eq!(indexes, (0..30).map(Some).collect::<Vec<_>>());
     }
@@ -1217,7 +1220,9 @@ mod tests {
             "{{\"marker\":\"yes\",\"index\":1}}\n{long_record}\n{{\"marker\":\"yes\",\"index\":2}}\n"
         );
         std::fs::write(&path, text).unwrap();
-        let values = tail_values(&path, &["\"marker\""]).unwrap().unwrap();
+        let values = tail_values::<Value>(&path, &["\"marker\""])
+            .unwrap()
+            .unwrap();
         let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
         assert_eq!(indexes, [Some(1), Some(2)]);
     }
