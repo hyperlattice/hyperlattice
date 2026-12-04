@@ -48,7 +48,6 @@ tempfile = "3"
 tikv-jemallocator = "=0.7.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
 toml = "1.2"
-tui-term = "0.3"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }

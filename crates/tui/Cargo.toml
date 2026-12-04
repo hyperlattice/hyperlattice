@@ -34,7 +34,6 @@ similar.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
 toml.workspace = true
-tui-term.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
