@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Debug)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    tool_indices: HashMap<ToolCallId, usize>,
+    subagent_indices: HashMap<String, usize>,
     verification_status: Option<bool>,
     generation: u64,
     revision: u64,
@@ -41,6 +43,8 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            tool_indices: HashMap::new(),
+            subagent_indices: HashMap::new(),
             verification_status: None,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             revision: 0,
@@ -145,36 +149,56 @@ fn review_export_text(result: &ReviewResult) -> String {
 }
 
 impl Transcript {
-    pub fn apply(&mut self, event: &AgentEvent) {
+    pub fn apply(&mut self, event: AgentEvent) {
         self.revision += 1;
         match event {
-            AgentEvent::UserMessage(text) => self.push_user(text),
+            AgentEvent::UserMessage(text) => self.items.push(Item::User(text)),
             AgentEvent::TextDelta(text) => match self.items.last_mut() {
-                Some(Item::Assistant(existing)) => existing.push_str(text),
-                _ => self.items.push(Item::Assistant(text.clone())),
+                Some(Item::Assistant(existing)) => {
+                    if existing.is_empty() {
+                        *existing = text;
+                    } else {
+                        existing.push_str(&text);
+                    }
+                }
+                _ => self.items.push(Item::Assistant(text)),
             },
             AgentEvent::ThoughtDelta(text) => match self.items.last_mut() {
-                Some(Item::Thought(existing)) => existing.push_str(text),
-                _ => self.items.push(Item::Thought(text.clone())),
+                Some(Item::Thought(existing)) => {
+                    if existing.is_empty() {
+                        *existing = text;
+                    } else {
+                        existing.push_str(&text);
+                    }
+                }
+                _ => self.items.push(Item::Thought(text)),
             },
-            AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
-                Some(existing) => *existing = call.clone(),
-                None => self.items.push(Item::Tool(call.clone())),
-            },
+            AgentEvent::ToolCall(call) => {
+                if let Some(&index) = self.tool_indices.get(&call.id)
+                    && let Some(Item::Tool(existing)) = self.items.get_mut(index)
+                {
+                    *existing = call;
+                } else {
+                    let index = self.items.len();
+                    let id = call.id.clone();
+                    self.items.push(Item::Tool(call));
+                    self.tool_indices.insert(id, index);
+                }
+            }
             AgentEvent::ToolUpdate(update) => {
                 if let Some(call) = self.tool_mut(&update.id) {
                     if let Some(status) = update.status {
                         call.status = status;
                     }
-                    if let Some(title) = &update.title {
-                        call.title = title.clone();
+                    if let Some(title) = update.title {
+                        call.title = title;
                     }
-                    if let Some(content) = &update.content {
-                        call.content = content.clone();
+                    if let Some(content) = update.content {
+                        call.content = content;
                     }
                 }
             }
-            AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff.clone())),
+            AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff)),
             AgentEvent::Plan(plan) => {
                 let turn_start = self
                     .items
@@ -185,13 +209,13 @@ impl Transcript {
                     .iter_mut()
                     .find(|item| matches!(item, Item::Plan(_)))
                 {
-                    Some(existing) => *existing = Item::Plan(plan.clone()),
-                    None => self.items.push(Item::Plan(plan.clone())),
+                    Some(existing) => *existing = Item::Plan(plan),
+                    None => self.items.push(Item::Plan(plan)),
                 }
             }
             AgentEvent::PlanProposal(proposal) => {
                 self.items.push(Item::PlanProposal(PlanProposalItem {
-                    proposal: proposal.clone(),
+                    proposal,
                     decision: None,
                 }))
             }
@@ -201,36 +225,44 @@ impl Transcript {
                 title,
                 options,
             } => self.items.push(Item::Permission(PermissionPrompt {
-                id: id.clone(),
-                tool_call: tool_call.clone(),
-                title: title.clone(),
-                options: options.clone(),
+                id,
+                tool_call,
+                title,
+                options,
                 answer: None,
             })),
-            AgentEvent::PermissionResolved { id, option } => self.answer_permission(id, option),
+            AgentEvent::PermissionResolved { id, option } => self.answer_permission(&id, &option),
             AgentEvent::QuestionRequest {
                 id,
                 title,
                 questions,
             } => self.items.push(Item::Question(QuestionPrompt {
-                id: id.clone(),
-                title: title.clone(),
-                questions: questions.clone(),
+                id,
+                title,
+                questions,
                 answers: None,
             })),
-            AgentEvent::SubagentUpdate(info) => match self.subagent_mut(&info.id) {
-                Some(existing) => *existing = info.clone(),
-                None => self.items.push(Item::Subagent(info.clone())),
-            },
-            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result.clone())),
+            AgentEvent::SubagentUpdate(info) => {
+                if let Some(&index) = self.subagent_indices.get(&info.id)
+                    && let Some(Item::Subagent(existing)) = self.items.get_mut(index)
+                {
+                    *existing = info;
+                } else {
+                    let index = self.items.len();
+                    let id = info.id.clone();
+                    self.items.push(Item::Subagent(info));
+                    self.subagent_indices.insert(id, index);
+                }
+            }
+            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result)),
             AgentEvent::Compacted {
                 summary,
                 before_tokens,
                 after_tokens,
             } => self.items.push(Item::Compacted {
-                summary: summary.clone(),
-                before_tokens: *before_tokens,
-                after_tokens: *after_tokens,
+                summary,
+                before_tokens,
+                after_tokens,
             }),
             AgentEvent::ShellOutput {
                 command,
@@ -239,20 +271,20 @@ impl Transcript {
                 local_only,
                 verification,
             } => {
-                if *verification {
+                if verification {
                     self.verification_status = Some(matches!(exit_code, Some(0)));
                 }
                 self.items.push(Item::Shell {
-                    command: command.clone(),
-                    output: output.clone(),
-                    exit_code: *exit_code,
-                    local_only: *local_only,
-                    verification: *verification,
+                    command,
+                    output,
+                    exit_code,
+                    local_only,
+                    verification,
                 });
             }
-            AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
-            AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
-            AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
+            AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note)),
+            AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(reason)),
+            AgentEvent::Error(error) => self.items.push(Item::Error(error)),
         }
     }
 
@@ -292,6 +324,8 @@ impl Transcript {
             }
         }
         self.items.truncate(end);
+        self.tool_indices.retain(|_, index| *index < end);
+        self.subagent_indices.retain(|_, index| *index < end);
         self.verification_status = self.items.iter().rev().find_map(|item| match item {
             Item::Shell {
                 exit_code,
@@ -792,17 +826,27 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     fn tool_mut(&mut self, id: &ToolCallId) -> Option<&mut ToolCall> {
-        self.items.iter_mut().rev().find_map(|item| match item {
-            Item::Tool(call) if call.id == *id => Some(call),
+        let index = *self.tool_indices.get(id)?;
+        match self.items.get_mut(index) {
+            Some(Item::Tool(call)) if call.id == *id => Some(call),
             _ => None,
-        })
+        }
     }
+}
 
-    fn subagent_mut(&mut self, id: &str) -> Option<&mut SubagentInfo> {
-        self.items.iter_mut().rev().find_map(|item| match item {
-            Item::Subagent(info) if info.id == id => Some(info),
-            _ => None,
-        })
+impl Extend<AgentEvent> for Transcript {
+    fn extend<T: IntoIterator<Item = AgentEvent>>(&mut self, iter: T) {
+        for event in iter {
+            self.apply(event);
+        }
+    }
+}
+
+impl FromIterator<AgentEvent> for Transcript {
+    fn from_iter<T: IntoIterator<Item = AgentEvent>>(iter: T) -> Self {
+        let mut transcript = Self::default();
+        transcript.extend(iter);
+        transcript
     }
 }
 
@@ -2111,17 +2155,13 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    fn replay(events: &[AgentEvent]) -> Transcript {
-        let mut transcript = Transcript::default();
-        for event in events {
-            transcript.apply(event);
-        }
-        transcript
+    fn replay(events: impl IntoIterator<Item = AgentEvent>) -> Transcript {
+        events.into_iter().collect()
     }
 
     #[test]
     fn text_deltas_join_into_one_assistant_item() {
-        let transcript = replay(&[
+        let transcript = replay([
             AgentEvent::TextDelta("Hello ".into()),
             AgentEvent::TextDelta("there".into()),
         ]);
@@ -2133,7 +2173,7 @@ mod tests {
 
     #[test]
     fn a_permission_is_pending_until_it_is_answered() {
-        let mut transcript = replay(&turn_events("add retry", 1));
+        let mut transcript = replay(turn_events("add retry", 1));
         let request = transcript.pending_permission().expect("pending").id.clone();
         transcript.answer_permission(&request, "allow-once");
         assert_eq!(transcript.pending_permission(), None);
@@ -2197,8 +2237,8 @@ mod tests {
 
     #[test]
     fn a_cancelled_turn_leaves_no_pending_permission() {
-        let mut transcript = replay(&turn_events("add retry", 1));
-        transcript.apply(&AgentEvent::TurnEnded(StopReason::Cancelled));
+        let mut transcript = replay(turn_events("add retry", 1));
+        transcript.apply(AgentEvent::TurnEnded(StopReason::Cancelled));
         assert_eq!(transcript.pending_permission(), None);
     }
 
@@ -2206,7 +2246,7 @@ mod tests {
     fn a_tool_update_changes_the_existing_work_row() {
         let mut events = turn_events("add retry", 1);
         events.extend(after_permission(true, 1));
-        let transcript = replay(&events);
+        let transcript = replay(events);
         let tools: Vec<&ToolCall> = transcript
             .items
             .iter()
@@ -2516,7 +2556,7 @@ mod tests {
     #[test]
     fn verification_failures_round_trip_and_are_repairable() {
         let mut transcript = Transcript::default();
-        transcript.apply(&AgentEvent::ShellOutput {
+        transcript.apply(AgentEvent::ShellOutput {
             command: "cargo test --workspace".into(),
             output: "test failed".into(),
             exit_code: Some(1),
@@ -2527,7 +2567,7 @@ mod tests {
             transcript.latest_verification_failure(),
             Some(("cargo test --workspace", "test failed"))
         );
-        transcript.apply(&AgentEvent::ShellOutput {
+        transcript.apply(AgentEvent::ShellOutput {
             command: "cargo test --workspace".into(),
             output: "timed out".into(),
             exit_code: None,
@@ -2538,7 +2578,7 @@ mod tests {
             transcript.latest_verification_failure(),
             Some(("cargo test --workspace", "timed out"))
         );
-        transcript.apply(&AgentEvent::ShellOutput {
+        transcript.apply(AgentEvent::ShellOutput {
             command: "cargo test --workspace".into(),
             output: "passed".into(),
             exit_code: Some(0),
@@ -2578,7 +2618,7 @@ mod tests {
         assert!(render(&state).contains("split the db module"));
 
         let mut transcript = Transcript::default();
-        transcript.apply(&AgentEvent::ReviewResult(ReviewResult {
+        transcript.apply(AgentEvent::ReviewResult(ReviewResult {
             findings: vec![ReviewFinding {
                 title: "Preserve queued input".into(),
                 body: "Cancellation drops the draft.".into(),
@@ -2607,5 +2647,383 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::ReviewResult(result) if result.findings[0].title == "Preserve queued input"))
         );
+    }
+
+    #[test]
+    fn owned_events_consume_large_payloads_without_cloning() {
+        let mut transcript = Transcript::default();
+
+        let user_text = "u".repeat(16 * 1024);
+        let user_ptr = user_text.as_ptr();
+        transcript.apply(AgentEvent::UserMessage(user_text));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::User(stored)) if stored.as_ptr() == user_ptr
+        ));
+
+        transcript.apply(AgentEvent::TextDelta(String::new()));
+        let assistant_text = "a".repeat(32 * 1024);
+        let assistant_ptr = assistant_text.as_ptr();
+        transcript.apply(AgentEvent::TextDelta(assistant_text));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Assistant(stored)) if stored.as_ptr() == assistant_ptr
+        ));
+        transcript.apply(AgentEvent::TextDelta(" tail".into()));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Assistant(stored)) if stored.ends_with(" tail")
+        ));
+
+        transcript.apply(AgentEvent::ThoughtDelta(String::new()));
+        let thought_text = "t".repeat(16 * 1024);
+        let thought_ptr = thought_text.as_ptr();
+        transcript.apply(AgentEvent::ThoughtDelta(thought_text));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Thought(stored)) if stored.as_ptr() == thought_ptr
+        ));
+
+        let call_id = ToolCallId::new("tool-1");
+        let call_title = "Read large file".to_owned();
+        let call_title_ptr = call_title.as_ptr();
+        let call_body = "b".repeat(24 * 1024);
+        let call_body_ptr = call_body.as_ptr();
+        let call_content = vec![ToolContent::Text(call_body)];
+        let call_content_ptr = call_content.as_ptr();
+        transcript.apply(AgentEvent::ToolCall(ToolCall {
+            id: call_id.clone(),
+            kind: hl_core::ToolKind::Read,
+            title: call_title,
+            status: ToolStatus::InProgress,
+            content: call_content,
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Tool(call))
+                if call.title.as_ptr() == call_title_ptr
+                    && call.content.as_ptr() == call_content_ptr
+                    && matches!(
+                        call.content.first(),
+                        Some(ToolContent::Text(text)) if text.as_ptr() == call_body_ptr
+                    )
+        ));
+
+        let updated_title = "Read large file (done)".to_owned();
+        let updated_title_ptr = updated_title.as_ptr();
+        let updated_body = "c".repeat(24 * 1024);
+        let updated_body_ptr = updated_body.as_ptr();
+        let updated_content = vec![ToolContent::Text(updated_body)];
+        let updated_content_ptr = updated_content.as_ptr();
+        transcript.apply(AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+            id: call_id,
+            status: Some(ToolStatus::Completed),
+            title: Some(updated_title),
+            content: Some(updated_content),
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Tool(call))
+                if call.status == ToolStatus::Completed
+                    && call.title.as_ptr() == updated_title_ptr
+                    && call.content.as_ptr() == updated_content_ptr
+                    && matches!(
+                        call.content.first(),
+                        Some(ToolContent::Text(text)) if text.as_ptr() == updated_body_ptr
+                    )
+        ));
+
+        let old_text = "o".repeat(16 * 1024);
+        let old_ptr = old_text.as_ptr();
+        let new_text = "n".repeat(16 * 1024);
+        let new_ptr = new_text.as_ptr();
+        transcript.apply(AgentEvent::Diff(FileDiff {
+            path: PathBuf::from("src/lib.rs"),
+            old_text: Some(old_text),
+            new_text,
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Diff(diff))
+                if diff.old_text.as_deref().map(str::as_ptr) == Some(old_ptr)
+                    && diff.new_text.as_ptr() == new_ptr
+        ));
+
+        let plan = vec![PlanItem {
+            content: "Step 1".into(),
+            status: hl_core::PlanStatus::InProgress,
+        }];
+        let plan_ptr = plan.as_ptr();
+        transcript.apply(AgentEvent::Plan(plan));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Plan(items)) if items.as_ptr() == plan_ptr
+        ));
+
+        let updated_plan = vec![PlanItem {
+            content: "Step 1".into(),
+            status: hl_core::PlanStatus::Completed,
+        }];
+        let updated_plan_ptr = updated_plan.as_ptr();
+        transcript.apply(AgentEvent::Plan(updated_plan));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Plan(items)) if items.as_ptr() == updated_plan_ptr
+        ));
+
+        let proposal_summary = "p".repeat(8 * 1024);
+        let proposal_summary_ptr = proposal_summary.as_ptr();
+        transcript.apply(AgentEvent::PlanProposal(PlanProposal {
+            id: RequestId::new("plan-1"),
+            title: "Plan".into(),
+            summary: proposal_summary,
+            steps: Vec::new(),
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::PlanProposal(item)) if item.proposal.summary.as_ptr() == proposal_summary_ptr
+        ));
+
+        let perm_title = "Run cargo test".to_owned();
+        let perm_title_ptr = perm_title.as_ptr();
+        let perm_options = vec![PermissionOption {
+            id: "allow-once".into(),
+            label: "Allow once".into(),
+            kind: hl_core::PermissionKind::AllowOnce,
+        }];
+        let perm_options_ptr = perm_options.as_ptr();
+        transcript.apply(AgentEvent::PermissionRequest {
+            id: RequestId::new("perm-1"),
+            tool_call: None,
+            title: perm_title,
+            options: perm_options,
+        });
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Permission(prompt))
+                if prompt.title.as_ptr() == perm_title_ptr
+                    && prompt.options.as_ptr() == perm_options_ptr
+        ));
+
+        let question_title = "Pick a strategy".to_owned();
+        let question_title_ptr = question_title.as_ptr();
+        let questions = vec![AgentQuestion {
+            header: "Strategy".into(),
+            question: "Which option?".into(),
+            options: Vec::new(),
+            multi_select: false,
+        }];
+        let questions_ptr = questions.as_ptr();
+        transcript.apply(AgentEvent::QuestionRequest {
+            id: RequestId::new("q-1"),
+            title: question_title,
+            questions,
+        });
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Question(prompt))
+                if prompt.title.as_ptr() == question_title_ptr
+                    && prompt.questions.as_ptr() == questions_ptr
+        ));
+
+        let subagent_summary = "s".repeat(8 * 1024);
+        let subagent_summary_ptr = subagent_summary.as_ptr();
+        transcript.apply(AgentEvent::SubagentUpdate(SubagentInfo {
+            id: "sub-1".into(),
+            title: "Worker".into(),
+            kind: "explore".into(),
+            status: ToolStatus::InProgress,
+            summary: subagent_summary,
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Subagent(info)) if info.summary.as_ptr() == subagent_summary_ptr
+        ));
+
+        let review_explanation = "r".repeat(8 * 1024);
+        let review_explanation_ptr = review_explanation.as_ptr();
+        let findings = vec![ReviewFinding {
+            title: "Finding".into(),
+            body: "Details".into(),
+            priority: 1,
+            confidence_pct: Some(90),
+            path: PathBuf::from("src/lib.rs"),
+            line_start: 1,
+            line_end: 2,
+        }];
+        let findings_ptr = findings.as_ptr();
+        transcript.apply(AgentEvent::ReviewResult(ReviewResult {
+            findings,
+            overall_correctness: "ok".into(),
+            overall_explanation: review_explanation,
+            overall_confidence_pct: Some(90),
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Review(result))
+                if result.overall_explanation.as_ptr() == review_explanation_ptr
+                    && result.findings.as_ptr() == findings_ptr
+        ));
+
+        let summary = "k".repeat(8 * 1024);
+        let summary_ptr = summary.as_ptr();
+        transcript.apply(AgentEvent::Compacted {
+            summary,
+            before_tokens: Some(100),
+            after_tokens: Some(20),
+        });
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Compacted { summary, .. }) if summary.as_ptr() == summary_ptr
+        ));
+
+        let shell_cmd = "cargo test".to_owned();
+        let shell_cmd_ptr = shell_cmd.as_ptr();
+        let shell_out = "x".repeat(32 * 1024);
+        let shell_out_ptr = shell_out.as_ptr();
+        transcript.apply(AgentEvent::ShellOutput {
+            command: shell_cmd,
+            output: shell_out,
+            exit_code: Some(0),
+            local_only: false,
+            verification: true,
+        });
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Shell {
+                command, output, ..
+            }) if command.as_ptr() == shell_cmd_ptr && output.as_ptr() == shell_out_ptr
+        ));
+
+        let note = "n".repeat(4 * 1024);
+        let note_ptr = note.as_ptr();
+        transcript.apply(AgentEvent::StatusNote(note));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::StatusNote(stored)) if stored.as_ptr() == note_ptr
+        ));
+
+        let err_msg = "e".repeat(4 * 1024);
+        let err_msg_ptr = err_msg.as_ptr();
+        transcript.apply(AgentEvent::Error(ProviderError {
+            message: err_msg,
+            retryable: true,
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Error(error)) if error.message.as_ptr() == err_msg_ptr
+        ));
+    }
+
+    #[test]
+    fn tool_and_subagent_indices_stay_consistent_across_updates_and_truncation() {
+        let mut transcript = Transcript::default();
+        transcript.apply(AgentEvent::UserMessage("turn 0".into()));
+        transcript.apply(AgentEvent::ToolCall(ToolCall {
+            id: ToolCallId::new("t0"),
+            kind: hl_core::ToolKind::Read,
+            title: "read 0".into(),
+            status: ToolStatus::InProgress,
+            content: Vec::new(),
+        }));
+        transcript.apply(AgentEvent::SubagentUpdate(SubagentInfo {
+            id: "s0".into(),
+            title: "sub 0".into(),
+            kind: "explore".into(),
+            status: ToolStatus::InProgress,
+            summary: "running".into(),
+        }));
+        transcript.apply(AgentEvent::Plan(vec![PlanItem {
+            content: "turn 0 plan".into(),
+            status: hl_core::PlanStatus::Completed,
+        }]));
+
+        transcript.apply(AgentEvent::UserMessage("turn 1".into()));
+        for index in 1..=200 {
+            transcript.apply(AgentEvent::ToolCall(ToolCall {
+                id: ToolCallId::new(format!("t{index}")),
+                kind: hl_core::ToolKind::Execute,
+                title: format!("cmd {index}"),
+                status: ToolStatus::InProgress,
+                content: Vec::new(),
+            }));
+        }
+        transcript.apply(AgentEvent::SubagentUpdate(SubagentInfo {
+            id: "s1".into(),
+            title: "sub 1".into(),
+            kind: "explore".into(),
+            status: ToolStatus::InProgress,
+            summary: "working".into(),
+        }));
+        transcript.apply(AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+            id: ToolCallId::new("t200"),
+            status: Some(ToolStatus::Completed),
+            title: Some("cmd 200 done".into()),
+            content: Some(vec![ToolContent::Text("ok".into())]),
+        }));
+        transcript.apply(AgentEvent::SubagentUpdate(SubagentInfo {
+            id: "s1".into(),
+            title: "sub 1".into(),
+            kind: "explore".into(),
+            status: ToolStatus::Completed,
+            summary: "done".into(),
+        }));
+
+        transcript.truncate_to_turn(1);
+        assert_eq!(transcript.items.len(), 4);
+
+        transcript.apply(AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+            id: ToolCallId::new("t200"),
+            status: Some(ToolStatus::Failed),
+            title: Some("stale".into()),
+            content: None,
+        }));
+        assert_eq!(transcript.items.len(), 4);
+
+        transcript.apply(AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+            id: ToolCallId::new("t0"),
+            status: Some(ToolStatus::Completed),
+            title: Some("read 0 done".into()),
+            content: None,
+        }));
+        transcript.apply(AgentEvent::SubagentUpdate(SubagentInfo {
+            id: "s0".into(),
+            title: "sub 0".into(),
+            kind: "explore".into(),
+            status: ToolStatus::Completed,
+            summary: "finished".into(),
+        }));
+        assert!(matches!(
+            &transcript.items[1],
+            Item::Tool(call) if call.status == ToolStatus::Completed && call.title == "read 0 done"
+        ));
+        assert!(matches!(
+            &transcript.items[2],
+            Item::Subagent(info) if info.status == ToolStatus::Completed && info.summary == "finished"
+        ));
+
+        transcript.apply(AgentEvent::ToolCall(ToolCall {
+            id: ToolCallId::new("t200"),
+            kind: hl_core::ToolKind::Execute,
+            title: "recreated".into(),
+            status: ToolStatus::Pending,
+            content: Vec::new(),
+        }));
+        transcript.apply(AgentEvent::SubagentUpdate(SubagentInfo {
+            id: "s1".into(),
+            title: "sub 1 recreated".into(),
+            kind: "explore".into(),
+            status: ToolStatus::Pending,
+            summary: "fresh".into(),
+        }));
+        assert_eq!(transcript.items.len(), 6);
+        assert!(matches!(
+            &transcript.items[4],
+            Item::Tool(call) if call.id == ToolCallId::new("t200") && call.title == "recreated"
+        ));
+        assert!(matches!(
+            &transcript.items[5],
+            Item::Subagent(info) if info.id == "s1" && info.summary == "fresh"
+        ));
     }
 }

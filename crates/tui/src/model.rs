@@ -261,10 +261,7 @@ impl Model {
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History { session, events } => {
-                let mut transcript = Transcript::default();
-                for event in &events {
-                    transcript.apply(event);
-                }
+                let transcript = events.into_iter().collect();
                 self.transcripts.insert(session, transcript);
                 self.refresh_attention(session);
             }
@@ -283,8 +280,9 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let is_error = matches!(&event, AgentEvent::Error(_));
+                self.transcripts.entry(session).or_default().apply(event);
+                if is_error {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
@@ -702,5 +700,69 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn history_and_agent_events_consume_payloads_without_cloning() {
+        let project = project(1, "first");
+        let session = session(2, project.id, 10, false);
+        let session_id = session.id;
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![project],
+            sessions: vec![session],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+
+        let history_reply = "h".repeat(32 * 1024);
+        let history_reply_ptr = history_reply.as_ptr();
+        let history_output = "o".repeat(16 * 1024);
+        let history_output_ptr = history_output.as_ptr();
+        model.apply(EngineEvent::History {
+            session: session_id,
+            events: vec![
+                AgentEvent::UserMessage("load history".into()),
+                AgentEvent::TextDelta(history_reply),
+                AgentEvent::ShellOutput {
+                    command: "cargo test".into(),
+                    output: history_output,
+                    exit_code: Some(0),
+                    local_only: false,
+                    verification: false,
+                },
+            ],
+        });
+
+        let transcript = model.transcripts.get(&session_id).expect("history loaded");
+        assert!(matches!(
+            &transcript.items[1],
+            crate::transcript::Item::Assistant(text) if text.as_ptr() == history_reply_ptr
+        ));
+        assert!(matches!(
+            &transcript.items[2],
+            crate::transcript::Item::Shell { output, .. } if output.as_ptr() == history_output_ptr
+        ));
+
+        model.acknowledged_failures.insert(session_id);
+        let error_message = "e".repeat(16 * 1024);
+        let error_message_ptr = error_message.as_ptr();
+        model.apply(EngineEvent::Agent {
+            session: session_id,
+            event: AgentEvent::Error(hl_core::ProviderError {
+                message: error_message,
+                retryable: false,
+            }),
+        });
+
+        assert!(!model.acknowledged_failures.contains(&session_id));
+        assert!(model.unread.contains(&session_id));
+        let transcript = model.transcripts.get(&session_id).expect("agent event");
+        assert!(matches!(
+            transcript.items.last(),
+            Some(crate::transcript::Item::Error(err)) if err.message.as_ptr() == error_message_ptr
+        ));
     }
 }
