@@ -261,11 +261,8 @@ impl Model {
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History { session, events } => {
-                let mut transcript = Transcript::default();
-                for event in &events {
-                    transcript.apply(event);
-                }
-                self.transcripts.insert(session, transcript);
+                self.transcripts
+                    .insert(session, events.into_iter().collect::<Transcript>());
                 self.refresh_attention(session);
             }
             EngineEvent::Launch(_) | EngineEvent::LoginLink { .. } => {}
@@ -283,8 +280,9 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let failed = matches!(&event, AgentEvent::Error(_));
+                self.transcripts.entry(session).or_default().apply(event);
+                if failed {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
@@ -629,6 +627,61 @@ mod tests {
             worktree: false,
             parent: None,
         }
+    }
+
+    #[test]
+    fn history_and_streamed_events_build_the_same_transcript_without_copying() {
+        let session = SessionId::from_u128(9);
+        let events = |large: String| {
+            vec![
+                AgentEvent::UserMessage("load".into()),
+                AgentEvent::TextDelta(large),
+                AgentEvent::TextDelta(" more".into()),
+                AgentEvent::ShellOutput {
+                    command: "cargo test".into(),
+                    output: "failed".into(),
+                    exit_code: Some(1),
+                    local_only: false,
+                    verification: true,
+                },
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+                AgentEvent::UserMessage("again".into()),
+                AgentEvent::ThoughtDelta("hmm".into()),
+            ]
+        };
+        let large = "y".repeat(1 << 20);
+
+        let mut streamed = Model::new(Utc::now());
+        for event in events(large.clone()) {
+            streamed.apply(EngineEvent::Agent { session, event });
+        }
+        let mut history = Model::new(Utc::now());
+        history.apply(EngineEvent::History {
+            session,
+            events: events(large.clone()),
+        });
+        assert_eq!(
+            streamed.transcripts[&session],
+            history.transcripts[&session]
+        );
+        assert_eq!(
+            history.transcripts[&session].latest_verification_failure(),
+            Some(("cargo test", "failed"))
+        );
+
+        let mut buffer = String::with_capacity(large.len() + 16);
+        buffer.push_str(&large);
+        let ptr = buffer.as_ptr();
+        let mut moved = Model::new(Utc::now());
+        moved.apply(EngineEvent::History {
+            session,
+            events: events(buffer),
+        });
+        let crate::transcript::Item::Assistant(text) = &moved.transcripts[&session].items[1] else {
+            panic!("expected assistant text");
+        };
+        assert_eq!(text.as_ptr(), ptr, "history text is moved, not copied");
+        assert!(text.ends_with(" more"));
     }
 
     #[test]
