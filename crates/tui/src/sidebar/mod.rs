@@ -1,6 +1,6 @@
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
-use crate::model::{Model, StatusMark};
+use crate::model::{Model, StatusMark, normalize_tag};
 use crate::picker::{self, Kind, Purpose, Spec};
 use crate::prefs::Prefs;
 use crate::{theme::Role, ui};
@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use unicode_width::UnicodeWidthStr;
 
 const INITIAL_SESSIONS: usize = 10;
 const ARCHIVE_READ: &str = "archive-read";
@@ -27,6 +28,7 @@ pub struct State {
     collapsed: HashSet<ProjectId>,
     expanded: HashSet<ProjectId>,
     pinned: HashSet<SessionId>,
+    tag_filter: Option<String>,
     menu: Option<Menu>,
     usage_offset: usize,
     by_account: bool,
@@ -45,6 +47,7 @@ impl Default for State {
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
             pinned: HashSet::new(),
+            tag_filter: None,
             menu: None,
             usage_offset: 0,
             by_account: false,
@@ -124,6 +127,17 @@ pub(crate) fn shape_revision(state: &State) -> u64 {
     state.shape_revision
 }
 
+fn matches_filter(state: &State, model: &Model, session: SessionId) -> bool {
+    state
+        .tag_filter
+        .as_deref()
+        .is_none_or(|tag| model.has_tag(session, tag))
+}
+
+pub fn all_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
+    sessions_in_order_filtered(state, model, false)
+}
+
 pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
     let model_revision = model.sidebar_revisions();
     if let Some(cache) = state.order_cache.borrow().as_ref()
@@ -144,8 +158,20 @@ pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId
 }
 
 fn uncached_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
+    sessions_in_order_filtered(state, model, true)
+}
+
+fn sessions_in_order_filtered(
+    state: &State,
+    model: &Model,
+    apply_filter: bool,
+) -> Vec<hl_core::SessionId> {
+    let keep = |session: SessionId| !apply_filter || matches_filter(state, model, session);
     if state.by_account {
-        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
+        let mut sessions: Vec<_> = model
+            .sessions()
+            .filter(|meta| !meta.archived && keep(meta.id))
+            .collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
         let mut ordered = Vec::new();
@@ -164,7 +190,7 @@ fn uncached_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::Sess
                 .into_iter()
                 .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
                 .map(|session| session.id)
-                .filter(|session| !grouped.contains(session)),
+                .filter(|session| keep(*session) && !grouped.contains(session)),
         );
         return ordered;
     }
@@ -173,6 +199,7 @@ fn uncached_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::Sess
         .into_iter()
         .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
         .map(|session| session.id)
+        .filter(|session| keep(*session))
         .collect()
 }
 
@@ -182,16 +209,18 @@ fn filter_case(value: &str) -> String {
 
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
     let query = filter_case(state.filter.trim());
-    let filtering = !query.is_empty();
+    let text_filtering = !query.is_empty();
+    let filtering = text_filtering || state.tag_filter.is_some();
     let matches = |session: &hl_core::SessionMeta| {
-        !filtering
+        (!text_filtering
             || filter_case(&session.title).contains(&query)
             || model
                 .project(session.project)
                 .is_some_and(|project| filter_case(&project.name).contains(&query))
             || model
                 .account(session.account)
-                .is_some_and(|account| filter_case(&account.display_name()).contains(&query))
+                .is_some_and(|account| filter_case(&account.display_name()).contains(&query)))
+            && matches_filter(state, model, session.id)
     };
     let mut rows = Vec::new();
     if state.by_account {
@@ -295,6 +324,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("sidebar.filter", "Sidebar: filter chats"),
         ("sidebar.clearFilter", "Sidebar: clear the chat filter"),
         ("sidebar.archiveRead", "Sidebar: archive read idle chats"),
+        ("sidebar.filterTag", "Sidebar: filter chats by tag"),
     ]
     .into_iter()
     .map(|(id, title)| CommandSpec::new(id, title))
@@ -479,13 +509,14 @@ fn content(sidebar: Rect) -> Rect {
 
 struct Areas {
     title: Rect,
+    filter: Rect,
     tree: Rect,
     usage: Rect,
     links: Rect,
     rules: [Rect; 2],
 }
 
-fn areas(sidebar: Rect, accounts: usize) -> Areas {
+fn areas(sidebar: Rect, accounts: usize, filtered: bool) -> Areas {
     let area = content(sidebar);
     let full = area.height >= FULL_CHROME_HEIGHT;
     let top = if full { 2 } else { area.height.min(1) };
@@ -497,10 +528,14 @@ fn areas(sidebar: Rect, accounts: usize) -> Areas {
         .unwrap_or(u16::MAX)
         .min(body / 2);
     let row = |y: u16, height: u16| Rect::new(area.x, y, area.width, height);
-    let tree = row(area.y + top, body - usage);
+    let tree_height = body - usage;
+    let filter_height = u16::from(filtered && tree_height >= 2);
+    let filter = row(area.y + top, filter_height);
+    let tree = row(area.y + top + filter_height, tree_height - filter_height);
     let links = row(area.bottom() - links, links);
     Areas {
         title: row(area.y, top.min(1)),
+        filter,
         tree,
         usage: row(tree.bottom() + usage_rule, usage),
         links,
@@ -537,6 +572,7 @@ fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
             ("Copy path", "session.copyPath"),
             ("Fork", "session.fork"),
             ("Open in CLI", "session.openInCli"),
+            ("Tag", "session.tag"),
         ],
         Row::Project(_) => &[
             ("New session", "session.new"),
@@ -633,6 +669,68 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.shape_revision += 1;
                 state.cursor = cx.model.active.map(Row::Session);
                 return vec![Action::Effect(Effect::SavePrefs)];
+            }
+            "sidebar.filterTag" => match command.arg.as_deref() {
+                Some(arg) => {
+                    let trimmed = arg.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("all")
+                        || trimmed.eq_ignore_ascii_case("clear")
+                    {
+                        if state.tag_filter.take().is_some() {
+                            state.shape_revision += 1;
+                        }
+                    } else if let Some(tag) = normalize_tag(trimmed) {
+                        state.tag_filter = Some(tag);
+                        state.shape_revision += 1;
+                        let filtered_rows = crate::sidebar::rows(state, cx.model);
+                        if !state
+                            .cursor
+                            .is_some_and(|cursor| filtered_rows.contains(&cursor))
+                        {
+                            state.cursor = filtered_rows.first().copied();
+                        }
+                    } else {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Enter a valid tag to filter by.".into(),
+                        })];
+                    }
+                }
+                None => {
+                    let tags = cx.model.all_tags();
+                    if tags.is_empty() && state.tag_filter.is_none() {
+                        return vec![Action::Notify(Notice {
+                            level: NoticeLevel::Info,
+                            text: "No session tags yet. Use /tag to add one.".into(),
+                        })];
+                    }
+                    let mut items = Vec::new();
+                    if state.tag_filter.is_some() {
+                        items.push(picker::Item::new("", "All chats").detail("clear tag filter"));
+                    }
+                    for (tag, count) in tags {
+                        let noun = if count == 1 { "session" } else { "sessions" };
+                        items.push(
+                            picker::Item::new(tag.clone(), format!("#{tag}"))
+                                .detail(format!("{count} {noun}")),
+                        );
+                    }
+                    return vec![Action::OpenPicker(picker::Spec {
+                        title: "Filter chats by tag".into(),
+                        kind: picker::Kind::Search {
+                            items: items.into_iter().collect(),
+                            initial: String::new(),
+                        },
+                        purpose: picker::Purpose::FilterTag,
+                    })];
+                }
+            },
+            "sidebar.clearFilter" => {
+                if state.tag_filter.take().is_some() {
+                    state.shape_revision += 1;
+                }
+                return set_filter(state, "");
             }
             "sidebar.pin" => {
                 let session = command
@@ -787,17 +885,25 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             };
             let Areas {
                 title,
+                filter,
                 tree,
                 usage,
                 links,
                 ..
-            } = areas(area, cx.model.usage_accounts().count());
+            } = areas(
+                area,
+                cx.model.usage_accounts().count(),
+                state.tag_filter.is_some(),
+            );
             let click = mouse.kind == MouseEventKind::Down(MouseButton::Left);
             if click && ui::contains(new_button(title), mouse.column, mouse.row) {
                 return vec![Action::Command(Command::new("session.new"))];
             }
             if click && ui::contains(collapse_button(title), mouse.column, mouse.row) {
                 return vec![Action::Command(Command::new("sidebar.toggle"))];
+            }
+            if click && !filter.is_empty() && ui::contains(filter, mouse.column, mouse.row) {
+                return vec![Action::Command(Command::new("sidebar.clearFilter"))];
             }
             if click && ui::contains(links, mouse.column, mouse.row) {
                 let (_, id, arg) = LINKS[usize::from(mouse.row - links.y)];
@@ -864,11 +970,16 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let focused_pane = cx.focus == Focus::Sidebar;
     let Areas {
         title,
+        filter,
         tree,
         usage,
         links,
         rules,
-    } = areas(area, cx.model.usage_accounts().count());
+    } = areas(
+        area,
+        cx.model.usage_accounts().count(),
+        state.tag_filter.is_some(),
+    );
     for rule in rules.into_iter().filter(|rule| rule.width > 2) {
         for y in rule.y..rule.bottom() {
             buf.set_stringn(
@@ -921,8 +1032,37 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             theme.fg(Role::TextMuted),
         );
     }
+    if let Some(tag) = state.tag_filter.as_deref()
+        && !filter.is_empty()
+    {
+        buf.set_stringn(
+            filter.x,
+            filter.y,
+            format!(" #{tag}"),
+            usize::from(filter.width.saturating_sub(2)),
+            theme.fg(Role::Accent),
+        );
+        if filter.width >= 4 {
+            buf.set_stringn(
+                filter.right() - 2,
+                filter.y,
+                "×",
+                1,
+                theme.fg(Role::TextMuted),
+            );
+        }
+    }
     let area = content(area);
     let rows = rows(state, cx.model);
+    if rows.is_empty() && state.tag_filter.is_some() && !tree.is_empty() {
+        buf.set_stringn(
+            tree.x,
+            tree.y,
+            " No matching chats",
+            usize::from(tree.width),
+            theme.fg(Role::TextMuted),
+        );
+    }
     let selected = cursor(state, cx.model, &rows);
     let first = first_visible(selected, tree.height);
     let width = usize::from(area.width);
@@ -1014,13 +1154,32 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 } else {
                     style.fg(theme.color(Role::TextMuted))
                 };
-                buf.set_stringn(
-                    area.x + 4,
-                    y,
-                    &session.title,
-                    width.saturating_sub(14),
-                    title,
-                );
+                let title_budget = width.saturating_sub(14);
+                let tags = cx.model.session_tags(session.id);
+                if tags.is_empty() || title_budget < 8 {
+                    buf.set_stringn(area.x + 4, y, &session.title, title_budget, title);
+                } else {
+                    let tag_badge = if tags.len() == 1 {
+                        format!("#{}", tags[0])
+                    } else {
+                        format!("#{} +{}", tags[0], tags.len() - 1)
+                    };
+                    let tag_w = tag_badge.width().min(title_budget / 2);
+                    let max_title = title_budget.saturating_sub(tag_w + 1);
+                    let (next_x, _) =
+                        buf.set_stringn(area.x + 4, y, &session.title, max_title, title);
+                    let remaining =
+                        (area.x + 4 + title_budget as u16).saturating_sub(next_x + 1) as usize;
+                    if remaining > 0 {
+                        buf.set_stringn(
+                            next_x + 1,
+                            y,
+                            &tag_badge,
+                            remaining,
+                            style.fg(theme.color(Role::Accent)),
+                        );
+                    }
+                }
                 let badge = cx
                     .model
                     .account(session.account)
@@ -1893,5 +2052,50 @@ mod tests {
                 session: restored
             })]
         );
+    }
+
+    #[test]
+    fn sidebar_displays_tags_and_filters_chats_by_tag() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(120, 30);
+        press(&mut state, "ctrl+b");
+        let target = state
+            .model
+            .sessions()
+            .find(|session| session.title == "tui-plan")
+            .unwrap()
+            .id;
+        assert!(state.model.add_tag(target, "urgent".into()));
+
+        let screen = render(&state);
+        assert!(screen.contains("#urgent"), "{screen}");
+
+        type_text(&mut state, "/filter-tag urgent");
+        press(&mut state, "enter");
+        let filtered = render(&state);
+        assert!(filtered.contains(" #urgent"), "{filtered}");
+        assert!(filtered.contains("tui-plan"), "{filtered}");
+        assert!(!filtered.contains("pricing-table"), "{filtered}");
+        assert_eq!(
+            sessions_in_order(&state.sidebar, &state.model),
+            vec![target]
+        );
+
+        let filter_row = filtered
+            .lines()
+            .position(|line| line.starts_with(" #urgent") && line.contains('×'))
+            .unwrap() as u16;
+        update(
+            &mut state,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: filter_row,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        let cleared = render(&state);
+        assert!(cleared.contains("pricing-table"), "{cleared}");
+        assert!(sessions_in_order(&state.sidebar, &state.model).len() > 1);
     }
 }

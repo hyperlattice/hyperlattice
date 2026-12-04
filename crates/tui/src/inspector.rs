@@ -667,6 +667,13 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                     Role::Accent,
                 ));
             }
+            let tags = model.session_tags(session.id);
+            if !tags.is_empty() {
+                out.push((
+                    format!("  Tags              {}", crate::model::format_tags(tags)),
+                    Role::Accent,
+                ));
+            }
             out
         }
         Tab::Mcp => {

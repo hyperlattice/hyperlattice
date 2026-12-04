@@ -361,9 +361,11 @@ impl AppState {
         terminal::apply_prefs(&mut terminal, &options.prefs);
         let mut palette = palette::State::default();
         palette::apply_prefs(&mut palette, &options.prefs);
+        let mut model = Model::new(options.now);
+        model.apply_tag_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
         let mut state = Self {
-            model: Model::new(options.now),
+            model,
             theme: options.theme,
             themes: options.themes,
             keymap: options.keymap,
@@ -428,6 +430,7 @@ impl AppState {
         transcript::write_prefs(&self.transcript, &mut prefs);
         terminal::write_prefs(&self.terminal, &mut prefs);
         palette::write_prefs(&self.palette, &mut prefs);
+        self.model.write_tag_prefs(&mut prefs);
         prefs
     }
 
@@ -671,6 +674,8 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.prev", "Session: previous"),
         ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
+        ("session.tag", "Session: add or remove tag"),
+        ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
         ("session.archive", "Session: archive"),
         ("session.unarchive", "Session: restore an archived chat"),
@@ -1111,6 +1116,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             transcript::apply_prefs(&mut state.transcript, &prefs);
             terminal::apply_prefs(&mut state.terminal, &prefs);
             palette::apply_prefs(&mut state.palette, &prefs);
+            state.model.apply_tag_prefs(&prefs);
             state.chat_open = prefs.chat_open;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
@@ -1422,7 +1428,15 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
+            if !state.model.session_tags(*session).is_empty() {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
+        }
+        EngineEvent::SessionReplaced { old, .. } => {
+            if !state.model.session_tags(*old).is_empty() {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {
@@ -2884,11 +2898,36 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         },
         "session.resume" => {
             let items = resume_picker_items(state);
+            let items = sidebar::all_sessions_in_order(&state.sidebar, &state.model)
+                .into_iter()
+                .filter_map(|id| state.model.session(id))
+                .map(|session| {
+                    let item = picker::Item::new(session.id.to_string(), &session.title);
+                    let tags = state.model.session_tags(session.id);
+                    let project = state
+                        .model
+                        .project(session.project)
+                        .map(|project| project.name.as_str());
+                    let detail = match (project, tags.is_empty()) {
+                        (Some(name), true) => name.to_owned(),
+                        (Some(name), false) => {
+                            format!("{name}  {}", crate::model::format_tags(tags))
+                        }
+                        (None, true) => String::new(),
+                        (None, false) => crate::model::format_tags(tags),
+                    };
+                    if detail.is_empty() {
+                        item
+                    } else {
+                        item.detail(detail)
+                    }
+                })
+                .collect();
             Some(vec![Action::OpenPicker(picker::Spec {
                 title: "Resume a session".into(),
                 kind: picker::Kind::Search {
                     items,
-                    initial: String::new(),
+                    initial: command.arg.clone().unwrap_or_default(),
                 },
                 purpose: Purpose::ResumeSession,
             })])
@@ -2932,6 +2971,34 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                             .unwrap_or_default(),
                     },
                     purpose: Purpose::RenameSession(session),
+                })]
+            }),
+        },
+        "session.tag" => match &command.arg {
+            Some(arg) if arg.parse::<SessionId>().is_err() && !arg.trim().is_empty() => {
+                command_session(state, &command)
+                    .map(|session| apply_tag_input(state, session, arg, false))
+            }
+            _ => target_session(state, &command).map(|session| open_tag_picker(state, session)),
+        },
+        "session.untag" => match &command.arg {
+            Some(arg) if arg.parse::<SessionId>().is_err() && !arg.trim().is_empty() => {
+                command_session(state, &command)
+                    .map(|session| apply_tag_input(state, session, arg, true))
+            }
+            _ => target_session(state, &command).map(|session| {
+                let tags = state.model.session_tags(session);
+                if tags.is_empty() {
+                    return vec![notice(NoticeLevel::Info, "This session has no tags.")];
+                }
+                let items = tags
+                    .iter()
+                    .map(|tag| picker::Item::new(tag.clone(), format!("#{tag}")))
+                    .collect();
+                vec![Action::OpenPicker(picker::Spec {
+                    title: "Remove tag".into(),
+                    kind: picker::Kind::List(items),
+                    purpose: Purpose::UntagSession(session),
                 })]
             }),
         },
@@ -3542,6 +3609,52 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             state.compare = None;
             Vec::new()
         }
+        Purpose::TagSession(session) => {
+            if value == "__new__" {
+                vec![Action::OpenPicker(picker::Spec {
+                    title: "Add tag".into(),
+                    kind: picker::Kind::Input {
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::AddTagInput(session),
+                })]
+            } else if let Some(tag) = value.strip_prefix("add:") {
+                if state.model.add_tag(session, tag.to_owned()) {
+                    vec![
+                        Action::Effect(Effect::SavePrefs),
+                        notice(NoticeLevel::Success, format!("Added tag #{tag}.")),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            } else if let Some(tag) = value.strip_prefix("remove:") {
+                if state.model.remove_tag(session, tag) {
+                    vec![
+                        Action::Effect(Effect::SavePrefs),
+                        notice(NoticeLevel::Info, format!("Removed tag #{tag}.")),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        Purpose::AddTagInput(session) => apply_tag_input(state, session, &value, false),
+        Purpose::UntagSession(session) => {
+            if state.model.remove_tag(session, &value) {
+                vec![
+                    Action::Effect(Effect::SavePrefs),
+                    notice(NoticeLevel::Info, format!("Removed tag #{value}.")),
+                ]
+            } else {
+                Vec::new()
+            }
+        }
+        Purpose::FilterTag => vec![Action::Command(Command::with_arg(
+            "sidebar.filterTag",
+            value,
+        ))],
         Purpose::DeleteSession(session) if value == "delete" => {
             engine(EngineCommand::DeleteSession { session })
         }
@@ -3706,6 +3819,108 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         | Purpose::AddAccountValue { .. }
         | Purpose::RemoveAccount(_) => Vec::new(),
     }
+}
+
+fn open_tag_picker(state: &AppState, session: SessionId) -> Vec<Action> {
+    let current = state.model.session_tags(session);
+    let all = state.model.all_tags();
+    if current.is_empty() && all.is_empty() {
+        return vec![Action::OpenPicker(picker::Spec {
+            title: "Add tag".into(),
+            kind: picker::Kind::Input {
+                initial: String::new(),
+            },
+            purpose: Purpose::AddTagInput(session),
+        })];
+    }
+    let mut items =
+        vec![picker::Item::new("__new__", "+ New tag...").detail("type one or more tags")];
+    for tag in current {
+        items.push(
+            picker::Item::new(format!("remove:{tag}"), format!("#{tag}"))
+                .detail("remove from session"),
+        );
+    }
+    for (tag, count) in all {
+        if current.iter().any(|existing| existing == &tag) {
+            continue;
+        }
+        let noun = if count == 1 { "session" } else { "sessions" };
+        items.push(
+            picker::Item::new(format!("add:{tag}"), format!("#{tag}"))
+                .detail(format!("add  ·  {count} {noun}")),
+        );
+    }
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Manage session tags".into(),
+        kind: picker::Kind::Search {
+            items: items.into_iter().collect(),
+            initial: String::new(),
+        },
+        purpose: Purpose::TagSession(session),
+    })]
+}
+
+fn apply_tag_input(
+    state: &mut AppState,
+    session: SessionId,
+    raw: &str,
+    remove_default: bool,
+) -> Vec<Action> {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut saw_valid = false;
+    for token in raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|token| !token.is_empty())
+    {
+        let (remove, body) = if let Some(rest) = token.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = token.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (remove_default, token)
+        };
+        let Some(tag) = crate::model::normalize_tag(body) else {
+            continue;
+        };
+        saw_valid = true;
+        if remove {
+            if state.model.remove_tag(session, &tag) {
+                removed.push(tag);
+            }
+        } else if state.model.add_tag(session, tag.clone()) {
+            added.push(tag);
+        }
+    }
+    if !saw_valid {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Enter a short tag (letters, numbers, -, _, /, .).",
+        )];
+    }
+    let mut actions = Vec::new();
+    if !added.is_empty() || !removed.is_empty() {
+        actions.push(Action::Effect(Effect::SavePrefs));
+    }
+    let message = match (added.is_empty(), removed.is_empty()) {
+        (false, true) => format!("Tagged {}.", crate::model::format_tags(&added)),
+        (true, false) => format!("Removed {}.", crate::model::format_tags(&removed)),
+        (false, false) => format!(
+            "Tagged {} and removed {}.",
+            crate::model::format_tags(&added),
+            crate::model::format_tags(&removed)
+        ),
+        (true, true) if remove_default => "Tag not found on this session.".into(),
+        (true, true) => "Session already has those tags.".into(),
+    };
+    let level = if added.is_empty() && removed.is_empty() {
+        NoticeLevel::Info
+    } else {
+        NoticeLevel::Success
+    };
+    actions.push(notice(level, message));
+    actions
 }
 
 fn ordered_accounts(state: &AppState) -> Vec<Account> {
@@ -6075,5 +6290,149 @@ mod tests {
                 "{session:?} did not get the prompt"
             );
         }
+    }
+
+    #[test]
+    fn session_tags_persist_render_in_ui_and_filter_resume_picker() {
+        let mut state = booted(140, 32);
+        let active = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+
+        type_text(&mut state, "/tag bug, urgent");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(
+            state.prefs().session_tags.get(&active),
+            Some(&vec!["bug".to_owned(), "urgent".to_owned()])
+        );
+
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(header.contains("#bug #urgent"), "{header}");
+
+        type_text(&mut state, "/session");
+        press(&mut state, "enter");
+        let inspector = render(&state);
+        assert!(inspector.contains("Tags"), "{inspector}");
+        assert!(inspector.contains("#bug #urgent"), "{inspector}");
+        press(&mut state, "esc");
+
+        let saved_prefs = state.prefs();
+        let reloaded = crate::testing::booted_with_prefs(140, 32, saved_prefs);
+        assert_eq!(reloaded.model.session_tags(active), &["bug", "urgent"]);
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.tag", "billing").for_session(other)),
+        );
+        type_text(&mut state, "/filter-tag urgent");
+        press(&mut state, "enter");
+
+        type_text(&mut state, "/resume");
+        press(&mut state, "enter");
+        type_text(&mut state, "#billing");
+        let picker_screen = render(&state);
+        assert!(picker_screen.contains("pricing-table"), "{picker_screen}");
+        assert!(picker_screen.contains("#billing"), "{picker_screen}");
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(other));
+
+        type_text(&mut state, "/untag billing");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert!(state.model.session_tags(other).is_empty());
+        assert!(!state.prefs().session_tags.contains_key(&other));
+    }
+
+    #[test]
+    fn tag_picker_adds_and_removes_tags_interactively() {
+        let mut state = booted(120, 30);
+        let active = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+
+        type_text(&mut state, "/tag");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Add tag"));
+        type_text(&mut state, "review");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(state.model.session_tags(active), &["review"]);
+
+        update(&mut state, Action::SelectSession(other));
+        type_text(&mut state, "/tag");
+        press(&mut state, "enter");
+        let manager = render(&state);
+        assert!(manager.contains("Manage session tags"), "{manager}");
+        assert!(manager.contains("#review"), "{manager}");
+        type_text(&mut state, "#review");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(state.model.session_tags(other), &["review"]);
+
+        type_text(&mut state, "/tag");
+        press(&mut state, "enter");
+        type_text(&mut state, "remove from session");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert!(state.model.session_tags(other).is_empty());
+    }
+
+    #[test]
+    fn session_replaced_persists_migrated_tags_across_reload() {
+        let mut state = booted(120, 30);
+        let old = state.model.active.unwrap();
+        let mut replacement = state.model.session(old).unwrap().clone();
+        replacement.id = SessionId::from_u128(999);
+
+        type_text(&mut state, "/tag release");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        let saved = state.prefs();
+        assert_eq!(
+            saved.session_tags.get(&replacement.id),
+            Some(&vec!["release".to_owned()])
+        );
+        assert!(!saved.session_tags.contains_key(&old));
+
+        let reload = Action::ConfigReloaded {
+            theme: state.theme.clone(),
+            keymap: state.keymap.clone(),
+            prefs: saved,
+            themes: state.themes.clone(),
+        };
+        update(&mut state, reload);
+        assert_eq!(state.model.session_tags(replacement.id), &["release"]);
+    }
+
+    #[test]
+    fn untag_picker_removes_exact_leading_dash_tag() {
+        let mut state = booted(120, 30);
+        let active = state.model.active.unwrap();
+        assert!(state.model.add_tag(active, "-dev".into()));
+        assert!(state.model.add_tag(active, "dev".into()));
+
+        type_text(&mut state, "/untag");
+        press(&mut state, "enter");
+        type_text(&mut state, "#-dev");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(state.model.session_tags(active), &["dev"]);
     }
 }

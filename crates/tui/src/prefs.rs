@@ -1,5 +1,6 @@
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -50,6 +51,7 @@ pub struct Prefs {
     pub save_prompt_history: bool,
     pub palette_recent: Vec<CommandUse>,
     pub templates: Vec<Template>,
+    pub session_tags: BTreeMap<SessionId, Vec<String>>,
 }
 
 impl Default for Prefs {
@@ -75,6 +77,7 @@ impl Default for Prefs {
             save_prompt_history: true,
             palette_recent: Vec::new(),
             templates: Vec::new(),
+            session_tags: BTreeMap::new(),
         }
     }
 }
@@ -166,6 +169,10 @@ mod tests {
                     text: "Plan first, then implement.".into(),
                 },
             ],
+            session_tags: BTreeMap::from([(
+                SessionId::from_u128(11),
+                vec!["bug".into(), "urgent".into()],
+            )]),
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);

@@ -29,6 +29,7 @@ pub struct Item {
     pub label: String,
     pub detail: String,
     lower_label: String,
+    lower_detail: String,
 }
 
 impl Item {
@@ -39,11 +40,13 @@ impl Item {
             lower_label: label.to_lowercase(),
             label,
             detail: String::new(),
+            lower_detail: String::new(),
         }
     }
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
+        self.lower_detail = self.detail.to_lowercase();
         self
     }
 
@@ -73,6 +76,10 @@ pub enum Purpose {
     ComparePrompt,
     Compare,
     RenameSession(SessionId),
+    TagSession(SessionId),
+    AddTagInput(SessionId),
+    UntagSession(SessionId),
+    FilterTag,
     DeleteSession(SessionId),
     FinishWorktree(SessionId),
     RewindTurn {
@@ -211,16 +218,20 @@ impl Open {
                 Kind::Input { .. } => &[],
             };
             self.filtered.retain(|index| {
-                items
-                    .get(*index)
-                    .is_some_and(|item| item.lower_label.contains(&query))
+                items.get(*index).is_some_and(|item| {
+                    item.lower_label.contains(&query) || item.lower_detail.contains(&query)
+                })
             });
         } else {
             self.filtered = self
                 .source_items()
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
+                .filter(|(_, item)| {
+                    query.is_empty()
+                        || item.lower_label.contains(&query)
+                        || item.lower_detail.contains(&query)
+                })
                 .map(|(index, _)| index)
                 .collect();
         }
