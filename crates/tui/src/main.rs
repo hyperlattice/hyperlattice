@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use hl_core::{EngineCommand, EngineEvent, LoginMethod, ProviderId};
+use hl_core::{AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, ToolContent};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
@@ -82,6 +82,25 @@ enum CliCommand {
         json: bool,
         #[arg(long, help = "Only list models for an account or provider")]
         account: Option<String>,
+    },
+    #[command(about = "List imported agent sessions")]
+    Sessions {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Include archived sessions")]
+        archived: bool,
+        #[arg(long, help = "Only list sessions for an account or provider")]
+        account: Option<String>,
+        #[arg(long, help = "Only list sessions for a project name, id, or folder")]
+        project: Option<String>,
+        #[arg(long, help = "Search transcript contents")]
+        search: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 8,
+            help = "Number of transcripts to search at once (1-32)"
+        )]
+        jobs: usize,
     },
 }
 
@@ -196,6 +215,203 @@ async fn main() -> Result<()> {
             out.flush()?;
             return Ok(());
         }
+        Some(CliCommand::Sessions {
+            json,
+            archived,
+            account,
+            project,
+            search,
+            jobs,
+        }) => {
+            for (flag, value) in [("--account", &account), ("--project", &project)] {
+                if value
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    bail!("{flag} cannot be empty");
+                }
+            }
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_lowercase);
+            if let Some(wanted) = &wanted {
+                let matches = |account: &hl_core::Account| {
+                    account.slug() == *wanted
+                        || account.display_name().eq_ignore_ascii_case(wanted)
+                        || account.provider.slug() == *wanted
+                };
+                if !snapshot.accounts.iter().any(matches) {
+                    bail!("no account matches {}", account.as_deref().unwrap());
+                }
+            }
+            let wanted_project = project
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_owned);
+            let wanted_project_path = wanted_project
+                .as_deref()
+                .and_then(|requested| std::fs::canonicalize(requested).ok());
+            let project_matches = |project: &hl_core::Project, wanted: &str| {
+                project.id.to_string().eq_ignore_ascii_case(wanted)
+                    || project.name.eq_ignore_ascii_case(wanted)
+                    || wanted_project_path
+                        .as_ref()
+                        .is_some_and(|path| project.root == *path)
+            };
+            if let Some(wanted) = &wanted_project
+                && !snapshot
+                    .projects
+                    .iter()
+                    .any(|project| project_matches(project, wanted))
+            {
+                bail!("no project matches {}", project.as_deref().unwrap());
+            }
+            let mut sessions: Vec<_> = snapshot
+                .sessions
+                .iter()
+                .filter(|session| archived || !session.archived)
+                .filter(|session| {
+                    wanted.as_ref().is_none_or(|wanted| {
+                        snapshot
+                            .accounts
+                            .iter()
+                            .find(|account| account.id == session.account)
+                            .is_some_and(|account| {
+                                account.slug() == *wanted
+                                    || account.display_name().eq_ignore_ascii_case(wanted)
+                                    || account.provider.slug() == *wanted
+                            })
+                    })
+                })
+                .filter(|session| {
+                    wanted_project.as_ref().is_none_or(|wanted| {
+                        snapshot
+                            .projects
+                            .iter()
+                            .find(|project| project.id == session.project)
+                            .is_some_and(|project| project_matches(project, wanted))
+                    })
+                })
+                .collect();
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            let search_arg_empty = search
+                .as_deref()
+                .is_some_and(|query| query.trim().is_empty());
+            let search = search
+                .as_deref()
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+                .map(str::to_ascii_lowercase);
+            if search.is_none() && search_arg_empty {
+                bail!("--search cannot be empty");
+            }
+            let mut match_counts = std::collections::HashMap::new();
+            if let Some(query) = search {
+                if !(1..=32).contains(&jobs) {
+                    bail!("--jobs must be between 1 and 32");
+                }
+                let mut queue: std::collections::VecDeque<_> = sessions.iter().copied().collect();
+                let mut pending = std::collections::HashSet::new();
+                for _ in 0..jobs {
+                    let Some(session) = queue.pop_front() else {
+                        break;
+                    };
+                    engine.commands.send(EngineCommand::LoadHistory {
+                        session: session.id,
+                    })?;
+                    pending.insert(session.id);
+                }
+                while !pending.is_empty() {
+                    match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                        Ok(Some(EngineEvent::History { session, events })) => {
+                            pending.remove(&session);
+                            let matches = events
+                                .iter()
+                                .filter(|event| event_matches_search(event, &query))
+                                .count();
+                            if matches > 0 {
+                                match_counts.insert(session, matches);
+                            }
+                            if let Some(next) = queue.pop_front() {
+                                engine
+                                    .commands
+                                    .send(EngineCommand::LoadHistory { session: next.id })?;
+                                pending.insert(next.id);
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => bail!("engine stopped while searching sessions"),
+                        Err(_) => bail!("searching sessions timed out"),
+                    }
+                }
+                sessions.retain(|session| match_counts.contains_key(&session.id));
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            for session in sessions {
+                let account = snapshot
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == session.account);
+                if json {
+                    let project = snapshot
+                        .projects
+                        .iter()
+                        .find(|project| project.id == session.project);
+                    let row = serde_json::json!({
+                        "session": session.id,
+                        "title": session.title,
+                        "account": account.map(|account| account.slug()),
+                        "provider": account.map(|account| account.provider.slug()),
+                        "project": session.project,
+                        "project_name": project.map(|project| project.name.clone()),
+                        "project_root": project.map(|project| project.root.clone()),
+                        "cwd": session.cwd,
+                        "branch": session.branch,
+                        "updated_at": session.updated_at,
+                        "archived": session.archived,
+                        "worktree": session.worktree,
+                        "parent": session.parent,
+                        "matches": match_counts.get(&session.id),
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}",
+                        session.id,
+                        account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                        session.title
+                    )?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
         None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
@@ -230,6 +446,119 @@ async fn main() -> Result<()> {
         ),
     };
     runtime::run(engine, paths, live, launch).await
+}
+
+fn push_search_text(out: &mut String, text: &str) {
+    out.push_str(text);
+    out.push('\n');
+}
+
+fn diff_search_text(out: &mut String, diff: &hl_core::FileDiff) {
+    push_search_text(out, &diff.path.display().to_string());
+    if let Some(old) = &diff.old_text {
+        push_search_text(out, old);
+    }
+    push_search_text(out, &diff.new_text);
+}
+
+fn content_search_text(out: &mut String, content: &[ToolContent]) {
+    for content in content {
+        match content {
+            ToolContent::Text(text) => push_search_text(out, text),
+            ToolContent::Diff(diff) => diff_search_text(out, diff),
+            ToolContent::Terminal(output) => {
+                push_search_text(out, &output.command);
+                push_search_text(out, &output.output);
+            }
+        }
+    }
+}
+
+fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
+    event_search_text(event)
+        .to_lowercase()
+        .contains(&query.to_lowercase())
+}
+
+fn event_search_text(event: &AgentEvent) -> String {
+    let mut out = String::new();
+    match event {
+        AgentEvent::UserMessage(text)
+        | AgentEvent::TextDelta(text)
+        | AgentEvent::ThoughtDelta(text)
+        | AgentEvent::StatusNote(text) => push_search_text(&mut out, text),
+        AgentEvent::ToolCall(call) => {
+            push_search_text(&mut out, &call.title);
+            content_search_text(&mut out, &call.content);
+        }
+        AgentEvent::ToolUpdate(update) => {
+            if let Some(title) = &update.title {
+                push_search_text(&mut out, title);
+            }
+            if let Some(content) = &update.content {
+                content_search_text(&mut out, content);
+            }
+        }
+        AgentEvent::Diff(diff) => diff_search_text(&mut out, diff),
+        AgentEvent::Plan(items) => {
+            for item in items {
+                push_search_text(&mut out, &item.content);
+            }
+        }
+        AgentEvent::PlanProposal(proposal) => {
+            push_search_text(&mut out, &proposal.title);
+            push_search_text(&mut out, &proposal.summary);
+            for step in &proposal.steps {
+                push_search_text(&mut out, &step.content);
+            }
+        }
+        AgentEvent::PermissionRequest { title, options, .. } => {
+            push_search_text(&mut out, title);
+            for option in options {
+                push_search_text(&mut out, &option.id);
+                push_search_text(&mut out, &option.label);
+            }
+        }
+        AgentEvent::PermissionResolved { option, .. } => push_search_text(&mut out, option),
+        AgentEvent::QuestionRequest {
+            title, questions, ..
+        } => {
+            push_search_text(&mut out, title);
+            for question in questions {
+                push_search_text(&mut out, &question.header);
+                push_search_text(&mut out, &question.question);
+                for option in &question.options {
+                    push_search_text(&mut out, &option.label);
+                    push_search_text(&mut out, &option.description);
+                }
+            }
+        }
+        AgentEvent::SubagentUpdate(info) => {
+            push_search_text(&mut out, &info.id);
+            push_search_text(&mut out, &info.title);
+            push_search_text(&mut out, &info.kind);
+            push_search_text(&mut out, &info.summary);
+        }
+        AgentEvent::ReviewResult(result) => {
+            push_search_text(&mut out, &result.overall_correctness);
+            push_search_text(&mut out, &result.overall_explanation);
+            for finding in &result.findings {
+                push_search_text(&mut out, &finding.title);
+                push_search_text(&mut out, &finding.body);
+                push_search_text(&mut out, &finding.path.display().to_string());
+            }
+        }
+        AgentEvent::Compacted { summary, .. } => push_search_text(&mut out, summary),
+        AgentEvent::ShellOutput {
+            command, output, ..
+        } => {
+            push_search_text(&mut out, command);
+            push_search_text(&mut out, output);
+        }
+        AgentEvent::Error(error) => push_search_text(&mut out, &error.message),
+        AgentEvent::TurnEnded(_) => {}
+    }
+    out
 }
 
 fn env_api_key() -> Option<String> {
@@ -385,4 +714,15 @@ fn run_claude_cli_login(
         bail!("Claude sign-in did not finish");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_search_normalizes_unicode_case_on_both_sides() {
+        let event = AgentEvent::UserMessage("une école publique".into());
+        assert!(event_matches_search(&event, "ÉCOLE"));
+    }
 }

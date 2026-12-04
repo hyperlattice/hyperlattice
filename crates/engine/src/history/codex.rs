@@ -2,8 +2,10 @@ use super::{
     AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, lines,
     parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
 };
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub(super) fn scan(
@@ -136,7 +138,7 @@ fn has_attachment(content: &Value) -> bool {
 pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
     let mut turns = Vec::new();
     let mut user_messages = 0;
-    for entry in lines(path, &["\"turn_context\"", "\"response_item\""])? {
+    for entry in lines::<Value>(path, &["\"turn_context\"", "\"response_item\""])? {
         if entry["type"] == "turn_context"
             && let Some(id) = entry["payload"]["turn_id"].as_str()
             && !turns.iter().any(|known| known == id)
@@ -167,43 +169,42 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     Ok(build(lines(path, markers)?))
 }
 
-fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
+fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
     let mut builder = Builder::default();
     for entry in entries {
-        if entry["type"] != "response_item" {
+        if entry.kind.as_deref() != Some("response_item") {
             continue;
         }
-        let item = &entry["payload"];
-        let call = item["call_id"].as_str().unwrap_or_default();
-        match item["type"].as_str().unwrap_or_default() {
-            "message" => match item["role"].as_str() {
+        let Some(item) = entry.payload else {
+            continue;
+        };
+        let call = item.call_id.as_deref().unwrap_or_default();
+        match item.kind.as_deref().unwrap_or_default() {
+            "message" => match item.role.as_deref() {
                 Some("user") => {
-                    let content = &item["content"];
-                    let text = text_of(content);
-                    if user_text(&text).is_some() {
-                        builder.user(&text);
-                    } else if has_attachment(content) {
+                    let content = &item.content;
+                    if user_text(&content.text).is_some() {
+                        builder.user(&content.text);
+                    } else if content.attachment {
                         builder.user("[attachment]");
                     }
                 }
-                Some("assistant") => builder.assistant(&text_of(&item["content"])),
+                Some("assistant") => builder.assistant(&item.content.text),
                 _ => {}
             },
-            "reasoning" => builder.thought(&text_of(&item["summary"])),
+            "reasoning" => builder.thought(&item.summary.text),
             "function_call" => builder.tool(
                 call,
-                item["name"].as_str().unwrap_or("tool"),
-                &item["arguments"],
+                item.name.as_deref().unwrap_or("tool"),
+                &item.arguments,
             ),
-            "custom_tool_call" => builder.tool(
-                call,
-                item["name"].as_str().unwrap_or("tool"),
-                &item["input"],
-            ),
-            "local_shell_call" => builder.tool(call, "shell", &item["action"]),
-            "web_search_call" => builder.tool(call, "web search", &item["action"]),
+            "custom_tool_call" => {
+                builder.tool(call, item.name.as_deref().unwrap_or("tool"), &item.input)
+            }
+            "local_shell_call" => builder.tool(call, "shell", &item.action),
+            "web_search_call" => builder.tool(call, "web search", &item.action),
             "function_call_output" | "custom_tool_call_output" => {
-                builder.output(call, &text_of(&item["output"]));
+                builder.output(call, &item.output.text);
             }
             _ => {}
         }
@@ -211,11 +212,464 @@ fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
     builder
 }
 
+#[derive(Default)]
+struct Record {
+    kind: Option<String>,
+    payload: Option<Payload>,
+}
+
+#[derive(Default)]
+struct Payload {
+    kind: Option<String>,
+    role: Option<String>,
+    call_id: Option<String>,
+    name: Option<String>,
+    content: Content,
+    summary: Content,
+    output: Content,
+    arguments: Value,
+    input: Value,
+    action: Value,
+}
+
+#[derive(Default)]
+struct Content {
+    text: String,
+    attachment: bool,
+}
+
+#[derive(Default)]
+struct Part {
+    text: Option<String>,
+    attachment: bool,
+}
+
+#[derive(Default)]
+struct Text(Option<String>);
+
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+macro_rules! lenient {
+    ($value:ty) => {
+        fn visit_bool<E>(self, _: bool) -> Result<$value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<$value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<$value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<$value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_unit<E>(self) -> Result<$value, E> {
+            Ok(Default::default())
+        }
+    };
+}
+
+struct TextVisitor;
+
+impl<'de> Visitor<'de> for TextVisitor {
+    type Value = Text;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    lenient!(Text);
+
+    fn visit_str<E>(self, text: &str) -> Result<Text, E> {
+        Ok(Text(Some(text.to_owned())))
+    }
+
+    fn visit_string<E>(self, text: String) -> Result<Text, E> {
+        Ok(Text(Some(text)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Text, A::Error> {
+        drain_seq(seq).map(|()| Text(None))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Text, A::Error> {
+        drain_map(map).map(|()| Text(None))
+    }
+}
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(TextVisitor)
+    }
+}
+
+struct Key(Option<usize>);
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl Visitor<'_> for KeyVisitor {
+            type Value = Key;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object key")
+            }
+
+            fn visit_str<E>(self, key: &str) -> Result<Key, E> {
+                Ok(Key(KEYS.iter().position(|known| *known == key)))
+            }
+        }
+
+        deserializer.deserialize_identifier(KeyVisitor)
+    }
+}
+
+const KEYS: [&str; 12] = [
+    "type",
+    "payload",
+    "role",
+    "call_id",
+    "name",
+    "content",
+    "summary",
+    "output",
+    "arguments",
+    "input",
+    "action",
+    "text",
+];
+
+struct PartVisitor;
+
+impl<'de> Visitor<'de> for PartVisitor {
+    type Value = Part;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    lenient!(Part);
+
+    fn visit_str<E>(self, text: &str) -> Result<Part, E> {
+        Ok(Part {
+            text: Some(text.to_owned()),
+            attachment: false,
+        })
+    }
+
+    fn visit_string<E>(self, text: String) -> Result<Part, E> {
+        Ok(Part {
+            text: Some(text),
+            attachment: false,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Part, A::Error> {
+        drain_seq(seq).map(|()| Part::default())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Part, A::Error> {
+        let mut part = Part::default();
+        while let Some(Key(key)) = map.next_key()? {
+            match key.map(|index| KEYS[index]) {
+                Some("text") => part.text = map.next_value::<Text>()?.0,
+                Some("type") => {
+                    part.attachment = map
+                        .next_value::<Text>()?
+                        .0
+                        .is_some_and(|kind| kind != "input_text");
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(part)
+    }
+}
+
+impl<'de> Deserialize<'de> for Part {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(PartVisitor)
+    }
+}
+
+struct ContentVisitor;
+
+impl<'de> Visitor<'de> for ContentVisitor {
+    type Value = Content;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    lenient!(Content);
+
+    fn visit_str<E>(self, text: &str) -> Result<Content, E> {
+        Ok(Content {
+            text: text.to_owned(),
+            attachment: false,
+        })
+    }
+
+    fn visit_string<E>(self, text: String) -> Result<Content, E> {
+        Ok(Content {
+            text,
+            attachment: false,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Content, A::Error> {
+        let mut content = Content::default();
+        let mut first = true;
+        while let Some(part) = seq.next_element::<Part>()? {
+            content.attachment |= part.attachment;
+            if let Some(text) = part.text {
+                if !first {
+                    content.text.push('\n');
+                }
+                first = false;
+                content.text.push_str(&text);
+            }
+        }
+        Ok(content)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Content, A::Error> {
+        drain_map(map).map(|()| Content::default())
+    }
+}
+
+impl<'de> Deserialize<'de> for Content {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+struct PayloadVisitor;
+
+impl<'de> Visitor<'de> for PayloadVisitor {
+    type Value = Option<Payload>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    lenient!(Option<Payload>);
+
+    fn visit_str<E>(self, _: &str) -> Result<Option<Payload>, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<Payload>, A::Error> {
+        drain_seq(seq).map(|()| None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<Payload>, A::Error> {
+        let mut payload = Payload::default();
+        while let Some(Key(key)) = map.next_key()? {
+            match key.map(|index| KEYS[index]) {
+                Some("type") => payload.kind = map.next_value::<Text>()?.0,
+                Some("role") => payload.role = map.next_value::<Text>()?.0,
+                Some("call_id") => payload.call_id = map.next_value::<Text>()?.0,
+                Some("name") => payload.name = map.next_value::<Text>()?.0,
+                Some("content") => payload.content = map.next_value()?,
+                Some("summary") => payload.summary = map.next_value()?,
+                Some("output") => payload.output = map.next_value()?,
+                Some("arguments") => payload.arguments = map.next_value()?,
+                Some("input") => payload.input = map.next_value()?,
+                Some("action") => payload.action = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Some(payload))
+    }
+}
+
+struct PayloadSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed {
+    type Value = Option<Payload>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(PayloadVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for Record {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RecordVisitor;
+
+        impl<'de> Visitor<'de> for RecordVisitor {
+            type Value = Record;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            lenient!(Record);
+
+            fn visit_str<E>(self, _: &str) -> Result<Record, E> {
+                Ok(Record::default())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Record, A::Error> {
+                drain_seq(seq).map(|()| Record::default())
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Record, A::Error> {
+                let mut record = Record::default();
+                while let Some(Key(key)) = map.next_key()? {
+                    match key.map(|index| KEYS[index]) {
+                        Some("type") => record.kind = map.next_value::<Text>()?.0,
+                        Some("payload") => record.payload = map.next_value_seed(PayloadSeed)?,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(record)
+            }
+        }
+
+        deserializer.deserialize_any(RecordVisitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hl_core::AgentEvent;
     use std::io::Write;
+
+    fn value_build(entries: impl IntoIterator<Item = Value>) -> Builder {
+        let mut builder = Builder::default();
+        for entry in entries {
+            if entry["type"] != "response_item" {
+                continue;
+            }
+            let item = &entry["payload"];
+            let call = item["call_id"].as_str().unwrap_or_default();
+            match item["type"].as_str().unwrap_or_default() {
+                "message" => match item["role"].as_str() {
+                    Some("user") => {
+                        let content = &item["content"];
+                        let text = text_of(content);
+                        if user_text(&text).is_some() {
+                            builder.user(&text);
+                        } else if has_attachment(content) {
+                            builder.user("[attachment]");
+                        }
+                    }
+                    Some("assistant") => builder.assistant(&text_of(&item["content"])),
+                    _ => {}
+                },
+                "reasoning" => builder.thought(&text_of(&item["summary"])),
+                "function_call" => builder.tool(
+                    call,
+                    item["name"].as_str().unwrap_or("tool"),
+                    &item["arguments"],
+                ),
+                "custom_tool_call" => builder.tool(
+                    call,
+                    item["name"].as_str().unwrap_or("tool"),
+                    &item["input"],
+                ),
+                "local_shell_call" => builder.tool(call, "shell", &item["action"]),
+                "web_search_call" => builder.tool(call, "web search", &item["action"]),
+                "function_call_output" | "custom_tool_call_output" => {
+                    builder.output(call, &text_of(&item["output"]));
+                }
+                _ => {}
+            }
+        }
+        builder
+    }
+
+    #[test]
+    fn typed_records_rebuild_the_same_events_as_json_values() {
+        let fixture = [
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first \u00e9 question"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"one"},"two",{"text":3},{"text":"four","annotations":[{"x":[1,2,{"y":null}]}]},7,null,[1]]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"plain string"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":{"text":"object content"}}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":42}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"x"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","type":"input_image","text":"<environment_context>x</environment_context>"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","type":"input_text","text":"<environment_context>x</environment_context>"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":5,"text":"<x>y</x>"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"dup a","text":"dup b"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":7,"content":"ignored"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"system","content":"ignored"}}"#,
+            r#"{"ty\u0070e":"response_item","payload":{"type":"message","role":"user","content":"escaped keys"}}"#,
+            r#"{"type":"response_item","type":"event_msg","payload":{"type":"message","role":"user","content":"overridden type"}}"#,
+            r#"{"type":"event_msg","type":"response_item","payload":{"type":"message","role":"user","content":"last type wins"}}"#,
+            r#"{"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"**Plan** it"}],"encrypted_content":"abc"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}","call_id":"c1"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","name":["x"],"arguments":{"command":["ls","-la"]},"call_id":9}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"  ok\n"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":{"content":"nested"}}}"#,
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: a.rs","call_id":"c2"}}"#,
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c2","output":["a",{"text":"b"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"local_shell_call","action":{"command":["git","status"]},"call_id":"c3"}}"#,
+            r#"{"type":"response_item","payload":{"type":"web_search_call","action":{"query":"rust serde"}}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","arguments":"{\"cmd\":\"first\"}","arguments":"{\"cmd\":\"second\"}"}}"#,
+            r#"{"type":"response_item","payload":null}"#,
+            r#"{"type":"response_item","payload":"text"}"#,
+            r#"{"type":"response_item","payload":[{"type":"message"}]}"#,
+            r#"{"type":"response_item"}"#,
+            r#"["response_item"]"#,
+            r#""response_item""#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"broken"}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"bad \q escape"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"trailing"}} x"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"second turn"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"closing"}]}}"#,
+        ];
+        let values: Vec<Value> = fixture
+            .iter()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let records: Vec<Record> = fixture
+            .iter()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(records.len(), values.len());
+        let expected = value_build(values).finish();
+        assert!(expected.len() > 10);
+        assert_eq!(build(records).finish(), expected);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let mut text = String::new();
+        for _ in 0..80 {
+            text.push_str(&fixture.join("\n"));
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        let markers = &["\"response_item\""];
+        let expected = value_build(lines::<Value>(&path, markers).unwrap()).finish();
+        assert_eq!(
+            build(lines::<Record>(&path, markers).unwrap()).finish(),
+            expected
+        );
+        assert_eq!(load(&path).unwrap().finish(), expected);
+    }
 
     #[test]
     fn a_large_rollout_loads_the_same_final_turns_from_its_tail() {
