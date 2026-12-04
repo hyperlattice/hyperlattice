@@ -664,7 +664,7 @@ mod tests {
         let claude = profiles
             .account(AccountSlot::ClaudeMain.id(), None)
             .unwrap();
-        assert_eq!(claude.profile, Profile::Adopted);
+        assert!(matches!(claude.profile, Profile::Isolated(_)));
         assert!(claude.login.contains(&LoginMethod::Browser));
         assert!(claude.login.contains(&LoginMethod::Token));
         let codex = profiles.account(AccountSlot::CodexAlt.id(), None).unwrap();
