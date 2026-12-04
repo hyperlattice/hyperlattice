@@ -1905,7 +1905,7 @@ fn open_global_search(state: &AppState, query: &str) -> Vec<Action> {
     vec![Action::OpenPicker(picker::Spec {
         title: format!("Chats matching {query:?}"),
         kind: picker::Kind::Search {
-            items,
+            items: items.into_iter().collect(),
             initial: String::new(),
         },
         purpose: Purpose::GlobalSearchResult,
