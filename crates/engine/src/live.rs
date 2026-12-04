@@ -708,8 +708,14 @@ impl Live {
             saved.remove(&native)
         };
         self.archived = saved;
-        if changed && let Ok(text) = serde_json::to_string_pretty(&self.archived) {
-            let _ = write_atomic(&self.profiles.data.join(ARCHIVED_FILE), &text);
+        if changed
+            && let Ok(text) = serde_json::to_string_pretty(&self.archived)
+            && write_atomic(&self.profiles.data.join(ARCHIVED_FILE), &text).is_err()
+        {
+            self.notice(
+                NoticeLevel::Warning,
+                "Couldn't save archived chats; they will come back after a restart",
+            );
         }
     }
 
@@ -3212,6 +3218,49 @@ mod tests {
 
         let (_engine, snapshot) = snapshot_after_start(data.path()).await;
         assert!(snapshot.sessions.iter().all(|meta| meta.archived));
+    }
+
+    #[tokio::test]
+    async fn a_failed_archive_save_is_reported() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-11-29T10-00-00-only.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"only","cwd":"/code/api"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(data.path().join(ARCHIVED_FILE).join("blocked")).unwrap();
+        let session = history::session_id(&slug, "only");
+
+        let (mut engine, _) = snapshot_after_start(data.path()).await;
+        for _ in 0..2 {
+            engine
+                .commands
+                .send(EngineCommand::ArchiveSession { session })
+                .unwrap();
+            loop {
+                match engine.events.recv().await {
+                    Some(EngineEvent::Notice(notice)) => {
+                        assert_eq!(notice.level, NoticeLevel::Warning);
+                        break;
+                    }
+                    Some(EngineEvent::SessionUpserted(meta)) if meta.id == session => {
+                        panic!("archived without reporting the failed save")
+                    }
+                    Some(_) => {}
+                    None => panic!("the engine stopped"),
+                }
+            }
+            assert!(upserted(&mut engine, session).await.archived);
+        }
     }
 
     #[test]
