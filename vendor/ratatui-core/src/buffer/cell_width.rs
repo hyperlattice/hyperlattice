@@ -1,4 +1,4 @@
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Halfwidth Katakana Voiced Sound Mark (dakuten).
 const HALFWIDTH_KATAKANA_VOICED_SOUND_MARK: char = '\u{FF9E}';
@@ -38,11 +38,28 @@ impl CellWidth for str {
                 "control character passed to cell_width without filtering"
             );
             1
+        } else if let Some(width) = single_char_width(self) {
+            width
         } else {
             let width = self.width() as u16;
             width.saturating_add(count_halfwidth_sound_marks(self))
         }
     }
+}
+
+fn single_char_width(s: &str) -> Option<u16> {
+    let mut chars = s.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if matches!(
+        c,
+        HALFWIDTH_KATAKANA_VOICED_SOUND_MARK | HALFWIDTH_KATAKANA_SEMI_VOICED_SOUND_MARK
+    ) {
+        return Some(1);
+    }
+    UnicodeWidthChar::width(c).map(|width| width as u16)
 }
 
 /// Returns how many halfwidth dakuten/handakuten marks are present.
@@ -85,6 +102,20 @@ mod tests {
     fn width_char(c: char) -> u16 {
         let mut buf = [0; 4];
         width(c.encode_utf8(&mut buf))
+    }
+
+    #[test]
+    fn single_char_fast_path_matches_string_width() {
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            if c.is_control() {
+                continue;
+            }
+            let mut buf = [0; 4];
+            let symbol = c.encode_utf8(&mut buf);
+            let expected =
+                (symbol.width() as u16).saturating_add(count_halfwidth_sound_marks(symbol));
+            assert_eq!(symbol.cell_width(), expected, "U+{:04X}", u32::from(c));
+        }
     }
 
     #[test]
