@@ -51,7 +51,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
 }
 
 fn record(state: &mut State, command: &Command) -> bool {
-    if command.arg.is_some() {
+    if command.arg.is_some() || command.id == "app.reload" {
         return false;
     }
     let count = match state
@@ -404,7 +404,7 @@ fn choose(state: &mut State, entries: MatchList, index: usize) -> Vec<Action> {
     state.open = false;
     let command = entry.command.clone();
     if record(state, &command) {
-        vec![Action::Command(command), Action::Effect(Effect::SavePrefs)]
+        vec![Action::Effect(Effect::SavePrefs), Action::Command(command)]
     } else {
         vec![Action::Command(command)]
     }
@@ -546,7 +546,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{RECENT_LIMIT, State, matches};
-    use crate::app::{Action, AppState, update};
+    use crate::app::{Action, AppState, Effect, update};
     use crate::commands::Registry;
     use crate::prefs::{CommandUse, Prefs};
     use crate::testing::{booted, booted_with_prefs, press, render, type_text};
@@ -586,6 +586,22 @@ mod tests {
         run_from_palette(&mut state, "Session: open a side chat");
         run_from_palette(&mut state, VERSION);
         assert!(first_result(&mut state, "").contains(VERSION));
+    }
+
+    #[test]
+    fn command_recency_is_saved_before_quit_and_left_alone_by_reload() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "Reload keybindings");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::ReloadConfig]);
+        assert!(state.prefs().palette_recent.is_empty());
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "Quit Hyperlattice");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::SavePrefs, Effect::Quit]
+        );
+        assert_eq!(state.prefs().palette_recent[0].command, "app.quit");
     }
 
     #[test]
