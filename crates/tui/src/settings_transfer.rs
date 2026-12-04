@@ -56,6 +56,12 @@ pub fn export(paths: &Paths, output: &Path, force: bool) -> io::Result<usize> {
     };
     let text = serde_json::to_string_pretty(&bundle)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if text.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "settings export exceeds the 4 MiB bundle limit",
+        ));
+    }
     fs::write(output, text)?;
     Ok(count)
 }
@@ -340,6 +346,23 @@ mod tests {
         assert!(prefs.pinned_sessions.is_empty());
         assert!(prefs.last_session.is_none());
         assert!(prefs.auto_verify.is_empty());
+    }
+
+    #[test]
+    fn export_rejects_bundles_that_import_would_reject() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::create_dir_all(&paths.data).unwrap();
+        let large = "x".repeat(900 * 1024);
+        fs::write(paths.config.join("keybindings.toml"), &large).unwrap();
+        fs::write(paths.data.join("agent-options.json"), &large).unwrap();
+        fs::create_dir_all(paths.config.join("themes/a")).unwrap();
+        fs::write(paths.config.join("themes/a/one.toml"), &large).unwrap();
+        fs::write(paths.config.join("themes/a/two.toml"), &large).unwrap();
+        let output = root.path().join("settings.json");
+        assert!(export(&paths, &output, true).is_err());
+        assert!(!output.exists());
     }
 
     #[test]
