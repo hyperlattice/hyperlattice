@@ -169,7 +169,7 @@ async fn main() -> Result<()> {
             let selected: Vec<_> = snapshot
                 .sessions
                 .iter()
-                .filter(|session| archived || !session.archived)
+                .filter(|session| !wanted.is_empty() || archived || !session.archived)
                 .filter(|session| wanted.is_empty() || wanted.contains(&session.id))
                 .cloned()
                 .collect();
