@@ -24,8 +24,8 @@ use ratatui::layout::Rect;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 #[derive(Clone, Debug)]
 pub struct Transcript {
@@ -911,6 +911,24 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         None
     }
 
+    pub fn last_error(&self) -> Option<&ProviderError> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Error(error) => Some(error),
+            _ => None,
+        })
+    }
+
+    pub fn last_stop(&self) -> Option<StopReason> {
+        for item in self.items.iter().rev() {
+            match item {
+                Item::TurnEnd(reason) => return Some(*reason),
+                Item::User(_) => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn answer_plan(&mut self, request: &RequestId, decision: PlanDecision) {
         self.revision += 1;
         for item in &mut self.items {
@@ -993,6 +1011,15 @@ struct RowsCache {
     rows: Arc<Vec<render::Row>>,
     stable_items: usize,
     stable_rows: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SearchMatchesCache {
+    query: String,
+    middle: Weak<Vec<render::Row>>,
+    prefix: Vec<String>,
+    suffix: Vec<String>,
+    matches: Arc<Vec<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1079,6 +1106,7 @@ type MarkdownBlockCache = HashMap<String, Vec<(Theme, u16, usize, u64, Arc<Vec<r
 pub struct State {
     top: Option<usize>,
     rows_cache: RefCell<Option<RowsCache>>,
+    search_matches_cache: RefCell<Option<SearchMatchesCache>>,
     pub(super) markdown_cache: RefCell<MarkdownCache>,
     markdown_block_cache: RefCell<MarkdownBlockCache>,
     pub(super) math_cache: RefCell<MathCache>,
@@ -1163,6 +1191,7 @@ impl Default for State {
         Self {
             top: None,
             rows_cache: RefCell::new(None),
+            search_matches_cache: RefCell::new(None),
             markdown_cache: RefCell::new(MarkdownCache::default()),
             markdown_block_cache: RefCell::new(HashMap::new()),
             math_cache: RefCell::new(HashMap::new()),
@@ -1500,23 +1529,67 @@ fn work_rows(rows: &Rows) -> Vec<(usize, Fold)> {
     targets
 }
 
-fn search_matches(rows: &Rows, query: &str) -> Vec<usize> {
+fn search_matches(
+    cache: &RefCell<Option<SearchMatchesCache>>,
+    rows: &Rows,
+    query: &str,
+) -> Arc<Vec<usize>> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
-        return Vec::new();
+        cache.borrow_mut().take();
+        return Arc::new(Vec::new());
     }
-    rows.iter()
-        .enumerate()
-        .filter(|(_, row)| row.line.to_string().to_lowercase().contains(&needle))
-        .map(|(index, _)| index)
-        .collect()
+    let prefix: Vec<_> = rows.prefix.iter().map(|row| row.line.to_string()).collect();
+    let suffix: Vec<_> = rows.suffix.iter().map(|row| row.line.to_string()).collect();
+    let previous = cache
+        .borrow()
+        .as_ref()
+        .filter(|cached| {
+            cached.prefix == prefix
+                && cached.suffix == suffix
+                && cached
+                    .middle
+                    .upgrade()
+                    .is_some_and(|middle| Arc::ptr_eq(&middle, &rows.middle))
+        })
+        .map(|cached| (cached.query.clone(), Arc::clone(&cached.matches)));
+    if let Some((query, matches)) = &previous
+        && query == &needle
+    {
+        return Arc::clone(matches);
+    }
+    let matches_row = |row: &render::Row| row.line.to_string().to_lowercase().contains(&needle);
+    let matches = Arc::new(
+        if let Some((query, previous)) = previous
+            && needle.starts_with(&query)
+        {
+            previous
+                .iter()
+                .copied()
+                .filter(|&index| rows.get(index).is_some_and(matches_row))
+                .collect()
+        } else {
+            rows.iter()
+                .enumerate()
+                .filter_map(|(index, row)| matches_row(row).then_some(index))
+                .collect()
+        },
+    );
+    *cache.borrow_mut() = Some(SearchMatchesCache {
+        query: needle,
+        middle: Arc::downgrade(&rows.middle),
+        prefix,
+        suffix,
+        matches: Arc::clone(&matches),
+    });
+    matches
 }
 
 fn jump_to_match(state: &mut State, rows: &Rows, height: u16) {
     let Some(search) = &mut state.search else {
         return;
     };
-    let matches = search_matches(rows, &search.query);
+    let matches = search_matches(&state.search_matches_cache, rows, &search.query);
     if matches.is_empty() {
         search.current = 0;
         return;
@@ -1536,6 +1609,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.selected = None;
             state.cleared_from = 0;
             state.search = None;
+            state.search_matches_cache.borrow_mut().take();
             state.selection = None;
         }
         Msg::Follow => {
@@ -1551,6 +1625,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 match key.code {
                     KeyCode::Esc => {
                         state.search = None;
+                        state.search_matches_cache.borrow_mut().take();
                     }
                     KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
                         search.current = search.current.saturating_add(1);
@@ -1563,10 +1638,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     {
                         let rows =
                             all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
-                        let count = state
-                            .search
-                            .as_ref()
-                            .map_or(0, |s| search_matches(&rows, &s.query).len());
+                        let count = state.search.as_ref().map_or(0, |s| {
+                            search_matches(&state.search_matches_cache, &rows, &s.query).len()
+                        });
                         if count > 0
                             && let Some(search) = &mut state.search
                         {
@@ -1577,10 +1651,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
                         let rows =
                             all_rows(state, cx.model, cx.active, cx.keymap, cx.theme, area.width);
-                        let count = state
-                            .search
-                            .as_ref()
-                            .map_or(0, |s| search_matches(&rows, &s.query).len());
+                        let count = state.search.as_ref().map_or(0, |s| {
+                            search_matches(&state.search_matches_cache, &rows, &s.query).len()
+                        });
                         if count > 0
                             && let Some(search) = &mut state.search
                         {
@@ -1633,10 +1706,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return Vec::new();
                 }
                 if is_prev {
-                    let count = state
-                        .search
-                        .as_ref()
-                        .map_or(0, |s| search_matches(&rows, &s.query).len());
+                    let count = state.search.as_ref().map_or(0, |s| {
+                        search_matches(&state.search_matches_cache, &rows, &s.query).len()
+                    });
                     if count > 0
                         && let Some(search) = &mut state.search
                     {
@@ -1647,6 +1719,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 if key.code == KeyCode::Esc {
                     state.search = None;
+                    state.search_matches_cache.borrow_mut().take();
                     return Vec::new();
                 }
             }
@@ -1811,6 +1884,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 ];
             }
             if command.id == "transcript.search" {
+                state.search_matches_cache.borrow_mut().take();
                 state.search = Some(SearchState {
                     query: command.arg.unwrap_or_default(),
                     editing: true,
@@ -2065,14 +2139,17 @@ fn set_line(buf: &mut Buffer, x: u16, y: u16, line: &ratatui::text::Line<'_>, ma
                 .iter()
                 .all(|&byte| (b' '..=b'~').contains(&byte))
         {
-            for &byte in &content.as_bytes()[..count] {
-                let cell = &mut buf[(x, y)];
+            let start = buf.index_of(x, y);
+            for (cell, &byte) in buf.content[start..start + count]
+                .iter_mut()
+                .zip(&content.as_bytes()[..count])
+            {
                 if cell.symbol().as_bytes() != [byte] {
                     cell.set_char(char::from(byte));
                 }
                 cell.set_style(style);
-                x += 1;
             }
+            x += count as u16;
             remaining_width = remaining_width.saturating_sub(count as u16);
         } else {
             let pos = buf.set_stringn(x, y, content, usize::from(remaining_width), style);
@@ -2114,7 +2191,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let matches = state
         .search
         .as_ref()
-        .map(|s| search_matches(&rows, &s.query))
+        .map(|s| search_matches(&state.search_matches_cache, &rows, &s.query))
         .unwrap_or_default();
     if let Some(search) = &state.search
         && area.height > 1
@@ -2209,7 +2286,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 mod tests {
     use super::*;
     use crate::app::update as dispatch;
-    use crate::testing::{booted, press, render};
+    use crate::testing::{booted, press, render, type_text};
     use hl_core::{EngineEvent, ReviewFinding, ReviewResult};
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
@@ -2228,6 +2305,24 @@ mod tests {
         let mut actual = Buffer::empty(area);
         expected.set_line(0, 0, &line, area.width);
         set_line(&mut actual, 0, 0, &line, area.width);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn optimized_line_drawing_matches_ratatui_at_an_offset() {
+        let theme = Theme::dark();
+        let line = ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("ab", theme.fg(Role::Text)),
+            ratatui::text::Span::raw(" │ "),
+            ratatui::text::Span::styled("clipped at the edge", theme.fg(Role::Accent)),
+        ]);
+        let area = Rect::new(2, 1, 12, 3);
+        let mut expected = Buffer::empty(area);
+        let mut actual = Buffer::empty(area);
+        expected.set_string(2, 2, "old content!", theme.fg(Role::TextMuted));
+        actual.set_string(2, 2, "old content!", theme.fg(Role::TextMuted));
+        expected.set_line(5, 2, &line, 20);
+        set_line(&mut actual, 5, 2, &line, 20);
         assert_eq!(actual, expected);
     }
 
@@ -2682,6 +2777,30 @@ mod tests {
     }
 
     #[test]
+    fn transcript_search_refreshes_after_new_content_arrives() {
+        let mut state = booted(120, 40);
+        let session = state.model.active.unwrap();
+        let event = |event| Action::Engine(EngineEvent::Agent { session, event });
+        dispatch(
+            &mut state,
+            event(AgentEvent::UserMessage("cachemarker first".into())),
+        );
+        press(&mut state, "ctrl+f");
+        type_text(&mut state, "cachemarker");
+        assert!(render(&state).contains("(1/1)"));
+        type_text(&mut state, "x");
+        assert!(render(&state).contains("0 matches"));
+        press(&mut state, "backspace");
+        assert!(render(&state).contains("(1/1)"));
+
+        dispatch(
+            &mut state,
+            event(AgentEvent::UserMessage("cachemarker second".into())),
+        );
+        assert!(render(&state).contains("(1/2)"));
+    }
+
+    #[test]
     fn verification_failures_round_trip_and_are_repairable() {
         let mut transcript = Transcript::default();
         transcript.apply(&AgentEvent::ShellOutput {
@@ -2724,6 +2843,42 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn slash_copy_last_copies_exactly_while_slash_copy_opens_the_picker() {
+        let mut state = booted(120, 40);
+        press(&mut state, "alt+4");
+        let expected = state
+            .model
+            .active_transcript()
+            .and_then(Transcript::last_assistant_message)
+            .unwrap()
+            .to_owned();
+
+        crate::testing::type_text(&mut state, "/copy-last");
+        let effects = press(&mut state, "enter");
+        let copies: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copies, vec![&expected]);
+        assert!(!crate::picker::captures_input(&state.picker));
+
+        crate::testing::type_text(&mut state, "/copy");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(_)))
+        );
+        assert!(crate::picker::captures_input(&state.picker));
+        let screen = render(&state);
+        assert!(screen.contains("Copy from transcript"));
+        assert!(screen.contains("Code block 1 (rust)"));
     }
 
     #[test]

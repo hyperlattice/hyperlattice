@@ -117,6 +117,15 @@ pub fn reset_at(now: DateTime<Utc>, window: &UsageWindow) -> Option<DateTime<Utc
         .filter(|at| window.used_pct > 0.0 && *at > now)
 }
 
+pub fn age(now: DateTime<Utc>, time: DateTime<Utc>) -> String {
+    let elapsed = (now - time).num_minutes().max(0);
+    match elapsed {
+        0..=59 => format!("{elapsed}m"),
+        60..=1439 => format!("{}h", elapsed / 60),
+        _ => format!("{}d", elapsed / 1440),
+    }
+}
+
 pub fn until_short(now: DateTime<Utc>, at: DateTime<Utc>) -> String {
     let minutes = (at - now).num_minutes().max(1);
     match minutes {

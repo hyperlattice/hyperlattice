@@ -6,13 +6,29 @@ When you send a message, Hyperlattice runs that account's agent in the backgroun
 
 ## Run
 
-Install Hyperlattice from the repository root with Rust 1.95 or newer.
+Hyperlattice's repository is private, so install through GitHub CLI. Install `gh`, run `gh auth login` once, then install the current release on macOS or Linux with one command:
+
+```sh
+gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.sh --header 'Accept: application/vnd.github.raw' | sh
+```
+
+On Windows, run PowerShell and install with:
+
+```powershell
+iex (gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.ps1 --header 'Accept: application/vnd.github.raw' | Out-String)
+```
+
+The installer authenticates release downloads with GitHub CLI, picks the correct build for your machine, verifies its checksum, installs Hyperlattice for your user, and adds a marked PATH entry to your shell profile when needed. Rerun the installer to update. If no prebuilt release exists for your machine, the macOS and Linux installer falls back to building with Cargo through your GitHub credentials.
+
+On macOS and Linux, the installer accepts `--version`, `--install-dir`, `--repo`, `--release-base` and `--no-path`; run it with `--help` for details. Because the installer is piped into the shell, pass options after `sh -s --`, for example `gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.sh --header 'Accept: application/vnd.github.raw' | sh -s -- --install-dir "$HOME/bin"`. The Windows installer accepts matching parameters, including `-NoPath`. The same settings remain available through `HYPERLATTICE_VERSION`, `HYPERLATTICE_INSTALL_DIR`, `HYPERLATTICE_REPO`, `HYPERLATTICE_RELEASE_BASE` and `HYPERLATTICE_NO_PATH=1`.
+
+To build from source instead, install Rust 1.95 or newer and run this from the repository root:
 
 ```sh
 cargo install --locked --path crates/tui
 ```
 
-With Cargo's bin directory on your `PATH`, start Hyperlattice from any directory in an interactive terminal.
+With Hyperlattice on your `PATH`, start it from any directory in an interactive terminal.
 
 ```sh
 hyperlattice
@@ -50,6 +66,15 @@ hyperlattice export <session-id> -  # Markdown on standard output
 The output extension selects Markdown, HTML, or JSON Lines, matching the interactive `/export` command. Use `@last` instead of a session id to export the most recently updated chat. Add `--format markdown`, `--format html`, or `--format jsonl` to override the extension, especially when writing to standard output.
 
 Export every non-archived chat into a folder with `hyperlattice export-all <folder>`, or list session ids after the folder to export only those chats (including archived chats selected explicitly). It loads up to eight transcripts at a time by default (`--jobs` adjusts the limit), names files from the title and session id, and prints tab-separated `session id`/`path` rows; add `--json` for machine-readable rows, `--format html` or `--format jsonl` for another format, `--archived` to include archived chats, and `--account` or `--project` to filter by the same case-insensitive account/provider and project/id/folder selectors as `hyperlattice sessions`.
+
+List imported chats without opening the interface, newest first:
+
+```sh
+hyperlattice sessions
+hyperlattice sessions --json
+```
+
+The plain output is tab-separated: session id, account slug, then title. `--json` prints one object per line with the id, title, account, provider, project id/name/root, folder, branch, update time, and archive state. Add `--archived` to include archived chats. Use `--account <slug-or-provider>` to list only chats owned by one account or provider, and `--project <name-id-or-folder>` to list chats in one project. `--search <text>` case-insensitively searches transcript contents concurrently (`--jobs 1..32`, default 8) and includes a match count in JSON rows.
 
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,

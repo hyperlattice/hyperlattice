@@ -3,6 +3,8 @@
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 pub mod app;
+#[cfg(test)]
+mod architecture_tests;
 pub(crate) mod clipboard;
 pub(crate) mod commands;
 pub(crate) mod composer;
@@ -20,6 +22,7 @@ pub(crate) mod palette;
 pub mod paths;
 pub(crate) mod picker;
 pub(crate) mod prefs;
+pub(crate) mod prompt_history;
 pub(crate) mod review;
 pub mod runtime;
 pub(crate) mod settings;

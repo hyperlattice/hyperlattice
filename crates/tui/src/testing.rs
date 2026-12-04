@@ -17,7 +17,10 @@ pub fn empty(width: u16, height: u16) -> AppState {
         theme: Theme::dark(),
         themes: vec!["dark".into(), "light".into()],
         keymap: Keymap::defaults(),
-        prefs: Prefs::default(),
+        prefs: Prefs {
+            save_prompt_history: false,
+            ..Prefs::default()
+        },
         size: (width, height),
         now: now(),
         actions,

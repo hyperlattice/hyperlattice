@@ -5,6 +5,7 @@ use crate::output::BatchBackend;
 use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
+use crate::prompt_history;
 use crate::theme::{ColorDepth, Theme};
 use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
 use chrono::Utc;
@@ -28,6 +29,7 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
+use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Stdout, Write, stdout};
@@ -126,6 +128,7 @@ pub async fn run(
     if live_usage && !prefs_path.exists() {
         prefs.sidebar_open = true;
     }
+    let save_prompt_history = prefs.save_prompt_history;
     let (keymap, keymap_warnings) = Keymap::load(&paths.keybindings());
     let (theme, theme_warnings) = Theme::load(&paths.config, prefs.theme.as_deref());
     let color_depth = terminal_color_depth();
@@ -165,6 +168,9 @@ pub async fn run(
         }));
     }
 
+    if save_prompt_history {
+        load_prompt_history(paths.prompt_history(), actions.clone());
+    }
     tokio::spawn(pump_engine(engine.events, actions.clone()));
     tokio::spawn(pump_ticks(actions.clone()));
 
@@ -185,6 +191,17 @@ pub async fn run(
         result = app => result,
         result = pump_input(actions.clone(), input_control) => Ok(result?),
     }
+}
+
+fn load_prompt_history(path: PathBuf, actions: ActionSender) {
+    tokio::task::spawn_blocking(move || {
+        let entries = prompt_history::load(&path);
+        if !entries.is_empty() {
+            let _ = actions.send(Action::Composer(composer::Msg::PromptHistoryLoaded(
+                entries,
+            )));
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -560,6 +577,18 @@ async fn event_loop(
                     });
                     None
                 }
+                Effect::LoadPromptHistory => {
+                    load_prompt_history(paths.prompt_history(), actions.clone());
+                    None
+                }
+                Effect::AppendPromptHistory(text) => {
+                    prompt_history::append(&paths.prompt_history(), &text)
+                        .err()
+                        .map(|error| format!("Could not save prompt history: {error}"))
+                }
+                Effect::ClearPromptHistory => prompt_history::clear(&paths.prompt_history())
+                    .err()
+                    .map(|error| format!("Could not clear prompt history: {error}")),
                 Effect::SavePrefs => state
                     .prefs()
                     .save(&paths.prefs())
@@ -1287,6 +1316,7 @@ fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
     };
     let mut reader = io::BufReader::new(stdout);
     let mut paths = Vec::new();
+    let mut pending = Vec::new();
     let mut entry = Vec::new();
     let mut stopped_at_limit = false;
     loop {
@@ -1296,16 +1326,21 @@ fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
         }
         entry.clear();
         match reader.read_until(0, &mut entry) {
-            Ok(0) => break,
+            Ok(0) => {
+                append_existing_files(cwd, &mut pending, &mut paths, limit);
+                break;
+            }
             Ok(_) => {
                 if entry.last() == Some(&0) {
                     entry.pop();
                 }
                 if !entry.is_empty()
                     && let Ok(path) = std::str::from_utf8(&entry)
-                    && cwd.join(path).is_file()
                 {
-                    paths.push(path.to_owned());
+                    pending.push(path.to_owned());
+                }
+                if pending.len() == 256 {
+                    append_existing_files(cwd, &mut pending, &mut paths, limit);
                 }
             }
             Err(_) => {
@@ -1320,6 +1355,27 @@ fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
     }
     let status = child.wait().ok()?;
     (stopped_at_limit || status.success()).then_some(paths)
+}
+
+fn append_existing_files(
+    cwd: &Path,
+    pending: &mut Vec<String>,
+    paths: &mut Vec<String>,
+    limit: usize,
+) {
+    let candidates = std::mem::take(pending);
+    let mut existing: Vec<String> = candidates
+        .par_iter()
+        .filter(|path| cwd.join(path).is_file())
+        .cloned()
+        .collect();
+    paths.append(&mut existing);
+    paths.truncate(limit);
+}
+
+fn scans_project_dir(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    !name.starts_with('.') && name != "node_modules"
 }
 
 fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
@@ -1342,7 +1398,12 @@ fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
                     continue;
                 };
                 let path = entry.path();
-                if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+                let generated_root = dir == cwd
+                    && matches!(
+                        entry.file_name().to_string_lossy().as_ref(),
+                        "target" | "vendor" | "dist" | "build" | "out"
+                    );
+                if kind.is_dir() && scans_project_dir(&entry.file_name()) && !generated_root {
                     dirs.push_back(path);
                 } else if kind.is_file()
                     && let Some(path) = path.strip_prefix(cwd).ok().and_then(Path::to_str)
@@ -2673,11 +2734,15 @@ mod tests {
             std::time::Duration::from_millis(50),
         );
         let pid = std::fs::read_to_string(pid_file).unwrap();
-        let status = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
-            .status()
+        let status = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
             .unwrap();
-        assert!(!status.success());
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            !status.status.success() || state.trim().is_empty() || state.trim().starts_with('Z'),
+            "child process is still alive: {state:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -2813,6 +2878,37 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|path| root.join(path).is_file()));
         assert!(project_files(&root).unwrap().contains(&"a.txt".to_owned()));
+    }
+
+    #[test]
+    fn git_project_files_skip_unstaged_deletions() {
+        let (_dir, root) = repo();
+        std::fs::write(root.join("gone.txt"), "gone").unwrap();
+        git_ok(&root, &["add", "gone.txt"]);
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        assert!(
+            !git_project_files(&root, 10)
+                .unwrap()
+                .contains(&"gone.txt".to_owned())
+        );
+    }
+
+    #[test]
+    fn fallback_project_file_scan_skips_generated_dependency_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("node_modules/package")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("src/build")).unwrap();
+        std::fs::write(root.join("node_modules/package/index.js"), "dependency").unwrap();
+        std::fs::write(root.join("target/debug/app"), "build output").unwrap();
+        std::fs::write(root.join("src/main.rs"), "source").unwrap();
+        std::fs::write(root.join("src/build/util.rs"), "source").unwrap();
+        let files = project_files(root).unwrap();
+        assert!(files.contains(&"src/main.rs".to_owned()));
+        assert!(files.contains(&"src/build/util.rs".to_owned()));
+        assert!(!files.iter().any(|path| path.starts_with("node_modules")));
+        assert!(!files.iter().any(|path| path.starts_with("target")));
     }
 
     #[test]
