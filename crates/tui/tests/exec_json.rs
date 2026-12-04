@@ -182,6 +182,77 @@ fn session_option_rejects_unknown_conflicting_and_cwd_uses() {
 }
 
 #[test]
+fn fork_option_copies_the_session_before_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let perf_pass = "00000000-0000-0000-0000-000000000c03";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--fork",
+            perf_pass,
+            "--account",
+            "codex-personal",
+            "explain the token refresh",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = lines(&output);
+    assert_eq!(lines[0]["type"], "turn_started");
+    assert_eq!(lines[0]["parent"], perf_pass);
+    assert_ne!(lines[0]["session"], perf_pass);
+    assert_eq!(lines.last().unwrap()["type"], "result");
+    assert_eq!(lines.last().unwrap()["success"], true);
+    assert_eq!(lines.last().unwrap()["session"], lines[0]["session"]);
+}
+
+#[test]
+fn fork_option_rejects_unknown_conflicting_and_cwd_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let perf_pass = "00000000-0000-0000-0000-000000000c03";
+    for args in [
+        &[
+            "--json",
+            "--fork",
+            "00000000-0000-0000-0000-00000000dead",
+            "hello",
+        ][..],
+        &[
+            "--json",
+            "--fork",
+            perf_pass,
+            "--account",
+            "codex-work",
+            "hello",
+        ][..],
+        &[
+            "--json",
+            "--fork",
+            perf_pass,
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "hello",
+        ][..],
+        &["--json", "--fork", perf_pass, "--last", "hello"][..],
+        &["--json", "--fork", perf_pass, "--worktree", "hello"][..],
+    ] {
+        let output = exec(dir.path(), args);
+        assert_eq!(output.status.code(), Some(1));
+        let lines = lines(&output);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["type"], "result");
+        assert_eq!(lines[0]["success"], false);
+        assert!(!lines[0]["error"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn worktree_option_creates_a_branch_scoped_session() {
     let dir = tempfile::tempdir().unwrap();
     let output = exec(

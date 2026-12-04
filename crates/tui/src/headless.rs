@@ -24,6 +24,7 @@ pub struct ExecOptions {
     pub attachments: Vec<Attachment>,
     pub session: Option<SessionId>,
     pub last: bool,
+    pub fork: Option<SessionId>,
     pub worktree: bool,
     pub branch: Option<String>,
     pub account: Option<String>,
@@ -96,6 +97,7 @@ enum JsonLine<'a> {
         worktree: bool,
         branch: Option<&'a str>,
         cwd: &'a PathBuf,
+        parent: Option<SessionId>,
     },
     Agent {
         session: SessionId,
@@ -168,7 +170,7 @@ async fn execute(
         .map(str::trim)
         .filter(|requested| !requested.is_empty())
         .map(str::to_ascii_lowercase);
-    if (options.session.is_some() || options.last)
+    if (options.session.is_some() || options.last || options.fork.is_some())
         && let Some(wanted) = &wanted
         && !snapshot
             .accounts
@@ -214,8 +216,26 @@ async fn execute(
     } else {
         None
     };
+    let fork = if let Some(session) = options.fork {
+        let meta = snapshot
+            .sessions
+            .iter()
+            .find(|meta| meta.id == session)
+            .ok_or_else(|| eyre::eyre!("no session matches {session}"))?
+            .clone();
+        if meta.archived {
+            bail!("that session is archived; unarchive it before forking");
+        }
+        if !account_matches_session(&meta) {
+            bail!("session {session} belongs to a different account");
+        }
+        Some(meta)
+    } else {
+        None
+    };
     let default_account = Prefs::load(&options.prefs_path).default_account;
-    let account = if let Some(meta) = &resume {
+    let source = resume.as_ref().or(fork.as_ref());
+    let account = if let Some(meta) = source {
         let slug = snapshot
             .accounts
             .iter()
@@ -241,6 +261,15 @@ async fn execute(
         .await?
     };
     let (session, session_meta) = if let Some(meta) = resume {
+        (meta.id, meta)
+    } else if let Some(parent) = fork {
+        let existing: std::collections::HashSet<SessionId> =
+            snapshot.sessions.iter().map(|session| session.id).collect();
+        engine.commands.send(EngineCommand::ForkSession {
+            session: parent.id,
+            at_turn: None,
+        })?;
+        let meta = wait_for_fork(&mut engine, parent.id, &existing).await?;
         (meta.id, meta)
     } else {
         let project = history::project_id(&options.cwd);
@@ -306,6 +335,7 @@ async fn execute(
             worktree: session_meta.worktree,
             branch: session_meta.branch.as_deref(),
             cwd: &session_meta.cwd,
+            parent: session_meta.parent,
         })?;
     }
 
@@ -418,6 +448,27 @@ async fn execute(
         std::fs::write(path, &*answer)?;
     }
     Ok(if failed.is_some() { 1 } else { 0 })
+}
+
+async fn wait_for_fork(
+    engine: &mut EngineHandle,
+    parent: SessionId,
+    existing: &std::collections::HashSet<SessionId>,
+) -> Result<hl_core::SessionMeta> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        match timeout(Duration::from_secs(1), engine.events.recv()).await {
+            Ok(Some(EngineEvent::SessionUpserted(meta)))
+                if meta.parent == Some(parent) && !existing.contains(&meta.id) =>
+            {
+                return Ok(meta);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while forking the session"),
+            Err(_) => {}
+        }
+    }
+    bail!("session fork timed out")
 }
 
 async fn wait_for_session(

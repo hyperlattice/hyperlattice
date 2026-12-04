@@ -87,6 +87,8 @@ enum CliCommand {
             help = "Continue the most recent session"
         )]
         last: bool,
+        #[arg(long, help = "Fork an existing session instead of creating one")]
+        fork: Option<String>,
         #[arg(long, help = "Run the prompt in a new Git worktree")]
         worktree: bool,
         #[arg(long, help = "Branch name for --worktree")]
@@ -142,6 +144,7 @@ async fn main() -> Result<()> {
             prompt,
             session,
             last,
+            fork,
             worktree,
             branch,
             account,
@@ -165,18 +168,21 @@ async fn main() -> Result<()> {
                 if prompt.trim().is_empty() {
                     bail!("the prompt is empty");
                 }
-                let session = session
-                    .map(|value| {
-                        value
-                            .parse::<SessionId>()
-                            .map_err(|_| eyre!("invalid session id {value}"))
-                    })
-                    .transpose()?;
-                if (session.is_some() || last) && cwd.is_some() {
-                    bail!("--cwd cannot be used with --session or --last; the existing session keeps its working directory");
+                let parse_session = |value: String| {
+                    value
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {value}"))
+                };
+                let session = session.map(parse_session).transpose()?;
+                let fork = fork.map(parse_session).transpose()?;
+                if (session.is_some() || last || fork.is_some()) && cwd.is_some() {
+                    bail!("--cwd cannot be used with --session, --last, or --fork; the existing session keeps its working directory");
                 }
-                if worktree && (session.is_some() || last) {
-                    bail!("--worktree cannot be used with --session or --last");
+                if fork.is_some() && (session.is_some() || last) {
+                    bail!("--fork cannot be used with --session or --last");
+                }
+                if worktree && (session.is_some() || last || fork.is_some()) {
+                    bail!("--worktree cannot be used with --session, --last, or --fork");
                 }
                 if branch.is_some() && !worktree {
                     bail!("--branch requires --worktree");
@@ -186,10 +192,10 @@ async fn main() -> Result<()> {
                     bail!("{} is not a folder", cwd.display());
                 }
                 let attachments = headless::load_attachments(&image, &file)?;
-                Ok((paths, prompt, attachments, cwd, session, last))
+                Ok((paths, prompt, attachments, cwd, session, last, fork))
             }
             .await;
-            let (paths, prompt, attachments, cwd, session, last) = match prepared {
+            let (paths, prompt, attachments, cwd, session, last, fork) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
                     let code = headless::emit_result(None, "", Some(&report.to_string()))?;
@@ -202,7 +208,7 @@ async fn main() -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
-                    scan_history: session.is_some() || last,
+                    scan_history: session.is_some() || last || fork.is_some(),
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: Some(cwd.clone()),
@@ -217,6 +223,7 @@ async fn main() -> Result<()> {
                     attachments,
                     session,
                     last,
+                    fork,
                     worktree,
                     branch,
                     account,
