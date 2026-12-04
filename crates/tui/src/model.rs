@@ -261,11 +261,8 @@ impl Model {
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History { session, events } => {
-                let mut transcript = Transcript::default();
-                for event in &events {
-                    transcript.apply(event);
-                }
-                self.transcripts.insert(session, transcript);
+                self.transcripts
+                    .insert(session, Transcript::from_events(events));
                 self.refresh_attention(session);
             }
             EngineEvent::Launch(_) | EngineEvent::LoginLink { .. } => {}
@@ -283,8 +280,9 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let failed = matches!(&event, AgentEvent::Error(_));
+                self.transcripts.entry(session).or_default().apply(event);
+                if failed {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
@@ -702,5 +700,50 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn history_and_streamed_agent_events_build_the_same_transcript() {
+        let session = SessionId::from_u128(7);
+        let mut events = hl_engine::fake::turn_events("add retry", 1);
+        events.extend(hl_engine::fake::after_permission(true, 1));
+        let mut from_history = Model::new(Utc::now());
+        from_history.apply(EngineEvent::History {
+            session,
+            events: events.clone(),
+        });
+        let mut streamed = Model::new(Utc::now());
+        for event in events {
+            streamed.apply(EngineEvent::Agent { session, event });
+        }
+        assert_eq!(
+            from_history.transcripts.get(&session),
+            streamed.transcripts.get(&session)
+        );
+        assert!(!from_history.transcripts[&session].items.is_empty());
+    }
+
+    #[test]
+    fn history_moves_large_event_payloads_into_the_transcript() {
+        let session = SessionId::from_u128(8);
+        let mut text = String::with_capacity(256 * 1024 + 64);
+        text.push_str(&"y".repeat(256 * 1024));
+        let buffer = text.as_ptr();
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session,
+            events: vec![
+                AgentEvent::UserMessage("load".into()),
+                AgentEvent::TextDelta(text),
+                AgentEvent::TextDelta(" tail".into()),
+            ],
+        });
+        let items = &model.transcripts[&session].items;
+        let Some(crate::transcript::Item::Assistant(stored)) = items.last() else {
+            panic!("expected assistant reply: {items:?}");
+        };
+        assert_eq!(stored.len(), 256 * 1024 + " tail".len());
+        assert!(stored.ends_with(" tail"));
+        assert_eq!(stored.as_ptr(), buffer);
     }
 }

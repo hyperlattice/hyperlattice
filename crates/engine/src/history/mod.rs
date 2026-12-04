@@ -514,7 +514,7 @@ pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
     }
 }
 
-pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
+pub fn truncate(mut events: Vec<AgentEvent>, turn: usize) -> Vec<AgentEvent> {
     let mut seen = 0;
     let mut end = events.len();
     for (index, event) in events.iter().enumerate() {
@@ -526,7 +526,8 @@ pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
             seen += 1;
         }
     }
-    events[..end].to_vec()
+    events.truncate(end);
+    events
 }
 
 fn capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<(usize, bool)> {
@@ -1175,5 +1176,24 @@ mod tests {
         assert!(events.len() <= MAX_EVENTS);
         assert!(matches!(&events[0], AgentEvent::UserMessage(text) if text == "question 600"));
         assert!(matches!(events.last(), Some(AgentEvent::TurnEnded(_))));
+    }
+
+    #[test]
+    fn truncate_keeps_turns_before_the_cutoff_in_place() {
+        let events = vec![
+            AgentEvent::UserMessage("one".into()),
+            AgentEvent::TextDelta("first".into()),
+            AgentEvent::UserMessage("two".into()),
+            AgentEvent::TextDelta("second".into()),
+        ];
+        let buffer = events.as_ptr();
+        let kept = truncate(events.clone(), 1);
+        assert_eq!(kept, events[..2]);
+        let kept = truncate(kept, 1);
+        assert_eq!(kept, events[..2]);
+        assert_eq!(truncate(events.clone(), 5), events);
+        assert!(truncate(events.clone(), 0).is_empty());
+        let reused = truncate(events, 1);
+        assert_eq!(reused.as_ptr(), buffer);
     }
 }
