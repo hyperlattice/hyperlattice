@@ -47,7 +47,7 @@ hyperlattice export <session-id> transcript.jsonl
 hyperlattice export <session-id> -  # Markdown on standard output
 ```
 
-The output extension selects Markdown, HTML, or JSON Lines, matching the interactive `/export` command.
+The output extension selects Markdown, HTML, or JSON Lines, matching the interactive `/export` command. Add `--format markdown`, `--format html`, or `--format jsonl` to override the extension, especially when writing to standard output.
 
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,

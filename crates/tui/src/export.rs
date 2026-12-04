@@ -2,30 +2,65 @@ use crate::transcript::Transcript;
 use hl_core::AgentEvent;
 use std::path::Path;
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum ExportFormat {
+    Markdown,
+    Html,
+    Jsonl,
+}
+
+impl ExportFormat {
+    pub fn from_path(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("html" | "htm") => Self::Html,
+            Some("jsonl" | "ndjson") => Self::Jsonl,
+            _ => Self::Markdown,
+        }
+    }
+}
+
+pub(crate) fn transcript_content_as(
+    transcript: &Transcript,
+    title: &str,
+    cwd: Option<&Path>,
+    format: ExportFormat,
+) -> String {
+    match format {
+        ExportFormat::Html => transcript.to_html(title),
+        ExportFormat::Jsonl => transcript.to_jsonl_with_cwd(title, cwd),
+        ExportFormat::Markdown => transcript.to_markdown(title),
+    }
+}
+
 pub(crate) fn transcript_content(
     transcript: &Transcript,
     title: &str,
     cwd: Option<&Path>,
     path: &Path,
 ) -> String {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("html" | "htm") => transcript.to_html(title),
-        Some("jsonl" | "ndjson") => transcript.to_jsonl_with_cwd(title, cwd),
-        _ => transcript.to_markdown(title),
-    }
+    transcript_content_as(transcript, title, cwd, ExportFormat::from_path(path))
 }
 
-pub fn content(events: &[AgentEvent], title: &str, cwd: Option<&Path>, path: &Path) -> String {
+pub fn content_as(
+    events: &[AgentEvent],
+    title: &str,
+    cwd: Option<&Path>,
+    format: ExportFormat,
+) -> String {
     let mut transcript = Transcript::default();
     for event in events {
         transcript.apply(event);
     }
-    transcript_content(&transcript, title, cwd, path)
+    transcript_content_as(&transcript, title, cwd, format)
+}
+
+pub fn content(events: &[AgentEvent], title: &str, cwd: Option<&Path>, path: &Path) -> String {
+    content_as(events, title, cwd, ExportFormat::from_path(path))
 }
 
 #[cfg(test)]

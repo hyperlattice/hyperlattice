@@ -77,7 +77,16 @@ enum CliCommand {
         folder: Option<PathBuf>,
     },
     #[command(about = "Export an imported session transcript")]
-    Export { session: String, output: PathBuf },
+    Export {
+        session: String,
+        output: PathBuf,
+        #[arg(
+            long,
+            value_enum,
+            help = "Override the format inferred from the output extension"
+        )]
+        format: Option<export::ExportFormat>,
+    },
 }
 
 #[tokio::main]
@@ -104,7 +113,11 @@ async fn main() -> Result<()> {
             )
             .await;
         }
-        Some(CliCommand::Export { session, output }) => {
+        Some(CliCommand::Export {
+            session,
+            output,
+            format,
+        }) => {
             let session = session
                 .parse::<SessionId>()
                 .map_err(|_| eyre!("invalid session id {session}"))?;
@@ -148,7 +161,8 @@ async fn main() -> Result<()> {
                 }
             };
             let _ = engine.commands.send(EngineCommand::Shutdown);
-            let content = export::content(&events, &meta.title, Some(&meta.cwd), &output);
+            let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
+            let content = export::content_as(&events, &meta.title, Some(&meta.cwd), format);
             if output.as_os_str() == "-" {
                 print!("{content}");
             } else {

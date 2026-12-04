@@ -50,6 +50,31 @@ fn export_rejects_unknown_sessions() {
 }
 
 #[test]
+fn export_format_overrides_the_output_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = "00000000-0000-0000-0000-000000000c02";
+    let output_path = dir.path().join("transcript.md");
+    let output = export(
+        dir.path(),
+        &[session, output_path.to_str().unwrap(), "--format", "jsonl"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let content = std::fs::read_to_string(&output_path).unwrap();
+    assert!(
+        content.lines().all(|line| line.starts_with('{')),
+        "{content}"
+    );
+
+    let output = export(dir.path(), &[session, "-", "--format", "html"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("<html") || stdout.contains("<!doctype"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn export_dash_writes_markdown_to_stdout() {
     let dir = tempfile::tempdir().unwrap();
     let output = export(dir.path(), &["00000000-0000-0000-0000-000000000c02", "-"]);
