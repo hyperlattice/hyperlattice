@@ -139,18 +139,22 @@ pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId
         .collect()
 }
 
+fn filter_case(value: &str) -> String {
+    value.to_lowercase().replace('ς', "σ")
+}
+
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
-    let query = state.filter.trim().to_lowercase();
+    let query = filter_case(state.filter.trim());
     let filtering = !query.is_empty();
     let matches = |session: &hl_core::SessionMeta| {
         !filtering
-            || session.title.to_lowercase().contains(&query)
+            || filter_case(&session.title).contains(&query)
             || model
                 .project(session.project)
-                .is_some_and(|project| project.name.to_lowercase().contains(&query))
+                .is_some_and(|project| filter_case(&project.name).contains(&query))
             || model
                 .account(session.account)
-                .is_some_and(|account| account.display_name().to_lowercase().contains(&query))
+                .is_some_and(|account| filter_case(&account.display_name()).contains(&query))
     };
     let mut rows = Vec::new();
     if state.by_account {
@@ -1124,6 +1128,23 @@ mod tests {
         press(&mut state, "enter");
         assert!(render(&state).contains("pricing-table"));
         assert!(render(&state).contains("deploy-preview"));
+    }
+
+    #[test]
+    fn sidebar_filter_matches_greek_sigma_caselessly() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "ΚΟΣΜΟΣ".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        type_text(&mut state, "/filter-text ΚΟΣ");
+        press(&mut state, "enter");
+
+        assert!(render(&state).contains("ΚΟΣΜΟΣ"));
     }
 
     #[test]
