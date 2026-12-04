@@ -1,3 +1,4 @@
+use crate::prefs::Prefs;
 use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
 use hl_core::{
@@ -6,8 +7,48 @@ use hl_core::{
     TokenUsage, UsageState,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+
+const MAX_TAG_LEN: usize = 24;
+
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut normalized = String::new();
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !normalized.is_empty() && !prev_dash {
+                normalized.push('-');
+                prev_dash = true;
+            }
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            if lower.is_alphanumeric() || matches!(lower, '-' | '_' | '/' | '.') {
+                normalized.push(lower);
+                prev_dash = lower == '-';
+            }
+        }
+    }
+    while normalized.ends_with('-') {
+        normalized.pop();
+    }
+    if normalized.is_empty() || normalized.chars().count() > MAX_TAG_LEN {
+        return None;
+    }
+    Some(normalized)
+}
+
+pub fn format_tags(tags: &[String]) -> String {
+    tags.iter()
+        .map(|tag| format!("#{tag}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusMark {
@@ -39,6 +80,7 @@ pub struct Model {
     pub capabilities: HashMap<AccountId, Capabilities>,
     pub configs: HashMap<SessionId, SessionConfig>,
     pub goals: HashMap<SessionId, SessionGoal>,
+    pub tags: HashMap<SessionId, Vec<String>>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
@@ -112,6 +154,7 @@ impl Model {
             capabilities: HashMap::new(),
             configs: HashMap::new(),
             goals: HashMap::new(),
+            tags: HashMap::new(),
             transcripts: HashMap::new(),
             prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
@@ -208,6 +251,7 @@ impl Model {
             }
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
+                self.tags.remove(&session);
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
@@ -240,6 +284,9 @@ impl Model {
                 let id = new.id;
                 self.sessions.retain(|known| known.id != old);
                 upsert(&mut self.sessions, new, |s| s.id);
+                if let Some(tags) = self.tags.remove(&old) {
+                    self.tags.entry(id).or_insert(tags);
+                }
                 self.session_order_revision += 1;
                 if self.active == Some(old) {
                     self.active = Some(id);
@@ -418,6 +465,89 @@ impl Model {
 
     pub fn active_transcript(&self) -> Option<&Transcript> {
         self.active.and_then(|id| self.transcripts.get(&id))
+    }
+
+    pub fn session_tags(&self, session: SessionId) -> &[String] {
+        self.tags
+            .get(&session)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub fn has_tag(&self, session: SessionId, tag: &str) -> bool {
+        self.tags
+            .get(&session)
+            .is_some_and(|tags| tags.iter().any(|existing| existing == tag))
+    }
+
+    pub fn all_tags(&self) -> Vec<(String, usize)> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for session in self.sessions().filter(|meta| !meta.archived) {
+            if let Some(tags) = self.tags.get(&session.id) {
+                for tag in tags {
+                    *counts.entry(tag.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts.into_iter().collect()
+    }
+
+    pub fn add_tag(&mut self, session: SessionId, tag: String) -> bool {
+        let Some(tag) = normalize_tag(&tag) else {
+            return false;
+        };
+        let entry = self.tags.entry(session).or_default();
+        if entry.iter().any(|existing| existing == &tag) {
+            return false;
+        }
+        entry.push(tag);
+        entry.sort();
+        self.session_order_revision += 1;
+        true
+    }
+
+    pub fn remove_tag(&mut self, session: SessionId, tag: &str) -> bool {
+        let Some(tag) = normalize_tag(tag) else {
+            return false;
+        };
+        let Some(entry) = self.tags.get_mut(&session) else {
+            return false;
+        };
+        let before = entry.len();
+        entry.retain(|existing| existing != &tag);
+        if entry.len() == before {
+            return false;
+        }
+        if entry.is_empty() {
+            self.tags.remove(&session);
+        }
+        self.session_order_revision += 1;
+        true
+    }
+
+    pub fn apply_tag_prefs(&mut self, prefs: &Prefs) {
+        self.tags.clear();
+        for (&session, raw_tags) in &prefs.session_tags {
+            let mut normalized: Vec<String> = raw_tags
+                .iter()
+                .filter_map(|tag| normalize_tag(tag))
+                .collect();
+            normalized.sort();
+            normalized.dedup();
+            if !normalized.is_empty() {
+                self.tags.insert(session, normalized);
+            }
+        }
+        self.session_order_revision += 1;
+    }
+
+    pub fn write_tag_prefs(&self, prefs: &mut Prefs) {
+        prefs.session_tags = self
+            .tags
+            .iter()
+            .filter(|(_, tags)| !tags.is_empty())
+            .map(|(&session, tags)| (session, tags.clone()))
+            .collect();
     }
 
     pub fn status_of(&self, session: SessionId) -> SessionStatus {
@@ -712,5 +842,55 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn session_tags_normalize_migrate_and_round_trip_through_prefs() {
+        assert_eq!(normalize_tag(" #Bug Fix "), Some("bug-fix".into()));
+        assert_eq!(normalize_tag("PR/123"), Some("pr/123".into()));
+        assert_eq!(normalize_tag("   #  "), None);
+        assert_eq!(normalize_tag(&"a".repeat(25)), None);
+
+        let proj = project(1, "app");
+        let first = session(10, proj.id, 5, false);
+        let second = session(11, proj.id, 10, false);
+        let replaced = session(12, proj.id, 1, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![first.clone(), second.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+
+        assert!(model.add_tag(first.id, "#Urgent".into()));
+        assert!(!model.add_tag(first.id, "urgent".into()));
+        assert!(model.add_tag(first.id, "bug".into()));
+        assert!(model.add_tag(second.id, "bug".into()));
+        assert_eq!(model.session_tags(first.id), &["bug", "urgent"]);
+        assert_eq!(
+            model.all_tags(),
+            vec![("bug".into(), 2), ("urgent".into(), 1)]
+        );
+
+        let mut prefs = Prefs::default();
+        model.write_tag_prefs(&mut prefs);
+        let mut reloaded = Model::new(Utc::now());
+        reloaded.apply_tag_prefs(&prefs);
+        assert_eq!(reloaded.session_tags(first.id), &["bug", "urgent"]);
+
+        model.apply(EngineEvent::SessionReplaced {
+            old: first.id,
+            new: replaced.clone(),
+        });
+        assert!(model.session_tags(first.id).is_empty());
+        assert_eq!(model.session_tags(replaced.id), &["bug", "urgent"]);
+
+        assert!(model.remove_tag(replaced.id, "bug"));
+        assert_eq!(model.session_tags(replaced.id), &["urgent"]);
+        model.apply(EngineEvent::SessionRemoved(replaced.id));
+        assert!(model.session_tags(replaced.id).is_empty());
     }
 }

@@ -173,6 +173,16 @@ fn left_items(model: &Model, layout: &Layout, theme: &Theme, area: Rect, limit: 
         };
         add(label, Role::TextMuted, false, Some("git.branch"), GAP);
     }
+    let tags = model.session_tags(session.id);
+    if !tags.is_empty() {
+        add(
+            crate::model::format_tags(tags),
+            Role::Accent,
+            false,
+            Some("session.tag"),
+            GAP,
+        );
+    }
     items
 }
 

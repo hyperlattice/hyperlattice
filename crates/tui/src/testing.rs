@@ -25,7 +25,20 @@ pub fn empty(width: u16, height: u16) -> AppState {
 }
 
 pub fn booted(width: u16, height: u16) -> AppState {
-    let mut state = empty(width, height);
+    booted_with_prefs(width, height, Prefs::default())
+}
+
+pub fn booted_with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
+    let (actions, _) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = AppState::new(AppOptions {
+        theme: Theme::dark(),
+        themes: vec!["dark".into(), "light".into()],
+        keymap: Keymap::defaults(),
+        prefs,
+        size: (width, height),
+        now: now(),
+        actions,
+    });
     for event in hl_engine::fake::fixture(now()).startup_events() {
         update(&mut state, Action::Engine(event));
     }

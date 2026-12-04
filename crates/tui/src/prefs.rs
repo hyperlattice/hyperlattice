@@ -1,5 +1,6 @@
 use hl_core::{AccountId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,7 @@ pub struct Prefs {
     pub scoped_models: Vec<String>,
     pub status_line: Option<Vec<String>>,
     pub presets: Vec<Preset>,
+    pub session_tags: BTreeMap<SessionId, Vec<String>>,
 }
 
 impl Default for Prefs {
@@ -57,6 +59,7 @@ impl Default for Prefs {
             scoped_models: Vec::new(),
             status_line: None,
             presets: Vec::new(),
+            session_tags: BTreeMap::new(),
         }
     }
 }
@@ -132,6 +135,10 @@ mod tests {
                 permission: None,
                 fast: false,
             }],
+            session_tags: BTreeMap::from([(
+                SessionId::from_u128(11),
+                vec!["bug".into(), "urgent".into()],
+            )]),
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);

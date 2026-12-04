@@ -189,12 +189,27 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
             .flat_map(|(project, sessions)| {
                 let detail: Arc<str> = Arc::from(format!("Session / {}", project.name));
                 let search_prefix = format!("Session / {} ", project.name);
-                sessions.into_iter().map(move |session| Entry {
-                    search: Some(Arc::from(format!("{}{}", search_prefix, session.title))),
-                    label: session.title.clone(),
-                    detail: Arc::clone(&detail),
-                    command: Command::with_arg("session.select", session.id.to_string()),
-                    order: 0,
+                sessions.into_iter().map(move |session| {
+                    let tags = model.session_tags(session.id);
+                    let (detail, search) = if tags.is_empty() {
+                        (
+                            Arc::clone(&detail),
+                            Arc::from(format!("{}{}", search_prefix, session.title)),
+                        )
+                    } else {
+                        let tag_text = crate::model::format_tags(tags);
+                        (
+                            Arc::from(format!("{detail}  {tag_text}")),
+                            Arc::from(format!("{}{} {}", search_prefix, session.title, tag_text)),
+                        )
+                    };
+                    Entry {
+                        search: Some(search),
+                        label: session.title.clone(),
+                        detail,
+                        command: Command::with_arg("session.select", session.id.to_string()),
+                        order: 0,
+                    }
                 })
             });
         let settings = Page::ALL
@@ -687,5 +702,26 @@ mod tests {
             .apply(hl_core::EngineEvent::SessionUpserted(renamed));
 
         assert!(render(&state).contains("palette-cache-probe"));
+    }
+
+    #[test]
+    fn palette_shows_and_matches_session_tags() {
+        let mut state = booted(120, 30);
+        let target = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+        assert!(state.model.add_tag(target, "billing".into()));
+
+        press(&mut state, "ctrl+p");
+        type_text(&mut state, "#billing");
+        let screen = render(&state);
+        assert!(screen.contains("pricing-table"), "{screen}");
+        assert!(screen.contains("#billing"), "{screen}");
+
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(target));
     }
 }
