@@ -253,25 +253,25 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     };
     let query = state.query.clone();
     let direct = plain_fuzzy && query.len() >= 2;
-    let mut matches: Vec<(u32, usize)> = if direct {
-        if base.len() >= 512 {
-            base.indices
-                .par_iter()
-                .filter_map(|index| {
-                    let entry = &base.entries[*index];
-                    direct_rank(entry, &query).map(|rank| (rank, entry.order))
-                })
-                .collect()
-        } else {
-            base.iter()
-                .filter_map(|entry| direct_rank(entry, &query).map(|rank| (rank, entry.order)))
-                .collect()
-        }
+    let small = entries.len() <= u32::MAX as usize;
+    let mut keys: Vec<u64> = if direct && small {
+        base.iter()
+            .filter_map(|entry| {
+                direct_rank(entry, &query).map(|rank| packed_key(rank, entry.order))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut matches: Vec<(u32, usize)> = if direct && !small {
+        base.iter()
+            .filter_map(|entry| direct_rank(entry, &query).map(|rank| (rank, entry.order)))
+            .collect()
     } else {
         Vec::new()
     };
     let mut fuzzy = false;
-    if matches.is_empty() {
+    if keys.is_empty() && matches.is_empty() {
         fuzzy = true;
         let score = |entry: &Arc<Entry>, matcher: &mut Matcher, chars: &mut Vec<char>| {
             let mut score = |text: &str| pattern.score(Utf32Str::new(text, chars), matcher);
@@ -287,7 +287,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
             fuzzy_identity = MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
             &fuzzy_identity
         };
-        matches = if fuzzy_base.len() >= 512 {
+        let scored: Vec<(u32, usize)> = if fuzzy_base.len() >= 512 {
             fuzzy_base
                 .indices
                 .par_iter()
@@ -305,12 +305,23 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
                 .filter_map(|entry| score(entry, &mut matcher, &mut chars))
                 .collect()
         };
+        if small {
+            keys = scored
+                .into_iter()
+                .map(|(rank, order)| packed_key(rank, order))
+                .collect();
+        } else {
+            matches = scored;
+        }
     }
-    matches.sort_by_key(|(rank, order)| (std::cmp::Reverse(*rank), *order));
-    let matches = MatchList::new(
-        Arc::clone(&entries),
-        matches.into_iter().map(|(_, order)| order).collect(),
-    );
+    let orders: Vec<usize> = if small {
+        keys.sort_unstable();
+        keys.into_iter().map(unpacked_order).collect()
+    } else {
+        matches.sort_by_key(|(rank, order)| (std::cmp::Reverse(*rank), *order));
+        matches.into_iter().map(|(_, order)| order).collect()
+    };
+    let matches = MatchList::new(Arc::clone(&entries), orders);
     *state.entries.borrow_mut() = Some(EntryCache {
         commands: command_revision,
         sessions: session_revision,
@@ -320,6 +331,15 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         matches: matches.clone(),
     });
     matches
+}
+
+fn packed_key(rank: u32, order: usize) -> u64 {
+    (u64::from(u32::MAX - rank) << 32)
+        | u64::from(u32::try_from(order).expect("palette order fits in u32"))
+}
+
+fn unpacked_order(key: u64) -> usize {
+    (key & u64::from(u32::MAX)) as usize
 }
 
 fn bounds(area: Rect, count: usize) -> Rect {
@@ -587,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_direct_matches_equal_fresh_query_results() {
+    fn direct_matches_equal_fresh_query_results() {
         let mut state = booted(100, 30);
         let account = state.model.accounts[0].id;
         let project = state.model.projects().next().unwrap().id;
