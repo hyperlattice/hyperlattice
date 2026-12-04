@@ -1040,11 +1040,12 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                             .map(|line| Line::styled(format!("    {line}"), theme.fg(Role::Text))),
                     ),
                     ToolContent::Diff(diff) => body.extend(diff_lines(diff, theme)),
-                    ToolContent::Terminal {
-                        command,
-                        output,
-                        exit_code,
-                    } => {
+                    ToolContent::Terminal(terminal) => {
+                        let hl_core::TerminalOutput {
+                            command,
+                            output,
+                            exit_code,
+                        } = terminal.as_ref();
                         body.push(Line::styled(
                             format!("    $ {command}"),
                             theme.fg(Role::MarkdownCode),

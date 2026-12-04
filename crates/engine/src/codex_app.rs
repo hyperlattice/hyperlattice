@@ -8,8 +8,8 @@ use hl_core::{
     AccountId, AgentEvent, AgentQuestion, Attachment, EngineEvent, FileDiff, ModelInfo,
     PermissionKind, PermissionOption, PlanItem, PlanStatus, ProviderError, QuestionOption,
     RequestId, ReviewFinding, ReviewResult, ReviewTarget, SessionConfig, SessionId, SessionSetting,
-    SessionStatus, StopReason, TokenUsage, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus,
-    ToolUpdate,
+    SessionStatus, StopReason, TerminalOutput, TokenUsage, ToolCall, ToolCallId, ToolContent,
+    ToolKind, ToolStatus, ToolUpdate,
 };
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -849,13 +849,13 @@ impl Client {
             "item/commandExecution/outputDelta" => {
                 let item = params.item_id.as_deref().unwrap_or_default();
                 let delta = params.delta.as_deref().unwrap_or_default();
-                if let Some((command, output)) = self.tools.get_mut(item) {
-                    output.push_str(delta);
-                    let content = vec![ToolContent::Terminal {
-                        command: command.clone(),
-                        output: clip_tail(output, MAX_TOOL_OUTPUT),
+                if let Some(state) = self.tools.get_mut(item) {
+                    state.truncated |= push_tail(&mut state.output, delta, MAX_TOOL_OUTPUT);
+                    let content = vec![ToolContent::Terminal(Box::new(TerminalOutput {
+                        command: state.command.clone(),
+                        output: state.streamed_output(),
                         exit_code: None,
-                    }];
+                    }))];
                     self.emit(AgentEvent::ToolUpdate(ToolUpdate {
                         id: ToolCallId::new(item),
                         status: None,
@@ -906,11 +906,11 @@ impl Client {
                 let delta = text("delta").to_owned();
                 if let Some(state) = self.tools.get_mut(&item) {
                     state.truncated |= push_tail(&mut state.output, &delta, MAX_TOOL_OUTPUT);
-                    let content = vec![ToolContent::Terminal {
+                    let content = vec![ToolContent::Terminal(Box::new(TerminalOutput {
                         command: state.command.clone(),
                         output: state.streamed_output(),
                         exit_code: None,
-                    }];
+                    }))];
                     self.emit(AgentEvent::ToolUpdate(ToolUpdate {
                         id: ToolCallId::new(item),
                         status: None,
@@ -1083,7 +1083,7 @@ impl Client {
                     || state.streamed_output(),
                     |output| clip_tail(output, MAX_TOOL_OUTPUT),
                 );
-                vec![ToolContent::Terminal {
+                vec![ToolContent::Terminal(Box::new(TerminalOutput {
                     command: item["command"]
                         .as_str()
                         .map_or(state.command, str::to_owned),
@@ -1091,7 +1091,7 @@ impl Client {
                     exit_code: item["exitCode"]
                         .as_i64()
                         .and_then(|code| i32::try_from(code).ok()),
-                }]
+                }))]
             }
             "mcpToolCall" => item
                 .pointer("/error/message")
@@ -1263,7 +1263,7 @@ fn describe(item: &Value) -> Option<(ToolKind, String, Vec<ToolContent>)> {
             let content = changes
                 .iter()
                 .filter_map(file_diff)
-                .map(ToolContent::Diff)
+                .map(|diff| ToolContent::Diff(Box::new(diff)))
                 .collect();
             (
                 ToolKind::Edit,
@@ -2025,25 +2025,24 @@ mod tests {
         let AgentEvent::ToolUpdate(large) = watch.agent().await else {
             panic!("expected large streamed output");
         };
-        let Some(ToolContent::Terminal { output, .. }) =
-            large.content.as_ref().and_then(|c| c.first())
+        let Some(ToolContent::Terminal(terminal)) = large.content.as_ref().and_then(|c| c.first())
         else {
             panic!("expected terminal content");
         };
-        assert!(output.starts_with('…'));
-        assert!(output.ends_with("tail"));
-        assert!(output.len() <= MAX_TOOL_OUTPUT + '…'.len_utf8());
+        assert!(terminal.output.starts_with('…'));
+        assert!(terminal.output.ends_with("tail"));
+        assert!(terminal.output.len() <= MAX_TOOL_OUTPUT + '…'.len_utf8());
         let AgentEvent::ToolUpdate(done) = watch.agent().await else {
             panic!("expected the finished command");
         };
         assert_eq!(done.status, Some(ToolStatus::Completed));
         assert_eq!(
             done.content,
-            Some(vec![ToolContent::Terminal {
+            Some(vec![ToolContent::Terminal(Box::new(TerminalOutput {
                 command: "echo hi > hello.txt".into(),
                 output: "hi\n".into(),
                 exit_code: Some(0),
-            }])
+            }))])
         );
         let AgentEvent::ToolCall(edit) = watch.agent().await else {
             panic!("expected the edit tool call");
@@ -2057,11 +2056,11 @@ mod tests {
         };
         assert_eq!(
             edited.content,
-            Some(vec![ToolContent::Diff(FileDiff {
+            Some(vec![ToolContent::Diff(Box::new(FileDiff {
                 path: "src/lib.rs".into(),
                 old_text: Some("old\n".into()),
                 new_text: "new\n".into(),
-            })])
+            }))])
         );
         assert_eq!(
             watch.agent().await,

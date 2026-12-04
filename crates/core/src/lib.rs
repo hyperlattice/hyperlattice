@@ -11,7 +11,8 @@ pub use agent::{
     AgentEvent, AgentQuestion, FileDiff, McpServerStatus, McpState, PermissionKind,
     PermissionOption, PlanDecision, PlanItem, PlanProposal, PlanStatus, ProviderError,
     QuestionOption, RevertScope, ReviewFinding, ReviewResult, ReviewTarget, SessionGoal,
-    StopReason, SubagentInfo, TokenUsage, ToolCall, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    StopReason, SubagentInfo, TerminalOutput, TokenUsage, ToolCall, ToolContent, ToolKind,
+    ToolStatus, ToolUpdate,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use ids::{AccountId, ProjectId, RequestId, SessionId, ToolCallId};
