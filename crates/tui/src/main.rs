@@ -169,15 +169,22 @@ fn install_completion(
     let Some(home) = dirs::home_dir() else {
         bail!("home folder unavailable");
     };
+    let xdg_data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("share"));
+    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
     let path = match shell {
-        clap_complete::Shell::Bash => home
-            .join(".local")
-            .join("share")
-            .join("bash-completion")
+        clap_complete::Shell::Bash => std::env::var_os("BASH_COMPLETION_USER_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| xdg_data.join("bash-completion"))
             .join("completions")
             .join("hyperlattice"),
-        clap_complete::Shell::Fish => home
-            .join(".config")
+        clap_complete::Shell::Fish => xdg_config
             .join("fish")
             .join("completions")
             .join("hyperlattice.fish"),
@@ -195,6 +202,19 @@ fn install_completion(
         .parent()
         .ok_or_else(|| eyre!("completion path has no parent"))?;
     std::fs::create_dir_all(parent)?;
+    if let Ok(existing) = std::fs::read(&path)
+        && existing != registration
+        && let Some(file_name) = path.file_name()
+    {
+        let mut backup_name = file_name.to_os_string();
+        backup_name.push(".backup");
+        let backup = path.with_file_name(backup_name);
+        std::fs::write(&backup, existing)?;
+        eprintln!(
+            "Existing completions were backed up to {}.",
+            backup.display()
+        );
+    }
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(&registration)?;
     file.as_file().sync_all()?;
