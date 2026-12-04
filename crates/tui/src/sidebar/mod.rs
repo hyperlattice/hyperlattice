@@ -1117,13 +1117,13 @@ mod tests {
         assert!(render(&state).contains("pricing-table"));
         assert!(render(&state).contains("deploy-preview"));
 
-        type_text(&mut state, "/filter-text pricing");
+        type_text(&mut state, "/filter pricing");
         press(&mut state, "enter");
         assert!(render(&state).contains("pricing-table"));
         assert!(!render(&state).contains("deploy-preview"));
         assert!(render(&state).contains("Chats /pricing"));
 
-        type_text(&mut state, "/filter-text");
+        type_text(&mut state, "/filter");
         press(&mut state, "enter");
         press(&mut state, "ctrl+u");
         type_text(&mut state, "tui");
@@ -1131,7 +1131,7 @@ mod tests {
         assert!(render(&state).contains("tui-plan"));
         assert!(!render(&state).contains("pricing-table"));
 
-        type_text(&mut state, "/filter-text no-such-chat");
+        type_text(&mut state, "/filter no-such-chat");
         press(&mut state, "enter");
         assert!(render(&state).contains("No chats match"));
 
@@ -1152,7 +1152,7 @@ mod tests {
             .model
             .apply(hl_core::EngineEvent::SessionUpserted(renamed));
 
-        type_text(&mut state, "/filter-text ΚΟΣ");
+        type_text(&mut state, "/filter ΚΟΣ");
         press(&mut state, "enter");
 
         assert!(render(&state).contains("ΚΟΣΜΟΣ"));
@@ -1179,7 +1179,7 @@ mod tests {
         );
         assert!(!render(&state).contains("pricing-table"));
 
-        type_text(&mut state, "/filter-text pricing");
+        type_text(&mut state, "/filter pricing");
         press(&mut state, "enter");
         assert!(render(&state).contains("pricing-table"));
         update(
@@ -1199,7 +1199,7 @@ mod tests {
     fn left_on_a_filtered_chat_selects_its_parent_project() {
         let mut state = booted(100, 30);
         press(&mut state, "ctrl+b");
-        type_text(&mut state, "/filter-text pricing");
+        type_text(&mut state, "/filter pricing");
         press(&mut state, "enter");
         state.focus = crate::app::Focus::Sidebar;
         let chat = rows(&state.sidebar, &state.model)
@@ -1224,7 +1224,7 @@ mod tests {
         let mut state = booted(100, 30);
         press(&mut state, "ctrl+b");
         update(&mut state, Action::Command(Command::new("sidebar.group")));
-        type_text(&mut state, "/filter-text pricing");
+        type_text(&mut state, "/filter pricing");
         press(&mut state, "enter");
         state.focus = crate::app::Focus::Sidebar;
         let rows = rows(&state.sidebar, &state.model);

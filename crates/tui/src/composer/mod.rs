@@ -2812,7 +2812,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
-    ("filter-text", "sidebar.filter"),
+    ("filter", "sidebar.filter"),
     ("clear-filter", "sidebar.clearFilter"),
     ("context", "inspector.context"),
     ("mcp", "inspector.mcp"),
