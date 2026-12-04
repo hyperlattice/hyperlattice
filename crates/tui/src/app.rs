@@ -10,7 +10,7 @@ use crate::{
     composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
     terminal, transcript, tree, ui,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, LoginMethod,
     NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId, ProviderId,
@@ -21,7 +21,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -273,6 +273,13 @@ struct ResumePickerCache {
     items: Arc<[picker::Item]>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingGlobalSearch {
+    query: String,
+    waiting: HashSet<SessionId>,
+    deadline: DateTime<Utc>,
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -312,6 +319,10 @@ pub struct AppState {
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
     resume_picker_cache: RefCell<Option<ResumePickerCache>>,
+    pending_global_search: Option<PendingGlobalSearch>,
+    last_global_search: Option<String>,
+    global_search_dirty: bool,
+    search_preloaded_histories: HashSet<SessionId>,
 }
 
 macro_rules! cx {
@@ -388,6 +399,10 @@ impl AppState {
             context_alerts: HashMap::new(),
             auto_verify: options.prefs.auto_verify,
             resume_picker_cache: RefCell::new(None),
+            pending_global_search: None,
+            last_global_search: None,
+            global_search_dirty: false,
+            search_preloaded_histories: HashSet::new(),
         };
         state.relayout();
         state
@@ -649,6 +664,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("session.inbox", "Session: inbox of chats needing attention"),
         ("session.resume", "Session: resume"),
+        ("session.search", "Session: search all chats"),
         ("session.prev", "Session: previous"),
         ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
@@ -829,7 +845,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         }
         Action::Tick(now) => {
             state.model.now = now;
-            notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state))
+            let mut actions = notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state));
+            actions.extend(pump_pending_global_search(state, None));
+            actions.extend(flush_global_search_refresh(state));
+            actions
         }
         Action::Engine(event) => on_engine(state, event),
         Action::Command(command) => on_command(state, command),
@@ -1336,6 +1355,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             .map_or_else(|| "A session".to_owned(), |meta| meta.title.clone())
     };
     let mut touches_active = false;
+    let history_session = match &event {
+        EngineEvent::History { session, .. } => Some(*session),
+        _ => None,
+    };
     match &event {
         EngineEvent::Notice(notice) => follow_ups.push(Action::Notify(notice.clone())),
         EngineEvent::Launch(launch) => {
@@ -1505,6 +1528,14 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         _ => None,
     };
     state.model.apply(event);
+    if history_session.is_some() {
+        follow_ups.extend(pump_pending_global_search(state, history_session));
+        if state.last_global_search.is_some()
+            && picker::has_open_purpose(&state.picker, &Purpose::GlobalSearchResult)
+        {
+            state.global_search_dirty = true;
+        }
+    }
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
         && state.auto_verify.iter().any(|cwd| cwd == &meta.cwd)
@@ -1591,7 +1622,8 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
         Action::Sidebar(sidebar::Msg::Reveal(session)),
         Action::Effect(Effect::SavePrefs),
     ];
-    if !state.model.transcripts.contains_key(&session) {
+    let search_preloaded = state.search_preloaded_histories.remove(&session);
+    if !state.model.transcripts.contains_key(&session) || search_preloaded {
         actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
             session,
         })));
@@ -1971,6 +2003,197 @@ fn resume_picker_items(state: &AppState) -> Arc<[picker::Item]> {
         items: Arc::clone(&items),
     });
     items
+}
+
+fn search_snippet(text: &str, lower_query: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let at = lower.find(lower_query)?;
+    let match_end = at + lower_query.len();
+    let start = lower[..at]
+        .char_indices()
+        .rev()
+        .nth(30)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let end = lower[match_end..]
+        .char_indices()
+        .nth(60)
+        .map(|(index, _)| match_end + index)
+        .unwrap_or(lower.len());
+    let source = text.get(start..end).unwrap_or(&lower[start..end]);
+    let mut snippet = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < lower.len() {
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
+fn transcript_search_snippet(
+    transcript: &transcript::Transcript,
+    lower_query: &str,
+) -> Option<String> {
+    transcript.items.iter().find_map(|item| {
+        use transcript::Item;
+        match item {
+            Item::User(text)
+            | Item::Assistant(text)
+            | Item::Thought(text)
+            | Item::StatusNote(text) => search_snippet(text, lower_query),
+            Item::Shell {
+                command, output, ..
+            } => {
+                search_snippet(command, lower_query).or_else(|| search_snippet(output, lower_query))
+            }
+            Item::Tool(call) => search_snippet(&call.title, lower_query).or_else(|| {
+                call.content.iter().find_map(|part| match part {
+                    hl_core::ToolContent::Text(text) => search_snippet(text, lower_query),
+                    hl_core::ToolContent::Diff(diff) => search_snippet(&diff.new_text, lower_query)
+                        .or_else(|| {
+                            diff.old_text
+                                .as_deref()
+                                .and_then(|old| search_snippet(old, lower_query))
+                        }),
+                    hl_core::ToolContent::Terminal(terminal) => {
+                        search_snippet(&terminal.command, lower_query)
+                            .or_else(|| search_snippet(&terminal.output, lower_query))
+                    }
+                })
+            }),
+            Item::Error(error) => search_snippet(&error.message, lower_query),
+            Item::Diff(diff) => search_snippet(&diff.new_text, lower_query).or_else(|| {
+                diff.old_text
+                    .as_deref()
+                    .and_then(|old| search_snippet(old, lower_query))
+            }),
+            _ => None,
+        }
+    })
+}
+
+fn global_search_results(state: &AppState, query: &str) -> Vec<picker::Item> {
+    let lower_query = query.to_lowercase();
+    let mut sessions: Vec<_> = state.model.sessions().collect();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+    let mut content = Vec::new();
+    let mut titles = Vec::new();
+    for session in sessions {
+        let project = state
+            .model
+            .project(session.project)
+            .map(|project| project.name.as_str())
+            .unwrap_or("unknown project");
+        let detail = if session.title.to_lowercase().contains(&lower_query) {
+            Some(format!("title match · {project}"))
+        } else {
+            state
+                .model
+                .transcripts
+                .get(&session.id)
+                .and_then(|transcript| transcript_search_snippet(transcript, &lower_query))
+                .map(|snippet| format!("{project} · {snippet}"))
+        };
+        let Some(detail) = detail else { continue };
+        let title_match = detail.starts_with("title match");
+        let item = picker::Item::new(session.id.to_string(), &session.title).detail(detail);
+        if title_match {
+            titles.push(item);
+        } else {
+            content.push(item);
+        }
+    }
+    titles.extend(content);
+    titles.truncate(200);
+    titles
+}
+
+fn flush_global_search_refresh(state: &mut AppState) -> Vec<Action> {
+    if !state.global_search_dirty {
+        return Vec::new();
+    }
+    state.global_search_dirty = false;
+    let Some(query) = state.last_global_search.clone() else {
+        return Vec::new();
+    };
+    if !picker::has_open_purpose(&state.picker, &Purpose::GlobalSearchResult) {
+        return Vec::new();
+    }
+    vec![Action::Picker(picker::Msg::ReplaceSearch {
+        purpose: Purpose::GlobalSearchResult,
+        items: global_search_results(state, &query),
+    })]
+}
+
+fn pump_pending_global_search(state: &mut AppState, loaded: Option<SessionId>) -> Vec<Action> {
+    let ready = {
+        let Some(pending) = state.pending_global_search.as_mut() else {
+            return Vec::new();
+        };
+        if let Some(session) = loaded {
+            pending.waiting.remove(&session);
+        }
+        pending.waiting.is_empty() || state.model.now >= pending.deadline
+    };
+    if !ready {
+        return Vec::new();
+    }
+    let pending = state
+        .pending_global_search
+        .take()
+        .expect("pending global search");
+    state.last_global_search = Some(pending.query.clone());
+    open_global_search(state, &pending.query)
+}
+
+fn start_global_search(state: &mut AppState, query: &str) -> Vec<Action> {
+    let missing: Vec<_> = state
+        .model
+        .sessions()
+        .filter(|session| !state.model.transcripts.contains_key(&session.id))
+        .map(|session| session.id)
+        .collect();
+    if missing.is_empty() {
+        state.last_global_search = Some(query.to_owned());
+        return open_global_search(state, query);
+    }
+    state
+        .search_preloaded_histories
+        .extend(missing.iter().copied());
+    state.pending_global_search = Some(PendingGlobalSearch {
+        query: query.to_owned(),
+        waiting: missing.iter().copied().collect(),
+        deadline: state.model.now + Duration::seconds(2),
+    });
+    let mut actions = vec![notice(
+        NoticeLevel::Info,
+        "Loading chat history for search…",
+    )];
+    actions.extend(
+        missing
+            .into_iter()
+            .map(|session| Action::Effect(Effect::Engine(EngineCommand::LoadHistory { session }))),
+    );
+    actions
+}
+
+fn open_global_search(state: &AppState, query: &str) -> Vec<Action> {
+    let items = global_search_results(state, query);
+    if items.is_empty() {
+        return vec![notice(
+            NoticeLevel::Info,
+            format!("No chats match {query:?}."),
+        )];
+    }
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!("Chats matching {query:?}"),
+        kind: picker::Kind::Search {
+            items: items.into_iter().collect(),
+            initial: String::new(),
+        },
+        purpose: Purpose::GlobalSearchResult,
+    })]
 }
 
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
@@ -2645,6 +2868,16 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             })],
         }),
         "session.prev" => step_session(-1).map(|action| vec![action]),
+        "session.search" => match command.arg.as_deref().map(str::trim) {
+            Some(query) if !query.is_empty() => Some(start_global_search(state, query)),
+            _ => Some(vec![Action::OpenPicker(picker::Spec {
+                title: "Search all chats".into(),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::GlobalSearch,
+            })]),
+        },
         "session.resume" => {
             let items = resume_picker_items(state);
             Some(vec![Action::OpenPicker(picker::Spec {
@@ -3280,7 +3513,12 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 title: value,
             }))]
         }
-        Purpose::ResumeSession => vec![Action::Command(Command::with_arg("session.select", value))],
+        Purpose::GlobalSearch if !value.trim().is_empty() => {
+            start_global_search(state, value.trim())
+        }
+        Purpose::GlobalSearchResult | Purpose::ResumeSession => {
+            vec![Action::Command(Command::with_arg("session.select", value))]
+        }
         Purpose::UnarchiveSession => value
             .parse::<SessionId>()
             .ok()
@@ -3447,7 +3685,8 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::RemoveAccount(account) if value == "remove" => {
             engine(EngineCommand::RemoveAccount { account })
         }
-        Purpose::RenameSession(_)
+        Purpose::GlobalSearch
+        | Purpose::RenameSession(_)
         | Purpose::DeleteSession(_)
         | Purpose::AddProject
         | Purpose::RemoveProject(_)
@@ -4767,6 +5006,212 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::RunVerification { .. })),
             "{effects:?}"
         );
+    }
+
+    fn mark_histories_loaded(state: &mut AppState) {
+        let sessions: Vec<_> = state.model.sessions().map(|session| session.id).collect();
+        for session in sessions {
+            state.model.transcripts.entry(session).or_default();
+        }
+    }
+
+    #[test]
+    fn search_all_finds_transcript_text_and_jumps_to_the_chat() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        let title = state
+            .model
+            .session(target)
+            .expect("target session")
+            .title
+            .clone();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: target,
+                event: AgentEvent::TextDelta("a needle in another chat".into()),
+            }),
+        );
+
+        type_text(&mut state, "/search-all needle");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("Chats matching"));
+        assert!(screen.contains(&title));
+
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(target));
+    }
+
+    #[test]
+    fn search_all_waits_for_unloaded_history() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        state.model.transcripts.remove(&target);
+
+        type_text(&mut state, "/search-all zxqneedle");
+        press(&mut state, "enter");
+        assert!(!render(&state).contains("Chats matching"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: target,
+                events: vec![AgentEvent::UserMessage(
+                    "zxqneedle in unloaded history".into(),
+                )],
+            }),
+        );
+        assert!(render(&state).contains("Chats matching"));
+    }
+
+    #[test]
+    fn search_all_updates_late_history_and_reloads_cached_chat_on_open() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let first = state.model.sessions().nth(1).expect("first session").id;
+        let late = state.model.sessions().nth(2).expect("late session").id;
+        let late_title = state
+            .model
+            .session(late)
+            .expect("late session")
+            .title
+            .clone();
+        state.model.transcripts.remove(&first);
+        state.model.transcripts.remove(&late);
+
+        type_text(&mut state, "/search-all zxqneedle");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: first,
+                events: vec![AgentEvent::UserMessage("zxqneedle arrived first".into())],
+            }),
+        );
+        let expired = state.model.now + Duration::seconds(3);
+        update(&mut state, Action::Tick(expired));
+        assert!(render(&state).contains("Chats matching"));
+        assert!(!render(&state).contains(&late_title));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: late,
+                events: vec![AgentEvent::UserMessage("zxqneedle arrived late".into())],
+            }),
+        );
+        assert!(!render(&state).contains(&late_title));
+        update(
+            &mut state,
+            Action::Tick(expired + Duration::milliseconds(200)),
+        );
+        assert!(render(&state).contains(&late_title));
+
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::LoadHistory { session }) if *session == late
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn search_all_late_matches_do_not_displace_the_selected_chat() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let first = state.model.sessions().nth(1).expect("first session").id;
+        let late = state.model.sessions().nth(2).expect("late session").id;
+        state.model.transcripts.remove(&first);
+        state.model.transcripts.remove(&late);
+
+        type_text(&mut state, "/search-all zxqneedle");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: first,
+                events: vec![AgentEvent::UserMessage("zxqneedle content match".into())],
+            }),
+        );
+        let expired = state.model.now + Duration::seconds(3);
+        update(&mut state, Action::Tick(expired));
+        assert!(render(&state).contains("Chats matching"));
+
+        let mut late_meta = state.model.session(late).expect("late session").clone();
+        late_meta.updated_at = state.model.now + Duration::minutes(1);
+        state.model.apply(EngineEvent::SessionUpserted(late_meta));
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: late,
+                events: vec![AgentEvent::UserMessage("zxqneedle newer content".into())],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Tick(expired + Duration::milliseconds(200)),
+        );
+        assert!(render(&state).contains("zxqneedle newer content"));
+
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::LoadHistory { session }) if *session == first
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn search_all_finds_tool_output_and_removed_diff_text() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: target,
+                event: AgentEvent::ToolCall(hl_core::ToolCall {
+                    id: hl_core::ToolCallId::new("tool"),
+                    kind: hl_core::ToolKind::Execute,
+                    title: "run".into(),
+                    status: hl_core::ToolStatus::Completed,
+                    content: vec![hl_core::ToolContent::Terminal(Box::new(
+                        hl_core::TerminalOutput {
+                            command: "printf hidden".into(),
+                            output: "terminal-zxqneedle".into(),
+                            exit_code: Some(0),
+                        },
+                    ))],
+                }),
+            }),
+        );
+        type_text(&mut state, "/search-all terminal-zxqneedle");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Chats matching"));
+        press(&mut state, "esc");
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session: target,
+                event: AgentEvent::Diff(hl_core::FileDiff {
+                    path: PathBuf::from("src/lib.rs"),
+                    old_text: Some("removed-zxqneedle".into()),
+                    new_text: String::new(),
+                }),
+            }),
+        );
+        type_text(&mut state, "/search-all removed-zxqneedle");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Chats matching"));
     }
 
     #[test]

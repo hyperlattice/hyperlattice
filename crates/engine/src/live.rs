@@ -13,6 +13,7 @@ use hl_core::{
     ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig, SessionGoal, SessionId,
     SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,6 +24,7 @@ use tokio::time::{Instant, interval_at};
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
+const CLEARED_DIR: &str = "cleared-native";
 const OPTIONS_FILE: &str = "agent-options.json";
 const ARCHIVED_FILE: &str = "archived-sessions.json";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -123,7 +125,7 @@ struct Swap {
 enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
-    History(SessionId, Result<Vec<AgentEvent>, String>),
+    History(SessionId, u64, Result<Vec<AgentEvent>, String>),
     PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
         found: Vec<Found>,
@@ -150,6 +152,8 @@ struct Live {
     archived: BTreeSet<String>,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
+    history_generation: HashMap<SessionId, u64>,
+    cleared_native: HashSet<String>,
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
@@ -184,6 +188,25 @@ fn atomic_write_path(path: &Path) -> PathBuf {
         };
     }
     resolved
+}
+
+fn cleared_native_path(data: &Path, native: &str) -> PathBuf {
+    let digest = Sha256::digest(native.as_bytes());
+    let name = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    data.join(CLEARED_DIR).join(name)
+}
+
+fn load_cleared_native(data: &Path) -> HashSet<String> {
+    std::fs::read_dir(data.join(CLEARED_DIR))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .collect()
 }
 
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
@@ -425,6 +448,8 @@ async fn run(
         archived: load_archived(&options.data),
         launches: HashMap::new(),
         agents: HashMap::new(),
+        history_generation: HashMap::new(),
+        cleared_native: load_cleared_native(&options.data),
         steered: HashSet::new(),
         reverting: HashMap::new(),
         superseded: HashMap::new(),
@@ -452,7 +477,9 @@ async fn run(
         .as_deref()
         .map(|dir| live.project_for(dir));
     for item in found {
-        live.insert(item, true);
+        if !live.cleared_native.contains(&item.native_id) {
+            live.insert(item, true);
+        }
     }
     let mut sessions: Vec<SessionMeta> = live
         .sessions
@@ -677,6 +704,9 @@ impl Live {
     }
 
     fn upsert(&mut self, found: Found) {
+        if self.cleared_native.contains(&found.native_id) {
+            return;
+        }
         let (meta, new_project, changed) = self.insert(found, true);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
             self.emit(EngineEvent::ProjectUpserted(project.clone()));
@@ -1075,11 +1105,15 @@ impl Live {
                 scope,
             } => self.revert_session(session, turn, visible_turns, scope),
             EngineCommand::ClearSession { session } => {
+                *self.history_generation.entry(session).or_insert(0) += 1;
                 self.close_agent(session);
                 self.steered.remove(&session);
                 self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
-                    entry.native = None;
+                    if let Some(native) = entry.native.take() {
+                        self.cleared_native.insert(native.clone());
+                        let _ = write_atomic(&cleared_native_path(&self.data, &native), &native);
+                    }
                     entry.source = None;
                     entry.fork = None;
                     entry.history_cutoff = None;
@@ -1476,6 +1510,9 @@ impl Live {
 
     fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
         self.emit_prompt_commands(session);
+        let generation = self.history_generation.entry(session).or_insert(0);
+        *generation += 1;
+        let generation = *generation;
         match self
             .sessions
             .get(&session)
@@ -1492,7 +1529,7 @@ impl Live {
                                 .map(|turn| history::truncate(&events, turn))
                                 .unwrap_or(events)
                         });
-                    Job::History(session, result)
+                    Job::History(session, generation, result)
                 });
             }
             Some((None, _)) => self.emit(EngineEvent::History {
@@ -1956,6 +1993,7 @@ impl Live {
                 item.account.provider == target_ref.provider
                     && same_dir(&item.cwd, &cwd)
                     && item.updated_at >= started - ChronoDuration::seconds(10)
+                    && !self.cleared_native.contains(&item.native_id)
                     && !self
                         .sessions
                         .contains_key(&history::session_id(&target_ref.slug, &item.native_id))
@@ -1973,6 +2011,9 @@ impl Live {
                 let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
             }
             item.account = target_ref;
+        }
+        if self.cleared_native.contains(&item.native_id) {
+            return;
         }
         let (meta, new_project, _) = self.insert(item, false);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
@@ -2294,10 +2335,15 @@ impl Live {
                     }
                 }
             }
-            Job::History(session, result) => match result {
-                Ok(events) => self.emit(EngineEvent::History { session, events }),
-                Err(error) => self.notice(NoticeLevel::Warning, error),
-            },
+            Job::History(session, generation, result) => {
+                if self.history_generation.get(&session).copied() != Some(generation) {
+                    return;
+                }
+                match result {
+                    Ok(events) => self.emit(EngineEvent::History { session, events }),
+                    Err(error) => self.notice(NoticeLevel::Warning, error),
+                }
+            }
             Job::PromptCommands(session, commands) => {
                 if self.sessions.contains_key(&session) {
                     self.emit(EngineEvent::PromptCommands { session, commands });
@@ -2311,6 +2357,7 @@ impl Live {
                 }
             }
             Job::Rescan { mut found, after } => {
+                self.cleared_native.extend(load_cleared_native(&self.data));
                 if let Some((session, started)) = after {
                     self.resolve(&mut found, session, started);
                 }
@@ -2741,6 +2788,8 @@ mod tests {
             archived: BTreeSet::new(),
             launches: HashMap::new(),
             agents: HashMap::new(),
+            history_generation: HashMap::new(),
+            cleared_native: HashSet::new(),
             steered: HashSet::new(),
             reverting: HashMap::new(),
             superseded: HashMap::new(),
@@ -2755,6 +2804,31 @@ mod tests {
             events,
         };
         (data, live, event_rx, notice_rx)
+    }
+
+    #[test]
+    fn stale_history_jobs_are_discarded() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 2);
+        live.complete(Job::History(
+            session,
+            1,
+            Ok(vec![AgentEvent::UserMessage("stale".into())]),
+        ));
+        assert!(events.try_recv().is_err());
+
+        live.complete(Job::History(
+            session,
+            2,
+            Ok(vec![AgentEvent::UserMessage("fresh".into())]),
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::History { session: got, events: items })
+                if got == session && items == vec![AgentEvent::UserMessage("fresh".into())]
+        ));
     }
 
     fn codex_rewind_fixture(
@@ -2823,6 +2897,38 @@ mod tests {
             },
         );
         (session, rollout, std::sync::Arc::new(cwd))
+    }
+
+    #[test]
+    fn cleared_native_sessions_are_not_rediscovered() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let dir = tempfile::tempdir().unwrap();
+        let (session, rollout, cwd) = codex_rewind_fixture(&mut live, dir.path());
+        live.handle(EngineCommand::ClearSession { session });
+        assert!(live.cleared_native.contains("native-1"));
+        assert!(cleared_native_path(&live.data, "native-1").exists());
+        let other = cleared_native_path(&live.data, "native-2");
+        std::fs::write(&other, "native-2").unwrap();
+        let loaded = load_cleared_native(&live.data);
+        assert!(loaded.contains("native-1"));
+        assert!(loaded.contains("native-2"));
+
+        let found = Found {
+            account: AccountRef {
+                id: AccountSlot::CodexMain.id(),
+                provider: ProviderId::Codex,
+                slug: "codex".into(),
+            },
+            native_id: "native-1".into(),
+            title: "old".into(),
+            cwd: cwd.as_ref().clone(),
+            updated_at: Utc::now(),
+            source: Source::Codex(rollout),
+        };
+        let rediscovered = found.session_id();
+        live.upsert(found);
+        assert!(!live.sessions.contains_key(&rediscovered));
+        assert!(live.sessions[&session].source.is_none());
     }
 
     fn pending_connector() -> Connector {

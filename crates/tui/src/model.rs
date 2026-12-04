@@ -265,7 +265,47 @@ impl Model {
                 for event in events {
                     transcript.apply_owned(event);
                 }
-                self.transcripts.insert(session, transcript);
+                let local_overlay = |item: &crate::transcript::Item| {
+                    matches!(
+                        item,
+                        crate::transcript::Item::Shell { .. }
+                            | crate::transcript::Item::StatusNote(_)
+                    )
+                };
+                let merged = match self.transcripts.get(&session) {
+                    None => Some(transcript),
+                    Some(existing) => {
+                        let existing_provider: Vec<_> = existing
+                            .items
+                            .iter()
+                            .filter(|item| !local_overlay(item))
+                            .collect();
+                        let history_provider: Vec<_> = transcript
+                            .items
+                            .iter()
+                            .filter(|item| !local_overlay(item))
+                            .collect();
+                        if existing_provider.len() <= history_provider.len()
+                            && existing_provider
+                                .iter()
+                                .zip(&history_provider)
+                                .all(|(existing, history)| *existing == *history)
+                        {
+                            let mut merged = existing.clone();
+                            merged.extend_items(
+                                history_provider[existing_provider.len()..]
+                                    .iter()
+                                    .map(|item| (*item).clone()),
+                            );
+                            Some(merged)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(transcript) = merged {
+                    self.transcripts.insert(session, transcript);
+                }
                 self.refresh_attention(session);
             }
             EngineEvent::Launch(_) | EngineEvent::LoginLink { .. } => {}
@@ -742,5 +782,61 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn history_merges_external_turns_without_overwriting_live_rows() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        let history = |events| EngineEvent::History {
+            session: id,
+            events,
+        };
+
+        model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
+        let items = &model.transcripts[&id].items;
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "live"))
+        );
+
+        model
+            .transcripts
+            .get_mut(&id)
+            .expect("transcript")
+            .apply(&AgentEvent::ShellOutput {
+                command: "cargo test".into(),
+                output: "ok".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: true,
+            });
+        model.apply(history(vec![
+            AgentEvent::UserMessage("old".into()),
+            AgentEvent::UserMessage("live".into()),
+            AgentEvent::TextDelta("external".into()),
+        ]));
+        let items = &model.transcripts[&id].items;
+        assert!(items.iter().any(
+            |item| matches!(item, crate::transcript::Item::Assistant(text) if text == "external")
+        ));
+        assert!(items.iter().any(
+            |item| matches!(item, crate::transcript::Item::Shell { command, .. } if command == "cargo test")
+        ));
+
+        model.apply(EngineEvent::SessionCleared { session: id });
+        model.apply(history(vec![AgentEvent::UserMessage("fresh".into())]));
+        assert!(
+            model.transcripts[&id]
+                .items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "fresh"))
+        );
     }
 }
