@@ -238,6 +238,21 @@ enum CliCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    match run_cli().await {
+        Err(error) if is_broken_pipe(&error) => std::process::exit(0),
+        result => result,
+    }
+}
+
+fn is_broken_pipe(error: &eyre::Report) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+async fn run_cli() -> Result<()> {
     clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none()
@@ -922,9 +937,11 @@ async fn main() -> Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
-            if account.is_some() && wanted_accounts.is_empty() {
+            if let Some(account) = &account
+                && wanted_accounts.is_empty()
+            {
                 let _ = engine.commands.send(EngineCommand::Shutdown);
-                bail!("no account matches {}", account.unwrap());
+                bail!("no account matches {account}");
             }
             let wanted_projects: std::collections::HashSet<hl_core::ProjectId> = project
                 .as_deref()
@@ -944,9 +961,11 @@ async fn main() -> Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
-            if project.is_some() && wanted_projects.is_empty() {
+            if let Some(project) = &project
+                && wanted_projects.is_empty()
+            {
                 let _ = engine.commands.send(EngineCommand::Shutdown);
-                bail!("no project matches {}", project.unwrap());
+                bail!("no project matches {project}");
             }
             let wanted: std::collections::HashSet<SessionId> = sessions
                 .iter()
@@ -1810,5 +1829,15 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = AgentEvent::UserMessage("une école publique".into());
         assert!(event_matches_search(&event, "ÉCOLE"));
+    }
+
+    #[test]
+    fn broken_pipe_errors_are_detected_for_quiet_pipe_exits() {
+        let error: eyre::Report =
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed").into();
+        assert!(is_broken_pipe(&error));
+        let other: eyre::Report =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
+        assert!(!is_broken_pipe(&other));
     }
 }
