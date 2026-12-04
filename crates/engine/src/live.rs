@@ -13,6 +13,7 @@ use hl_core::{
     ProjectId, PromptCommand, ProviderId, RevertScope, SessionConfig, SessionGoal, SessionId,
     SessionMeta, SessionSetting, SessionStatus, SlashCommand, Snapshot, TokenSpend, UsageState,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,7 +24,7 @@ use tokio::time::{Instant, interval_at};
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
-const CLEARED_FILE: &str = "cleared-native.json";
+const CLEARED_DIR: &str = "cleared-native";
 const OPTIONS_FILE: &str = "agent-options.json";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
@@ -173,6 +174,25 @@ fn atomic_write_path(path: &Path) -> PathBuf {
         };
     }
     resolved
+}
+
+fn cleared_native_path(data: &Path, native: &str) -> PathBuf {
+    let digest = Sha256::digest(native.as_bytes());
+    let name = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    data.join(CLEARED_DIR).join(name)
+}
+
+fn load_cleared_native(data: &Path) -> HashSet<String> {
+    std::fs::read_dir(data.join(CLEARED_DIR))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .collect()
 }
 
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
@@ -414,10 +434,7 @@ async fn run(
         launches: HashMap::new(),
         agents: HashMap::new(),
         history_generation: HashMap::new(),
-        cleared_native: std::fs::read_to_string(options.data.join(CLEARED_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default(),
+        cleared_native: load_cleared_native(&options.data),
         steered: HashSet::new(),
         reverting: HashMap::new(),
         superseded: HashMap::new(),
@@ -1040,10 +1057,8 @@ impl Live {
                 self.reverting.remove(&session);
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     if let Some(native) = entry.native.take() {
-                        self.cleared_native.insert(native);
-                        if let Ok(text) = serde_json::to_string(&self.cleared_native) {
-                            let _ = write_atomic(&self.data.join(CLEARED_FILE), &text);
-                        }
+                        self.cleared_native.insert(native.clone());
+                        let _ = write_atomic(&cleared_native_path(&self.data, &native), &native);
                     }
                     entry.source = None;
                     entry.fork = None;
@@ -2287,6 +2302,7 @@ impl Live {
                 }
             }
             Job::Rescan { mut found, after } => {
+                self.cleared_native.extend(load_cleared_native(&self.data));
                 if let Some((session, started)) = after {
                     self.resolve(&mut found, session, started);
                 }
@@ -2834,7 +2850,12 @@ mod tests {
         let (session, rollout, cwd) = codex_rewind_fixture(&mut live, dir.path());
         live.handle(EngineCommand::ClearSession { session });
         assert!(live.cleared_native.contains("native-1"));
-        assert!(live.data.join(CLEARED_FILE).exists());
+        assert!(cleared_native_path(&live.data, "native-1").exists());
+        let other = cleared_native_path(&live.data, "native-2");
+        std::fs::write(&other, "native-2").unwrap();
+        let loaded = load_cleared_native(&live.data);
+        assert!(loaded.contains("native-1"));
+        assert!(loaded.contains("native-2"));
 
         let found = Found {
             account: AccountRef {
