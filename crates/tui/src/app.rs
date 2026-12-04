@@ -558,7 +558,7 @@ enum Stop {
 }
 
 pub fn commands() -> Vec<CommandSpec> {
-    [
+    let mut commands = [
         ("app.quit", "Quit Hyperlattice"),
         ("app.reload", "Reload keybindings, theme, and preferences"),
         (
@@ -675,7 +675,10 @@ pub fn commands() -> Vec<CommandSpec> {
     ]
     .into_iter()
     .map(|(id, title)| CommandSpec::new(id, title))
-    .collect()
+    .collect::<Vec<_>>();
+    commands
+        .push(CommandSpec::new("session.start", "Session: start with an initial prompt").hidden());
+    commands
 }
 
 pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
