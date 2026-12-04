@@ -129,6 +129,14 @@ async fn main() -> Result<()> {
             search,
             jobs,
         }) => {
+            for (flag, value) in [("--account", &account), ("--project", &project)] {
+                if value
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    bail!("{flag} cannot be empty");
+                }
+            }
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {

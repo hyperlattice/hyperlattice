@@ -78,6 +78,21 @@ fn sessions_filters_by_project_name() {
 }
 
 #[test]
+fn sessions_rejects_blank_account_and_project_selectors() {
+    let dir = tempfile::tempdir().unwrap();
+    for (flag, message) in [
+        ("--account", "--account cannot be empty"),
+        ("--project", "--project cannot be empty"),
+    ] {
+        let output = sessions(dir.path(), &[flag, ""]);
+        assert_eq!(output.status.code(), Some(1), "{flag}");
+        assert!(output.stdout.is_empty(), "{flag}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(message), "{flag}: {stderr}");
+    }
+}
+
+#[test]
 fn sessions_rejects_an_unknown_project() {
     let dir = tempfile::tempdir().unwrap();
     let output = sessions(dir.path(), &["--project", "missing"]);
