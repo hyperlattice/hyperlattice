@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use hl_core::{LoginMethod, ProviderId};
+use hl_core::{EngineCommand, EngineEvent, LoginMethod, ProviderId};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
@@ -8,6 +8,7 @@ use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
+use tokio::time::{Duration, timeout};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
 
@@ -75,31 +76,130 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(about = "List agent models and efforts available to each account")]
+    Models {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Only list models for an account or provider")]
+        account: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
-    if let Some(CliCommand::Login {
-        target,
-        label,
-        method,
-        api_key,
-        folder,
-    }) = args.command
-    {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-        return run_cli_login(
-            paths.data,
-            adopt_defaults,
+    match args.command {
+        Some(CliCommand::Login {
             target,
             label,
             method,
             api_key,
             folder,
-        )
-        .await;
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return run_cli_login(
+                paths.data,
+                adopt_defaults,
+                target,
+                label,
+                method,
+                api_key,
+                folder,
+            )
+            .await;
+        }
+        Some(CliCommand::Models { json, account }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_ascii_lowercase);
+            let matches = |account: &hl_core::Account, wanted: &str| {
+                account.slug() == wanted
+                    || account.display_name().eq_ignore_ascii_case(wanted)
+                    || account.provider.slug() == wanted
+            };
+            if let Some(wanted) = &wanted
+                && !snapshot
+                    .accounts
+                    .iter()
+                    .any(|account| matches(account, wanted))
+            {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            for account in snapshot.accounts.iter().filter(|account| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|wanted| matches(account, wanted))
+            }) {
+                let capabilities = snapshot
+                    .capabilities
+                    .iter()
+                    .find(|(id, _)| *id == account.id)
+                    .map(|(_, capabilities)| capabilities);
+                if json {
+                    let row = serde_json::json!({
+                        "account": account.slug(),
+                        "provider": account.provider.slug(),
+                        "models": capabilities.map_or_else(Vec::new, |capabilities| capabilities.models.clone()),
+                        "efforts": capabilities.map_or_else(Vec::new, |capabilities| capabilities.efforts.clone()),
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    let efforts = capabilities
+                        .map_or_else(String::new, |capabilities| capabilities.efforts.join(","));
+                    let models =
+                        capabilities.map_or(&[][..], |capabilities| capabilities.models.as_slice());
+                    if models.is_empty() {
+                        writeln!(
+                            out,
+                            "{}\t{}\t-\t-\t{}",
+                            account.slug(),
+                            account.provider.slug(),
+                            efforts
+                        )?;
+                    }
+                    for model in models {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}\t{}",
+                            account.slug(),
+                            account.provider.slug(),
+                            model.id,
+                            model.label,
+                            efforts
+                        )?;
+                    }
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
