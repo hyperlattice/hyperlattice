@@ -8,7 +8,19 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn resolve(config: Option<PathBuf>, data: Option<PathBuf>) -> io::Result<Self> {
+    pub fn resolve(
+        config: Option<PathBuf>,
+        data: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        if let Some(home) = &home
+            && !home.is_absolute()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--home must be an absolute path",
+            ));
+        }
         let config_env = if config.is_none() {
             env_path("HYPERLATTICE_CONFIG_DIR")?
         } else {
@@ -22,7 +34,7 @@ impl Paths {
         let needs_home =
             (config.is_none() && config_env.is_none()) || (data.is_none() && data_env.is_none());
         let home = if needs_home {
-            env_path("HYPERLATTICE_HOME")?
+            home.or(env_path("HYPERLATTICE_HOME")?)
         } else {
             None
         };

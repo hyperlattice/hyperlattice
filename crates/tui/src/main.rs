@@ -54,6 +54,12 @@ struct Args {
     config_dir: Option<PathBuf>,
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        help = "Use one absolute folder for config and data"
+    )]
+    home: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<CliCommand>,
 }
@@ -89,7 +95,7 @@ async fn main() -> Result<()> {
         folder,
     }) = args.command
     {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+        let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
         return run_cli_login(
             paths.data,
             adopt_defaults,
@@ -104,7 +110,7 @@ async fn main() -> Result<()> {
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
     }
-    let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+    let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
     runtime::install_panic_hook();
 
     let launch = launch_dir(std::env::current_dir().ok());
