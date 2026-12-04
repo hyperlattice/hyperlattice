@@ -191,6 +191,9 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.status_line = prefs.status_line.clone();
     state.presets = prefs.presets.clone();
     state.save_prompts = prefs.save_prompt_history;
+    if !state.save_prompts {
+        state.saved_prompts.clear();
+    }
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -4927,6 +4930,32 @@ mod tests {
                 "an older saved prompt".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn reloading_prefs_turns_prompt_history_off_and_back_on() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec!["remembered prompt".into()])),
+        );
+        let reload = |save_prompt_history| Action::ConfigReloaded {
+            keymap: crate::keymap::Keymap::defaults(),
+            theme: crate::theme::Theme::dark(),
+            themes: vec!["dark".into()],
+            prefs: crate::prefs::Prefs {
+                save_prompt_history,
+                ..crate::prefs::Prefs::default()
+            },
+        };
+        assert!(!update(&mut state, reload(false)).contains(&Effect::LoadPromptHistory));
+        press(&mut state, "ctrl+r");
+        assert!(!render(&state).contains("remembered prompt"));
+        press(&mut state, "esc");
+        assert!(update(&mut state, reload(true)).contains(&Effect::LoadPromptHistory));
+        assert!(!update(&mut state, reload(true)).contains(&Effect::LoadPromptHistory));
     }
 
     #[test]
