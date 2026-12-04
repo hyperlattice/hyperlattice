@@ -119,6 +119,7 @@ fn pure_ui_modules_do_not_perform_io() {
         ],
         &[
             "clipboard.rs",
+            "headless.rs",
             "keymap.rs",
             "main.rs",
             "output.rs",
