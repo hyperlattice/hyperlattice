@@ -1437,10 +1437,9 @@ impl Live {
                     let result = tokio::task::spawn_blocking(move || history::load(&source))
                         .await
                         .unwrap_or_else(|_| Err("Could not read the session".into()))
-                        .map(|events| {
-                            cutoff
-                                .map(|turn| history::truncate(&events, turn))
-                                .unwrap_or(events)
+                        .map(|events| match cutoff {
+                            Some(turn) => history::truncate(events, turn),
+                            None => events,
                         });
                     Job::History(session, result)
                 });

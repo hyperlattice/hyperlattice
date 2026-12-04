@@ -514,7 +514,7 @@ pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
     }
 }
 
-pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
+pub fn truncate(mut events: Vec<AgentEvent>, turn: usize) -> Vec<AgentEvent> {
     let mut seen = 0;
     let mut end = events.len();
     for (index, event) in events.iter().enumerate() {
@@ -526,7 +526,8 @@ pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
             seen += 1;
         }
     }
-    events[..end].to_vec()
+    events.truncate(end);
+    events
 }
 
 fn capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<(usize, bool)> {
@@ -891,6 +892,23 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_keeps_events_before_the_turn_in_place() {
+        let events = vec![
+            AgentEvent::UserMessage("one".into()),
+            AgentEvent::TextDelta("first".into()),
+            AgentEvent::UserMessage("two".into()),
+            AgentEvent::TextDelta("second".into()),
+        ];
+        let buffer = events.as_ptr();
+        let kept = truncate(events.clone(), 1);
+        assert_eq!(kept, events[..2]);
+        assert_eq!(truncate(events.clone(), 0), Vec::new());
+        assert_eq!(truncate(events.clone(), 5), events);
+        let reused = truncate(events, 1);
+        assert_eq!(reused.as_ptr(), buffer);
+    }
 
     #[test]
     fn oversized_history_lines_are_skipped() {
