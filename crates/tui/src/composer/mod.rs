@@ -2757,6 +2757,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("resume", "session.resume"),
     ("next", "session.next"),
     ("next-waiting", "session.nextAttention"),
+    ("inbox", "session.inbox"),
     ("prev", "session.prev"),
     ("tree", "session.tree"),
     ("fork", "session.fork"),

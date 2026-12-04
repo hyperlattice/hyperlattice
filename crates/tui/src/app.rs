@@ -2,7 +2,7 @@ use crate::clipboard::Clip;
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
-use crate::model::Model;
+use crate::model::{Attention, Model};
 use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
 use crate::prefs::Prefs;
 use crate::theme::{Role, Theme};
@@ -638,6 +638,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "session.nextAttention",
             "Session: next chat needing attention",
         ),
+        ("session.inbox", "Session: inbox of chats needing attention"),
         ("session.resume", "Session: resume"),
         ("session.prev", "Session: previous"),
         ("session.select", "Session: switch"),
@@ -1681,6 +1682,66 @@ fn next_attention(state: &AppState) -> Option<SessionId> {
         .map(|(_, session)| session)
 }
 
+fn inbox_items(state: &AppState) -> Vec<picker::Item> {
+    let model = &state.model;
+    model
+        .attention_inbox()
+        .into_iter()
+        .map(|(need, session)| {
+            let (tag, reason) = attention_reason(model, need, session.id);
+            let mut detail: Vec<String> = reason
+                .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
+            detail.push(format!("{} ago", ui::age(model.now, session.updated_at)));
+            if let Some(project) = model.project(session.project) {
+                detail.push(project.name.clone());
+            }
+            picker::Item::new(
+                session.id.to_string(),
+                format!("{tag:<11} {}", session.title),
+            )
+            .detail(detail.join(" · "))
+            .search(&session.title)
+        })
+        .collect()
+}
+
+fn attention_reason(
+    model: &Model,
+    need: Attention,
+    session: SessionId,
+) -> (&'static str, Option<&str>) {
+    let transcript = model.transcripts.get(&session);
+    match need {
+        Attention::Waiting => {
+            if let Some(prompt) = transcript.and_then(|t| t.pending_permission()) {
+                ("Permission", Some(&prompt.title))
+            } else if let Some(prompt) = transcript.and_then(|t| t.pending_question()) {
+                ("Question", Some(&prompt.title))
+            } else if let Some(plan) = transcript.and_then(|t| t.pending_plan()) {
+                ("Plan", Some(&plan.proposal.title))
+            } else {
+                ("Waiting", None)
+            }
+        }
+        Attention::Failed => (
+            "Failed",
+            transcript
+                .and_then(|t| t.last_error())
+                .map(|error| error.message.as_str()),
+        ),
+        Attention::Unread => match transcript.and_then(|t| t.last_stop()) {
+            Some(StopReason::EndTurn) => ("Finished", None),
+            Some(StopReason::MaxTokens) => ("Token limit", None),
+            Some(StopReason::Refusal) => ("Refused", None),
+            Some(StopReason::Cancelled) => ("Cancelled", None),
+            None => ("Unread", None),
+        },
+    }
+}
+
 fn target_project(state: &AppState, command: &Command) -> Option<ProjectId> {
     match &command.arg {
         Some(arg) => arg.parse().ok(),
@@ -2388,6 +2449,19 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         "session.nextAttention" => Some(match next_attention(state) {
             Some(session) => vec![Action::SelectSession(session)],
             None => vec![notice(NoticeLevel::Info, "No chats need attention.")],
+        }),
+        "session.inbox" => Some(match inbox_items(state) {
+            items if items.is_empty() => {
+                vec![notice(NoticeLevel::Info, "No chats need attention.")]
+            }
+            items => vec![Action::OpenPicker(picker::Spec {
+                title: format!("Inbox: {} need attention", items.len()),
+                kind: picker::Kind::Search {
+                    items: items.into_iter().collect(),
+                    initial: String::new(),
+                },
+                purpose: Purpose::ResumeSession,
+            })],
         }),
         "session.prev" => step_session(-1).map(|action| vec![action]),
         "session.resume" => {
@@ -4021,6 +4095,153 @@ mod tests {
     }
 
     #[test]
+    fn inbox_lists_chats_needing_attention_by_urgency_then_recency() {
+        let mut state = booted(160, 30);
+        let sessions = state.model.sessions_in_sidebar_order();
+        for session in &sessions {
+            state.model.status.insert(*session, SessionStatus::Idle);
+        }
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        let background: Vec<SessionId> = sessions
+            .iter()
+            .copied()
+            .filter(|session| Some(*session) != state.model.active)
+            .take(5)
+            .collect();
+        let [waiting, failed, older, newer, quiet] = background[..] else {
+            panic!("five background sessions");
+        };
+        let now = state.model.now;
+        for (minutes, (session, title)) in [
+            (
+                90,
+                (
+                    waiting,
+                    "Inbox waiting chat with a title long enough to fill the whole picker row",
+                ),
+            ),
+            (5, (failed, "Inbox failed chat")),
+            (40, (older, "Inbox older finished chat")),
+            (2, (newer, "Inbox newer finished chat")),
+            (1, (quiet, "Inbox quiet chat")),
+        ] {
+            let meta = state
+                .model
+                .sessions_mut()
+                .find(|meta| meta.id == session)
+                .unwrap();
+            meta.title = title.into();
+            meta.updated_at = now - chrono::Duration::minutes(minutes);
+        }
+        let agent = |state: &mut AppState, session, event| {
+            update(state, Action::Engine(EngineEvent::Agent { session, event }));
+        };
+        agent(
+            &mut state,
+            waiting,
+            AgentEvent::PermissionRequest {
+                id: RequestId::new("inbox-permission"),
+                tool_call: None,
+                title: "Run cargo test".into(),
+                options: Vec::new(),
+            },
+        );
+        agent(
+            &mut state,
+            failed,
+            AgentEvent::Error(hl_core::ProviderError {
+                message: "rate limited".into(),
+                retryable: true,
+            }),
+        );
+        state.model.status.insert(failed, SessionStatus::Failed);
+        agent(
+            &mut state,
+            older,
+            AgentEvent::TurnEnded(StopReason::EndTurn),
+        );
+        agent(
+            &mut state,
+            newer,
+            AgentEvent::TurnEnded(StopReason::MaxTokens),
+        );
+        state.model.unread.remove(&quiet);
+        state.model.now += chrono::Duration::seconds(11);
+        let later = state.model.now;
+        update(&mut state, Action::Tick(later));
+
+        type_text(&mut state, "/inbox");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("Inbox: 4 need attention"), "{screen}");
+        let row = |needle: &str| {
+            screen
+                .lines()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing from\n{screen}"))
+        };
+        let rows = [
+            row("Inbox waiting chat"),
+            row("Inbox failed chat"),
+            row("Inbox newer finished chat"),
+            row("Inbox older finished chat"),
+        ];
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{screen}");
+        assert!(!screen.contains("Inbox quiet chat"), "{screen}");
+        let line = |index: usize| screen.lines().nth(rows[index]).unwrap();
+        assert!(
+            line(0).contains("Permission  Inbox waiting chat"),
+            "{screen}"
+        );
+        assert!(
+            line(1).contains("Failed      Inbox failed chat"),
+            "{screen}"
+        );
+        assert!(line(1).contains("rate limited · 5m ago · api"), "{screen}");
+        assert!(line(2).contains("Token limit Inbox newer finished chat"));
+        assert!(line(3).contains("Finished    Inbox older finished chat  40m ago"));
+
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(failed));
+        assert_eq!(state.model.attention(failed), None);
+
+        update(&mut state, Action::Command(Command::new("session.inbox")));
+        let screen = render(&state);
+        assert!(screen.contains("Inbox: 3 need attention"), "{screen}");
+        assert!(
+            !screen.contains("Failed      Inbox failed chat"),
+            "{screen}"
+        );
+        type_text(&mut state, "permission");
+        assert!(render(&state).contains("No options"));
+        for _ in "permission".chars() {
+            press(&mut state, "backspace");
+        }
+        type_text(&mut state, "older");
+        press(&mut state, "enter");
+        assert_eq!(state.model.active, Some(older));
+        assert!(!state.model.unread.contains(&older));
+    }
+
+    #[test]
+    fn an_empty_inbox_says_no_chats_need_attention() {
+        let mut state = booted(100, 30);
+        for session in state.model.sessions_in_sidebar_order() {
+            state.model.status.insert(session, SessionStatus::Idle);
+        }
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        let active = state.model.active;
+        update(&mut state, Action::Command(Command::new("session.inbox")));
+        let screen = render(&state);
+        assert!(screen.contains("No chats need attention."), "{screen}");
+        assert!(!screen.contains("Inbox:"), "{screen}");
+        assert_eq!(state.model.active, active);
+    }
+
+    #[test]
     fn answering_a_background_question_clears_its_attention_need() {
         let mut state = booted(100, 30);
         state.model.unread.clear();
@@ -4121,7 +4342,7 @@ mod tests {
 
     #[test]
     fn no_terminal_size_panics_with_any_overlay_open() {
-        let overlays: [&[&str]; 23] = [
+        let overlays: [&[&str]; 24] = [
             &[],
             &["ctrl+t", "ctrl+d", "/"],
             &["ctrl+p"],
@@ -4145,6 +4366,7 @@ mod tests {
             &["text:/statusline", "enter"],
             &["text:/presets", "enter"],
             &["text:/account", "enter"],
+            &["text:/inbox", "enter"],
         ];
         for keys in overlays {
             for width in (0..=170).step_by(5) {

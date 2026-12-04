@@ -947,7 +947,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
                 buf.set_stringn(
                     area.right() - 5,
                     y,
-                    format!("{:>4}", age(cx.model, session.updated_at)),
+                    format!("{:>4}", ui::age(cx.model.now, session.updated_at)),
                     4,
                     style.fg(theme.color(Role::TextFaint)),
                 );
@@ -964,15 +964,6 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         }
     }
     view_usage(state, cx, usage, buf);
-}
-
-fn age(model: &Model, time: chrono::DateTime<chrono::Utc>) -> String {
-    let elapsed = (model.now - time).num_minutes().max(0);
-    match elapsed {
-        0..=59 => format!("{elapsed}m"),
-        60..=1439 => format!("{}h", elapsed / 60),
-        _ => format!("{}d", elapsed / 1440),
-    }
 }
 
 fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {

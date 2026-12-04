@@ -46,6 +46,11 @@ impl Item {
         self.detail = detail.into();
         self
     }
+
+    pub fn search(mut self, text: &str) -> Self {
+        self.lower_label = text.to_lowercase();
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
