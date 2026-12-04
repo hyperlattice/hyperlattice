@@ -2,7 +2,8 @@ use crate::prefs::Prefs;
 use eyre::{Result, bail};
 use hl_core::{
     AccountId, AgentEvent, Attachment, Capabilities, EngineCommand, EngineEvent, Notice,
-    NoticeLevel, PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, UsageState,
+    NoticeLevel, PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, StopReason,
+    UsageState,
 };
 use hl_engine::{EngineHandle, history};
 use serde::Serialize;
@@ -411,7 +412,20 @@ async fn execute(
                         let _ = engine.commands.send(EngineCommand::CancelTurn { session });
                         *failed = Some("headless run cannot answer an interactive prompt".into());
                     }
-                    AgentEvent::TurnEnded(_) => break,
+                    AgentEvent::TurnEnded(reason) => {
+                        let stop_error = match reason {
+                            StopReason::EndTurn => None,
+                            StopReason::MaxTokens => {
+                                Some("agent stopped because the output token limit was reached")
+                            }
+                            StopReason::Refusal => Some("agent refused the request"),
+                            StopReason::Cancelled => Some("agent turn was cancelled"),
+                        };
+                        if failed.is_none() {
+                            *failed = stop_error.map(str::to_owned);
+                        }
+                        break;
+                    }
                     _ => {}
                 }
             }
