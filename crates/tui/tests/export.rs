@@ -95,7 +95,11 @@ fn export_all_can_be_limited_to_explicit_sessions() {
     let output_dir = dir.path().join("backup");
     let first = "00000000-0000-0000-0000-000000000c01";
     let second = "00000000-0000-0000-0000-000000000c02";
-    let output = export_all(dir.path(), &output_dir, &[first, second, "--json"]);
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &[first, second, "--json", "--jobs", "2"],
+    );
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 2, "{stdout}");

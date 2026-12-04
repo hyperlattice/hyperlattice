@@ -98,6 +98,12 @@ enum CliCommand {
         archived: bool,
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
+        #[arg(
+            long,
+            default_value_t = 8,
+            help = "Number of transcripts to load at once (1-32)"
+        )]
+        jobs: usize,
     },
 }
 
@@ -131,7 +137,11 @@ async fn main() -> Result<()> {
             format,
             archived,
             json,
+            jobs,
         }) => {
+            if !(1..=32).contains(&jobs) {
+                bail!("--jobs must be between 1 and 32");
+            }
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {
@@ -177,7 +187,7 @@ async fn main() -> Result<()> {
             selected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             let mut queue: std::collections::VecDeque<_> = selected.iter().cloned().collect();
             let mut pending = std::collections::HashMap::new();
-            for _ in 0..8 {
+            for _ in 0..jobs {
                 let Some(meta) = queue.pop_front() else { break };
                 engine
                     .commands
