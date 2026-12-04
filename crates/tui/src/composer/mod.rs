@@ -2917,6 +2917,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("session", "session.info"),
     ("archive", "session.archive"),
     ("unarchive", "session.unarchive"),
+    ("archive-read", "sidebar.archiveRead"),
     ("delete", "session.delete"),
     ("export", "session.export"),
     ("import", "session.import"),
