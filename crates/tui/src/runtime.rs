@@ -5,6 +5,7 @@ use crate::output::BatchBackend;
 use crate::paths::Launch;
 use crate::paths::Paths;
 use crate::prefs::Prefs;
+use crate::prompt_history;
 use crate::theme::{ColorDepth, Theme};
 use crate::{composer, inspector, notices, review, settings, terminal as shell, transcript};
 use chrono::Utc;
@@ -126,6 +127,7 @@ pub async fn run(
     if live_usage && !prefs_path.exists() {
         prefs.sidebar_open = true;
     }
+    let save_prompt_history = prefs.save_prompt_history;
     let (keymap, keymap_warnings) = Keymap::load(&paths.keybindings());
     let (theme, theme_warnings) = Theme::load(&paths.config, prefs.theme.as_deref());
     let color_depth = terminal_color_depth();
@@ -165,6 +167,9 @@ pub async fn run(
         }));
     }
 
+    if save_prompt_history {
+        load_prompt_history(paths.prompt_history(), actions.clone());
+    }
     tokio::spawn(pump_engine(engine.events, actions.clone()));
     tokio::spawn(pump_ticks(actions.clone()));
 
@@ -185,6 +190,17 @@ pub async fn run(
         result = app => result,
         result = pump_input(actions.clone(), input_control) => Ok(result?),
     }
+}
+
+fn load_prompt_history(path: PathBuf, actions: ActionSender) {
+    tokio::task::spawn_blocking(move || {
+        let entries = prompt_history::load(&path);
+        if !entries.is_empty() {
+            let _ = actions.send(Action::Composer(composer::Msg::PromptHistoryLoaded(
+                entries,
+            )));
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -560,6 +576,18 @@ async fn event_loop(
                     });
                     None
                 }
+                Effect::LoadPromptHistory => {
+                    load_prompt_history(paths.prompt_history(), actions.clone());
+                    None
+                }
+                Effect::AppendPromptHistory(text) => {
+                    prompt_history::append(&paths.prompt_history(), &text)
+                        .err()
+                        .map(|error| format!("Could not save prompt history: {error}"))
+                }
+                Effect::ClearPromptHistory => prompt_history::clear(&paths.prompt_history())
+                    .err()
+                    .map(|error| format!("Could not clear prompt history: {error}")),
                 Effect::SavePrefs => state
                     .prefs()
                     .save(&paths.prefs())
