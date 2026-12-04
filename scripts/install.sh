@@ -5,7 +5,10 @@ repo=${HYPERLATTICE_REPO:-hyperlattice/hyperlattice-cli}
 version=${HYPERLATTICE_VERSION:-latest}
 install_dir=${HYPERLATTICE_INSTALL_DIR:-"$HOME/.local/bin"}
 release_base=${HYPERLATTICE_RELEASE_BASE:-}
-update_path=${HYPERLATTICE_UPDATE_PATH:-1}
+update_path=1
+if [ "${HYPERLATTICE_NO_PATH:-0}" != 0 ]; then
+    update_path=0
+fi
 
 usage() {
     cat <<'EOF'
