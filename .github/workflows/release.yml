@@ -84,6 +84,12 @@ jobs:
           $name = "hyperlattice-${{ matrix.target }}.zip"
           $hash = (Get-FileHash -Path "artifact/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Out-File -FilePath "artifact/$name.sha256" -Encoding ascii
+      - name: Test the Unix installer
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          bash scripts/install.sh --release-base "file://$PWD/artifact" --install-dir "$RUNNER_TEMP/hyperlattice-install" --no-path
+          "$RUNNER_TEMP/hyperlattice-install/hyperlattice" --version
       - uses: actions/upload-artifact@v4
         with:
           name: hyperlattice-${{ matrix.target }}
