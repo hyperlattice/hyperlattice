@@ -203,6 +203,13 @@ enum CliCommand {
             help = "Number of transcripts to load at once (1-32)"
         )]
         jobs: usize,
+        #[arg(
+            long,
+            help = "Only export sessions updated since an RFC3339 time or relative age like 30m, 24h, or 7d"
+        )]
+        since: Option<String>,
+        #[arg(long, help = "Maximum number of sessions to export")]
+        limit: Option<usize>,
     },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
@@ -908,9 +915,19 @@ async fn main() -> Result<()> {
             project,
             json,
             jobs,
+            since,
+            limit,
         }) => {
             if !(1..=32).contains(&jobs) {
                 bail!("--jobs must be between 1 and 32");
+            }
+            let since = since
+                .as_deref()
+                .map(parse_since)
+                .transpose()
+                .map_err(|error| eyre!("invalid --since: {error}"))?;
+            if limit == Some(0) {
+                bail!("--limit must be at least 1");
             }
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let workspace = std::env::current_dir().ok();
@@ -1002,6 +1019,12 @@ async fn main() -> Result<()> {
                 .collect();
             let mut selected = selected;
             selected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            if let Some(since) = since {
+                selected.retain(|session| session.updated_at >= since);
+            }
+            if let Some(limit) = limit {
+                selected.truncate(limit);
+            }
             let mut queue: std::collections::VecDeque<_> = selected.iter().cloned().collect();
             let mut pending = std::collections::HashMap::new();
             for _ in 0..jobs {

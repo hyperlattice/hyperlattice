@@ -162,6 +162,34 @@ fn export_all_rejects_missing_sessions_and_invalid_job_counts() {
 }
 
 #[test]
+fn export_all_filters_by_recency_and_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let output = export_all(dir.path(), &output_dir, &["--json", "--since", "1h"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert_eq!(rows[0]["title"], "Workspace");
+    assert_eq!(rows[1]["title"], "fix-auth-bug");
+    assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 2);
+
+    let limited_dir = dir.path().join("limited");
+    let output = export_all(dir.path(), &limited_dir, &["--json", "--limit", "1"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert_eq!(std::fs::read_dir(&limited_dir).unwrap().count(), 1);
+
+    let output = export_all(dir.path(), &dir.path().join("bad"), &["--since", "bad"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid --since"));
+}
+
+#[test]
 fn export_all_honors_the_requested_format() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().join("backup");
