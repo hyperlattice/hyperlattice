@@ -232,12 +232,43 @@ async fn select_account(
     };
     let mut usage: std::collections::HashMap<AccountId, UsageState> =
         snapshot.usage.iter().cloned().collect();
+    let checking = |state: &UsageState| matches!(state, UsageState::Unavailable(text) if text == "Checking usage…");
+    let usable = |usage: &std::collections::HashMap<AccountId, UsageState>, account: AccountId| {
+        !matches!(usage.get(&account), Some(UsageState::SignedOut))
+            && !usage.get(&account).is_some_and(checking)
+    };
+    let fallback = |usage: &std::collections::HashMap<AccountId, UsageState>| {
+        accounts
+            .iter()
+            .filter(|account| !matches!(usage.get(&account.id), Some(UsageState::SignedOut)))
+            .map(|account| account.id)
+            .next()
+    };
+    let preferred = requested
+        .or(default_account)
+        .filter(|account| accounts.iter().any(|candidate| candidate.id == *account));
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(5)
-        && usage.values().any(
-            |state| matches!(state, UsageState::Unavailable(text) if text == "Checking usage…"),
-        )
-    {
+    loop {
+        if let Some(account) = preferred {
+            if matches!(usage.get(&account), Some(UsageState::SignedOut)) {
+                if requested == Some(account) {
+                    bail!("the selected account is signed out; run hyperlattice login first");
+                }
+                break;
+            }
+            if usable(&usage, account) {
+                return Ok(account);
+            }
+        } else if let Some(account) = accounts
+            .iter()
+            .map(|account| account.id)
+            .find(|account| usable(&usage, *account))
+        {
+            return Ok(account);
+        }
+        if started.elapsed() >= Duration::from_secs(5) {
+            break;
+        }
         match timeout(Duration::from_secs(1), engine.events.recv()).await {
             Ok(Some(EngineEvent::Usage { account, state })) => {
                 usage.insert(account, state);
@@ -247,26 +278,9 @@ async fn select_account(
             Err(_) => break,
         }
     }
-    if let Some(account) = requested {
-        if matches!(usage.get(&account), Some(UsageState::SignedOut)) {
-            bail!("the selected account is signed out; run hyperlattice login first");
-        }
-        return Ok(account);
-    }
-    if let Some(account) = default_account
-        && accounts.iter().any(|candidate| candidate.id == account)
-        && !matches!(usage.get(&account), Some(UsageState::SignedOut))
-    {
-        return Ok(account);
-    }
-    accounts
-        .iter()
-        .filter(|account| !matches!(usage.get(&account.id), Some(UsageState::SignedOut)))
-        .map(|account| account.id)
-        .next()
-        .ok_or_else(|| {
-            eyre::eyre!("no signed-in accounts are available; run hyperlattice login first")
-        })
+    fallback(&usage).ok_or_else(|| {
+        eyre::eyre!("no signed-in accounts are available; run hyperlattice login first")
+    })
 }
 
 fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -> Option<String> {
