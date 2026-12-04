@@ -174,7 +174,9 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
     if !ends_with_newline {
         println!();
     }
-    if let Some(path) = options.output_last_message {
+    if failed.is_none()
+        && let Some(path) = options.output_last_message
+    {
         std::fs::write(path, answer)?;
     }
     Ok(if failed.is_some() { 1 } else { 0 })
