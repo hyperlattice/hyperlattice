@@ -49,8 +49,17 @@ pub fn filename(title: &str, session: SessionId, format: ExportFormat) -> String
             slug.push('-');
         }
     }
-    let slug = slug.trim_matches('-').chars().take(60).collect::<String>();
-    let slug = if slug.is_empty() { "session" } else { &slug };
+    let slug = slug.trim_matches('-');
+    let mut end = 0;
+    for (index, character) in slug.char_indices() {
+        let next = index + character.len_utf8();
+        if next > 48 {
+            break;
+        }
+        end = next;
+    }
+    let slug = slug[..end].trim_end_matches('-');
+    let slug = if slug.is_empty() { "session" } else { slug };
     format!("{slug}-{session}.{}", format.extension())
 }
 
@@ -96,7 +105,7 @@ pub fn content(events: &[AgentEvent], title: &str, cwd: Option<&Path>, path: &Pa
 #[cfg(test)]
 mod tests {
     use super::content;
-    use hl_core::AgentEvent;
+    use hl_core::{AgentEvent, SessionId};
     use std::path::Path;
 
     #[test]
@@ -111,5 +120,17 @@ mod tests {
         assert!(html.contains("<html") || html.contains("<!doctype"));
         let jsonl = content(&events, "Demo", None, Path::new("out.jsonl"));
         assert!(jsonl.lines().all(|line| line.starts_with('{')));
+    }
+    #[test]
+    fn export_filenames_stay_within_filesystem_component_limits() {
+        let session: SessionId = "00000000-0000-0000-0000-000000000c01".parse().unwrap();
+        let name = super::filename(
+            &"\u{4E2D}".repeat(100),
+            session,
+            super::ExportFormat::Markdown,
+        );
+        assert!(name.len() <= 100, "{name}");
+        assert!(name.starts_with('\u{4E2D}'), "{name}");
+        assert!(name.ends_with(".md"), "{name}");
     }
 }
