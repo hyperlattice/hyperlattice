@@ -1,6 +1,9 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use hl_core::{AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, ToolContent};
+use hl_core::{
+    AccountId, AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, ToolContent,
+    UsageState,
+};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
@@ -10,7 +13,7 @@ use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
 
@@ -148,6 +151,15 @@ enum CliCommand {
         json: bool,
         #[arg(long, help = "Only list models for an account or provider")]
         account: Option<String>,
+    },
+    #[command(about = "Print account quota usage without the UI")]
+    Usage {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Only print usage for an account or provider")]
+        account: Option<String>,
+        #[arg(long, help = "Include tokens spent in the last 5 hours and 7 days")]
+        spend: bool,
     },
 }
 
@@ -583,6 +595,205 @@ async fn main() -> Result<()> {
             out.flush()?;
             return Ok(());
         }
+        Some(CliCommand::Usage {
+            json,
+            account,
+            spend: include_spend,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_ascii_lowercase);
+            let account_matches = |account: &hl_core::Account| {
+                wanted.as_ref().is_none_or(|wanted| {
+                    account.slug() == *wanted
+                        || account.display_name().eq_ignore_ascii_case(wanted)
+                        || account.provider.slug() == *wanted
+                })
+            };
+            if wanted.is_some() && !snapshot.accounts.iter().any(&account_matches) {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let accounts: Vec<_> = snapshot
+                .accounts
+                .iter()
+                .filter(|account| account_matches(account))
+                .collect();
+            let mut usage: std::collections::HashMap<AccountId, UsageState> =
+                snapshot.usage.iter().cloned().collect();
+            let mut pending: std::collections::HashSet<AccountId> = accounts
+                .iter()
+                .filter_map(|account| {
+                    usage
+                        .get(&account.id)
+                        .is_none_or(checking)
+                        .then_some(account.id)
+                })
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let collect_spend = include_spend
+                && accounts
+                    .iter()
+                    .any(|account| account.provider != ProviderId::Devin);
+            let spend_deadline = Instant::now() + Duration::from_secs(10);
+            let mut spend_complete = !collect_spend;
+            let mut token_spend = std::collections::HashMap::new();
+            loop {
+                let now = Instant::now();
+                let waiting_for_spend = !spend_complete && now < spend_deadline;
+                if pending.is_empty() && !waiting_for_spend {
+                    break;
+                }
+                if now >= deadline && !pending.is_empty() {
+                    for account in pending.drain() {
+                        usage.insert(
+                            account,
+                            UsageState::Unavailable("Usage check timed out".into()),
+                        );
+                    }
+                    continue;
+                }
+                match timeout(Duration::from_millis(100), engine.events.recv()).await {
+                    Ok(Some(EngineEvent::Usage { account, state })) => {
+                        pending.remove(&account);
+                        usage.insert(account, state);
+                    }
+                    Ok(Some(EngineEvent::TokenSpend { account, spend })) => {
+                        token_spend.insert(account, spend);
+                    }
+                    Ok(Some(EngineEvent::TokenSpendComplete)) => {
+                        spend_complete = true;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while checking usage"),
+                    Err(_) => {}
+                }
+            }
+            let spend_timed_out = collect_spend && !spend_complete;
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            if spend_timed_out {
+                bail!("token spend scan timed out after 10 seconds");
+            }
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            for account in accounts {
+                let state = usage
+                    .get(&account.id)
+                    .cloned()
+                    .unwrap_or_else(|| UsageState::Unavailable("Usage unavailable".into()));
+                if json {
+                    let (state_name, as_of, error) = match &state {
+                        UsageState::Fresh(_) => ("fresh", None, None),
+                        UsageState::Stale { as_of, .. } => ("stale", Some(as_of), None),
+                        UsageState::Unavailable(error) => ("unavailable", None, Some(error)),
+                        UsageState::SignedOut => ("signed_out", None, None),
+                    };
+                    let windows: Vec<_> = state
+                        .windows()
+                        .iter()
+                        .map(|window| {
+                            serde_json::json!({
+                                "label": window.label,
+                                "used_pct": window.used_pct,
+                                "resets_at": window.resets_at,
+                            })
+                        })
+                        .collect();
+                    let mut row = serde_json::json!({
+                        "account": account.slug(),
+                        "provider": account.provider.slug(),
+                        "display_name": account.display_name(),
+                        "state": state_name,
+                        "windows": windows,
+                        "as_of": as_of,
+                        "error": error,
+                    });
+                    if include_spend {
+                        let spend = token_spend.get(&account.id);
+                        row.as_object_mut().unwrap().insert(
+                            "tokens".into(),
+                            serde_json::json!({
+                                "five_hours": spend.map(|spend| spend.five_hours),
+                                "week": spend.map(|spend| spend.week),
+                            }),
+                        );
+                    }
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    let state_name = match &state {
+                        UsageState::Fresh(_) => "fresh",
+                        UsageState::Stale { .. } => "stale",
+                        UsageState::Unavailable(_) => "unavailable",
+                        UsageState::SignedOut => "signed_out",
+                    };
+                    let windows = state
+                        .windows()
+                        .iter()
+                        .map(|window| {
+                            let reset = window
+                                .resets_at
+                                .map(|time| format!(" resets={time}"))
+                                .unwrap_or_default();
+                            format!("{}={:.1}%{}", window.label, window.used_pct, reset)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    let detail = match &state {
+                        UsageState::Unavailable(error) => error.clone(),
+                        _ => windows,
+                    };
+                    if include_spend {
+                        let tokens = token_spend.get(&account.id).map_or_else(
+                            || "tokens_5h=-;tokens_7d=-".into(),
+                            |spend| {
+                                format!("tokens_5h={};tokens_7d={}", spend.five_hours, spend.week)
+                            },
+                        );
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}\t{}",
+                            account.slug(),
+                            account.provider.slug(),
+                            state_name,
+                            detail,
+                            tokens
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}",
+                            account.slug(),
+                            account.provider.slug(),
+                            state_name,
+                            detail
+                        )?;
+                    }
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
         None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
@@ -981,6 +1192,10 @@ fn dynamic_completer(
         clap_complete::Shell::Zsh => Some(&clap_complete::env::Zsh),
         _ => None,
     }
+}
+
+fn checking(state: &UsageState) -> bool {
+    matches!(state, UsageState::Unavailable(reason) if reason == "Checking usage…")
 }
 
 fn env_api_key() -> Option<String> {

@@ -267,6 +267,7 @@ pub enum EngineEvent {
         account: AccountId,
         spend: TokenSpend,
     },
+    TokenSpendComplete,
     Notice(Notice),
 }
 

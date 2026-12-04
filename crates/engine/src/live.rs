@@ -2356,6 +2356,7 @@ impl Live {
                         self.emit(EngineEvent::TokenSpend { account, spend });
                     }
                 }
+                self.emit(EngineEvent::TokenSpendComplete);
             }
             Job::Rescan { mut found, after } => {
                 self.cleared_native.extend(load_cleared_native(&self.data));
