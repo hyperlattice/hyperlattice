@@ -129,9 +129,7 @@ async fn main() -> Result<()> {
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let prompt = if prompt == "-" {
-                let mut input = String::new();
-                stdin().read_to_string(&mut input)?;
-                input
+                read_stdin_prompt(timeout).await?
             } else {
                 prompt
             };
@@ -202,6 +200,26 @@ async fn main() -> Result<()> {
         ),
     };
     runtime::run(engine, paths, live, launch).await
+}
+
+async fn read_stdin_prompt(timeout_seconds: Option<u64>) -> Result<String> {
+    let reading = tokio::task::spawn_blocking(|| {
+        let mut input = String::new();
+        stdin().read_to_string(&mut input)?;
+        Ok::<_, std::io::Error>(input)
+    });
+    let result = if let Some(seconds) = timeout_seconds {
+        match tokio::time::timeout(std::time::Duration::from_secs(seconds), reading).await {
+            Ok(result) => result?,
+            Err(_) => {
+                eprintln!("Timed out waiting for the prompt on standard input.");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        reading.await?
+    };
+    Ok(result?)
 }
 
 fn env_api_key() -> Option<String> {
