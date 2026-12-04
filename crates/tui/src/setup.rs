@@ -56,19 +56,33 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
     ]);
     let support = checked.split_off(3);
     let tools = checked;
+    let sign_ins: Vec<bool> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = slots
+            .iter()
+            .map(|slot| {
+                let id = slot.id();
+                let official_cli_sign_in = profiles.adopted(id);
+                let provider = slot.provider();
+                let path = tools
+                    .iter()
+                    .find(|tool| tool.name == provider.slug())
+                    .and_then(|tool| tool.path.as_deref());
+                let profiles = &profiles;
+                scope.spawn(move || {
+                    account_signed_in(profiles, id, provider, official_cli_sign_in, path)
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|job| job.join().unwrap()).collect()
+    });
     let accounts = slots
         .into_iter()
-        .map(|slot| {
+        .zip(sign_ins)
+        .map(|(slot, signed_in)| {
             let id = slot.id();
             let official_cli_sign_in = profiles.adopted(id);
-            let provider = slot.provider();
-            let path = tools
-                .iter()
-                .find(|tool| tool.name == provider.slug())
-                .and_then(|tool| tool.path.as_deref());
-            let signed_in = account_signed_in(&profiles, id, provider, official_cli_sign_in, path);
             let detail = if signed_in {
-                if profiles.adopted(id) {
+                if official_cli_sign_in {
                     "using the existing CLI login"
                 } else {
                     "using a Hyperlattice profile"
@@ -77,7 +91,7 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
                 "not signed in"
             };
             AccountCheck {
-                provider,
+                provider: slot.provider(),
                 label: slot.label(),
                 signed_in,
                 official_cli_sign_in,
