@@ -202,10 +202,7 @@ impl Model {
             EngineEvent::PromptCommands { session, commands } => {
                 self.prompt_commands.insert(session, commands);
             }
-            EngineEvent::SessionUpserted(session) => {
-                upsert(&mut self.sessions, session, |s| s.id);
-                self.session_order_revision += 1;
-            }
+            EngineEvent::SessionUpserted(session) => self.upsert_session(session),
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
                 self.session_order_revision += 1;
@@ -485,6 +482,115 @@ impl Model {
         }
     }
 
+    fn upsert_session(&mut self, session: SessionMeta) {
+        let revision = self.session_order_revision;
+        let lookup = self.lookup();
+        let existing = lookup.sessions.get(&session.id).copied();
+        drop(lookup);
+        let (index, old) = match existing {
+            Some(index) => (
+                index,
+                Some(std::mem::replace(&mut self.sessions[index], session)),
+            ),
+            None => {
+                self.sessions.push(session);
+                (self.sessions.len() - 1, None)
+            }
+        };
+        self.session_order_revision += 1;
+
+        let lookup = self.lookup_cache.0.borrow_mut().take();
+        if let Some(mut lookup) = lookup
+            && lookup.revision == revision
+        {
+            let lookup_mut = Rc::make_mut(&mut lookup);
+            lookup_mut.revision = self.session_order_revision;
+            lookup_mut.sessions.insert(self.sessions[index].id, index);
+            *self.lookup_cache.0.borrow_mut() = Some(lookup);
+        }
+
+        let order = self.session_order_cache.0.borrow_mut().take();
+        if let Some(mut order) = order
+            && order.revision == revision
+        {
+            let order_mut = Rc::make_mut(&mut order);
+            order_mut.revision = self.session_order_revision;
+            self.move_in_order(order_mut, index, old.as_ref());
+            *self.session_order_cache.0.borrow_mut() = Some(order);
+        }
+    }
+
+    fn move_in_order(&self, order: &mut SessionOrder, index: usize, old: Option<&SessionMeta>) {
+        let group_of = |order: &SessionOrder, project: ProjectId| {
+            let project = self.projects.iter().position(|known| known.id == project)?;
+            order
+                .groups
+                .iter()
+                .position(|&(candidate, _)| candidate == project)
+        };
+        let mut touched = Vec::with_capacity(2);
+        if let Some(old) = old.filter(|old| !old.archived)
+            && let Some(group) = group_of(order, old.project)
+        {
+            order.groups[group].1.retain(|&known| known != index);
+            touched.push(order.groups[group].0);
+        }
+        let session = &self.sessions[index];
+        if !session.archived
+            && let Some(group) = group_of(order, session.project)
+        {
+            let sessions = &mut order.groups[group].1;
+            let at = sessions.partition_point(|&other| {
+                self.session_cmp(other, index) == std::cmp::Ordering::Less
+            });
+            sessions.insert(at, index);
+            touched.push(order.groups[group].0);
+        }
+        touched.dedup();
+        let mut moved = Vec::with_capacity(touched.len());
+        for project in touched {
+            if let Some(from) = order
+                .groups
+                .iter()
+                .position(|&(candidate, _)| candidate == project)
+            {
+                moved.push(order.groups.remove(from));
+            }
+        }
+        for group in moved {
+            let at = order.groups.partition_point(|other| {
+                self.project_cmp(other, &group) == std::cmp::Ordering::Less
+            });
+            order.groups.insert(at, group);
+        }
+        order.projects = order.groups.iter().map(|&(project, _)| project).collect();
+    }
+
+    fn session_cmp(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        let a_session = &self.sessions[a];
+        let b_session = &self.sessions[b];
+        b_session
+            .updated_at
+            .cmp(&a_session.updated_at)
+            .then_with(|| a_session.title.cmp(&b_session.title))
+            .then(a.cmp(&b))
+    }
+
+    fn project_cmp(&self, a: &(usize, Vec<usize>), b: &(usize, Vec<usize>)) -> std::cmp::Ordering {
+        let newest = |group: &(usize, Vec<usize>)| {
+            group
+                .1
+                .first()
+                .map(|&session| self.sessions[session].updated_at)
+        };
+        let a_project = &self.projects[a.0];
+        let b_project = &self.projects[b.0];
+        newest(b)
+            .cmp(&newest(a))
+            .then_with(|| a_project.name.cmp(&b_project.name))
+            .then(a.0.cmp(&b.0))
+    }
+
     pub fn sessions_of(&self, project: ProjectId) -> Vec<&SessionMeta> {
         let order = self.session_order();
         order
@@ -512,43 +618,24 @@ impl Model {
             return order;
         }
 
-        let mut newest = HashMap::new();
         let mut grouped: HashMap<ProjectId, Vec<usize>> = HashMap::new();
         for (index, session) in self.sessions.iter().enumerate() {
             if session.archived {
                 continue;
             }
-            newest
-                .entry(session.project)
-                .and_modify(|at: &mut DateTime<Utc>| *at = (*at).max(session.updated_at))
-                .or_insert(session.updated_at);
             grouped.entry(session.project).or_default().push(index);
         }
-        for sessions in grouped.values_mut() {
-            sessions.sort_by(|&a, &b| {
-                let a = &self.sessions[a];
-                let b = &self.sessions[b];
-                b.updated_at.cmp(&a.updated_at).then(a.title.cmp(&b.title))
-            });
-        }
-        let mut projects: Vec<usize> = (0..self.projects.len()).collect();
-        projects.sort_by(|&a, &b| {
-            let a_project = &self.projects[a];
-            let b_project = &self.projects[b];
-            newest
-                .get(&b_project.id)
-                .cmp(&newest.get(&a_project.id))
-                .then(a_project.name.cmp(&b_project.name))
-        });
-        let groups = projects
-            .iter()
-            .map(|&project| {
-                let sessions = grouped
+        let mut groups: Vec<(usize, Vec<usize>)> = (0..self.projects.len())
+            .map(|project| {
+                let mut sessions = grouped
                     .remove(&self.projects[project].id)
                     .unwrap_or_default();
+                sessions.sort_unstable_by(|&a, &b| self.session_cmp(a, b));
                 (project, sessions)
             })
             .collect();
+        groups.sort_unstable_by(|a, b| self.project_cmp(a, b));
+        let projects = groups.iter().map(|&(project, _)| project).collect();
         let order = Rc::new(SessionOrder {
             revision: self.session_order_revision,
             projects,
@@ -680,6 +767,89 @@ mod tests {
             model.sessions_by_project_newest_first()[0].1[0].id,
             SessionId::from_u128(3)
         );
+    }
+
+    #[test]
+    fn incremental_session_upserts_match_a_full_rebuild() {
+        let projects: Vec<_> = (1..=6)
+            .map(|index| project(index, &format!("project-{}", index % 3)))
+            .collect();
+        let mut sessions: Vec<_> = (0..40)
+            .map(|index| {
+                session(
+                    100 + index,
+                    projects[index as usize % projects.len()].id,
+                    (index % 7) as i64,
+                    index % 9 == 0,
+                )
+            })
+            .collect();
+        let base = Utc::now();
+        let snapshot = |sessions: &[SessionMeta]| {
+            EngineEvent::Snapshot(Snapshot {
+                accounts: Vec::new(),
+                projects: projects.clone(),
+                sessions: sessions.to_vec(),
+                usage: Vec::new(),
+                capabilities: Vec::new(),
+                workspace: None,
+            })
+        };
+        let mut model = Model::new(base);
+        model.apply(snapshot(&sessions));
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for step in 0..400 {
+            let _ = model.sessions_in_sidebar_order();
+            let _ = model.session(sessions[0].id);
+            let mut changed = if next(5) == 0 {
+                session(1000 + step, projects[0].id, 0, false)
+            } else {
+                sessions[next(sessions.len())].clone()
+            };
+            changed.updated_at = base - chrono::Duration::minutes(next(6) as i64);
+            changed.project = if next(10) == 0 {
+                ProjectId::from_u128(99)
+            } else {
+                projects[next(projects.len())].id
+            };
+            changed.archived = next(6) == 0;
+            if next(3) == 0 {
+                changed.title = format!("title-{}", next(4));
+            }
+            match sessions.iter_mut().find(|known| known.id == changed.id) {
+                Some(known) => *known = changed.clone(),
+                None => sessions.push(changed.clone()),
+            }
+            model.apply(EngineEvent::SessionUpserted(changed.clone()));
+
+            let mut rebuilt = Model::new(base);
+            rebuilt.apply(snapshot(&sessions));
+            assert_eq!(
+                model.sessions_in_sidebar_order(),
+                rebuilt.sessions_in_sidebar_order(),
+                "session order after step {step}"
+            );
+            let ids = |model: &Model| {
+                model
+                    .projects_newest_first()
+                    .into_iter()
+                    .map(|project| project.id)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                ids(&model),
+                ids(&rebuilt),
+                "project order after step {step}"
+            );
+            assert_eq!(model.session(changed.id), Some(&changed));
+            assert_eq!(model.sessions().count(), sessions.len());
+        }
     }
 
     #[test]
