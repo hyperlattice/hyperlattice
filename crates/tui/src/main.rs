@@ -170,17 +170,14 @@ async fn main() -> Result<()> {
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;
                 } else {
-                    let efforts = capabilities
-                        .map_or_else(String::new, |capabilities| capabilities.efforts.join(","));
                     let models =
                         capabilities.map_or(&[][..], |capabilities| capabilities.models.as_slice());
                     if models.is_empty() {
                         writeln!(
                             out,
-                            "{}\t{}\t-\t-\t{}",
+                            "{}\t{}\t-\t-\t-",
                             account.slug(),
                             account.provider.slug(),
-                            efforts
                         )?;
                     }
                     for model in models {
@@ -191,7 +188,7 @@ async fn main() -> Result<()> {
                             account.provider.slug(),
                             model.id,
                             model.label,
-                            efforts
+                            model.efforts.join(",")
                         )?;
                     }
                 }

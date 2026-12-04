@@ -342,10 +342,6 @@ async fn connect(
                 continue;
             };
             let label = entry["displayName"].as_str().unwrap_or(id);
-            models.push(ModelInfo {
-                id: id.to_owned(),
-                label: label.to_owned(),
-            });
             let efforts = entry["supportedReasoningEfforts"]
                 .as_array()
                 .into_iter()
@@ -356,7 +352,12 @@ async fn connect(
                         .or_else(|| effort.as_str())
                         .map(str::to_owned)
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            models.push(ModelInfo {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                efforts: efforts.clone(),
+            });
             let default = entry["defaultReasoningEffort"].as_str().map(str::to_owned);
             client.efforts.insert(id.to_owned(), (efforts, default));
             if entry["isDefault"].as_bool().unwrap_or(false) {
@@ -1986,7 +1987,8 @@ mod tests {
             models.unwrap(),
             [ModelInfo {
                 id: "gpt-test".into(),
-                label: "GPT Test".into()
+                label: "GPT Test".into(),
+                efforts: Vec::new()
             }]
         );
 

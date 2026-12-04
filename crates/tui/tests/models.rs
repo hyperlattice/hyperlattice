@@ -45,13 +45,23 @@ fn models_json_reports_account_models_and_efforts() {
             .iter()
             .any(|model| model["id"] == "codex-large")
     );
-    assert!(
-        codex["efforts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|effort| effort == "xhigh")
+    let large = codex["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == "codex-large")
+        .unwrap();
+    assert_eq!(
+        large["efforts"],
+        serde_json::json!(["low", "medium", "high"])
     );
+    let small = codex["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == "codex-small")
+        .unwrap();
+    assert_eq!(small["efforts"], serde_json::json!(["low", "medium"]));
 }
 
 #[test]
@@ -70,7 +80,7 @@ fn models_human_output_is_tab_separated() {
     let output = models(dir.path(), &[]);
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("codex-work\tcodex\tcodex-large\tcodex-large\tlow,medium,high,xhigh"));
+    assert!(stdout.contains("codex-work\tcodex\tcodex-large\tcodex-large\tlow,medium,high"));
     assert!(stdout.lines().all(|line| line.split('\t').count() == 5));
 }
 

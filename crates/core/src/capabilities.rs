@@ -26,6 +26,8 @@ pub struct Capabilities {
 pub struct ModelInfo {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
