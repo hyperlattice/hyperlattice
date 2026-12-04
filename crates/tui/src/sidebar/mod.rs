@@ -27,6 +27,7 @@ pub struct State {
     by_account: bool,
     shape_revision: u64,
     rows_cache: RefCell<Option<RowsCache>>,
+    order_cache: RefCell<Option<OrderCache>>,
     cursor_cache: RefCell<Option<CursorCache>>,
 }
 
@@ -43,6 +44,7 @@ impl Default for State {
             by_account: false,
             shape_revision: 0,
             rows_cache: RefCell::new(None),
+            order_cache: RefCell::new(None),
             cursor_cache: RefCell::new(None),
         }
     }
@@ -53,6 +55,14 @@ struct RowsCache {
     model_revision: (u64, u64),
     shape_revision: u64,
     rows: Rc<Vec<Row>>,
+}
+
+#[derive(Clone, Debug)]
+struct OrderCache {
+    model_revision: (u64, u64),
+    shape_revision: u64,
+    by_account: bool,
+    sessions: Rc<Vec<SessionId>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,7 +112,30 @@ fn pinned_first<'a>(
     pinned
 }
 
+pub(crate) fn shape_revision(state: &State) -> u64 {
+    state.shape_revision
+}
+
 pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
+    let model_revision = model.sidebar_revisions();
+    if let Some(cache) = state.order_cache.borrow().as_ref()
+        && cache.model_revision == model_revision
+        && cache.shape_revision == state.shape_revision
+        && cache.by_account == state.by_account
+    {
+        return cache.sessions.as_ref().clone();
+    }
+    let ordered = uncached_sessions_in_order(state, model);
+    *state.order_cache.borrow_mut() = Some(OrderCache {
+        model_revision,
+        shape_revision: state.shape_revision,
+        by_account: state.by_account,
+        sessions: Rc::new(ordered.clone()),
+    });
+    ordered
+}
+
+fn uncached_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
     if state.by_account {
         let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
