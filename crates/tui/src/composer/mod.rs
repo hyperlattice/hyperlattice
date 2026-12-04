@@ -4,7 +4,7 @@ use crate::keymap::Keymap;
 use crate::layout::Layout;
 use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
-use crate::prefs::{Prefs, Preset};
+use crate::prefs::{Prefs, Preset, Template};
 use crate::prompt_history;
 use crate::theme::Role;
 use crate::{paths, ui};
@@ -62,6 +62,8 @@ pub struct State {
     presets: Vec<Preset>,
     saved_prompts: VecDeque<String>,
     save_prompts: bool,
+    templates: Vec<Template>,
+    pending_template: Option<String>,
     suppress_input_shortcuts: bool,
     input_revision: u64,
     render_input_cache: RefCell<Option<InputRenderCache>>,
@@ -165,6 +167,18 @@ pub fn commands() -> Vec<CommandSpec> {
         ("composer.statusline", "Composer: customize the command bar"),
         ("composer.presets", "Composer: manage and run saved presets"),
         (
+            "composer.saveTemplate",
+            "Composer: save the input as a prompt template",
+        ),
+        (
+            "composer.template",
+            "Composer: insert a saved prompt template",
+        ),
+        (
+            "composer.deleteTemplate",
+            "Composer: delete a saved prompt template",
+        ),
+        (
             "composer.searchHistory",
             "Composer: reverse search prompt history",
         ),
@@ -211,6 +225,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     if !state.save_prompts {
         state.saved_prompts.clear();
     }
+    state.templates = prefs.templates.clone();
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -219,6 +234,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.status_line = state.status_line.clone();
     prefs.presets = state.presets.clone();
     prefs.save_prompt_history = state.save_prompts;
+    prefs.templates = state.templates.clone();
 }
 
 pub fn is_vim_insert(state: &State) -> bool {
@@ -795,6 +811,109 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.slash = None;
                 state.modal = Some(Modal::Presets { cursor: 0 });
             }
+            "composer.saveTemplate" => {
+                let target = command.target.or(cx.active);
+                let foreground = target == cx.active;
+                let arg = command.arg.unwrap_or_default();
+                let (name, body) = match arg.split_once('\n') {
+                    Some((name, body)) => (name.trim(), body.trim_start_matches(['\r', '\n'])),
+                    None => (arg.trim(), ""),
+                };
+                let body = Some(body.trim_end())
+                    .filter(|body| !body.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        Some(state.input.lines().join("\n"))
+                            .filter(|text| foreground && !text.trim().is_empty())
+                            .map(|text| text.trim_end().to_owned())
+                    })
+                    .or_else(|| {
+                        target
+                            .and_then(|session| cx.model.transcripts.get(&session))
+                            .and_then(|transcript| transcript.user_messages().next())
+                            .filter(|text| !text.trim().is_empty())
+                            .map(|text| text.trim_end().to_owned())
+                    });
+                let Some(body) = body else {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Type the template text first, or put it under the /save-template line with Alt+Enter.".into(),
+                    })];
+                };
+                if name.is_empty() {
+                    state.slash = None;
+                    state.pending_template = Some(body);
+                    return vec![Action::OpenPicker(Spec {
+                        title: "Save prompt template as".into(),
+                        kind: Kind::Input {
+                            initial: String::new(),
+                        },
+                        purpose: Purpose::Module {
+                            owner: "composer",
+                            tag: "template_name".into(),
+                        },
+                    })];
+                }
+                return save_template(state, name, body);
+            }
+            "composer.template" | "composer.deleteTemplate" => {
+                let delete = command.id == "composer.deleteTemplate";
+                state.slash = None;
+                if state.templates.is_empty() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "No prompt templates yet. Save the input with /save-template <name>."
+                            .into(),
+                    })];
+                }
+                let query = command.arg.as_deref().map(str::trim).unwrap_or("");
+                let background = command.target.filter(|session| Some(*session) != cx.active);
+                if let Some(index) = find_template(&state.templates, query) {
+                    return if delete {
+                        delete_template(state, index)
+                    } else {
+                        insert_template(state, index, background)
+                    };
+                }
+                if background.is_some() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!("No prompt template named \"{query}\"."),
+                    })];
+                }
+                let items: Vec<_> = state
+                    .templates
+                    .iter()
+                    .map(|template| {
+                        let preview = template
+                            .text
+                            .lines()
+                            .find(|line| !line.trim().is_empty())
+                            .unwrap_or("");
+                        Item::new(template.name.clone(), template.name.clone()).detail(preview)
+                    })
+                    .collect();
+                return vec![Action::OpenPicker(Spec {
+                    title: if delete {
+                        "Delete prompt template".into()
+                    } else {
+                        "Insert prompt template".into()
+                    },
+                    kind: Kind::Search {
+                        items: items.into_iter().collect(),
+                        initial: query.to_owned(),
+                    },
+                    purpose: Purpose::Module {
+                        owner: "composer",
+                        tag: if delete {
+                            "delete_template"
+                        } else {
+                            "template"
+                        }
+                        .into(),
+                    },
+                })];
+            }
             "composer.searchHistory" => {
                 let mut unique = HashSet::new();
                 let seen: Vec<String> = cx
@@ -1190,6 +1309,22 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.input = TextArea::default();
             state.input.insert_str(&value);
             return vec![Action::Focus(Focus::Composer)];
+        }
+        Msg::Picked { tag, value } if tag == "template_name" => {
+            if let Some(body) = state.pending_template.take()
+                && !value.trim().is_empty()
+            {
+                return save_template(state, &value, body);
+            }
+        }
+        Msg::Picked { tag, value } if tag == "template" || tag == "delete_template" => {
+            if let Some(index) = find_template(&state.templates, &value) {
+                return if tag == "template" {
+                    insert_template(state, index, None)
+                } else {
+                    delete_template(state, index)
+                };
+            }
         }
         Msg::Picked { tag, value } if tag == "preset_prompt" && !value.trim().is_empty() => {
             let prompt = value.trim().to_owned();
@@ -1655,10 +1790,8 @@ fn resolve_slash_command(
     target: Option<SessionId>,
 ) -> Option<Command> {
     let rest = text.strip_prefix('/')?;
-    let (name, arg) = match rest.split_once(char::is_whitespace) {
-        Some((name, arg)) => (name, Some(arg.trim()).filter(|s| !s.is_empty())),
-        None => (rest, None),
-    };
+    let (name, tail) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+    let arg = Some(tail.trim()).filter(|s| !s.is_empty());
     let mut entry = SLASH_NAMES
         .iter()
         .chain(SLASH_ALIASES)
@@ -1672,12 +1805,90 @@ fn resolve_slash_command(
     if let Some(arg) = arg {
         if entry.command.id == "composer.slash" {
             entry.command.arg = Some(format!("{} {arg}", entry.name));
+        } else if entry.command.id == "composer.saveTemplate" {
+            entry.command.arg = Some(tail.trim_start_matches([' ', '\t']).trim_end().to_owned());
         } else if entry.command.arg.is_none() {
             entry.command.arg = Some(arg.to_owned());
         }
     }
     entry.command.target = target;
     Some(entry.command)
+}
+
+fn template_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn find_template(templates: &[Template], name: &str) -> Option<usize> {
+    let key = template_key(name);
+    if key.is_empty() {
+        return None;
+    }
+    templates
+        .iter()
+        .position(|template| template_key(&template.name) == key)
+}
+
+fn save_template(state: &mut State, name: &str, text: String) -> Vec<Action> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let notice = match find_template(&state.templates, &name) {
+        Some(index) => {
+            state.templates[index] = Template {
+                name: name.clone(),
+                text,
+            };
+            format!("Updated template \"{name}\".")
+        }
+        None => {
+            state.templates.push(Template {
+                name: name.clone(),
+                text,
+            });
+            format!("Saved template \"{name}\". Insert it with /template {name}.")
+        }
+    };
+    vec![
+        Action::Effect(Effect::SavePrefs),
+        Action::Notify(Notice {
+            level: NoticeLevel::Success,
+            text: notice,
+        }),
+    ]
+}
+
+fn insert_template(state: &mut State, index: usize, background: Option<SessionId>) -> Vec<Action> {
+    let text = state.templates[index]
+        .text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if let Some(session) = background {
+        let draft = state.drafts.entry(session).or_insert_with(|| Draft {
+            input: TextArea::default(),
+            attachments: Vec::new(),
+            history: None,
+            suppress_input_shortcuts: false,
+        });
+        draft.input.insert_str(text);
+        return Vec::new();
+    }
+    state.slash = None;
+    state.history = None;
+    state.input.insert_str(text);
+    vec![Action::Focus(Focus::Composer)]
+}
+
+fn delete_template(state: &mut State, index: usize) -> Vec<Action> {
+    let template = state.templates.remove(index);
+    vec![
+        Action::Effect(Effect::SavePrefs),
+        Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: format!("Deleted template \"{}\".", template.name),
+        }),
+    ]
 }
 
 fn preset_starts_turn(state: &State, cx: &UpdateCx, command: &Command) -> bool {
@@ -2882,6 +3093,7 @@ fn slash_usage(name: &str) -> &'static str {
         "commit" => " [message]",
         "worktree" => " [branch]",
         "statusline" => " [items]",
+        "save-template" | "template" | "delete-template" => " [name]",
         _ => "",
     }
 }
@@ -2946,6 +3158,9 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("vim", "composer.vim"),
     ("statusline", "composer.statusline"),
     ("presets", "composer.presets"),
+    ("save-template", "composer.saveTemplate"),
+    ("template", "composer.template"),
+    ("delete-template", "composer.deleteTemplate"),
     ("steer", "composer.steer"),
     ("queue", "composer.queue"),
     ("research", "composer.research"),
@@ -3021,6 +3236,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("hotkeys", "help.open"),
     ("palette", "palette.open"),
     ("exit", "app.quit"),
+    ("templates", "composer.template"),
 ];
 
 fn builtin_slash_entry(
@@ -3380,10 +3596,11 @@ mod tests {
     use super::Msg;
     use crate::app::{Action, Effect, Focus, update};
     use crate::clipboard::Clip;
+    use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
     use hl_core::{
-        AgentEvent, Attachment, EngineCommand, EngineEvent, ReviewTarget, SessionSetting,
-        SessionStatus, StopReason,
+        AgentEvent, Attachment, EngineCommand, EngineEvent, ReviewTarget, SessionId,
+        SessionSetting, SessionStatus, StopReason,
     };
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
@@ -5356,5 +5573,237 @@ mod tests {
         assert_eq!(press(&mut state, "s"), vec![Effect::SavePrefs]);
         assert_eq!(state.prefs().presets.len(), 1);
         press(&mut state, "esc");
+    }
+
+    fn templates(state: &crate::app::AppState) -> Vec<(String, String)> {
+        state
+            .prefs()
+            .templates
+            .into_iter()
+            .map(|template| (template.name, template.text))
+            .collect()
+    }
+
+    fn send(state: &mut crate::app::AppState) -> String {
+        press(state, "enter")
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Engine(
+                    EngineCommand::Prompt { text, .. } | EngineCommand::SteerTurn { text, .. },
+                ) => Some(text),
+                _ => None,
+            })
+            .expect("the composer sent its text")
+    }
+
+    #[test]
+    fn the_composer_text_saves_as_a_named_template_and_stays_in_place() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "Explain this module");
+        press(&mut state, "alt+enter");
+        type_text(&mut state, "in two sentences");
+        update(
+            &mut state,
+            Action::Command(Command::new("composer.saveTemplate")),
+        );
+        assert!(render(&state).contains("Save prompt template as"));
+        type_text(&mut state, "explain");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_eq!(
+            templates(&state),
+            vec![(
+                "explain".into(),
+                "Explain this module\nin two sentences".into()
+            )]
+        );
+        assert_eq!(send(&mut state), "Explain this module\nin two sentences");
+    }
+
+    #[test]
+    fn save_template_takes_the_lines_below_it_and_overwrites_by_name() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/save-template Code  Review");
+        press(&mut state, "alt+enter");
+        type_text(&mut state, "Review the diff for bugs");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(super::is_empty(&state.composer));
+        assert!(render(&state).contains("Saved template \"Code Review\""));
+
+        type_text(&mut state, "/save-template code review");
+        press(&mut state, "alt+enter");
+        type_text(&mut state, "Review the diff for races");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_eq!(
+            templates(&state),
+            vec![("code review".into(), "Review the diff for races".into())]
+        );
+        assert!(render(&state).contains("Updated template \"code review\""));
+    }
+
+    #[test]
+    fn save_template_without_text_saves_the_last_sent_prompt() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "Summarize the failing tests");
+        assert_eq!(send(&mut state), "Summarize the failing tests");
+        type_text(&mut state, "/save-template summary");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_eq!(
+            templates(&state),
+            vec![("summary".into(), "Summarize the failing tests".into())]
+        );
+    }
+
+    #[test]
+    fn templates_are_listed_searched_and_inserted_into_the_composer() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/template");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("No prompt templates yet"));
+
+        for (name, text) in [
+            ("review", "Review the diff"),
+            ("plan", "Plan before coding"),
+            ("release", "Draft release notes"),
+        ] {
+            type_text(&mut state, &format!("/save-template {name}"));
+            press(&mut state, "alt+enter");
+            type_text(&mut state, text);
+            assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        }
+
+        type_text(&mut state, "/template");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("Insert prompt template"), "{screen}");
+        for name in ["review", "plan", "release"] {
+            assert!(screen.contains(name), "{screen}");
+        }
+        assert!(screen.contains("Plan before coding"), "{screen}");
+        type_text(&mut state, "rel");
+        let screen = render(&state);
+        assert!(screen.contains("Draft release notes"), "{screen}");
+        assert!(!screen.contains("Plan before coding"), "{screen}");
+        press(&mut state, "enter");
+        assert_eq!(send(&mut state), "Draft release notes");
+
+        type_text(&mut state, "Before: ");
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("composer.template", "PLAN")),
+        );
+        assert_eq!(send(&mut state), "Before: Plan before coding");
+
+        type_text(&mut state, "/template revi");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Insert prompt template"));
+        press(&mut state, "enter");
+        assert_eq!(send(&mut state), "Review the diff");
+    }
+
+    #[test]
+    fn templates_survive_a_restart_and_can_be_deleted() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/save-template triage");
+        press(&mut state, "alt+enter");
+        type_text(&mut state, "Triage the open issues");
+        press(&mut state, "enter");
+        let path = std::env::temp_dir().join(format!("hl-templates-{}.toml", SessionId::random()));
+        state.prefs().save(&path).unwrap();
+        let prefs = crate::prefs::Prefs::load(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let mut restarted = booted(100, 30);
+        press(&mut restarted, "alt+4");
+        super::apply_prefs(&mut restarted.composer, &prefs);
+        type_text(&mut restarted, "/template triage");
+        press(&mut restarted, "enter");
+        assert_eq!(send(&mut restarted), "Triage the open issues");
+
+        type_text(&mut restarted, "/delete-template TRIAGE");
+        assert_eq!(press(&mut restarted, "enter"), vec![Effect::SavePrefs]);
+        assert!(templates(&restarted).is_empty());
+    }
+
+    #[test]
+    fn long_template_names_sharing_a_prefix_stay_separate() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let prefix = "a".repeat(45);
+        for (suffix, text) in [("one", "First body"), ("two", "Second body")] {
+            type_text(&mut state, &format!("/save-template {prefix}{suffix}"));
+            press(&mut state, "alt+enter");
+            type_text(&mut state, text);
+            assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        }
+        assert_eq!(
+            templates(&state),
+            vec![
+                (format!("{prefix}one"), "First body".into()),
+                (format!("{prefix}two"), "Second body".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn save_template_with_text_below_a_bare_slash_line_asks_for_a_name() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/save-template");
+        press(&mut state, "alt+enter");
+        type_text(&mut state, "Review the diff");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Save prompt template as"));
+        assert!(templates(&state).is_empty());
+        type_text(&mut state, "review");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_eq!(
+            templates(&state),
+            vec![("review".into(), "Review the diff".into())]
+        );
+    }
+
+    #[test]
+    fn deferred_template_commands_use_the_originating_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let active = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != active)
+            .unwrap()
+            .id;
+        type_text(&mut state, "/save-template plan");
+        press(&mut state, "alt+enter");
+        type_text(&mut state, "Plan before coding");
+        press(&mut state, "enter");
+
+        type_text(&mut state, "Foreground draft");
+        let deferred = |id: &str, arg: &str| {
+            let mut command = Command::with_arg(id, arg);
+            command.target = Some(other);
+            Action::Command(command)
+        };
+        update(&mut state, deferred("composer.saveTemplate", "background"));
+        let expected = state.model.transcripts[&other]
+            .user_messages()
+            .next()
+            .map(str::to_owned);
+        let saved = templates(&state)
+            .into_iter()
+            .find(|(name, _)| name == "background")
+            .map(|(_, text)| text);
+        assert_eq!(saved, expected);
+
+        update(&mut state, deferred("composer.template", "plan"));
+        assert_eq!(send(&mut state), "Foreground draft");
+        update(&mut state, Action::SelectSession(other));
+        assert!(render(&state).contains("│ Plan before coding"));
     }
 }

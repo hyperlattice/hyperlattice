@@ -22,6 +22,12 @@ pub struct CommandUse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Template {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
     pub sidebar_open: bool,
@@ -43,6 +49,7 @@ pub struct Prefs {
     pub presets: Vec<Preset>,
     pub save_prompt_history: bool,
     pub palette_recent: Vec<CommandUse>,
+    pub templates: Vec<Template>,
 }
 
 impl Default for Prefs {
@@ -67,6 +74,7 @@ impl Default for Prefs {
             presets: Vec::new(),
             save_prompt_history: true,
             palette_recent: Vec::new(),
+            templates: Vec::new(),
         }
     }
 }
@@ -147,6 +155,17 @@ mod tests {
                 command: "help.open".into(),
                 count: 3,
             }],
+            templates: vec![
+                Template {
+                    name: "review".into(),
+                    text: "Review the diff for bugs.\n\n- Check \"quotes\" and 'apostrophes'\n"
+                        .into(),
+                },
+                Template {
+                    name: "plan".into(),
+                    text: "Plan first, then implement.".into(),
+                },
+            ],
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);
@@ -158,6 +177,23 @@ mod tests {
         let prefs: Prefs = toml::from_str("vim_mode = true").unwrap();
         assert!(prefs.vim_mode);
         assert!(prefs.save_prompt_history);
+    }
+
+    #[test]
+    fn templates_serialize_as_named_tables_and_older_files_load_without_them() {
+        let prefs = Prefs {
+            templates: vec![Template {
+                name: "fix".into(),
+                text: "Fix the failing test.\nThen rerun it.".into(),
+            }],
+            ..Prefs::default()
+        };
+        let text = toml::to_string(&prefs).unwrap();
+        assert!(text.contains("[[templates]]"), "{text}");
+        assert_eq!(toml::from_str::<Prefs>(&text).unwrap(), prefs);
+        let older: Prefs = toml::from_str("vim_mode = true").unwrap();
+        assert!(older.vim_mode);
+        assert!(older.templates.is_empty());
     }
 
     #[test]
