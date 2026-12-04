@@ -1176,7 +1176,7 @@ async fn main() -> Result<()> {
             let (paths, prompt, attachments, cwd, session, last, fork) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
-                    let code = headless::emit_result(None, "", Some(&report.to_string()))?;
+                    let code = headless::emit_result(None, "", Some(&report.to_string()), None)?;
                     std::process::exit(code);
                 }
                 Err(report) => return Err(report),
@@ -1634,7 +1634,7 @@ async fn read_stdin_prompt(timeout_seconds: Option<u64>, json: bool) -> Result<S
             Err(_) => {
                 let message = "timed out waiting for the prompt on standard input";
                 if json {
-                    let code = headless::emit_result(None, "", Some(message))?;
+                    let code = headless::emit_result(None, "", Some(message), None)?;
                     std::process::exit(code);
                 }
                 eprintln!("Timed out waiting for the prompt on standard input.");

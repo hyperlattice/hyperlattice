@@ -3,7 +3,7 @@ use eyre::{Result, bail};
 use hl_core::{
     AccountId, AgentEvent, Attachment, Capabilities, EngineCommand, EngineEvent, Notice,
     NoticeLevel, PermissionKind, ProjectId, SessionId, SessionSetting, SessionStatus, StopReason,
-    UsageState,
+    TokenUsage, UsageState,
 };
 use hl_engine::{EngineHandle, history};
 use serde::Serialize;
@@ -112,6 +112,7 @@ enum JsonLine<'a> {
         response: &'a str,
         session: Option<SessionId>,
         error: Option<&'a str>,
+        usage: Option<&'a TokenUsage>,
     },
 }
 
@@ -123,12 +124,18 @@ fn emit(line: &JsonLine) -> Result<()> {
     Ok(())
 }
 
-pub fn emit_result(session: Option<SessionId>, response: &str, error: Option<&str>) -> Result<i32> {
+pub fn emit_result(
+    session: Option<SessionId>,
+    response: &str,
+    error: Option<&str>,
+    usage: Option<&TokenUsage>,
+) -> Result<i32> {
     emit(&JsonLine::Result {
         success: error.is_none(),
         response,
         session,
         error,
+        usage,
     })?;
     Ok(if error.is_none() { 0 } else { 1 })
 }
@@ -138,6 +145,7 @@ struct Outcome {
     session: Option<SessionId>,
     answer: String,
     failed: Option<String>,
+    usage: Option<TokenUsage>,
 }
 
 pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
@@ -151,7 +159,12 @@ pub async fn run(engine: EngineHandle, options: ExecOptions) -> Result<i32> {
         Ok(_) => outcome.failed,
         Err(report) => Some(report.to_string()),
     };
-    emit_result(outcome.session, &outcome.answer, error.as_deref())
+    emit_result(
+        outcome.session,
+        &outcome.answer,
+        error.as_deref(),
+        outcome.usage.as_ref(),
+    )
 }
 
 async fn execute(
@@ -343,7 +356,12 @@ async fn execute(
     let deadline = options
         .timeout_seconds
         .map(|seconds| Instant::now() + Duration::from_secs(seconds));
-    let Outcome { answer, failed, .. } = outcome;
+    let Outcome {
+        answer,
+        failed,
+        usage,
+        ..
+    } = outcome;
     let mut ends_with_newline = true;
     loop {
         let next = if let Some(deadline) = deadline {
@@ -428,6 +446,12 @@ async fn execute(
                     }
                     _ => {}
                 }
+            }
+            EngineEvent::TokenUsage {
+                session: id,
+                usage: next,
+            } if id == session => {
+                *usage = Some(next);
             }
             EngineEvent::SessionStatus {
                 session: id,
