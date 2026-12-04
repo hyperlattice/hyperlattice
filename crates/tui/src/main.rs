@@ -314,7 +314,11 @@ fn install_completion(
     }
     atomic_write(&path, &registration)?;
     let profile = if shell == clap_complete::Shell::Zsh {
-        let profile = home.join(".zshrc");
+        let zdotdir = std::env::var_os("ZDOTDIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(home);
+        let profile = zdotdir.join(".zshrc");
         update_zsh_profile(&profile, &path)?;
         Some(profile)
     } else {
