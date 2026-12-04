@@ -294,6 +294,12 @@ else
     install_dir="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
 fi
 
+if [ ! -d "$install_dir" ]; then
+    echo "Install directory does not exist: $install_dir" >&2
+    exit 1
+fi
+install_dir=$(CDPATH= cd -- "$install_dir" && pwd)
+
 if ! "$install_dir/hyperlattice" --version >/dev/null 2>&1; then
     echo "The installed Hyperlattice binary could not run on this machine." >&2
     exit 1

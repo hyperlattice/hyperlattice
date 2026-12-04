@@ -68,4 +68,16 @@ HOME="$home" SHELL=/bin/bash sh "$root/scripts/install.sh" \
 second_count=$(grep -Fc '# >>> Hyperlattice installer >>>' "$home/$profile")
 [ "$second_count" -eq 1 ]
 
+relative_home="$tmp/relative-home"
+relative_work="$tmp/relative-work"
+mkdir -p "$relative_home" "$relative_work"
+(
+    cd "$relative_work"
+    HOME="$relative_home" SHELL=/bin/bash sh "$root/scripts/install.sh" \
+        --release-base "file://$tmp" \
+        --install-dir bin >"$tmp/relative.log"
+)
+[ -x "$relative_work/bin/hyperlattice" ]
+grep -F "export PATH=\"$relative_work/bin:" "$relative_home/$profile" >/dev/null
+
 printf '%s\n' 'installer tests passed'
