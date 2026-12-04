@@ -1,0 +1,57 @@
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn sessions(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("sessions")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn sessions_lists_imported_chats_as_json_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 17, "{stdout}");
+    assert_eq!(rows[0]["session"], "00000000-0000-0000-0000-000000000c06");
+    assert_eq!(rows[0]["title"], "Workspace");
+    assert_eq!(rows[0]["account"], "codex-work");
+    assert_eq!(rows[0]["provider"], "codex");
+    assert_eq!(rows[0]["archived"], false);
+    assert!(rows.iter().all(|row| row["cwd"].is_string()));
+    assert!(rows.iter().all(|row| row["updated_at"].is_string()));
+}
+
+#[test]
+fn sessions_human_output_is_tab_separated_and_copyable() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<&str> = stdout.lines().collect();
+    assert_eq!(rows.len(), 17, "{stdout}");
+    let first: Vec<&str> = rows[0].split('\t').collect();
+    assert_eq!(
+        first,
+        [
+            "00000000-0000-0000-0000-000000000c06",
+            "codex-work",
+            "Workspace"
+        ]
+    );
+    assert!(rows.iter().all(|row| row.split('\t').count() == 3));
+}

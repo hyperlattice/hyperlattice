@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use hl_core::{LoginMethod, ProviderId};
+use hl_core::{EngineCommand, EngineEvent, LoginMethod, ProviderId};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
@@ -8,6 +8,7 @@ use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
+use tokio::time::{Duration, timeout};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
 
@@ -75,31 +76,103 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(about = "List imported agent sessions")]
+    Sessions {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Include archived sessions")]
+        archived: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
-    if let Some(CliCommand::Login {
-        target,
-        label,
-        method,
-        api_key,
-        folder,
-    }) = args.command
-    {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-        return run_cli_login(
-            paths.data,
-            adopt_defaults,
+    match args.command {
+        Some(CliCommand::Login {
             target,
             label,
             method,
             api_key,
             folder,
-        )
-        .await;
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return run_cli_login(
+                paths.data,
+                adopt_defaults,
+                target,
+                label,
+                method,
+                api_key,
+                folder,
+            )
+            .await;
+        }
+        Some(CliCommand::Sessions { json, archived }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            let mut sessions: Vec<_> = snapshot
+                .sessions
+                .iter()
+                .filter(|session| archived || !session.archived)
+                .collect();
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            for session in sessions {
+                let account = snapshot
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == session.account);
+                if json {
+                    let row = serde_json::json!({
+                        "session": session.id,
+                        "title": session.title,
+                        "account": account.map(|account| account.slug()),
+                        "provider": account.map(|account| account.provider.slug()),
+                        "project": session.project,
+                        "cwd": session.cwd,
+                        "branch": session.branch,
+                        "updated_at": session.updated_at,
+                        "archived": session.archived,
+                        "worktree": session.worktree,
+                        "parent": session.parent,
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}",
+                        session.id,
+                        account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                        session.title
+                    )?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
