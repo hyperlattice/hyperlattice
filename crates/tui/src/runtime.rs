@@ -1481,7 +1481,11 @@ fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<En
                 event: AgentEvent::TextDelta(next_text),
             },
         ) if session == &next_session => {
-            text.push_str(&next_text);
+            if text.is_empty() {
+                *text = next_text;
+            } else {
+                text.push_str(&next_text);
+            }
             None
         }
         (
@@ -1494,7 +1498,11 @@ fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<En
                 event: AgentEvent::ThoughtDelta(next_text),
             },
         ) if session == &next_session => {
-            text.push_str(&next_text);
+            if text.is_empty() {
+                *text = next_text;
+            } else {
+                text.push_str(&next_text);
+            }
             None
         }
         (_, next) => Some(next),

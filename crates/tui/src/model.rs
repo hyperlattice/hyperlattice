@@ -261,10 +261,7 @@ impl Model {
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History { session, events } => {
-                let mut transcript = Transcript::default();
-                for event in &events {
-                    transcript.apply(event);
-                }
+                let transcript: Transcript = events.into_iter().collect();
                 self.transcripts.insert(session, transcript);
                 self.refresh_attention(session);
             }
@@ -283,8 +280,9 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let is_error = matches!(&event, AgentEvent::Error(_));
+                self.transcripts.entry(session).or_default().apply(event);
+                if is_error {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
@@ -702,5 +700,99 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn history_and_streaming_events_consume_owned_payloads_and_preserve_model_state() {
+        let project = project(1, "bench");
+        let session = session(2, project.id, 5, false);
+        let session_id = session.id;
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![project],
+            sessions: vec![session],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+
+        let history_reply = "h".repeat(16384);
+        let history_reply_ptr = history_reply.as_ptr();
+        let history_output = "o".repeat(16384);
+        let history_output_ptr = history_output.as_ptr();
+        let perm_id = hl_core::RequestId::new("req-1");
+        model.apply(EngineEvent::History {
+            session: session_id,
+            events: vec![
+                AgentEvent::UserMessage("load history".into()),
+                AgentEvent::TextDelta(history_reply),
+                AgentEvent::ShellOutput {
+                    command: "cargo test".into(),
+                    output: history_output,
+                    exit_code: Some(0),
+                    local_only: false,
+                    verification: true,
+                },
+                AgentEvent::PermissionRequest {
+                    id: perm_id.clone(),
+                    tool_call: None,
+                    title: "Allow write".into(),
+                    options: Vec::new(),
+                },
+            ],
+        });
+
+        let transcript = model.transcripts.get(&session_id).expect("history loaded");
+        assert!(matches!(
+            &transcript.items[1],
+            crate::transcript::Item::Assistant(text) if text.as_ptr() == history_reply_ptr
+        ));
+        assert!(matches!(
+            &transcript.items[2],
+            crate::transcript::Item::Shell { output, .. } if output.as_ptr() == history_output_ptr
+        ));
+        assert!(model.attention_pending.contains(&session_id));
+
+        let streamed_diff = "d".repeat(16384);
+        let streamed_diff_ptr = streamed_diff.as_ptr();
+        model.apply(EngineEvent::Agent {
+            session: session_id,
+            event: AgentEvent::Diff(hl_core::FileDiff {
+                path: PathBuf::from("src/main.rs"),
+                old_text: None,
+                new_text: streamed_diff,
+            }),
+        });
+        assert!(model.unread.contains(&session_id));
+        assert!(matches!(
+            model.transcripts[&session_id].items.last(),
+            Some(crate::transcript::Item::Diff(diff)) if diff.new_text.as_ptr() == streamed_diff_ptr
+        ));
+
+        model.apply(EngineEvent::Agent {
+            session: session_id,
+            event: AgentEvent::PermissionResolved {
+                id: perm_id,
+                option: "allow-once".into(),
+            },
+        });
+        assert!(!model.attention_pending.contains(&session_id));
+
+        model.acknowledged_failures.insert(session_id);
+        let err_msg = "provider failed".to_owned();
+        let err_ptr = err_msg.as_ptr();
+        model.apply(EngineEvent::Agent {
+            session: session_id,
+            event: AgentEvent::Error(hl_core::ProviderError {
+                message: err_msg,
+                retryable: false,
+            }),
+        });
+        assert!(!model.acknowledged_failures.contains(&session_id));
+        assert!(matches!(
+            model.transcripts[&session_id].items.last(),
+            Some(crate::transcript::Item::Error(err)) if err.message.as_ptr() == err_ptr
+        ));
     }
 }
