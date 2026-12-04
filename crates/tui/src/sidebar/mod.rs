@@ -1476,7 +1476,7 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("#urgent"), "{screen}");
 
-        type_text(&mut state, "/filter urgent");
+        type_text(&mut state, "/filter-tag urgent");
         press(&mut state, "enter");
         let filtered = render(&state);
         assert!(filtered.contains(" #urgent"), "{filtered}");

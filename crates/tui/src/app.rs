@@ -5106,7 +5106,7 @@ mod tests {
             &mut state,
             Action::Command(Command::with_arg("session.tag", "billing").for_session(other)),
         );
-        type_text(&mut state, "/filter urgent");
+        type_text(&mut state, "/filter-tag urgent");
         press(&mut state, "enter");
 
         type_text(&mut state, "/resume");
