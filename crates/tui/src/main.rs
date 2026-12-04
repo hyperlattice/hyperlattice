@@ -91,6 +91,8 @@ enum CliCommand {
         permission: ExecPermission,
         #[arg(long)]
         timeout: Option<u64>,
+        #[arg(long)]
+        output_last_message: Option<PathBuf>,
     },
 }
 
@@ -126,6 +128,7 @@ async fn main() -> Result<()> {
             effort,
             permission,
             timeout,
+            output_last_message,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let prompt = if prompt == "-" {
@@ -161,6 +164,7 @@ async fn main() -> Result<()> {
                     effort,
                     permission,
                     timeout_seconds: timeout,
+                    output_last_message,
                 },
             )
             .await?;

@@ -24,6 +24,7 @@ pub struct ExecOptions {
     pub effort: Option<String>,
     pub permission: Permission,
     pub timeout_seconds: Option<u64>,
+    pub output_last_message: Option<PathBuf>,
 }
 
 pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> {
@@ -79,6 +80,7 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         .map(|seconds| Instant::now() + Duration::from_secs(seconds));
     let mut failed = None;
     let mut ends_with_newline = true;
+    let mut answer = String::new();
     loop {
         let next = if let Some(deadline) = deadline {
             let now = Instant::now();
@@ -105,6 +107,7 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         match event {
             EngineEvent::Agent { session: id, event } if id == session => match event {
                 AgentEvent::TextDelta(text) => {
+                    answer.push_str(&text);
                     print!("{text}");
                     io::stdout().flush()?;
                     ends_with_newline = text.ends_with('\n');
@@ -161,6 +164,9 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
     let _ = engine.commands.send(EngineCommand::Shutdown);
     if !ends_with_newline {
         println!();
+    }
+    if let Some(path) = options.output_last_message {
+        std::fs::write(path, answer)?;
     }
     Ok(if failed.is_some() { 1 } else { 0 })
 }
