@@ -93,6 +93,8 @@ enum CliCommand {
         timeout: Option<u64>,
         #[arg(long)]
         output_last_message: Option<PathBuf>,
+        #[arg(long, help = "Print newline-delimited JSON events")]
+        json: bool,
     },
 }
 
@@ -129,6 +131,7 @@ async fn main() -> Result<()> {
             permission,
             timeout,
             output_last_message,
+            json,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let prompt = if prompt == "-" {
@@ -165,6 +168,7 @@ async fn main() -> Result<()> {
                     permission,
                     timeout_seconds: timeout,
                     output_last_message,
+                    json,
                     prefs_path: paths.prefs(),
                 },
             )

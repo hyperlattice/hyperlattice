@@ -45,7 +45,7 @@ hyperlattice exec --timeout 300 "summarize this repository"
 cat prompt.md | hyperlattice exec -
 ```
 
-The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `-` as the prompt to read it from standard input, or `--output-last-message answer.md` to save the final reply. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run.
+The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `-` as the prompt to read it from standard input, or `--output-last-message answer.md` to save the final reply. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run. Add `--json` to print newline-delimited JSON events for automation.
 
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,

@@ -26,6 +26,7 @@ pub struct ExecOptions {
     pub permission: Permission,
     pub timeout_seconds: Option<u64>,
     pub output_last_message: Option<PathBuf>,
+    pub json: bool,
     pub prefs_path: PathBuf,
 }
 
@@ -84,6 +85,12 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         text: options.prompt,
         attachments: Vec::new(),
     })?;
+    if options.json {
+        println!(
+            "{}",
+            serde_json::json!({"type":"turn_started","session":session})
+        );
+    }
 
     let deadline = options
         .timeout_seconds
@@ -119,11 +126,24 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
                 AgentEvent::TextItemStarted => answer.clear(),
                 AgentEvent::TextDelta(text) => {
                     answer.push_str(&text);
-                    print!("{text}");
-                    io::stdout().flush()?;
-                    ends_with_newline = text.ends_with('\n');
+                    if options.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"type":"text_delta","text":text.as_str()})
+                        );
+                    } else {
+                        print!("{text}");
+                        io::stdout().flush()?;
+                        ends_with_newline = text.ends_with('\n');
+                    }
                 }
                 AgentEvent::Error(error) => {
+                    if options.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"type":"error","message":error.message.as_str()})
+                        );
+                    }
                     eprintln!("{}", error.message);
                     failed = Some(error.message);
                 }
@@ -173,7 +193,12 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         }
     }
     let _ = engine.commands.send(EngineCommand::Shutdown);
-    if !ends_with_newline {
+    if options.json {
+        println!(
+            "{}",
+            serde_json::json!({"type":"turn_complete","status":if failed.is_some(){"failed"}else{"success"}})
+        );
+    } else if !ends_with_newline {
         println!();
     }
     if failed.is_none()
