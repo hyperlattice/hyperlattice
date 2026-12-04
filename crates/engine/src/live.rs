@@ -3219,6 +3219,7 @@ mod tests {
                 data: data.to_owned(),
                 adopt: false,
                 workspace: None,
+                scan_history: true,
             },
             pending_connector(),
         );

@@ -2003,14 +2003,26 @@ fn resume_picker_items(state: &AppState) -> Arc<[picker::Item]> {
     {
         return Arc::clone(&cache.items);
     }
-    let items: Arc<[picker::Item]> = sidebar::sessions_in_order(&state.sidebar, &state.model)
+    let items: Arc<[picker::Item]> = sidebar::all_sessions_in_order(&state.sidebar, &state.model)
         .into_iter()
         .filter_map(|id| state.model.session(id))
         .map(|session| {
             let item = picker::Item::new(session.id.to_string(), &session.title);
-            match state.model.project(session.project) {
-                Some(project) => item.detail(&project.name),
-                None => item,
+            let tags = state.model.session_tags(session.id);
+            let project = state
+                .model
+                .project(session.project)
+                .map(|project| project.name.as_str());
+            let detail = match (project, tags.is_empty()) {
+                (Some(name), true) => name.to_owned(),
+                (Some(name), false) => format!("{name}  {}", crate::model::format_tags(tags)),
+                (None, true) => String::new(),
+                (None, false) => crate::model::format_tags(tags),
+            };
+            if detail.is_empty() {
+                item
+            } else {
+                item.detail(detail)
             }
         })
         .collect::<Vec<_>>()
@@ -2896,42 +2908,14 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::GlobalSearch,
             })]),
         },
-        "session.resume" => {
-            let items = resume_picker_items(state);
-            let items = sidebar::all_sessions_in_order(&state.sidebar, &state.model)
-                .into_iter()
-                .filter_map(|id| state.model.session(id))
-                .map(|session| {
-                    let item = picker::Item::new(session.id.to_string(), &session.title);
-                    let tags = state.model.session_tags(session.id);
-                    let project = state
-                        .model
-                        .project(session.project)
-                        .map(|project| project.name.as_str());
-                    let detail = match (project, tags.is_empty()) {
-                        (Some(name), true) => name.to_owned(),
-                        (Some(name), false) => {
-                            format!("{name}  {}", crate::model::format_tags(tags))
-                        }
-                        (None, true) => String::new(),
-                        (None, false) => crate::model::format_tags(tags),
-                    };
-                    if detail.is_empty() {
-                        item
-                    } else {
-                        item.detail(detail)
-                    }
-                })
-                .collect();
-            Some(vec![Action::OpenPicker(picker::Spec {
-                title: "Resume a session".into(),
-                kind: picker::Kind::Search {
-                    items,
-                    initial: command.arg.clone().unwrap_or_default(),
-                },
-                purpose: Purpose::ResumeSession,
-            })])
-        }
+        "session.resume" => Some(vec![Action::OpenPicker(picker::Spec {
+            title: "Resume a session".into(),
+            kind: picker::Kind::Search {
+                items: resume_picker_items(state),
+                initial: command.arg.clone().unwrap_or_default(),
+            },
+            purpose: Purpose::ResumeSession,
+        })]),
         "session.select" => command
             .arg
             .as_deref()

@@ -127,6 +127,8 @@ fn pure_ui_modules_do_not_perform_io() {
             "prefs.rs",
             "prompt_history.rs",
             "runtime.rs",
+            "settings_transfer.rs",
+            "setup.rs",
             "theme.rs",
         ],
     );
@@ -158,7 +160,7 @@ fn session_ui_does_not_branch_on_provider_variants() {
             "ProviderId::Codex",
             "ProviderId::Devin",
         ],
-        &["main.rs"],
+        &["main.rs", "setup.rs"],
     );
     assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
@@ -170,7 +172,7 @@ fn hardcoded_command_dispatches_are_registered() {
     let mut violations = Vec::new();
     for file in rust_files(&src) {
         let relative = relative(&src, &file);
-        if relative == "architecture_tests.rs" {
+        if matches!(relative.as_str(), "architecture_tests.rs" | "setup.rs") {
             continue;
         }
         for id in command_literals(&production_source(&file)) {

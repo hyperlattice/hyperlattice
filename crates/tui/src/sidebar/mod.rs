@@ -805,7 +805,6 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     },
                 })];
             }
-            "sidebar.clearFilter" => return set_filter(state, ""),
             "sidebar.archiveRead" => return confirm_archive_read(state, cx),
             "sidebar.context" if cx.layout.sidebar.is_some() => {
                 if let Some(&target) = rows.get(selected)
