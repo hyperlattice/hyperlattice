@@ -86,6 +86,14 @@ enum CliCommand {
         account: Option<String>,
         #[arg(long, help = "Only list sessions for a project name, id, or folder")]
         project: Option<String>,
+        #[arg(long, help = "Search transcript contents")]
+        search: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 8,
+            help = "Number of transcripts to search at once (1-32)"
+        )]
+        jobs: usize,
     },
 }
 
@@ -118,6 +126,8 @@ async fn main() -> Result<()> {
             archived,
             account,
             project,
+            search,
+            jobs,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let workspace = std::env::current_dir().ok();
@@ -138,7 +148,6 @@ async fn main() -> Result<()> {
                 Ok(None) => bail!("engine stopped before startup completed"),
                 Err(_) => bail!("engine startup timed out"),
             };
-            let _ = engine.commands.send(EngineCommand::Shutdown);
             let mut out = std::io::stdout().lock();
             use std::io::Write;
             let wanted = account
@@ -207,6 +216,64 @@ async fn main() -> Result<()> {
                 })
                 .collect();
             sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            let search_arg_empty = search
+                .as_deref()
+                .is_some_and(|query| query.trim().is_empty());
+            let search = search
+                .as_deref()
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+                .map(str::to_ascii_lowercase);
+            if search.is_none() && search_arg_empty {
+                bail!("--search cannot be empty");
+            }
+            let mut match_counts = std::collections::HashMap::new();
+            if let Some(query) = search {
+                if !(1..=32).contains(&jobs) {
+                    bail!("--jobs must be between 1 and 32");
+                }
+                let mut queue: std::collections::VecDeque<_> = sessions.iter().copied().collect();
+                let mut pending = std::collections::HashSet::new();
+                for _ in 0..jobs {
+                    let Some(session) = queue.pop_front() else {
+                        break;
+                    };
+                    engine.commands.send(EngineCommand::LoadHistory {
+                        session: session.id,
+                    })?;
+                    pending.insert(session.id);
+                }
+                while !pending.is_empty() {
+                    match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                        Ok(Some(EngineEvent::History { session, events })) => {
+                            pending.remove(&session);
+                            let matches = events
+                                .iter()
+                                .filter(|event| {
+                                    serde_json::to_string(event)
+                                        .unwrap_or_default()
+                                        .to_lowercase()
+                                        .contains(&query)
+                                })
+                                .count();
+                            if matches > 0 {
+                                match_counts.insert(session, matches);
+                            }
+                            if let Some(next) = queue.pop_front() {
+                                engine
+                                    .commands
+                                    .send(EngineCommand::LoadHistory { session: next.id })?;
+                                pending.insert(next.id);
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => bail!("engine stopped while searching sessions"),
+                        Err(_) => bail!("searching sessions timed out"),
+                    }
+                }
+                sessions.retain(|session| match_counts.contains_key(&session.id));
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
             for session in sessions {
                 let account = snapshot
                     .accounts
@@ -231,6 +298,7 @@ async fn main() -> Result<()> {
                         "archived": session.archived,
                         "worktree": session.worktree,
                         "parent": session.parent,
+                        "matches": match_counts.get(&session.id),
                     });
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;

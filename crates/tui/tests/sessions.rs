@@ -88,6 +88,42 @@ fn sessions_rejects_an_unknown_project() {
 }
 
 #[test]
+fn sessions_searches_transcript_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json", "--search", "split the db module"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0]["session"], "00000000-0000-0000-0000-000000000c02");
+    assert!(rows[0]["matches"].as_u64().unwrap() > 0);
+
+    let output = sessions(dir.path(), &["--search", "definitely-not-present"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn sessions_rejects_blank_searches_and_invalid_job_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--search", " "]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--search cannot be empty"), "{stderr}");
+
+    let output = sessions(dir.path(), &["--search", "db", "--jobs", "0"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("--jobs must be between 1 and 32"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn sessions_rejects_an_unknown_account() {
     let dir = tempfile::tempdir().unwrap();
     let output = sessions(dir.path(), &["--json", "--account", "missing"]);
