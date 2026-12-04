@@ -104,6 +104,7 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
             if now >= deadline {
                 let _ = engine.commands.send(EngineCommand::CancelTurn { session });
                 let _ = engine.commands.send(EngineCommand::Shutdown);
+                print_json_completion(options.json, false);
                 bail!("headless run timed out");
             }
             match timeout(deadline - now, engine.events.recv()).await {
@@ -111,6 +112,7 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
                 Err(_) => {
                     let _ = engine.commands.send(EngineCommand::CancelTurn { session });
                     let _ = engine.commands.send(EngineCommand::Shutdown);
+                    print_json_completion(options.json, false);
                     bail!("headless run timed out");
                 }
             }
@@ -194,10 +196,7 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
     }
     let _ = engine.commands.send(EngineCommand::Shutdown);
     if options.json {
-        println!(
-            "{}",
-            serde_json::json!({"type":"turn_complete","status":if failed.is_some(){"failed"}else{"success"}})
-        );
+        print_json_completion(true, failed.is_none());
     } else if !ends_with_newline {
         println!();
     }
@@ -207,6 +206,15 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         std::fs::write(path, answer)?;
     }
     Ok(if failed.is_some() { 1 } else { 0 })
+}
+
+fn print_json_completion(json: bool, success: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"type":"turn_complete","status":if success{"success"}else{"failed"}})
+        );
+    }
 }
 
 async fn wait_for_session(
