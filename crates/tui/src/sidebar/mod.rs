@@ -524,7 +524,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             cx.model.session(*session).map(|meta| meta.project)
                         }
                     });
-                if let Some(project) = project.filter(|&id| cx.model.project(id).is_some()) {
+                if let Some(project) =
+                    project.filter(|&id| !state.by_account && cx.model.project(id).is_some())
+                {
                     if command.id == "sidebar.more" {
                         state.expanded.insert(project);
                         state.shape_revision += 1;
@@ -601,7 +603,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     Some(Row::Session(session)) => cx.model.session(*session).map(|m| m.project),
                     _ => None,
                 };
-                if let Some(project) = project {
+                if state.by_account {
+                    if key.code == KeyCode::Left
+                        && let Some(Row::Session(session)) = rows.get(selected)
+                    {
+                        state.cursor = cx
+                            .model
+                            .session(*session)
+                            .map(|meta| Row::Account(meta.account));
+                    }
+                } else if let Some(project) = project {
                     let collapsed = state.collapsed.contains(&project);
                     if collapsed == (key.code == KeyCode::Right) {
                         return vec![cmd("sidebar.expand", project)];
@@ -1206,6 +1217,38 @@ mod tests {
         );
 
         assert!(matches!(state.sidebar.cursor, Some(Row::Project(_))));
+    }
+
+    #[test]
+    fn left_on_a_filtered_account_grouped_chat_selects_its_account() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        type_text(&mut state, "/filter-text pricing");
+        press(&mut state, "enter");
+        state.focus = crate::app::Focus::Sidebar;
+        let rows = rows(&state.sidebar, &state.model);
+        let chat = rows
+            .iter()
+            .position(|row| matches!(row, Row::Session(_)))
+            .expect("a filtered chat row");
+        let session = match rows[chat] {
+            Row::Session(session) => session,
+            _ => unreachable!(),
+        };
+        let account = state.model.session(session).unwrap().account;
+        state.sidebar.cursor = rows.get(chat).copied();
+        drop(rows);
+
+        update(
+            &mut state,
+            Action::Sidebar(super::Msg::Key(KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::NONE,
+            ))),
+        );
+
+        assert_eq!(state.sidebar.cursor, Some(Row::Account(account)));
     }
 
     #[test]
