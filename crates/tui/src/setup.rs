@@ -28,6 +28,9 @@ pub struct AccountCheck {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SetupReport {
+    pub version: &'static str,
+    pub os: &'static str,
+    pub arch: &'static str,
     pub config: PathBuf,
     pub data: PathBuf,
     pub tools: Vec<ToolCheck>,
@@ -75,6 +78,9 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
         })
         .collect();
     SetupReport {
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
         config: paths.config.clone(),
         data: paths.data.clone(),
         tools,
@@ -84,7 +90,10 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
 }
 
 pub fn render(report: &SetupReport) -> String {
-    let mut out = String::from("Hyperlattice setup\n\nFolders\n");
+    let mut out = format!(
+        "Hyperlattice setup · {} · {}-{}\n\nFolders\n",
+        report.version, report.os, report.arch
+    );
     line(&mut out, true, "config", &display(&report.config));
     line(&mut out, true, "data", &display(&report.data));
     out.push_str("\nAgent CLIs\n");
@@ -530,6 +539,9 @@ mod tests {
     #[test]
     fn render_gives_machine_specific_next_steps() {
         let report = SetupReport {
+            version: "test",
+            os: "test",
+            arch: "test",
             config: PathBuf::from("/tmp/config"),
             data: PathBuf::from("/tmp/data"),
             tools: vec![ToolCheck {
