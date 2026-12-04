@@ -103,7 +103,7 @@ else
     else
         CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git "https://github.com/$repo.git" hyperlattice
     fi
-    install_dir="${CARGO_HOME:-$HOME/.cargo}/bin"
+    install_dir="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
 fi
 
 if ! "$install_dir/hyperlattice" --version >/dev/null 2>&1; then
