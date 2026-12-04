@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use hl_core::{LoginMethod, ProviderId};
+use hl_core::{LoginMethod, ProviderId, SessionId};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
@@ -79,6 +79,20 @@ enum CliCommand {
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
         prompt: String,
+        #[arg(long, help = "Continue an existing session instead of creating one")]
+        session: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "session",
+            help = "Continue the most recent session"
+        )]
+        last: bool,
+        #[arg(long, help = "Fork an existing session instead of creating one")]
+        fork: Option<String>,
+        #[arg(long, help = "Run the prompt in a new Git worktree")]
+        worktree: bool,
+        #[arg(long, help = "Branch name for --worktree")]
+        branch: Option<String>,
         #[arg(long)]
         account: Option<String>,
         #[arg(long)]
@@ -95,6 +109,10 @@ enum CliCommand {
         output_last_message: Option<PathBuf>,
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
+        #[arg(long, help = "Attach an image to the prompt")]
+        image: Vec<PathBuf>,
+        #[arg(long, help = "Attach a file to the prompt")]
+        file: Vec<PathBuf>,
     },
 }
 
@@ -124,6 +142,11 @@ async fn main() -> Result<()> {
         }
         Some(CliCommand::Exec {
             prompt,
+            session,
+            last,
+            fork,
+            worktree,
+            branch,
             account,
             cwd,
             model,
@@ -132,6 +155,8 @@ async fn main() -> Result<()> {
             timeout,
             output_last_message,
             json,
+            image,
+            file,
         }) => {
             let prepared = async {
                 let paths = Paths::resolve(args.config_dir, args.data_dir)?;
@@ -143,14 +168,34 @@ async fn main() -> Result<()> {
                 if prompt.trim().is_empty() {
                     bail!("the prompt is empty");
                 }
+                let parse_session = |value: String| {
+                    value
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {value}"))
+                };
+                let session = session.map(parse_session).transpose()?;
+                let fork = fork.map(parse_session).transpose()?;
+                if (session.is_some() || last || fork.is_some()) && cwd.is_some() {
+                    bail!("--cwd cannot be used with --session, --last, or --fork; the existing session keeps its working directory");
+                }
+                if fork.is_some() && (session.is_some() || last) {
+                    bail!("--fork cannot be used with --session or --last");
+                }
+                if worktree && (session.is_some() || last || fork.is_some()) {
+                    bail!("--worktree cannot be used with --session, --last, or --fork");
+                }
+                if branch.is_some() && !worktree {
+                    bail!("--branch requires --worktree");
+                }
                 let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
                 if !cwd.is_dir() {
                     bail!("{} is not a folder", cwd.display());
                 }
-                Ok((paths, prompt, cwd))
+                let attachments = headless::load_attachments(&image, &file)?;
+                Ok((paths, prompt, attachments, cwd, session, last, fork))
             }
             .await;
-            let (paths, prompt, cwd) = match prepared {
+            let (paths, prompt, attachments, cwd, session, last, fork) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
                     let code = headless::emit_result(None, "", Some(&report.to_string()))?;
@@ -163,7 +208,7 @@ async fn main() -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
-                    scan_history: false,
+                    scan_history: session.is_some() || last || fork.is_some(),
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: Some(cwd.clone()),
@@ -175,6 +220,12 @@ async fn main() -> Result<()> {
                 headless::ExecOptions {
                     cwd,
                     prompt,
+                    attachments,
+                    session,
+                    last,
+                    fork,
+                    worktree,
+                    branch,
                     account,
                     model,
                     effort,
