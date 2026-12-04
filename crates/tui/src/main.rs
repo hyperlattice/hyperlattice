@@ -173,6 +173,8 @@ async fn main() -> Result<()> {
                 .filter(|session| wanted.is_empty() || wanted.contains(&session.id))
                 .cloned()
                 .collect();
+            let mut selected = selected;
+            selected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             let mut queue: std::collections::VecDeque<_> = selected.iter().cloned().collect();
             let mut pending = std::collections::HashMap::new();
             for _ in 0..8 {

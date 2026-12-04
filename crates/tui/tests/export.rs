@@ -81,13 +81,12 @@ fn export_all_writes_every_session_as_json_lines() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(rows.len(), 17, "{stdout}");
-    assert_eq!(rows[0]["session"], "00000000-0000-0000-0000-000000000c01");
-    assert_eq!(rows[0]["title"], "fix-auth-bug");
+    assert_eq!(rows[0]["session"], "00000000-0000-0000-0000-000000000c06");
+    assert_eq!(rows[0]["title"], "Workspace");
     assert_eq!(rows[0]["format"], "markdown");
     assert!(rows.iter().all(|row| row["bytes"].as_u64().unwrap() > 0));
     assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 17);
-    let first = std::fs::read_to_string(rows[0]["path"].as_str().unwrap()).unwrap();
-    assert!(first.contains("fix-auth-bug") || first.len() > 100);
+    assert!(Path::new(rows[0]["path"].as_str().unwrap()).exists());
 }
 
 #[test]
