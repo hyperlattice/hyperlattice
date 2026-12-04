@@ -101,9 +101,18 @@ pub fn render(report: &SetupReport) -> String {
     if report.tools.iter().any(|tool| !tool.found) {
         out.push_str("Next: install any missing agent CLIs with the commands above, then rerun `hyperlattice setup`.\n");
     }
-    if report.accounts.iter().any(|account| !account.signed_in) {
+    let signed_in = report
+        .accounts
+        .iter()
+        .filter(|account| account.signed_in)
+        .count();
+    if signed_in == 0 {
         out.push_str(
             "Next: connect at least one account, then start Hyperlattice with `hyperlattice`.\n",
+        );
+    } else if signed_in < report.accounts.len() {
+        out.push_str(
+            "Ready: start Hyperlattice with `hyperlattice`. You can connect more accounts later with `/accounts`.\n",
         );
     } else {
         out.push_str("Ready: start Hyperlattice with `hyperlattice`.\n");
