@@ -146,35 +146,71 @@ fn review_export_text(result: &ReviewResult) -> String {
 
 impl Transcript {
     pub fn apply(&mut self, event: &AgentEvent) {
-        self.revision += 1;
         match event {
             AgentEvent::UserMessage(text) => self.push_user(text),
+            AgentEvent::TextDelta(text) => {
+                self.revision += 1;
+                match self.items.last_mut() {
+                    Some(Item::Assistant(existing)) => existing.push_str(text),
+                    _ => self.items.push(Item::Assistant(text.clone())),
+                }
+            }
+            AgentEvent::ThoughtDelta(text) => {
+                self.revision += 1;
+                match self.items.last_mut() {
+                    Some(Item::Thought(existing)) => existing.push_str(text),
+                    _ => self.items.push(Item::Thought(text.clone())),
+                }
+            }
+            AgentEvent::ToolUpdate(update) => {
+                self.revision += 1;
+                if let Some(call) = self.tool_mut(&update.id) {
+                    if let Some(status) = update.status {
+                        call.status = status;
+                    }
+                    if let Some(title) = &update.title {
+                        call.title.clone_from(title);
+                    }
+                    if let Some(content) = &update.content {
+                        call.content.clone_from(content);
+                    }
+                }
+            }
+            AgentEvent::PermissionResolved { id, option } => self.answer_permission(id, option),
+            _ => self.apply_owned(event.clone()),
+        }
+    }
+
+    pub fn apply_owned(&mut self, event: AgentEvent) {
+        self.revision += 1;
+        match event {
+            AgentEvent::UserMessage(text) => self.items.push(Item::User(text)),
             AgentEvent::TextDelta(text) => match self.items.last_mut() {
-                Some(Item::Assistant(existing)) => existing.push_str(text),
-                _ => self.items.push(Item::Assistant(text.clone())),
+                Some(Item::Assistant(existing)) => existing.push_str(&text),
+                _ => self.items.push(Item::Assistant(text)),
             },
             AgentEvent::ThoughtDelta(text) => match self.items.last_mut() {
-                Some(Item::Thought(existing)) => existing.push_str(text),
-                _ => self.items.push(Item::Thought(text.clone())),
+                Some(Item::Thought(existing)) => existing.push_str(&text),
+                _ => self.items.push(Item::Thought(text)),
             },
             AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
-                Some(existing) => *existing = call.clone(),
-                None => self.items.push(Item::Tool(call.clone())),
+                Some(existing) => *existing = call,
+                None => self.items.push(Item::Tool(call)),
             },
             AgentEvent::ToolUpdate(update) => {
                 if let Some(call) = self.tool_mut(&update.id) {
                     if let Some(status) = update.status {
                         call.status = status;
                     }
-                    if let Some(title) = &update.title {
-                        call.title = title.clone();
+                    if let Some(title) = update.title {
+                        call.title = title;
                     }
-                    if let Some(content) = &update.content {
-                        call.content = content.clone();
+                    if let Some(content) = update.content {
+                        call.content = content;
                     }
                 }
             }
-            AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff.clone())),
+            AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff)),
             AgentEvent::Plan(plan) => {
                 let turn_start = self
                     .items
@@ -185,13 +221,13 @@ impl Transcript {
                     .iter_mut()
                     .find(|item| matches!(item, Item::Plan(_)))
                 {
-                    Some(existing) => *existing = Item::Plan(plan.clone()),
-                    None => self.items.push(Item::Plan(plan.clone())),
+                    Some(existing) => *existing = Item::Plan(plan),
+                    None => self.items.push(Item::Plan(plan)),
                 }
             }
             AgentEvent::PlanProposal(proposal) => {
                 self.items.push(Item::PlanProposal(PlanProposalItem {
-                    proposal: proposal.clone(),
+                    proposal,
                     decision: None,
                 }))
             }
@@ -201,36 +237,36 @@ impl Transcript {
                 title,
                 options,
             } => self.items.push(Item::Permission(PermissionPrompt {
-                id: id.clone(),
-                tool_call: tool_call.clone(),
-                title: title.clone(),
-                options: options.clone(),
+                id,
+                tool_call,
+                title,
+                options,
                 answer: None,
             })),
-            AgentEvent::PermissionResolved { id, option } => self.answer_permission(id, option),
+            AgentEvent::PermissionResolved { id, option } => self.answer_permission(&id, &option),
             AgentEvent::QuestionRequest {
                 id,
                 title,
                 questions,
             } => self.items.push(Item::Question(QuestionPrompt {
-                id: id.clone(),
-                title: title.clone(),
-                questions: questions.clone(),
+                id,
+                title,
+                questions,
                 answers: None,
             })),
             AgentEvent::SubagentUpdate(info) => match self.subagent_mut(&info.id) {
-                Some(existing) => *existing = info.clone(),
-                None => self.items.push(Item::Subagent(info.clone())),
+                Some(existing) => *existing = info,
+                None => self.items.push(Item::Subagent(info)),
             },
-            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result.clone())),
+            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result)),
             AgentEvent::Compacted {
                 summary,
                 before_tokens,
                 after_tokens,
             } => self.items.push(Item::Compacted {
-                summary: summary.clone(),
-                before_tokens: *before_tokens,
-                after_tokens: *after_tokens,
+                summary,
+                before_tokens,
+                after_tokens,
             }),
             AgentEvent::ShellOutput {
                 command,
@@ -239,20 +275,20 @@ impl Transcript {
                 local_only,
                 verification,
             } => {
-                if *verification {
+                if verification {
                     self.verification_status = Some(matches!(exit_code, Some(0)));
                 }
                 self.items.push(Item::Shell {
-                    command: command.clone(),
-                    output: output.clone(),
-                    exit_code: *exit_code,
-                    local_only: *local_only,
-                    verification: *verification,
+                    command,
+                    output,
+                    exit_code,
+                    local_only,
+                    verification,
                 });
             }
-            AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
-            AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
-            AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
+            AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note)),
+            AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(reason)),
+            AgentEvent::Error(error) => self.items.push(Item::Error(error)),
         }
     }
 
@@ -2607,5 +2643,282 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::ReviewResult(result) if result.findings[0].title == "Preserve queued input"))
         );
+    }
+
+    fn every_event_kind() -> Vec<AgentEvent> {
+        let tool = ToolCall {
+            id: ToolCallId::new("tool-1"),
+            kind: hl_core::ToolKind::Execute,
+            title: "cargo test".into(),
+            status: ToolStatus::InProgress,
+            content: vec![ToolContent::Text("running".into())],
+        };
+        let diff = FileDiff {
+            path: PathBuf::from("src/lib.rs"),
+            old_text: Some("old".into()),
+            new_text: "new".into(),
+        };
+        let step = |content: &str, status| PlanItem {
+            content: content.into(),
+            status,
+        };
+        let subagent = |status, summary: &str| SubagentInfo {
+            id: "agent-1".into(),
+            title: "Explore".into(),
+            kind: "explore".into(),
+            status,
+            summary: summary.into(),
+        };
+        let mut events = vec![
+            AgentEvent::TextDelta("orphan ".into()),
+            AgentEvent::UserMessage("fix the build".into()),
+            AgentEvent::ThoughtDelta("look ".into()),
+            AgentEvent::ThoughtDelta("closer".into()),
+            AgentEvent::TextDelta("Working ".into()),
+            AgentEvent::TextDelta("on it".into()),
+            AgentEvent::ToolCall(tool.clone()),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id: ToolCallId::new("tool-1"),
+                status: None,
+                title: Some("cargo test --workspace".into()),
+                content: Some(vec![ToolContent::Terminal {
+                    command: "cargo test".into(),
+                    output: "ok".into(),
+                    exit_code: Some(0),
+                }]),
+            }),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id: ToolCallId::new("missing"),
+                status: Some(ToolStatus::Failed),
+                title: Some("ignored".into()),
+                content: None,
+            }),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id: ToolCallId::new("tool-1"),
+                status: Some(ToolStatus::Completed),
+                title: None,
+                content: None,
+            }),
+            AgentEvent::Diff(diff.clone()),
+            AgentEvent::ToolCall(ToolCall {
+                id: ToolCallId::new("tool-2"),
+                kind: hl_core::ToolKind::Edit,
+                title: "edit".into(),
+                status: ToolStatus::Pending,
+                content: vec![ToolContent::Diff(diff)],
+            }),
+            AgentEvent::ToolCall(ToolCall {
+                status: ToolStatus::Failed,
+                ..tool
+            }),
+            AgentEvent::Plan(vec![step("one", hl_core::PlanStatus::InProgress)]),
+            AgentEvent::Plan(vec![
+                step("one", hl_core::PlanStatus::Completed),
+                step("two", hl_core::PlanStatus::Pending),
+            ]),
+            AgentEvent::PermissionRequest {
+                id: RequestId::new("perm-1"),
+                tool_call: Some(ToolCallId::new("tool-2")),
+                title: "Edit src/lib.rs".into(),
+                options: vec![PermissionOption {
+                    id: "allow".into(),
+                    label: "Allow".into(),
+                    kind: hl_core::PermissionKind::AllowOnce,
+                }],
+            },
+            AgentEvent::PermissionResolved {
+                id: RequestId::new("perm-1"),
+                option: "allow".into(),
+            },
+            AgentEvent::PermissionResolved {
+                id: RequestId::new("unknown"),
+                option: "deny".into(),
+            },
+            AgentEvent::QuestionRequest {
+                id: RequestId::new("q-1"),
+                title: "Pick one".into(),
+                questions: vec![AgentQuestion {
+                    header: "Scope".into(),
+                    question: "Which crate?".into(),
+                    options: vec![hl_core::QuestionOption {
+                        label: "tui".into(),
+                        description: "the UI".into(),
+                    }],
+                    multi_select: false,
+                }],
+            },
+            AgentEvent::SubagentUpdate(subagent(ToolStatus::InProgress, "")),
+            AgentEvent::SubagentUpdate(subagent(ToolStatus::Completed, "done")),
+            AgentEvent::PlanProposal(PlanProposal {
+                id: RequestId::new("plan-1"),
+                title: "Refactor".into(),
+                summary: "Split the module".into(),
+                steps: vec![step("split", hl_core::PlanStatus::Pending)],
+            }),
+            AgentEvent::ShellOutput {
+                command: "cargo test".into(),
+                output: "test result: FAILED".into(),
+                exit_code: Some(101),
+                local_only: false,
+                verification: true,
+            },
+            AgentEvent::ShellOutput {
+                command: "ls".into(),
+                output: "src".into(),
+                exit_code: Some(0),
+                local_only: true,
+                verification: false,
+            },
+            AgentEvent::Compacted {
+                summary: "Earlier work".into(),
+                before_tokens: Some(9000),
+                after_tokens: Some(1200),
+            },
+            AgentEvent::StatusNote("Switched model".into()),
+            AgentEvent::Error(ProviderError {
+                message: "rate limited".into(),
+                retryable: true,
+            }),
+            AgentEvent::ReviewResult(ReviewResult {
+                findings: Vec::new(),
+                overall_correctness: "patch is correct".into(),
+                overall_explanation: "Looks good".into(),
+                overall_confidence_pct: Some(80),
+            }),
+            AgentEvent::TurnEnded(StopReason::EndTurn),
+            AgentEvent::UserMessage("next".into()),
+            AgentEvent::Plan(vec![step("fresh", hl_core::PlanStatus::Pending)]),
+            AgentEvent::TextDelta(String::new()),
+            AgentEvent::TextDelta("after empty".into()),
+            AgentEvent::TurnEnded(StopReason::Cancelled),
+        ];
+        events.extend(turn_events("make a plan", 1));
+        events.extend(after_permission(true, 1));
+        events
+    }
+
+    #[test]
+    fn owned_ingestion_matches_borrowed_ingestion_after_every_event() {
+        let events = every_event_kind();
+        let mut borrowed = Transcript::default();
+        let mut owned = Transcript::default();
+        for event in &events {
+            borrowed.apply(event);
+            owned.apply_owned(event.clone());
+            assert_eq!(owned.items, borrowed.items, "after {event:?}");
+            assert_eq!(
+                owned.latest_verification_status(),
+                borrowed.latest_verification_status()
+            );
+            assert_eq!(
+                owned.edited_since_last_turn_end(),
+                borrowed.edited_since_last_turn_end()
+            );
+            assert_eq!(
+                owned.pending_permission().map(|prompt| prompt.id.clone()),
+                borrowed
+                    .pending_permission()
+                    .map(|prompt| prompt.id.clone())
+            );
+        }
+        assert_eq!(owned.to_html("t"), borrowed.to_html("t"));
+        assert_eq!(
+            owned.to_jsonl_with_cwd("t", None),
+            borrowed.to_jsonl_with_cwd("t", None)
+        );
+        assert_eq!(owned.latest_verification_status(), Some(false));
+    }
+
+    #[test]
+    fn owned_ingestion_keeps_rendered_transcript_identical() {
+        let mut borrowed = booted(100, 40);
+        let mut owned = booted(100, 40);
+        let session = borrowed.model.active.expect("active session");
+        let events = every_event_kind();
+        borrowed.model.apply(EngineEvent::History {
+            session,
+            events: Vec::new(),
+        });
+        for event in &events {
+            borrowed
+                .model
+                .transcripts
+                .entry(session)
+                .or_default()
+                .apply(event);
+        }
+        owned.model.apply(EngineEvent::History {
+            session,
+            events: Vec::new(),
+        });
+        for event in events {
+            owned.model.apply(EngineEvent::Agent { session, event });
+        }
+        assert_eq!(
+            owned.model.transcripts[&session].items,
+            borrowed.model.transcripts[&session].items
+        );
+        assert_eq!(render(&owned), render(&borrowed));
+    }
+
+    #[test]
+    fn owned_ingestion_moves_large_payloads_into_items() {
+        let large = |label: &str| format!("{label} {}", "x".repeat(64 * 1024));
+        let mut transcript = Transcript::default();
+
+        let reply = large("reply");
+        let reply_ptr = reply.as_ptr();
+        transcript.apply_owned(AgentEvent::TextDelta(reply));
+        assert_eq!(
+            transcript.last_assistant_message().map(str::as_ptr),
+            Some(reply_ptr)
+        );
+
+        let output = large("output");
+        let output_ptr = output.as_ptr();
+        transcript.apply_owned(AgentEvent::ShellOutput {
+            command: "cat big.log".into(),
+            output,
+            exit_code: Some(0),
+            local_only: false,
+            verification: false,
+        });
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Shell { output, .. }) if output.as_ptr() == output_ptr
+        ));
+
+        let body = large("tool");
+        let body_ptr = body.as_ptr();
+        transcript.apply_owned(AgentEvent::ToolCall(ToolCall {
+            id: ToolCallId::new("read"),
+            kind: hl_core::ToolKind::Read,
+            title: "read big.log".into(),
+            status: ToolStatus::InProgress,
+            content: Vec::new(),
+        }));
+        transcript.apply_owned(AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+            id: ToolCallId::new("read"),
+            status: Some(ToolStatus::Completed),
+            title: None,
+            content: Some(vec![ToolContent::Text(body)]),
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Tool(ToolCall { content, status: ToolStatus::Completed, .. }))
+                if matches!(content.as_slice(), [ToolContent::Text(text)] if text.as_ptr() == body_ptr)
+        ));
+
+        let new_text = large("diff");
+        let diff_ptr = new_text.as_ptr();
+        transcript.apply_owned(AgentEvent::Diff(FileDiff {
+            path: PathBuf::from("big.rs"),
+            old_text: None,
+            new_text,
+        }));
+        assert!(matches!(
+            transcript.items.last(),
+            Some(Item::Diff(diff)) if diff.new_text.as_ptr() == diff_ptr
+        ));
     }
 }

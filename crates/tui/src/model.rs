@@ -262,8 +262,8 @@ impl Model {
             }
             EngineEvent::History { session, events } => {
                 let mut transcript = Transcript::default();
-                for event in &events {
-                    transcript.apply(event);
+                for event in events {
+                    transcript.apply_owned(event);
                 }
                 self.transcripts.insert(session, transcript);
                 self.refresh_attention(session);
@@ -283,8 +283,12 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let failed = matches!(&event, AgentEvent::Error(_));
+                self.transcripts
+                    .entry(session)
+                    .or_default()
+                    .apply_owned(event);
+                if failed {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
@@ -702,5 +706,50 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn history_and_agent_events_move_payloads_into_the_transcript() {
+        let session = SessionId::from_u128(7);
+        let mut model = Model::new(Utc::now());
+        let history = "h".repeat(256 * 1024);
+        let history_ptr = history.as_ptr();
+        model.apply(EngineEvent::History {
+            session,
+            events: vec![
+                AgentEvent::UserMessage("load".into()),
+                AgentEvent::TextDelta(history),
+            ],
+        });
+        assert_eq!(
+            model.transcripts[&session]
+                .last_assistant_message()
+                .map(str::as_ptr),
+            Some(history_ptr)
+        );
+
+        let note = "n".repeat(64 * 1024);
+        let note_ptr = note.as_ptr();
+        model.apply(EngineEvent::Agent {
+            session,
+            event: AgentEvent::StatusNote(note),
+        });
+        assert!(matches!(
+            model.transcripts[&session].items.last(),
+            Some(crate::transcript::Item::StatusNote(text)) if text.as_ptr() == note_ptr
+        ));
+
+        model.apply(EngineEvent::Agent {
+            session,
+            event: AgentEvent::Error(hl_core::ProviderError {
+                message: "boom".into(),
+                retryable: false,
+            }),
+        });
+        assert!(model.unread.contains(&session));
+        assert!(matches!(
+            model.transcripts[&session].items.last(),
+            Some(crate::transcript::Item::Error(error)) if error.message == "boom"
+        ));
     }
 }
