@@ -87,6 +87,16 @@ enum CliCommand {
         )]
         format: Option<export::ExportFormat>,
     },
+    #[command(about = "Export every imported session transcript to a folder")]
+    ExportAll {
+        output_dir: PathBuf,
+        #[arg(long, value_enum, help = "Export format (defaults to Markdown)")]
+        format: Option<export::ExportFormat>,
+        #[arg(long, help = "Include archived sessions")]
+        archived: bool,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -112,6 +122,97 @@ async fn main() -> Result<()> {
                 folder,
             )
             .await;
+        }
+        Some(CliCommand::ExportAll {
+            output_dir,
+            format,
+            archived,
+            json,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let selected: Vec<_> = snapshot
+                .sessions
+                .iter()
+                .filter(|session| archived || !session.archived)
+                .cloned()
+                .collect();
+            let mut queue: std::collections::VecDeque<_> = selected.iter().cloned().collect();
+            let mut pending = std::collections::HashMap::new();
+            for _ in 0..8 {
+                let Some(meta) = queue.pop_front() else { break };
+                engine
+                    .commands
+                    .send(EngineCommand::LoadHistory { session: meta.id })?;
+                pending.insert(meta.id, meta);
+            }
+            std::fs::create_dir_all(&output_dir)?;
+            let format = format.unwrap_or(export::ExportFormat::Markdown);
+            let mut results = std::collections::HashMap::new();
+            while !pending.is_empty() {
+                match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                    Ok(Some(EngineEvent::History { session, events })) => {
+                        let Some(meta) = pending.remove(&session) else {
+                            continue;
+                        };
+                        let content =
+                            export::content_as(&events, &meta.title, Some(&meta.cwd), format);
+                        let bytes = content.len();
+                        let path = output_dir.join(export::filename(&meta.title, session, format));
+                        std::fs::write(&path, content)?;
+                        results.insert(session, (path, bytes));
+                        if let Some(next) = queue.pop_front() {
+                            engine
+                                .commands
+                                .send(EngineCommand::LoadHistory { session: next.id })?;
+                            pending.insert(next.id, next);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while exporting sessions"),
+                    Err(_) => bail!("exporting sessions timed out"),
+                }
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            for meta in &selected {
+                let Some((path, bytes)) = results.get(&meta.id) else {
+                    continue;
+                };
+                if json {
+                    let row = serde_json::json!({
+                        "session": meta.id,
+                        "title": meta.title,
+                        "path": path,
+                        "format": format.name(),
+                        "bytes": bytes,
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    writeln!(out, "{}\t{}", meta.id, path.display())?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
         }
         Some(CliCommand::Export {
             session,

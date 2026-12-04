@@ -1,6 +1,21 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+fn export_all(dir: &Path, output_dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("export-all")
+        .arg(output_dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 fn export(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .arg("--engine")
@@ -47,6 +62,52 @@ fn export_rejects_unknown_sessions() {
     assert!(!output_path.exists());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("no session matches"), "{stderr}");
+}
+
+#[test]
+fn export_all_writes_every_session_as_json_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let output = export_all(dir.path(), &output_dir, &["--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 17, "{stdout}");
+    assert_eq!(rows[0]["session"], "00000000-0000-0000-0000-000000000c01");
+    assert_eq!(rows[0]["title"], "fix-auth-bug");
+    assert_eq!(rows[0]["format"], "markdown");
+    assert!(rows.iter().all(|row| row["bytes"].as_u64().unwrap() > 0));
+    assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 17);
+    let first = std::fs::read_to_string(rows[0]["path"].as_str().unwrap()).unwrap();
+    assert!(first.contains("fix-auth-bug") || first.len() > 100);
+}
+
+#[test]
+fn export_all_honors_the_requested_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let output = export_all(dir.path(), &output_dir, &["--format", "html"]);
+    assert_eq!(output.status.code(), Some(0));
+    let files: Vec<_> = std::fs::read_dir(&output_dir).unwrap().collect();
+    assert_eq!(files.len(), 17);
+    assert!(files.iter().all(|file| {
+        file.as_ref()
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == "html")
+    }));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 17);
+    assert!(stdout.lines().all(|line| line.split('\t').count() == 2));
 }
 
 #[test]

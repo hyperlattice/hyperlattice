@@ -1,5 +1,5 @@
 use crate::transcript::Transcript;
-use hl_core::AgentEvent;
+use hl_core::{AgentEvent, SessionId};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -10,6 +10,22 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Html => "html",
+            Self::Jsonl => "jsonl",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Html => "html",
+            Self::Jsonl => "jsonl",
+        }
+    }
+
     pub fn from_path(path: &Path) -> Self {
         match path
             .extension()
@@ -22,6 +38,20 @@ impl ExportFormat {
             _ => Self::Markdown,
         }
     }
+}
+
+pub fn filename(title: &str, session: SessionId, format: ExportFormat) -> String {
+    let mut slug = String::new();
+    for character in title.chars().flat_map(char::to_lowercase) {
+        if character.is_alphanumeric() {
+            slug.push(character);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').chars().take(60).collect::<String>();
+    let slug = if slug.is_empty() { "session" } else { &slug };
+    format!("{slug}-{session}.{}", format.extension())
 }
 
 pub(crate) fn transcript_content_as(
