@@ -24,6 +24,7 @@ pub struct State {
     selected: usize,
     entries: RefCell<Option<EntryCache>>,
     recent: Vec<CommandUse>,
+    uses: u64,
 }
 
 const RECENT_LIMIT: usize = 32;
@@ -43,7 +44,7 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
             state.recent.push(used.clone());
         }
     }
-    *state.entries.get_mut() = None;
+    state.uses = state.uses.wrapping_add(1);
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -70,6 +71,7 @@ fn record(state: &mut State, command: &Command) -> bool {
         },
     );
     state.recent.truncate(RECENT_LIMIT);
+    state.uses = state.uses.wrapping_add(1);
     true
 }
 
@@ -156,6 +158,7 @@ impl MatchList {
 struct EntryCache {
     commands: u64,
     sessions: u64,
+    uses: u64,
     entries: Arc<Vec<Arc<Entry>>>,
     query: String,
     fuzzy: bool,
@@ -214,6 +217,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     });
     if let Some((_, query, _, matches)) = cached.as_ref()
         && query == &state.query
+        && state.entries.borrow().as_ref().map(|cache| cache.uses) == Some(state.uses)
     {
         return matches.clone();
     }
@@ -293,6 +297,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         *state.entries.borrow_mut() = Some(EntryCache {
             commands: command_revision,
             sessions: session_revision,
+            uses: state.uses,
             entries: Arc::clone(&entries),
             query: state.query.clone(),
             fuzzy: true,
@@ -378,6 +383,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     *state.entries.borrow_mut() = Some(EntryCache {
         commands: command_revision,
         sessions: session_revision,
+        uses: state.uses,
         entries,
         query: state.query.clone(),
         fuzzy,
@@ -413,11 +419,9 @@ fn choose(state: &mut State, entries: MatchList, index: usize) -> Vec<Action> {
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     match msg {
         Msg::Command(command) if command.id == "palette.open" => {
-            *state = State {
-                open: true,
-                recent: std::mem::take(&mut state.recent),
-                ..State::default()
-            };
+            state.open = true;
+            state.query.clear();
+            state.selected = 0;
         }
         Msg::Command(_) => {}
         Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -894,6 +898,28 @@ mod tests {
                 .contains(" Default account ")
         );
     }
+    #[test]
+    fn reopening_the_palette_reflects_new_use_and_session_changes() {
+        let mut state = booted(100, 30);
+        assert!(first_result(&mut state, "").contains("Quit Hyperlattice"));
+        press(&mut state, "ctrl+p");
+        let _ = render(&state);
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        press(&mut state, "esc");
+        assert!(first_result(&mut state, "").contains(VERSION));
+
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "palette-reopen-probe".into();
+        renamed.updated_at = chrono::Utc::now();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+        assert!(first_result(&mut state, "palette-reopen-probe").contains("palette-reopen-probe"));
+    }
+
     #[test]
     fn palette_entries_refresh_after_session_upserts() {
         let mut state = booted(100, 30);
