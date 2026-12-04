@@ -93,7 +93,7 @@ system=$(uname -s)
 machine=$(uname -m)
 
 case "$system" in
-    Linux) os=unknown-linux-gnu ;;
+    Linux) os=unknown-linux-musl ;;
     Darwin) os=apple-darwin ;;
     *)
         echo "Unsupported system: $system. On Windows, run scripts/install.ps1 in PowerShell." >&2
@@ -110,11 +110,7 @@ case "$machine" in
         ;;
 esac
 
-if [ "$system" = Linux ] && [ "$arch" = x86_64 ]; then
-    target="x86_64-unknown-linux-musl"
-else
-    target="$arch-$os"
-fi
+target="$arch-$os"
 asset="hyperlattice-$target.tar.gz"
 checksum="$asset.sha256"
 
