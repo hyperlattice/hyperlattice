@@ -26,7 +26,7 @@ cargo run -p hyperlattice
 
 Hyperlattice opens a new chat in the folder you start it from. If that folder is a system folder, such as `C:\Windows\System32` or a drive root, it opens your home folder instead and says so.
 
-Optional shell completions are available with `hyperlattice completion bash` (or `zsh`, `fish`, `powershell`, `elvish`); save the output in your shell's completion directory.
+Optional shell completions are available with `hyperlattice completion bash` (or `zsh`, `fish`, `powershell`, `elvish`); save the output in your shell's completion directory. Bash and fish users can install them automatically with `hyperlattice completion bash --install` or `hyperlattice completion fish --install`.
 
 Pick an earlier chat in the sidebar to read it, or type a message and press `Enter` to continue it in its CLI. Press `?` on an empty prompt to see every shortcut. Use `/quit` to leave.
 

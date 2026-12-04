@@ -6,7 +6,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
-use std::io::{IsTerminal, stdin, stdout};
+use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
@@ -64,6 +64,8 @@ enum CliCommand {
     Completion {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+        #[arg(long, help = "Install completions for bash or fish")]
+        install: bool,
     },
     #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
@@ -88,17 +90,21 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
     match args.command {
-        Some(CliCommand::Completion { shell }) => {
+        Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {
                 bail!("unsupported completion shell");
             };
-            completer.write_registration(
-                "COMPLETE",
-                "hyperlattice",
-                "hyperlattice",
-                "hyperlattice",
-                &mut stdout(),
-            )?;
+            if install {
+                install_completion(shell, completer)?;
+            } else {
+                completer.write_registration(
+                    "COMPLETE",
+                    "hyperlattice",
+                    "hyperlattice",
+                    "hyperlattice",
+                    &mut stdout(),
+                )?;
+            }
             return Ok(());
         }
         Some(CliCommand::Login {
@@ -154,6 +160,50 @@ async fn main() -> Result<()> {
         ),
     };
     runtime::run(engine, paths, live, launch).await
+}
+
+fn install_completion(
+    shell: clap_complete::Shell,
+    completer: &'static dyn clap_complete::env::EnvCompleter,
+) -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        bail!("home folder unavailable");
+    };
+    let path = match shell {
+        clap_complete::Shell::Bash => home
+            .join(".local")
+            .join("share")
+            .join("bash-completion")
+            .join("completions")
+            .join("hyperlattice"),
+        clap_complete::Shell::Fish => home
+            .join(".config")
+            .join("fish")
+            .join("completions")
+            .join("hyperlattice.fish"),
+        _ => bail!("automatic completion installation is available for bash and fish"),
+    };
+    let mut registration = Vec::new();
+    completer.write_registration(
+        "COMPLETE",
+        "hyperlattice",
+        "hyperlattice",
+        "hyperlattice",
+        &mut registration,
+    )?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("completion path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(&registration)?;
+    file.as_file().sync_all()?;
+    file.persist(&path).map_err(|error| error.error)?;
+    println!(
+        "Installed completions at {}. Open a new shell to use them.",
+        path.display()
+    );
+    Ok(())
 }
 
 fn dynamic_completer(
