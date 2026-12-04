@@ -45,7 +45,7 @@ hyperlattice sessions
 hyperlattice sessions --json
 ```
 
-The plain output is tab-separated: session id, account slug, then title. `--json` prints one object per line with the id, title, account, provider, project, folder, branch, update time, and archive state. Add `--archived` to include archived chats. Use `--account <slug-or-provider>` to list only chats owned by one account or provider.
+The plain output is tab-separated: session id, account slug, then title. `--json` prints one object per line with the id, title, account, provider, project, folder, branch, update time, and archive state. Add `--archived` to include archived chats. Use `--account <slug-or-provider>` to list only chats owned by one account or provider, and `--project <name-id-or-folder>` to list chats in one project.
 
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,

@@ -58,6 +58,34 @@ fn sessions_human_output_is_tab_separated_and_copyable() {
 }
 
 #[test]
+fn sessions_filters_by_project_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json", "--project", "api"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3, "{stdout}");
+    assert_eq!(rows[0]["title"], "fix-auth-bug");
+    assert!(
+        rows.iter()
+            .all(|row| row["project"] == "00000000-0000-0000-0000-0000000000b1")
+    );
+}
+
+#[test]
+fn sessions_rejects_an_unknown_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--project", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no project matches"), "{stderr}");
+}
+
+#[test]
 fn sessions_rejects_an_unknown_account() {
     let dir = tempfile::tempdir().unwrap();
     let output = sessions(dir.path(), &["--json", "--account", "missing"]);

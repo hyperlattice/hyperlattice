@@ -84,6 +84,8 @@ enum CliCommand {
         archived: bool,
         #[arg(long, help = "Only list sessions for an account or provider")]
         account: Option<String>,
+        #[arg(long, help = "Only list sessions for a project name, id, or folder")]
+        project: Option<String>,
     },
 }
 
@@ -115,6 +117,7 @@ async fn main() -> Result<()> {
             json,
             archived,
             account,
+            project,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let workspace = std::env::current_dir().ok();
@@ -153,6 +156,29 @@ async fn main() -> Result<()> {
                     bail!("no account matches {}", account.as_deref().unwrap());
                 }
             }
+            let wanted_project = project
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_owned);
+            let wanted_project_path = wanted_project
+                .as_deref()
+                .and_then(|requested| std::fs::canonicalize(requested).ok());
+            let project_matches = |project: &hl_core::Project, wanted: &str| {
+                project.id.to_string().eq_ignore_ascii_case(wanted)
+                    || project.name.eq_ignore_ascii_case(wanted)
+                    || wanted_project_path
+                        .as_ref()
+                        .is_some_and(|path| project.root == *path)
+            };
+            if let Some(wanted) = &wanted_project
+                && !snapshot
+                    .projects
+                    .iter()
+                    .any(|project| project_matches(project, wanted))
+            {
+                bail!("no project matches {}", project.as_deref().unwrap());
+            }
             let mut sessions: Vec<_> = snapshot
                 .sessions
                 .iter()
@@ -168,6 +194,15 @@ async fn main() -> Result<()> {
                                     || account.display_name().eq_ignore_ascii_case(wanted)
                                     || account.provider.slug() == *wanted
                             })
+                    })
+                })
+                .filter(|session| {
+                    wanted_project.as_ref().is_none_or(|wanted| {
+                        snapshot
+                            .projects
+                            .iter()
+                            .find(|project| project.id == session.project)
+                            .is_some_and(|project| project_matches(project, wanted))
                     })
                 })
                 .collect();
