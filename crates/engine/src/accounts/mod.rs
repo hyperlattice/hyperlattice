@@ -275,13 +275,10 @@ impl Profiles {
         if record.custom || record.home.is_some() {
             return false;
         }
-        if id == AccountSlot::ClaudeMain.id() {
-            return !self.has_isolated_login(id);
-        }
         self.adopt
             && matches!(
                 AccountSlot::for_id(id),
-                Some(AccountSlot::CodexMain | AccountSlot::DevinMain)
+                Some(AccountSlot::CodexMain | AccountSlot::DevinMain | AccountSlot::ClaudeMain)
             )
             && !self.has_isolated_login(id)
     }
@@ -306,11 +303,9 @@ impl Profiles {
             return None;
         }
         if self.adopted(id) {
-            self.adopt.then(|| {
-                std::env::var_os("CLAUDE_CONFIG_DIR")
-                    .map(PathBuf::from)
-                    .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
-            })?
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
         } else {
             self.directory(id)
         }
@@ -641,6 +636,13 @@ mod tests {
         let after = Profiles::load(data.path().to_owned(), false);
         assert!(after.get(claude.id).is_none());
         assert!(after.get(dup.id).is_some());
+    }
+
+    #[test]
+    fn an_explicit_data_dir_does_not_adopt_the_claude_cli_profile() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        assert!(!profiles.adopted(AccountSlot::ClaudeMain.id()));
     }
 
     #[test]
