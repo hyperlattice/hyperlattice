@@ -254,9 +254,19 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     let query = state.query.clone();
     let direct = plain_fuzzy && query.len() >= 2;
     let mut matches: Vec<(u32, usize)> = if direct {
-        base.iter()
-            .filter_map(|entry| direct_rank(entry, &query).map(|rank| (rank, entry.order)))
-            .collect()
+        if base.len() >= 512 {
+            base.indices
+                .par_iter()
+                .filter_map(|index| {
+                    let entry = &base.entries[*index];
+                    direct_rank(entry, &query).map(|rank| (rank, entry.order))
+                })
+                .collect()
+        } else {
+            base.iter()
+                .filter_map(|entry| direct_rank(entry, &query).map(|rank| (rank, entry.order)))
+                .collect()
+        }
     } else {
         Vec::new()
     };
@@ -573,6 +583,59 @@ mod tests {
             .iter()
             .map(|entry| (entry.label.clone(), entry.command.clone()))
             .collect();
+        assert_eq!(typed, fresh);
+    }
+
+    #[test]
+    fn parallel_direct_matches_equal_fresh_query_results() {
+        let mut state = booted(100, 30);
+        let account = state.model.accounts[0].id;
+        let project = state.model.projects().next().unwrap().id;
+        let now = chrono::Utc::now();
+        let sessions = (0..600u128)
+            .map(|i| hl_core::SessionMeta {
+                id: hl_core::SessionId::from_u128(i + 10_000),
+                account,
+                project,
+                title: format!("session-{i}"),
+                cwd: std::path::PathBuf::from("/tmp"),
+                branch: None,
+                updated_at: now,
+                archived: false,
+                worktree: false,
+                parent: None,
+            })
+            .collect();
+        state
+            .model
+            .apply(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts: state.model.accounts.clone(),
+                projects: state.model.projects().cloned().collect(),
+                sessions,
+                usage: state.model.usage.clone().into_iter().collect(),
+                capabilities: state.model.capabilities.clone().into_iter().collect(),
+                workspace: state.model.workspace,
+            }));
+        let registry = Registry::builtin();
+        let mut typed = State {
+            query: "sess".into(),
+            ..State::default()
+        };
+        let _ = matches(&typed, &registry, &state.model);
+        typed.query = "session".into();
+        let typed: Vec<_> = matches(&typed, &registry, &state.model)
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect();
+        let fresh = State {
+            query: "session".into(),
+            ..State::default()
+        };
+        let fresh: Vec<_> = matches(&fresh, &registry, &state.model)
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect();
+        assert!(fresh.len() >= 600);
         assert_eq!(typed, fresh);
     }
 
