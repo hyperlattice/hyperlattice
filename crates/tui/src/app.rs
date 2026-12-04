@@ -293,6 +293,7 @@ pub struct AppState {
     select_created_session: bool,
     pending_new_title: Option<String>,
     pending_side_prompt: Option<String>,
+    compare: Option<Compare>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
@@ -367,6 +368,7 @@ impl AppState {
             select_created_session: false,
             pending_new_title: None,
             pending_side_prompt: None,
+            compare: None,
             pending_carry_draft: None,
             focus_after_permission: None,
             last_prompts: std::collections::HashMap::new(),
@@ -579,6 +581,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.fork", "Session: fork into a new branch session"),
         ("session.clone", "Session: clone active session"),
         ("session.side", "Session: open a side chat"),
+        (
+            "session.compare",
+            "Session: compare one prompt across every signed-in account",
+        ),
         (
             "session.rewind",
             "Session: rewind conversation/code to a checkpoint",
@@ -1328,6 +1334,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             ));
         }
         EngineEvent::SessionUpserted(meta)
+            if state.model.session(meta.id).is_none() && compare_waits_for(state, meta) =>
+        {
+            follow_ups.extend(compare_created(state, meta.id, meta.account));
+        }
+        EngineEvent::SessionUpserted(meta)
             if state.select_created_session && state.model.session(meta.id).is_none() =>
         {
             state.select_created_session = false;
@@ -1678,6 +1689,165 @@ fn target_project(state: &AppState, command: &Command) -> Option<ProjectId> {
     }
 }
 
+struct Compare {
+    project: ProjectId,
+    prompt: String,
+    accounts: Vec<AccountId>,
+    started: Option<DateTime<Utc>>,
+    selected: bool,
+    panes: Vec<terminal::PaneId>,
+}
+
+const COMPARE_WAIT_SECS: i64 = 120;
+
+fn compare_command(state: &mut AppState, prompt: Option<&str>) -> Vec<Action> {
+    let Some(prompt) = prompt.map(str::trim).filter(|prompt| !prompt.is_empty()) else {
+        return vec![Action::OpenPicker(picker::Spec {
+            title: "Compare: prompt to send to every signed-in account".into(),
+            kind: picker::Kind::Input {
+                initial: String::new(),
+            },
+            purpose: Purpose::ComparePrompt,
+        })];
+    };
+    let project = state
+        .model
+        .active_session()
+        .map(|session| session.project)
+        .or(state.model.workspace)
+        .or_else(|| state.model.projects_newest_first().first().map(|p| p.id));
+    let Some(project) = project else {
+        return vec![notice(
+            NoticeLevel::Info,
+            "Add a project before running /compare.".to_owned(),
+        )];
+    };
+    let preferred = settings::default_account(&state.settings);
+    let mut accounts: Vec<_> = state
+        .model
+        .session_accounts()
+        .filter(|account| state.model.signed_in(account))
+        .collect();
+    accounts.sort_by_key(|account| Some(account.id) != preferred);
+    if accounts.len() < 2 {
+        state.compare = None;
+        return vec![notice(
+            NoticeLevel::Info,
+            "/compare needs at least two signed-in accounts. Add one with /login.".to_owned(),
+        )];
+    }
+    let count = accounts.len();
+    let mut items = vec![
+        picker::Item::new("cancel", "Cancel"),
+        picker::Item::new("start", format!("Start {count} chats")).detail("one per account below"),
+    ];
+    items.extend(accounts.iter().map(|account| {
+        picker::Item::new("cancel", format!("  · {}", account.display_name()))
+            .detail(state.model.usage_summary(account.id))
+    }));
+    state.compare = Some(Compare {
+        project,
+        prompt: prompt.to_owned(),
+        accounts: accounts.iter().map(|account| account.id).collect(),
+        started: None,
+        selected: false,
+        panes: Vec::new(),
+    });
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!("Compare in {count} chats? Each account spends its own tokens."),
+        kind: picker::Kind::List(items),
+        purpose: Purpose::Compare,
+    })]
+}
+
+fn start_compare(state: &mut AppState) -> Vec<Action> {
+    let Some(compare) = state.compare.as_mut() else {
+        return Vec::new();
+    };
+    compare.started = Some(state.model.now);
+    compare.selected = false;
+    compare.panes.clear();
+    let project = compare.project;
+    let names: Vec<String> = compare
+        .accounts
+        .iter()
+        .filter_map(|id| state.model.account(*id))
+        .map(|account| account.display_name())
+        .collect();
+    let mut actions: Vec<Action> = compare
+        .accounts
+        .iter()
+        .map(|&account| {
+            Action::Effect(Effect::Engine(EngineCommand::CreateSession {
+                account,
+                project,
+            }))
+        })
+        .collect();
+    let occupied = terminal::panes(&state.terminal, &state.layout)
+        .iter()
+        .filter(|pane| pane.kind != terminal::PaneKind::Chat || pane.session.is_some())
+        .count();
+    let side =
+        compare.accounts.len().saturating_sub(1) + usize::from(!terminal::is_open(&state.terminal));
+    actions.push(Action::Command(Command::with_arg(
+        "terminal.grid",
+        (occupied + side).to_string(),
+    )));
+    actions.push(notice(
+        NoticeLevel::Info,
+        format!("Comparing in {} chats: {}.", names.len(), names.join(", ")),
+    ));
+    actions
+}
+
+fn compare_waits_for(state: &AppState, meta: &hl_core::SessionMeta) -> bool {
+    state.compare.as_ref().is_some_and(|compare| {
+        compare.project == meta.project
+            && compare.accounts.contains(&meta.account)
+            && compare.started.is_some_and(|started| {
+                (state.model.now - started).num_seconds() <= COMPARE_WAIT_SECS
+            })
+    })
+}
+
+fn compare_created(state: &mut AppState, session: SessionId, account: AccountId) -> Vec<Action> {
+    let Some(compare) = state.compare.as_mut() else {
+        return Vec::new();
+    };
+    if let Some(index) = compare.accounts.iter().position(|id| *id == account) {
+        compare.accounts.remove(index);
+    }
+    let mut actions = Vec::new();
+    if !compare.selected {
+        compare.selected = true;
+        actions.push(Action::SelectSession(session));
+    } else if let Some(pane) = terminal::panes(&state.terminal, &state.layout)
+        .into_iter()
+        .find(|pane| {
+            pane.kind == terminal::PaneKind::Chat
+                && pane.session.is_none()
+                && Some(pane.id) != state.target
+                && !compare.panes.contains(&pane.id)
+        })
+    {
+        compare.panes.push(pane.id);
+        actions.push(Action::Terminal(terminal::Msg::Bind {
+            pane: pane.id,
+            session: Some(session),
+        }));
+    }
+    actions.push(Action::SubmitPrompt {
+        session,
+        text: compare.prompt.clone(),
+        attachments: Vec::new(),
+    });
+    if compare.accounts.is_empty() {
+        state.compare = None;
+    }
+    actions
+}
+
 fn confirm(title: String, value: &str, label: &str, purpose: Purpose) -> Action {
     Action::OpenPicker(picker::Spec {
         title,
@@ -1874,6 +2044,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             state.select_created_session = true;
             vec![engine(EngineCommand::CloneSession { session })]
         }),
+        "session.compare" => Some(compare_command(state, command.arg.as_deref())),
         "session.side" => state.model.active.map(|parent| {
             state.select_created_session = true;
             state.pending_side_prompt = command
@@ -3003,6 +3174,14 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 session,
                 title: value,
             })
+        }
+        Purpose::ComparePrompt => {
+            vec![Action::Command(Command::with_arg("session.compare", value))]
+        }
+        Purpose::Compare if value == "start" => start_compare(state),
+        Purpose::Compare => {
+            state.compare = None;
+            Vec::new()
         }
         Purpose::DeleteSession(session) if value == "delete" => {
             engine(EngineCommand::DeleteSession { session })
@@ -4863,5 +5042,261 @@ mod tests {
         );
         assert_eq!(state.focus, Focus::Terminal);
         assert!(render(&state).contains("[2] Shell"));
+    }
+
+    fn compare_session(id: u128, account: AccountId, project: ProjectId) -> hl_core::SessionMeta {
+        hl_core::SessionMeta {
+            id: SessionId::from_u128(id),
+            account,
+            project,
+            title: "New session".into(),
+            cwd: PathBuf::from("/tmp"),
+            branch: None,
+            updated_at: crate::testing::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        }
+    }
+
+    fn engine_commands(effects: &[Effect]) -> Vec<EngineCommand> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Engine(command) => Some(command.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn compare_creates(effects: &[Effect]) -> Vec<(AccountId, ProjectId)> {
+        engine_commands(effects)
+            .into_iter()
+            .filter_map(|command| match command {
+                EngineCommand::CreateSession { account, project } => Some((account, project)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compare_lists_every_account_and_spends_nothing_until_confirmed() {
+        let mut state = booted(120, 40);
+        type_text(&mut state, "/compare explain the retry loop");
+        let effects = press(&mut state, "enter");
+        assert!(engine_commands(&effects).is_empty(), "{effects:?}");
+        assert!(picker::captures_input(&state.picker));
+        let screen = render(&state);
+        assert!(screen.contains("Compare in 4 chats?"), "{screen}");
+        assert!(screen.contains("Start 4 chats"), "{screen}");
+        for account in state.model.signed_in_accounts() {
+            assert!(screen.contains(&account.display_name()), "{screen}");
+        }
+
+        let effects = press(&mut state, "enter");
+        assert!(engine_commands(&effects).is_empty(), "{effects:?}");
+        assert!(!picker::captures_input(&state.picker));
+        let account = state.model.signed_in_accounts().next().unwrap().id;
+        let project = state.model.active_session().unwrap().project;
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(compare_session(
+                0xC0, account, project,
+            ))),
+        );
+        assert!(
+            !engine_commands(&effects)
+                .iter()
+                .any(|command| matches!(command, EngineCommand::Prompt { .. })),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn compare_starts_one_chat_per_account_and_prompts_each_side_by_side() {
+        let mut state = booted(220, 50);
+        let project = state.model.active_session().unwrap().project;
+        type_text(&mut state, "/compare explain the retry loop");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        let creates = compare_creates(&effects);
+        let mut accounts: Vec<AccountId> = creates.iter().map(|(account, _)| *account).collect();
+        assert_eq!(creates.len(), 4, "{effects:?}");
+        assert!(creates.iter().all(|(_, created)| *created == project));
+        accounts.sort();
+        accounts.dedup();
+        assert_eq!(accounts.len(), 4);
+        assert!(
+            !engine_commands(&effects)
+                .iter()
+                .any(|command| matches!(command, EngineCommand::Prompt { .. })),
+            "{effects:?}"
+        );
+
+        let mut prompted = Vec::new();
+        for (index, (account, project)) in creates.iter().enumerate() {
+            let id = 0xC0 + index as u128;
+            let effects = update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(compare_session(
+                    id, *account, *project,
+                ))),
+            );
+            for command in engine_commands(&effects) {
+                if let EngineCommand::Prompt { session, text, .. } = command {
+                    assert_eq!(text, "explain the retry loop");
+                    prompted.push(session);
+                }
+            }
+        }
+        let created: Vec<SessionId> = (0..4).map(|i| SessionId::from_u128(0xC0 + i)).collect();
+        assert_eq!(prompted, created);
+        assert_eq!(state.model.active, Some(created[0]));
+        let shown: Vec<SessionId> = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .filter_map(|pane| pane.session)
+            .collect();
+        for session in &created {
+            assert!(
+                shown.contains(session),
+                "{session:?} not shown in {shown:?}"
+            );
+        }
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionUpserted(compare_session(
+                0xD0,
+                accounts[0],
+                project,
+            ))),
+        );
+        assert!(
+            !engine_commands(&effects)
+                .iter()
+                .any(|command| matches!(command, EngineCommand::Prompt { .. })),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn compare_without_a_prompt_asks_for_one_then_confirms() {
+        let mut state = booted(120, 40);
+        type_text(&mut state, "/compare");
+        let effects = press(&mut state, "enter");
+        assert!(engine_commands(&effects).is_empty());
+        assert!(render(&state).contains("Compare: prompt to send"));
+        type_text(&mut state, "why is the build slow");
+        let effects = press(&mut state, "enter");
+        assert!(engine_commands(&effects).is_empty());
+        assert!(render(&state).contains("Start 4 chats"));
+    }
+
+    #[test]
+    fn compare_needs_two_signed_in_accounts() {
+        let mut state = booted(120, 40);
+        let others: Vec<AccountId> = state.model.accounts.iter().skip(1).map(|a| a.id).collect();
+        for account in others {
+            update(
+                &mut state,
+                Action::Engine(EngineEvent::Usage {
+                    account,
+                    state: hl_core::UsageState::SignedOut,
+                }),
+            );
+        }
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("session.compare", "hello")),
+        );
+        assert!(!picker::captures_input(&state.picker));
+        assert!(render(&state).contains("needs at least two signed-in accounts"));
+    }
+
+    #[tokio::test]
+    async fn compare_runs_every_turn_in_parallel_on_the_fake_engine() {
+        let mut engine = hl_engine::fake::spawn(hl_engine::fake::FakeOptions {
+            now: crate::testing::now(),
+            step_delay: std::time::Duration::ZERO,
+            fixture_root: None,
+        });
+        let mut state = crate::testing::empty(220, 50);
+        let mut pending = Vec::new();
+        let pump = |engine: &mut hl_engine::EngineHandle, effects: Vec<Effect>| {
+            for command in engine_commands(&effects) {
+                engine.commands.send(command).unwrap();
+            }
+        };
+        let deadline = std::time::Duration::from_secs(10);
+        tokio::time::timeout(deadline, async {
+            while state.model.signed_in_accounts().count() < 4
+                || state.model.session_accounts().count() < 4
+                || state.model.active.is_none()
+            {
+                let event = engine.events.recv().await.unwrap();
+                let effects = update(&mut state, Action::Engine(event));
+                pump(&mut engine, effects);
+            }
+        })
+        .await
+        .expect("the fake engine boots");
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "session.compare",
+                "explain the retry loop",
+            )),
+        );
+        update(
+            &mut state,
+            Action::Picked {
+                purpose: Purpose::Compare,
+                value: "start".into(),
+            },
+        )
+        .into_iter()
+        .for_each(|effect| pending.push(effect));
+        assert_eq!(compare_creates(&pending).len(), 4);
+        pump(&mut engine, std::mem::take(&mut pending));
+
+        let mut created = Vec::new();
+        let mut working = std::collections::HashSet::new();
+        tokio::time::timeout(deadline, async {
+            while created.len() < 4 || working.len() < 4 {
+                let event = engine.events.recv().await.unwrap();
+                match &event {
+                    EngineEvent::SessionUpserted(meta)
+                        if state.model.session(meta.id).is_none() =>
+                    {
+                        created.push(meta.id);
+                    }
+                    EngineEvent::Agent {
+                        session,
+                        event: AgentEvent::PermissionRequest { .. } | AgentEvent::TurnEnded(_),
+                    } if created.contains(session) => {
+                        working.insert(*session);
+                    }
+                    _ => {}
+                }
+                let effects = update(&mut state, Action::Engine(event));
+                pump(&mut engine, effects);
+            }
+        })
+        .await
+        .expect("every compare chat runs its turn");
+        for session in &created {
+            assert!(
+                state
+                    .model
+                    .transcripts
+                    .get(session)
+                    .is_some_and(|transcript| transcript
+                        .user_messages()
+                        .any(|m| m == "explain the retry loop")),
+                "{session:?} did not get the prompt"
+            );
+        }
     }
 }
