@@ -45,7 +45,15 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
         AccountSlot::ClaudeMain,
         AccountSlot::DevinMain,
     ];
-    let mut checked = check_tools(&["codex", "claude", "devin", "git", "gh", "npx"]);
+    let mut checked = check_tools(&[
+        "codex",
+        "claude",
+        "devin",
+        "git",
+        "gh",
+        "npx",
+        "claude-agent-acp",
+    ]);
     let support = checked.split_off(3);
     let tools = checked;
     let accounts = slots
@@ -333,12 +341,19 @@ fn strict_result(report: &SetupReport, strict: bool) -> io::Result<()> {
     if !strict {
         return Ok(());
     }
+    let found = |name: &str| {
+        report
+            .tools
+            .iter()
+            .chain(&report.support)
+            .any(|tool| tool.name == name && tool.found)
+    };
     let ready = report.accounts.iter().any(|account| {
         account.signed_in
-            && report
-                .tools
-                .iter()
-                .any(|tool| tool.name == account.provider.slug() && tool.found)
+            && match account.provider {
+                ProviderId::Codex | ProviderId::Devin => found(account.provider.slug()),
+                ProviderId::Claude => found("claude-agent-acp") || found("npx"),
+            }
     });
     if !ready {
         return Err(io::Error::other(
@@ -603,6 +618,68 @@ test "$1 $2 $3" = 'auth status --json' && printf '{"loggedIn":true}'
         .unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(cli_signed_in(ProviderId::Claude, &claude));
+    }
+
+    fn check(name: &'static str, found: bool) -> ToolCheck {
+        ToolCheck {
+            name,
+            found,
+            detail: if found { "found" } else { "not found" }.into(),
+            install: "install",
+            path: None,
+        }
+    }
+
+    #[test]
+    fn strict_needs_one_runnable_signed_in_provider() {
+        let report = SetupReport {
+            version: "test",
+            os: "test",
+            arch: "test",
+            config: PathBuf::from("/tmp/config"),
+            data: PathBuf::from("/tmp/data"),
+            tools: vec![
+                check("codex", true),
+                check("claude", false),
+                check("devin", false),
+            ],
+            support: Vec::new(),
+            accounts: vec![AccountCheck {
+                provider: ProviderId::Codex,
+                label: "Main",
+                signed_in: true,
+                official_cli_sign_in: true,
+                detail: "signed in".into(),
+            }],
+        };
+        assert!(strict_result(&report, true).is_ok());
+    }
+
+    #[test]
+    fn strict_needs_a_claude_launcher() {
+        let account = AccountCheck {
+            provider: ProviderId::Claude,
+            label: "Main",
+            signed_in: true,
+            official_cli_sign_in: true,
+            detail: "signed in".into(),
+        };
+        let mut report = SetupReport {
+            version: "test",
+            os: "test",
+            arch: "test",
+            config: PathBuf::from("/tmp/config"),
+            data: PathBuf::from("/tmp/data"),
+            tools: vec![check("claude", true)],
+            support: vec![check("npx", false), check("claude-agent-acp", false)],
+            accounts: vec![account.clone()],
+        };
+        assert!(strict_result(&report, true).is_err());
+        report.support[0].found = true;
+        assert!(strict_result(&report, true).is_ok());
+        report.support[0].found = false;
+        report.support[1].found = true;
+        assert!(strict_result(&report, true).is_ok());
     }
 
     #[test]
