@@ -2673,11 +2673,15 @@ mod tests {
             std::time::Duration::from_millis(50),
         );
         let pid = std::fs::read_to_string(pid_file).unwrap();
-        let status = std::process::Command::new("kill")
-            .args(["-0", pid.trim()])
-            .status()
+        let status = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
             .unwrap();
-        assert!(!status.success());
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            !status.status.success() || state.trim().is_empty() || state.trim().starts_with('Z'),
+            "child process is still alive: {state:?}"
+        );
     }
 
     #[cfg(unix)]
