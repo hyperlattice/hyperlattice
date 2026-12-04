@@ -94,3 +94,21 @@ fn zsh_install_writes_through_dangling_profile_symlinks() {
             .contains("Hyperlattice completions")
     );
 }
+
+#[test]
+fn zsh_install_rejects_non_utf8_profiles_without_replacing_them() {
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg");
+    let zshrc = home.path().join(".zshrc");
+    let original = [0xff, b'#', b'\n'];
+    std::fs::write(&zshrc, original).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .args(["completion", "zsh", "--install"])
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read(&zshrc).unwrap(), original);
+    assert!(!home.path().join(".zshrc.backup").exists());
+}

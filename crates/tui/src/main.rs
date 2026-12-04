@@ -240,7 +240,11 @@ fn update_zsh_profile(profile: &Path, completion: &Path) -> Result<bool> {
     const BEGIN: &str = "# >>> Hyperlattice completions >>>";
     const END: &str = "# <<< Hyperlattice completions <<<";
     let block = zsh_completion_block(completion);
-    let existing = std::fs::read_to_string(profile).unwrap_or_default();
+    let existing = match std::fs::read_to_string(profile) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
     if existing.contains(&block) {
         return Ok(false);
     }
