@@ -536,7 +536,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return vec![Action::OpenPicker(picker::Spec {
                         title: "Filter chats by tag".into(),
                         kind: picker::Kind::Search {
-                            items,
+                            items: items.into_iter().collect(),
                             initial: String::new(),
                         },
                         purpose: picker::Purpose::FilterTag,

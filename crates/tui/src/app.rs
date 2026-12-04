@@ -3303,7 +3303,7 @@ fn open_tag_picker(state: &AppState, session: SessionId) -> Vec<Action> {
     vec![Action::OpenPicker(picker::Spec {
         title: "Manage session tags".into(),
         kind: picker::Kind::Search {
-            items,
+            items: items.into_iter().collect(),
             initial: String::new(),
         },
         purpose: Purpose::TagSession(session),
