@@ -35,3 +35,28 @@ fn zsh_completion_installs_and_updates_idempotently() {
     assert_eq!(std::fs::read_to_string(&zshrc).unwrap(), after_first);
     assert!(!home.path().join(".zshrc.backup.1").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn zsh_install_preserves_profile_symlinks_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg");
+    let real = home.path().join("real-zshrc");
+    std::fs::write(&real, "# custom\n").unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&real, home.path().join(".zshrc")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .args(["completion", "zsh", "--install"])
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(home.path().join(".zshrc").is_symlink());
+    assert_eq!(
+        std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(std::fs::read_to_string(&real).unwrap().contains("Hyperlattice completions"));
+}

@@ -184,17 +184,30 @@ fn backup_file(path: &Path, label: &str) -> Result<Option<PathBuf>> {
         .find(|path| !path.exists())
         .ok_or_else(|| eyre!("too many {label} backups"))?;
     std::fs::copy(path, &backup)?;
-    eprintln!("Existing {} were backed up to {}.", label, backup.display());
+    eprintln!("Backed up the existing {label} to {}.", backup.display());
     Ok(Some(backup))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| eyre!("path has no parent"))?;
+    let target = if path.is_symlink() {
+        path.canonicalize()?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target.parent().ok_or_else(|| eyre!("path has no parent"))?;
     std::fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(&target)
+            .map(|metadata| metadata.permissions())
+            .unwrap_or_else(|_| std::fs::Permissions::from_mode(0o644));
+        file.as_file().set_permissions(permissions)?;
+    }
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    file.persist(&target).map_err(|error| error.error)?;
     Ok(())
 }
 
