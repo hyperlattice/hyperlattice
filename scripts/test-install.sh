@@ -32,6 +32,11 @@ tar -czf "$tmp/$asset" -C "$tmp" hyperlattice
 )
 
 home="$tmp/home"
+if [ "$system" = Darwin ]; then
+    profile=.bash_profile
+else
+    profile=.bashrc
+fi
 mkdir -p "$home"
 HOME="$home" SHELL=/bin/bash sh "$root/scripts/install.sh" \
     --release-base "file://$tmp" \
@@ -39,20 +44,20 @@ HOME="$home" SHELL=/bin/bash sh "$root/scripts/install.sh" \
     --version 1.2.3 \
     --no-path >"$tmp/no-path.log"
 [ -x "$home/bin/hyperlattice" ]
-[ ! -e "$home/.bashrc" ]
+[ ! -e "$home/$profile" ]
 [ "$("$home/bin/hyperlattice")" = hyperlattice-test ]
 
 HOME="$home" SHELL=/bin/bash sh "$root/scripts/install.sh" \
     --release-base "file://$tmp" \
     --install-dir "$home/bin" >"$tmp/path.log"
-grep -F '# >>> Hyperlattice installer >>>' "$home/.bashrc" >/dev/null
-first_count=$(grep -Fc '# >>> Hyperlattice installer >>>' "$home/.bashrc")
+grep -F '# >>> Hyperlattice installer >>>' "$home/$profile" >/dev/null
+first_count=$(grep -Fc '# >>> Hyperlattice installer >>>' "$home/$profile")
 [ "$first_count" -eq 1 ]
 
 HOME="$home" SHELL=/bin/bash sh "$root/scripts/install.sh" \
     --release-base "file://$tmp" \
     --install-dir "$home/bin" >"$tmp/rerun.log"
-second_count=$(grep -Fc '# >>> Hyperlattice installer >>>' "$home/.bashrc")
+second_count=$(grep -Fc '# >>> Hyperlattice installer >>>' "$home/$profile")
 [ "$second_count" -eq 1 ]
 
 printf '%s\n' 'installer tests passed'
