@@ -160,6 +160,53 @@ pub fn render(report: &SetupReport) -> String {
     out
 }
 
+fn install_missing(
+    report: &SetupReport,
+    paths: &Paths,
+    adopt: bool,
+) -> (SetupReport, Option<String>) {
+    let missing: Vec<&'static str> = report
+        .tools
+        .iter()
+        .filter(|tool| !tool.found)
+        .map(|tool| tool.name)
+        .collect();
+    for name in &missing {
+        eprintln!("Installing {name}...");
+    }
+    let results: Vec<_> = if cfg!(windows) {
+        missing.iter().map(|name| install_agent(name)).collect()
+    } else {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = missing
+                .iter()
+                .map(|name| scope.spawn(|| install_agent(name)))
+                .collect();
+            jobs.into_iter().map(|job| job.join().unwrap()).collect()
+        })
+    };
+    for (name, result) in missing.into_iter().zip(results) {
+        match result {
+            Ok(()) => eprintln!("{name} installed."),
+            Err(error) => eprintln!("Could not install {name}: {error}"),
+        }
+    }
+    let report = collect(paths, adopt);
+    let missing: Vec<&str> = report
+        .tools
+        .iter()
+        .filter(|tool| !tool.found)
+        .map(|tool| tool.name)
+        .collect();
+    let error = (!missing.is_empty()).then(|| {
+        format!(
+            "could not install missing agent CLIs: {}",
+            missing.join(", ")
+        )
+    });
+    (report, error)
+}
+
 pub fn run(
     paths: Paths,
     adopt: bool,
@@ -171,45 +218,9 @@ pub fn run(
     let mut report = collect(&paths, adopt);
     let mut install_error = None;
     if install {
-        let missing: Vec<&'static str> = report
-            .tools
-            .iter()
-            .filter(|tool| !tool.found)
-            .map(|tool| tool.name)
-            .collect();
-        for name in &missing {
-            eprintln!("Installing {name}...");
-        }
-        let results: Vec<_> = if cfg!(windows) {
-            missing.iter().map(|name| install_agent(name)).collect()
-        } else {
-            std::thread::scope(|scope| {
-                let jobs: Vec<_> = missing
-                    .iter()
-                    .map(|name| scope.spawn(|| install_agent(name)))
-                    .collect();
-                jobs.into_iter().map(|job| job.join().unwrap()).collect()
-            })
-        };
-        for (name, result) in missing.into_iter().zip(results) {
-            match result {
-                Ok(()) => eprintln!("{name} installed."),
-                Err(error) => eprintln!("Could not install {name}: {error}"),
-            }
-        }
-        report = collect(&paths, adopt);
-        let missing: Vec<&str> = report
-            .tools
-            .iter()
-            .filter(|tool| !tool.found)
-            .map(|tool| tool.name)
-            .collect();
-        if !missing.is_empty() {
-            install_error = Some(format!(
-                "could not install missing agent CLIs: {}",
-                missing.join(", ")
-            ));
-        }
+        let (updated, error) = install_missing(&report, &paths, adopt);
+        report = updated;
+        install_error = error;
     }
     if json {
         let text = serde_json::to_string_pretty(&report).map_err(io::Error::other)?;
@@ -225,6 +236,20 @@ pub fn run(
     }
     if check_only || !stdin().is_terminal() || !stdout().is_terminal() {
         return strict_result(&report, strict);
+    }
+    if !install && report.tools.iter().all(|tool| !tool.found) {
+        print!("No agent CLIs are installed. Install them now? [y/N] ");
+        io::Write::flush(&mut stdout())?;
+        let mut answer = String::new();
+        stdin().read_line(&mut answer)?;
+        if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            let (updated, error) = install_missing(&report, &paths, adopt);
+            report = updated;
+            print!("{}", render(&report));
+            if let Some(error) = error {
+                return Err(io::Error::other(error));
+            }
+        }
     }
     let choices: Vec<&AccountCheck> = report
         .accounts

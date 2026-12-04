@@ -32,7 +32,7 @@ On a new machine, Hyperlattice starts the setup wizard when no signed-in agent a
 hyperlattice setup
 ```
 
-Use `hyperlattice setup --install` to run the official installers for missing agent CLIs.
+When no agent CLI is present, the wizard can install them interactively. Use `hyperlattice setup --install` to run the official installers without that prompt.
 
 Use `hyperlattice setup --json` for machine-readable diagnostics in bootstrap scripts.
 
