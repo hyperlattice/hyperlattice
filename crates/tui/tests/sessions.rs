@@ -101,9 +101,11 @@ fn sessions_searches_transcript_contents() {
     assert_eq!(rows[0]["session"], "00000000-0000-0000-0000-000000000c02");
     assert!(rows[0]["matches"].as_u64().unwrap() > 0);
 
-    let output = sessions(dir.path(), &["--search", "definitely-not-present"]);
-    assert_eq!(output.status.code(), Some(0));
-    assert!(output.stdout.is_empty());
+    for query in ["definitely-not-present", "UserMessage"] {
+        let output = sessions(dir.path(), &["--search", query]);
+        assert_eq!(output.status.code(), Some(0), "{query}");
+        assert!(output.stdout.is_empty(), "{query}");
+    }
 }
 
 #[test]
