@@ -3082,6 +3082,9 @@ fn slash_usage(name: &str) -> &'static str {
         "side" | "steer" | "queue" | "compare" => " <prompt>",
         "research" => " <topic>",
         "grid" => " <count>",
+        "spawn" => " [command]",
+        "broadcast" => " [command|on|off]",
+        "orchestrate" => " [pane-number|off]",
         "compact" => " [instructions]",
         "review" => " [target]",
         "verify" => " [auto]",
@@ -3201,6 +3204,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("grid", "terminal.grid"),
     ("broadcast", "terminal.broadcast"),
     ("spawn", "terminal.spawn"),
+    ("orchestrate", "terminal.orchestrate"),
     ("pane", "terminal.focusPane"),
     ("pane-name", "terminal.renamePane"),
     ("sidebar", "sidebar.toggle"),
@@ -3233,8 +3237,7 @@ const SLASH_ALIASES: &[(&str, &str)] = &[
     ("connect", "accounts.add"),
     ("split", "terminal.toggle"),
     ("shell", "terminal.newShell"),
-    ("orchestrator", "terminal.grid"),
-    ("orchestrate", "terminal.grid"),
+    ("orchestrator", "terminal.orchestrate"),
     ("sync", "terminal.broadcast"),
     ("sessions", "sidebar.toggle"),
     ("hotkeys", "help.open"),
@@ -4199,7 +4202,7 @@ mod tests {
         let screen = render(&state);
         assert!(screen.contains("Terminal 1/1"), "{screen}");
         assert!(
-            screen.contains("/terminal opens a regular terminal window"),
+            screen.contains("/spawn opens a shell or agent pane"),
             "{screen}"
         );
     }
@@ -4219,6 +4222,12 @@ mod tests {
         assert_eq!(super::slash_usage("goal"), " <text>");
         assert_eq!(super::slash_usage("review"), " [target]");
         assert_eq!(super::slash_usage("cd"), " <path>");
+        assert_eq!(super::slash_usage("spawn"), " [command]");
+        assert_eq!(super::slash_usage("orchestrate"), " [pane-number|off]");
+        assert!(
+            entries.iter().any(|entry| entry.name == "orchestrate"),
+            "/orchestrate is missing from the slash menu"
+        );
         assert!(
             entries.iter().all(|entry| !entry.name.contains('.')),
             "found dotted slash command names: {:?}",
@@ -5114,7 +5123,10 @@ mod tests {
     #[test]
     fn bug_catcher_in_an_empty_pane_keeps_the_input_and_explains_why() {
         let mut state = booted(150, 32);
-        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
         assert_eq!(state.model.active, None);
         type_text(&mut state, "/bug-catcher parser state");
         assert!(press(&mut state, "enter").is_empty());

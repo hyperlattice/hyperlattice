@@ -187,6 +187,14 @@ impl Grid {
         self.scrollback_len
     }
 
+    pub fn set_scrollback_len(&mut self, rows: usize) {
+        self.scrollback_len = rows;
+        while self.scrollback.len() > rows {
+            self.scrollback.pop_front();
+        }
+        self.scrollback_offset = self.scrollback_offset.min(rows);
+    }
+
     pub fn scrollback(&self) -> usize {
         self.scrollback_offset
     }
