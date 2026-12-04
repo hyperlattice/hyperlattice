@@ -518,3 +518,121 @@ fn display_path(path: &std::path::Path) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::update;
+    use crate::testing::{booted, press, render};
+    use std::path::PathBuf;
+
+    fn open_review() -> (crate::app::AppState, Request) {
+        let mut app = booted(100, 30);
+        let effects = update(&mut app, Action::Command(Command::new("review.open")));
+        let request = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Review(request) => Some(request),
+                _ => None,
+            })
+            .expect("opening review requests Git status");
+        assert!(matches!(request.query, Query::Status));
+        (app, request)
+    }
+
+    fn load_files(app: &mut crate::app::AppState, id: u64) -> Vec<Change> {
+        let files = vec![
+            Change {
+                status: *b"M ",
+                path: PathBuf::from("src/main.rs"),
+                previous: None,
+            },
+            Change {
+                status: *b" M",
+                path: PathBuf::from("crates/tui/src/review.rs"),
+                previous: None,
+            },
+        ];
+        update(
+            app,
+            Action::Review(Msg::Loaded(
+                id,
+                Ok(Reply::Status {
+                    root: PathBuf::from("/repo"),
+                    files: files.clone(),
+                }),
+            )),
+        );
+        files
+    }
+
+    #[test]
+    fn opening_review_requests_git_status_and_lists_files() {
+        let (mut app, request) = open_review();
+        load_files(&mut app, request.id);
+        let screen = render(&app);
+        assert!(screen.contains("Git changes [Working tree]"));
+        assert!(screen.contains("src/main.rs"));
+        assert!(screen.contains("crates/tui/src/review.rs"));
+    }
+
+    #[test]
+    fn enter_requests_the_selected_patch_and_escape_closes_review() {
+        let (mut app, request) = open_review();
+        let files = load_files(&mut app, request.id);
+        let effects = press(&mut app, "enter");
+        let patch_request = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Review(request) => Some(request),
+                _ => None,
+            })
+            .expect("enter requests the selected patch");
+        assert_eq!(patch_request.query, Query::Patch(files[0].clone()));
+
+        update(
+            &mut app,
+            Action::Review(Msg::Loaded(
+                patch_request.id,
+                Ok(Reply::Patch(
+                    "diff --git a/src/main.rs b/src/main.rs\n+fn main() {}\n".into(),
+                )),
+            )),
+        );
+        assert!(render(&app).contains("+fn main() {}"));
+        press(&mut app, "esc");
+        press(&mut app, "esc");
+        assert!(!render(&app).contains("Git changes [Working tree]"));
+    }
+
+    #[test]
+    fn stage_unstage_and_discard_target_the_selected_file() {
+        let (mut app, request) = open_review();
+        let files = load_files(&mut app, request.id);
+        for (key, expected) in [
+            ("s", Query::Stage(files[0].path.clone())),
+            ("u", Query::Unstage(files[0].path.clone())),
+            ("d", Query::Discard(files[0].path.clone())),
+        ] {
+            let effects = press(&mut app, key);
+            let request = effects
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Review(request) => Some(request),
+                    _ => None,
+                })
+                .expect("file action requests a Git mutation");
+            assert_eq!(request.query, expected);
+            update(
+                &mut app,
+                Action::Review(Msg::Loaded(
+                    request.id,
+                    Ok(Reply::Status {
+                        root: PathBuf::from("/repo"),
+                        files: files.clone(),
+                    }),
+                )),
+            );
+        }
+    }
+}

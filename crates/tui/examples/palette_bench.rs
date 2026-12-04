@@ -60,17 +60,32 @@ fn main() {
             elapsed.as_secs_f64() * 1000.0 / (iterations as f64)
         );
     }
+    state.palette = Default::default();
+    press(&mut state, "ctrl+p");
+    let _ = render(&state);
+    press(&mut state, "esc");
+    press(&mut state, "ctrl+p");
+    let reopen_start = Instant::now();
+    let _ = render(&state);
+    println!(
+        "reopen_ms={:.3}",
+        reopen_start.elapsed().as_secs_f64() * 1000.0
+    );
+
     for query in ["session", "session-9999"] {
-        state.palette = Default::default();
-        press(&mut state, "ctrl+p");
+        let repetitions = 20;
         let mut typing = 0.0;
         let mut keystrokes = 0;
-        for c in query.chars() {
-            type_text(&mut state, &c.to_string());
-            let start = Instant::now();
-            let _ = render(&state);
-            typing += start.elapsed().as_secs_f64();
-            keystrokes += 1;
+        for _ in 0..repetitions {
+            state.palette = Default::default();
+            press(&mut state, "ctrl+p");
+            for c in query.chars() {
+                type_text(&mut state, &c.to_string());
+                let start = Instant::now();
+                let _ = render(&state);
+                typing += start.elapsed().as_secs_f64();
+                keystrokes += 1;
+            }
         }
         println!(
             "typing={query} keystrokes={keystrokes} total_ms={:.3} avg_ms={:.3}",

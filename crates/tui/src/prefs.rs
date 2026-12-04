@@ -35,6 +35,7 @@ pub struct Prefs {
     pub scoped_models: Vec<String>,
     pub status_line: Option<Vec<String>>,
     pub presets: Vec<Preset>,
+    pub save_prompt_history: bool,
 }
 
 impl Default for Prefs {
@@ -57,6 +58,7 @@ impl Default for Prefs {
             scoped_models: Vec::new(),
             status_line: None,
             presets: Vec::new(),
+            save_prompt_history: true,
         }
     }
 }
@@ -132,10 +134,18 @@ mod tests {
                 permission: None,
                 fast: false,
             }],
+            save_prompt_history: false,
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn older_prefs_files_keep_saving_prompt_history() {
+        let prefs: Prefs = toml::from_str("vim_mode = true").unwrap();
+        assert!(prefs.vim_mode);
+        assert!(prefs.save_prompt_history);
     }
 
     #[test]

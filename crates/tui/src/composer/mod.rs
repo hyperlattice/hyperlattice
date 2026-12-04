@@ -5,17 +5,19 @@ use crate::layout::Layout;
 use crate::model::Model;
 use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
 use crate::prefs::{Prefs, Preset};
+use crate::prompt_history;
 use crate::theme::Role;
 use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting, SessionStatus,
 };
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Margin, Rect};
+use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use std::cell::RefCell;
@@ -58,6 +60,8 @@ pub struct State {
     scoped_models: Vec<String>,
     status_line: Option<Vec<String>>,
     presets: Vec<Preset>,
+    saved_prompts: VecDeque<String>,
+    save_prompts: bool,
     suppress_input_shortcuts: bool,
     input_revision: u64,
     render_input_cache: RefCell<Option<InputRenderCache>>,
@@ -69,6 +73,22 @@ struct InputRenderCache {
     width: u16,
     height: u16,
     input: TextArea<'static>,
+    frame: Option<RenderedInput>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RenderKey {
+    style: Style,
+    cursor: Style,
+    cursor_line: Style,
+    selection: Style,
+}
+
+#[derive(Clone, Debug)]
+struct RenderedInput {
+    key: RenderKey,
+    before: Vec<Cell>,
+    after: Vec<Cell>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +123,7 @@ pub enum Msg {
     },
     TurnEnded(SessionId),
     TurnCancelled(SessionId),
+    PromptHistoryLoaded(Vec<String>),
     Attach(Attachment),
     Picked {
         tag: String,
@@ -148,6 +169,14 @@ pub fn commands() -> Vec<CommandSpec> {
             "Composer: reverse search prompt history",
         ),
         (
+            "composer.clearHistory",
+            "Composer: clear saved prompt history",
+        ),
+        (
+            "composer.togglePromptHistory",
+            "Composer: toggle saving prompt history",
+        ),
+        (
             "composer.externalEditor",
             "Composer: edit prompt in external editor",
         ),
@@ -178,6 +207,10 @@ pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
     state.scoped_models = prefs.scoped_models.clone();
     state.status_line = prefs.status_line.clone();
     state.presets = prefs.presets.clone();
+    state.save_prompts = prefs.save_prompt_history;
+    if !state.save_prompts {
+        state.saved_prompts.clear();
+    }
 }
 
 pub fn write_prefs(state: &State, prefs: &mut Prefs) {
@@ -185,6 +218,7 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
     prefs.scoped_models = state.scoped_models.clone();
     prefs.status_line = state.status_line.clone();
     prefs.presets = state.presets.clone();
+    prefs.save_prompt_history = state.save_prompts;
 }
 
 pub fn is_vim_insert(state: &State) -> bool {
@@ -394,9 +428,6 @@ fn reset_input(state: &mut State) {
 }
 
 fn history(state: &mut State, cx: &UpdateCx, older: bool) {
-    let Some(transcript) = cx.active_transcript() else {
-        return;
-    };
     let next = match (&state.history, older) {
         (None, true) => 0,
         (Some((index, _)), true) => index + 1,
@@ -408,7 +439,16 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
             return;
         }
     };
-    if let Some(text) = transcript.user_messages().nth(next) {
+    let mut seen = HashSet::new();
+    let text = cx
+        .active_transcript()
+        .into_iter()
+        .flat_map(|transcript| transcript.user_messages())
+        .chain(state.saved_prompts.iter().rev().map(String::as_str))
+        .filter(|text| seen.insert(*text))
+        .nth(next)
+        .map(str::to_owned);
+    if let Some(text) = text {
         let mut recalled = TextArea::default();
         recalled.insert_str(text);
         let previous = std::mem::replace(&mut state.input, recalled);
@@ -418,6 +458,20 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
             state.history = Some((next, previous));
         }
     }
+}
+
+fn record_prompt(state: &mut State, cx: &UpdateCx, input: &str) -> Option<Action> {
+    if !state.save_prompts || !prompt_history::should_save(input) {
+        return None;
+    }
+    let text = input.trim();
+    if !text.contains(char::is_whitespace)
+        && resolve_slash_command(text, cx, cx.active, None).is_some()
+    {
+        return None;
+    }
+    prompt_history::remember(&mut state.saved_prompts, text);
+    Some(Action::Effect(Effect::AppendPromptHistory(text.to_owned())))
 }
 
 fn mention_query(state: &State, row: usize, start: usize) -> Option<String> {
@@ -742,28 +796,28 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.modal = Some(Modal::Presets { cursor: 0 });
             }
             "composer.searchHistory" => {
-                let mut seen = Vec::new();
-                if let Some(transcript) = cx.active_transcript() {
-                    for text in transcript.user_messages() {
-                        if !seen.iter().any(|item: &String| item == text) {
-                            seen.push(text.to_owned());
-                        }
-                    }
-                }
-                for transcript in cx.model.transcripts.values() {
-                    for text in transcript.user_messages() {
-                        if !seen.iter().any(|item: &String| item == text) {
-                            seen.push(text.to_owned());
-                        }
-                    }
-                }
+                let mut unique = HashSet::new();
+                let seen: Vec<String> = cx
+                    .active_transcript()
+                    .into_iter()
+                    .flat_map(|transcript| transcript.user_messages())
+                    .chain(state.saved_prompts.iter().rev().map(String::as_str))
+                    .chain(
+                        cx.model
+                            .transcripts
+                            .values()
+                            .flat_map(|transcript| transcript.user_messages()),
+                    )
+                    .filter(|text| unique.insert(*text))
+                    .map(str::to_owned)
+                    .collect();
                 if seen.is_empty() {
                     return vec![Action::Notify(Notice {
                         level: NoticeLevel::Info,
                         text: "No previous prompts to search yet.".into(),
                     })];
                 }
-                let items = seen
+                let items: Vec<Item> = seen
                     .into_iter()
                     .map(|prompt| {
                         let first = prompt.lines().next().unwrap_or(&prompt).to_owned();
@@ -773,7 +827,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::OpenPicker(Spec {
                     title: "Reverse search prompt history (Ctrl+R/Ctrl+S)".into(),
                     kind: Kind::Search {
-                        items,
+                        items: items.into(),
                         initial: String::new(),
                     },
                     purpose: Purpose::Module {
@@ -781,6 +835,32 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         tag: "history".into(),
                     },
                 })];
+            }
+            "composer.clearHistory" => {
+                state.saved_prompts.clear();
+                return vec![
+                    Action::Effect(Effect::ClearPromptHistory),
+                    Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Cleared saved prompt history.".into(),
+                    }),
+                ];
+            }
+            "composer.togglePromptHistory" => {
+                state.save_prompts = !state.save_prompts;
+                let mut actions = vec![Action::Effect(Effect::SavePrefs)];
+                let text = if state.save_prompts {
+                    actions.push(Action::Effect(Effect::LoadPromptHistory));
+                    "Prompts you send are saved to this profile's history."
+                } else {
+                    state.saved_prompts.clear();
+                    "Prompts are no longer saved. Clear saved prompt history to delete earlier ones."
+                };
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: text.into(),
+                }));
+                return actions;
             }
             "composer.externalEditor" => {
                 let initial = state.input.lines().join("\n");
@@ -1035,7 +1115,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     items: paths
                         .into_iter()
                         .map(|path| Item::new(path.clone(), path))
-                        .collect(),
+                        .collect::<Vec<_>>()
+                        .into(),
                     initial,
                 },
                 purpose: Purpose::Module {
@@ -1096,6 +1177,14 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 format!("{value} ")
             };
             state.input.insert_str(value);
+        }
+        Msg::PromptHistoryLoaded(entries) => {
+            if state.save_prompts {
+                let current = std::mem::take(&mut state.saved_prompts);
+                for text in entries.iter().chain(&current) {
+                    prompt_history::remember(&mut state.saved_prompts, text);
+                }
+            }
         }
         Msg::Picked { tag, value } if tag == "history" => {
             state.input = TextArea::default();
@@ -1344,8 +1433,11 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     return Vec::new();
                 }
                 KeyCode::Tab if key.modifiers.is_empty() && running && !is_empty(state) => {
-                    let text = state.input.lines().join("\n").trim().to_owned();
-                    return enqueue(state, cx, text);
+                    let input = state.input.lines().join("\n");
+                    let remembered = record_prompt(state, cx, &input);
+                    let mut actions = enqueue(state, cx, input.trim().to_owned());
+                    actions.extend(remembered);
+                    return actions;
                 }
                 KeyCode::Enter
                     if key
@@ -1494,6 +1586,13 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 
 fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     let input = state.input.lines().join("\n");
+    let remembered = record_prompt(state, cx, &input);
+    let mut actions = submit_input(state, cx, &input);
+    actions.extend(remembered);
+    actions
+}
+
+fn submit_input(state: &mut State, cx: &UpdateCx, input: &str) -> Vec<Action> {
     let text = input.trim();
     if !state.suppress_input_shortcuts
         && state.attachments.is_empty()
@@ -2414,9 +2513,11 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
             width: editor.width,
             height: editor.height,
             input,
+            frame: None,
         });
     }
-    let input = &mut cache.as_mut().expect("input cache initialized").input;
+    let cache = cache.as_mut().expect("input cache initialized");
+    let input = &mut cache.input;
     input.set_style(cx.theme.pair(Role::Text, Role::ComposerBg));
     input.set_cursor_style(if focused {
         cx.theme.pair(Role::Bg, Role::Text)
@@ -2431,7 +2532,42 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     } else {
         input.set_placeholder_text("");
     }
+    let key = RenderKey {
+        style: input.style(),
+        cursor: input.cursor_style(),
+        cursor_line: input.cursor_line_style(),
+        selection: input.selection_style(),
+    };
+    let cacheable = !input.is_empty() && editor.intersection(buf.area) == editor;
+    if cacheable
+        && let Some(frame) = &cache.frame
+        && frame.key == key
+        && region_cells(buf, editor).eq(frame.before.chunks(usize::from(editor.width)))
+    {
+        for (row, cells) in region_rows(editor).zip(frame.after.chunks(usize::from(editor.width))) {
+            let start = buf.index_of(editor.x, row);
+            buf.content[start..start + cells.len()].clone_from_slice(cells);
+        }
+        return;
+    }
+    let before = cacheable.then(|| region_cells(buf, editor).flatten().cloned().collect());
     (&*input).render(editor, buf);
+    cache.frame = before.map(|before| RenderedInput {
+        key,
+        before,
+        after: region_cells(buf, editor).flatten().cloned().collect(),
+    });
+}
+
+fn region_rows(area: Rect) -> std::ops::Range<u16> {
+    area.top()..area.bottom()
+}
+
+fn region_cells(buf: &Buffer, area: Rect) -> impl Iterator<Item = &[Cell]> {
+    region_rows(area).map(move |row| {
+        let start = buf.index_of(area.x, row);
+        &buf.content[start..start + usize::from(area.width)]
+    })
 }
 
 const NEWLINE_HINT: &str = "Alt+Enter new line";
@@ -2732,7 +2868,7 @@ struct SlashEntry {
 
 fn slash_usage(name: &str) -> &'static str {
     match name {
-        "side" | "steer" | "queue" => " <prompt>",
+        "side" | "steer" | "queue" | "compare" => " <prompt>",
         "research" => " <topic>",
         "grid" => " <count>",
         "compact" => " [instructions]",
@@ -2756,11 +2892,13 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("resume", "session.resume"),
     ("next", "session.next"),
     ("next-waiting", "session.nextAttention"),
+    ("inbox", "session.inbox"),
     ("prev", "session.prev"),
     ("tree", "session.tree"),
     ("fork", "session.fork"),
     ("clone", "session.clone"),
     ("side", "session.side"),
+    ("compare", "session.compare"),
     ("rewind", "session.rewind"),
     ("compact", "session.compact"),
     ("recap", "session.recap"),
@@ -2813,6 +2951,8 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("mention", "composer.mention"),
     ("permissions", "composer.permission"),
     ("pin", "sidebar.pin"),
+    ("filter", "sidebar.filter"),
+    ("clear-filter", "sidebar.clearFilter"),
     ("context", "inspector.context"),
     ("mcp", "inspector.mcp"),
     ("tasks", "inspector.tasks"),
@@ -3244,6 +3384,74 @@ mod tests {
         SessionStatus, StopReason,
     };
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+    #[test]
+    fn a_cached_composer_frame_matches_a_fresh_render() {
+        use crate::app::AppState;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::Buffer;
+        type Step = fn(&mut AppState);
+        fn draw(terminal: &mut Terminal<TestBackend>, state: &AppState) -> Buffer {
+            terminal
+                .draw(|frame| crate::app::view(state, frame))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        }
+        fn fresh(steps: &[Step]) -> Buffer {
+            let mut state = booted(120, 40);
+            for step in steps {
+                step(&mut state);
+            }
+            let (width, height) = state.size;
+            draw(
+                &mut Terminal::new(TestBackend::new(width, height)).unwrap(),
+                &state,
+            )
+        }
+        let steps: [Step; 5] = [
+            |state| {
+                update(state, Action::Focus(Focus::Transcript));
+            },
+            |state| {
+                update(state, Action::Focus(Focus::Composer));
+                update(state, Action::Paste("abcdefghij ".repeat(400)));
+            },
+            |state| {
+                update(state, Action::Focus(Focus::Transcript));
+            },
+            |state| {
+                update(state, Action::Focus(Focus::Composer));
+                type_text(state, "xyz");
+            },
+            |state| {
+                update(state, Action::Resize(90, 30));
+            },
+        ];
+        let mut warm = booted(120, 40);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut previous = draw(&mut terminal, &warm);
+        assert_eq!(draw(&mut terminal, &warm), previous);
+        assert_eq!(fresh(&[]), previous);
+        for (done, step) in steps.iter().enumerate() {
+            step(&mut warm);
+            if warm.size
+                != (
+                    terminal.backend().buffer().area.width,
+                    terminal.backend().buffer().area.height,
+                )
+            {
+                terminal = Terminal::new(TestBackend::new(warm.size.0, warm.size.1)).unwrap();
+                draw(&mut terminal, &warm);
+            }
+            let frame = draw(&mut terminal, &warm);
+            assert_ne!(frame, previous, "step {done} changes the frame");
+            assert_eq!(draw(&mut terminal, &warm), frame);
+            assert_eq!(frame, fresh(&steps[..=done]), "step {done}");
+            previous = frame;
+        }
+        assert!(render(&warm).contains("xyz"));
+    }
 
     #[test]
     fn the_footer_opens_the_active_accounts_model_picker() {
@@ -4761,6 +4969,199 @@ mod tests {
         assert_eq!(super::queued(&state.composer, session.id), 0);
         let screen = render(&state);
         assert!(screen.contains("queued") && screen.contains("item"));
+    }
+
+    fn save_prompts(state: &mut crate::app::AppState) {
+        let effects = update(
+            state,
+            Action::Command(crate::commands::Command::new(
+                "composer.togglePromptHistory",
+            )),
+        );
+        assert!(effects.contains(&Effect::LoadPromptHistory));
+        assert!(state.prefs().save_prompt_history);
+    }
+
+    fn saved_prompts(effects: &[Effect]) -> Vec<String> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::AppendPromptHistory(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prompt_history_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prompt-history.jsonl");
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        type_text(&mut state, "rename the parser module");
+        let effects = press(&mut state, "enter");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Engine(EngineCommand::Prompt { text, .. }) if text == "rename the parser module"
+        )));
+        let saved = saved_prompts(&effects);
+        assert_eq!(saved, vec!["rename the parser module".to_owned()]);
+        for text in &saved {
+            crate::prompt_history::append(&path, text).unwrap();
+        }
+
+        let mut restarted = crate::testing::empty(120, 30);
+        save_prompts(&mut restarted);
+        update(
+            &mut restarted,
+            Action::Composer(Msg::PromptHistoryLoaded(crate::prompt_history::load(&path))),
+        );
+        press(&mut restarted, "up");
+        assert!(render(&restarted).contains("rename the parser module"));
+        press(&mut restarted, "down");
+        assert!(!render(&restarted).contains("rename the parser module"));
+
+        press(&mut restarted, "ctrl+r");
+        let screen = render(&restarted);
+        assert!(screen.contains("Reverse search prompt history"));
+        assert!(screen.contains("rename the parser module"));
+        press(&mut restarted, "enter");
+        assert!(render(&restarted).contains("rename the parser module"));
+    }
+
+    #[test]
+    fn up_recalls_the_chat_first_then_saved_prompts_without_repeats() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec![
+                "an older saved prompt".into(),
+                "split the db module into a reader and a writer".into(),
+            ])),
+        );
+        let mut recalled = Vec::new();
+        for _ in 0..4 {
+            press(&mut state, "up");
+            for effect in press(&mut state, "ctrl+g") {
+                if let Effect::EditInExternalEditor { initial } = effect
+                    && recalled.last() != Some(&initial)
+                {
+                    recalled.push(initial);
+                }
+            }
+        }
+        assert_eq!(
+            recalled,
+            vec![
+                "split the db module into a reader and a writer".to_owned(),
+                "an older saved prompt".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn reloading_prefs_turns_prompt_history_off_and_back_on() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec!["remembered prompt".into()])),
+        );
+        let reload = |save_prompt_history| Action::ConfigReloaded {
+            keymap: crate::keymap::Keymap::defaults(),
+            theme: crate::theme::Theme::dark(),
+            themes: vec!["dark".into()],
+            prefs: crate::prefs::Prefs {
+                save_prompt_history,
+                ..crate::prefs::Prefs::default()
+            },
+        };
+        assert!(!update(&mut state, reload(false)).contains(&Effect::LoadPromptHistory));
+        press(&mut state, "ctrl+r");
+        assert!(!render(&state).contains("remembered prompt"));
+        press(&mut state, "esc");
+        assert!(update(&mut state, reload(true)).contains(&Effect::LoadPromptHistory));
+        assert!(!update(&mut state, reload(true)).contains(&Effect::LoadPromptHistory));
+    }
+
+    #[test]
+    fn private_and_bare_command_input_is_not_saved() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        type_text(&mut state, " token is hunter2");
+        assert!(saved_prompts(&press(&mut state, "enter")).is_empty());
+        type_text(&mut state, "/search");
+        assert!(saved_prompts(&press(&mut state, "enter")).is_empty());
+    }
+
+    #[test]
+    fn an_absolute_path_prompt_is_saved() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        type_text(&mut state, "/tmp/notes.txt");
+        assert_eq!(
+            saved_prompts(&press(&mut state, "enter")),
+            vec!["/tmp/notes.txt"]
+        );
+    }
+
+    #[test]
+    fn prompt_history_can_be_turned_off_and_cleared() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec!["remembered prompt".into()])),
+        );
+
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new(
+                "composer.togglePromptHistory",
+            )),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        assert!(!state.prefs().save_prompt_history);
+        type_text(&mut state, "do not keep this");
+        assert!(saved_prompts(&press(&mut state, "enter")).is_empty());
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec!["late load".into()])),
+        );
+        press(&mut state, "ctrl+r");
+        let screen = render(&state);
+        assert!(!screen.contains("remembered prompt"));
+        assert!(!screen.contains("late load"));
+        press(&mut state, "esc");
+
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new(
+                "composer.togglePromptHistory",
+            )),
+        );
+        assert!(effects.contains(&Effect::LoadPromptHistory));
+        assert!(state.prefs().save_prompt_history);
+        update(
+            &mut state,
+            Action::Composer(Msg::PromptHistoryLoaded(vec!["remembered prompt".into()])),
+        );
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(crate::commands::Command::new("composer.clearHistory")),
+            ),
+            vec![Effect::ClearPromptHistory]
+        );
+        press(&mut state, "ctrl+r");
+        assert!(!render(&state).contains("remembered prompt"));
     }
 
     #[test]
