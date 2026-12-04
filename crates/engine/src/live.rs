@@ -110,7 +110,7 @@ struct Swap {
 enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
-    History(SessionId, Result<Vec<AgentEvent>, String>),
+    History(SessionId, u64, Result<Vec<AgentEvent>, String>),
     PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
         found: Vec<Found>,
@@ -136,6 +136,7 @@ struct Live {
     owners: BTreeMap<String, String>,
     launches: HashMap<u64, Pending>,
     agents: HashMap<SessionId, AgentHandle>,
+    history_generation: HashMap<SessionId, u64>,
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
@@ -410,6 +411,7 @@ async fn run(
         owners,
         launches: HashMap::new(),
         agents: HashMap::new(),
+        history_generation: HashMap::new(),
         steered: HashSet::new(),
         reverting: HashMap::new(),
         superseded: HashMap::new(),
@@ -1021,6 +1023,7 @@ impl Live {
                 scope,
             } => self.revert_session(session, turn, visible_turns, scope),
             EngineCommand::ClearSession { session } => {
+                *self.history_generation.entry(session).or_insert(0) += 1;
                 self.close_agent(session);
                 self.steered.remove(&session);
                 self.reverting.remove(&session);
@@ -1426,6 +1429,9 @@ impl Live {
 
     fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
         self.emit_prompt_commands(session);
+        let generation = self.history_generation.entry(session).or_insert(0);
+        *generation += 1;
+        let generation = *generation;
         match self
             .sessions
             .get(&session)
@@ -1442,7 +1448,7 @@ impl Live {
                                 .map(|turn| history::truncate(&events, turn))
                                 .unwrap_or(events)
                         });
-                    Job::History(session, result)
+                    Job::History(session, generation, result)
                 });
             }
             Some((None, _)) => self.emit(EngineEvent::History {
@@ -2239,10 +2245,15 @@ impl Live {
                     }
                 }
             }
-            Job::History(session, result) => match result {
-                Ok(events) => self.emit(EngineEvent::History { session, events }),
-                Err(error) => self.notice(NoticeLevel::Warning, error),
-            },
+            Job::History(session, generation, result) => {
+                if self.history_generation.get(&session).copied() != Some(generation) {
+                    return;
+                }
+                match result {
+                    Ok(events) => self.emit(EngineEvent::History { session, events }),
+                    Err(error) => self.notice(NoticeLevel::Warning, error),
+                }
+            }
             Job::PromptCommands(session, commands) => {
                 if self.sessions.contains_key(&session) {
                     self.emit(EngineEvent::PromptCommands { session, commands });
@@ -2685,6 +2696,7 @@ mod tests {
             owners: BTreeMap::new(),
             launches: HashMap::new(),
             agents: HashMap::new(),
+            history_generation: HashMap::new(),
             steered: HashSet::new(),
             reverting: HashMap::new(),
             superseded: HashMap::new(),
@@ -2699,6 +2711,31 @@ mod tests {
             events,
         };
         (data, live, event_rx, notice_rx)
+    }
+
+    #[test]
+    fn stale_history_jobs_are_discarded() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let session = SessionId::from_u128(1);
+        live.history_generation.insert(session, 2);
+        live.complete(Job::History(
+            session,
+            1,
+            Ok(vec![AgentEvent::UserMessage("stale".into())]),
+        ));
+        assert!(events.try_recv().is_err());
+
+        live.complete(Job::History(
+            session,
+            2,
+            Ok(vec![AgentEvent::UserMessage("fresh".into())]),
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::History { session: got, events: items })
+                if got == session && items == vec![AgentEvent::UserMessage("fresh".into())]
+        ));
     }
 
     fn codex_rewind_fixture(
