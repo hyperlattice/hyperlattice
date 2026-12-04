@@ -10,6 +10,7 @@ use crate::picker::{self, Purpose};
 use crate::prefs::Prefs;
 use crate::theme::{Role, Theme};
 use crate::{paths, ui};
+use hashbrown::HashMap;
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
     PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
@@ -21,7 +22,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,6 +253,137 @@ impl Transcript {
             AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
             AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
             AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
+        }
+    }
+
+    pub fn apply_owned(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::ToolCall(call) => {
+                self.revision += 1;
+                match self.tool_mut(&call.id) {
+                    Some(existing) => *existing = call,
+                    None => self.items.push(Item::Tool(call)),
+                }
+            }
+            AgentEvent::ToolUpdate(update) => {
+                self.revision += 1;
+                if let Some(call) = self.tool_mut(&update.id) {
+                    if let Some(status) = update.status {
+                        call.status = status;
+                    }
+                    if let Some(title) = update.title {
+                        call.title = title;
+                    }
+                    if let Some(content) = update.content {
+                        call.content = content;
+                    }
+                }
+            }
+            AgentEvent::Diff(diff) => {
+                self.revision += 1;
+                self.items.push(Item::Diff(diff));
+            }
+            AgentEvent::Plan(plan) => {
+                self.revision += 1;
+                let turn_start = self
+                    .items
+                    .iter()
+                    .rposition(|item| matches!(item, Item::User(_)))
+                    .map_or(0, |index| index + 1);
+                match self.items[turn_start..]
+                    .iter_mut()
+                    .find(|item| matches!(item, Item::Plan(_)))
+                {
+                    Some(existing) => *existing = Item::Plan(plan),
+                    None => self.items.push(Item::Plan(plan)),
+                }
+            }
+            AgentEvent::PlanProposal(proposal) => {
+                self.revision += 1;
+                self.items.push(Item::PlanProposal(PlanProposalItem {
+                    proposal,
+                    decision: None,
+                }));
+            }
+            AgentEvent::PermissionRequest {
+                id,
+                tool_call,
+                title,
+                options,
+            } => {
+                self.revision += 1;
+                self.items.push(Item::Permission(PermissionPrompt {
+                    id,
+                    tool_call,
+                    title,
+                    options,
+                    answer: None,
+                }));
+            }
+            AgentEvent::QuestionRequest {
+                id,
+                title,
+                questions,
+            } => {
+                self.revision += 1;
+                self.items.push(Item::Question(QuestionPrompt {
+                    id,
+                    title,
+                    questions,
+                    answers: None,
+                }));
+            }
+            AgentEvent::SubagentUpdate(info) => {
+                self.revision += 1;
+                match self.subagent_mut(&info.id) {
+                    Some(existing) => *existing = info,
+                    None => self.items.push(Item::Subagent(info)),
+                }
+            }
+            AgentEvent::ReviewResult(result) => {
+                self.revision += 1;
+                self.items.push(Item::Review(result));
+            }
+            AgentEvent::Compacted {
+                summary,
+                before_tokens,
+                after_tokens,
+            } => {
+                self.revision += 1;
+                self.items.push(Item::Compacted {
+                    summary,
+                    before_tokens,
+                    after_tokens,
+                });
+            }
+            AgentEvent::ShellOutput {
+                command,
+                output,
+                exit_code,
+                local_only,
+                verification,
+            } => {
+                self.revision += 1;
+                if verification {
+                    self.verification_status = Some(matches!(exit_code, Some(0)));
+                }
+                self.items.push(Item::Shell {
+                    command,
+                    output,
+                    exit_code,
+                    local_only,
+                    verification,
+                });
+            }
+            AgentEvent::StatusNote(note) => {
+                self.revision += 1;
+                self.items.push(Item::StatusNote(note));
+            }
+            AgentEvent::Error(error) => {
+                self.revision += 1;
+                self.items.push(Item::Error(error));
+            }
+            other => self.apply(&other),
         }
     }
 
@@ -1916,6 +2048,41 @@ fn body(area: Rect, focus: Focus, raw: bool) -> Rect {
     }
 }
 
+fn set_line(buf: &mut Buffer, x: u16, y: u16, line: &ratatui::text::Line<'_>, max_width: u16) {
+    let mut x = x;
+    let mut remaining_width = max_width;
+    for span in line {
+        if remaining_width == 0 {
+            break;
+        }
+        let style = line.style.patch(span.style);
+        let content = span.content.as_ref();
+        let room = buf.area.right().saturating_sub(x).min(remaining_width);
+        let count = content.len().min(usize::from(room));
+        let boundary = count == content.len() || content.as_bytes()[count].is_ascii();
+        if boundary
+            && content.as_bytes()[..count]
+                .iter()
+                .all(|&byte| (b' '..=b'~').contains(&byte))
+        {
+            for &byte in &content.as_bytes()[..count] {
+                let cell = &mut buf[(x, y)];
+                if cell.symbol().as_bytes() != [byte] {
+                    cell.set_char(char::from(byte));
+                }
+                cell.set_style(style);
+                x += 1;
+            }
+            remaining_width = remaining_width.saturating_sub(count as u16);
+        } else {
+            let pos = buf.set_stringn(x, y, content, usize::from(remaining_width), style);
+            let used = pos.0.saturating_sub(x);
+            x = pos.0;
+            remaining_width = remaining_width.saturating_sub(used);
+        }
+    }
+}
+
 fn scrollbar(area: Rect, rows: usize, first: usize, buf: &mut Buffer, theme: &Theme) {
     let height = usize::from(area.height);
     if area.width < PADDED_MIN_WIDTH || rows <= height || height == 0 {
@@ -2025,7 +2192,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         if line.style.bg.is_some() {
             buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
         }
-        buf.set_line(area.x, y, line, area.width);
+        set_line(buf, area.x, y, line, area.width);
         if let Some((from, to)) = selected {
             let from = from.min(area.width);
             let to = to.min(area.width);
@@ -2047,12 +2214,77 @@ mod tests {
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
 
+    #[test]
+    fn optimized_line_drawing_matches_ratatui() {
+        let theme = Theme::dark();
+        let line = ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("plain ascii", theme.fg(Role::Text)),
+            ratatui::text::Span::styled(" é🙂 ", theme.fg(Role::Accent)),
+            ratatui::text::Span::raw("tail"),
+        ])
+        .style(theme.fg(Role::TextMuted));
+        let area = Rect::new(0, 0, 14, 1);
+        let mut expected = Buffer::empty(area);
+        let mut actual = Buffer::empty(area);
+        expected.set_line(0, 0, &line, area.width);
+        set_line(&mut actual, 0, 0, &line, area.width);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn optimized_line_drawing_preserves_truncated_graphemes() {
+        let line = ratatui::text::Line::from("e\u{301}");
+        let area = Rect::new(0, 0, 1, 1);
+        let mut expected = Buffer::empty(area);
+        let mut actual = Buffer::empty(area);
+        expected.set_line(0, 0, &line, area.width);
+        set_line(&mut actual, 0, 0, &line, area.width);
+        assert_eq!(actual, expected);
+    }
+
     fn replay(events: &[AgentEvent]) -> Transcript {
         let mut transcript = Transcript::default();
         for event in events {
             transcript.apply(event);
         }
         transcript
+    }
+
+    #[test]
+    fn owned_application_matches_borrowed_application() {
+        let id = hl_core::ToolCallId::new("tool");
+        let events = vec![
+            AgentEvent::ToolCall(hl_core::ToolCall {
+                id: id.clone(),
+                kind: hl_core::ToolKind::Execute,
+                title: "command".into(),
+                status: hl_core::ToolStatus::InProgress,
+                content: Vec::new(),
+            }),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id,
+                status: Some(hl_core::ToolStatus::Completed),
+                title: Some("finished".into()),
+                content: Some(vec![hl_core::ToolContent::Text("output".into())]),
+            }),
+            AgentEvent::ShellOutput {
+                command: "echo hi".into(),
+                output: "hi".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: true,
+            },
+            AgentEvent::StatusNote("note".into()),
+        ];
+        let mut borrowed = Transcript::default();
+        for event in &events {
+            borrowed.apply(event);
+        }
+        let mut owned = Transcript::default();
+        for event in events {
+            owned.apply_owned(event);
+        }
+        assert_eq!(owned, borrowed);
     }
 
     #[test]

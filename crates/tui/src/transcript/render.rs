@@ -1,12 +1,12 @@
 use super::{Fold, Item, State, Transcript, math};
 use crate::theme::{Role, Theme};
+use hashbrown::HashMap;
 use hl_core::{FileDiff, PlanStatus, ToolContent, ToolKind, ToolStatus};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use rayon::prelude::*;
 use similar::TextDiff;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
