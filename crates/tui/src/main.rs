@@ -137,6 +137,11 @@ enum CliCommand {
         )]
         strict: bool,
     },
+    #[command(about = "List imported projects and session counts")]
+    Projects {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -419,6 +424,70 @@ async fn main() -> Result<()> {
                     pause_before_launch: false,
                 },
             )?);
+        }
+        Some(CliCommand::Projects { json }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let mut projects = snapshot.projects;
+            projects.sort_by_key(|project| (project.name.to_lowercase(), project.id));
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            for project in projects {
+                let sessions = snapshot
+                    .sessions
+                    .iter()
+                    .filter(|session| session.project == project.id)
+                    .count();
+                let archived = snapshot
+                    .sessions
+                    .iter()
+                    .filter(|session| session.project == project.id && session.archived)
+                    .count();
+                if json {
+                    let row = serde_json::json!({
+                        "project": project.id,
+                        "name": project.name,
+                        "root": project.root,
+                        "sessions": sessions,
+                        "active_sessions": sessions - archived,
+                        "archived_sessions": archived,
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(
+                        b"
+",
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{}	{}	{}	{}",
+                        project.id,
+                        project.name,
+                        project.root.display(),
+                        sessions
+                    )?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
         }
         None => {}
     }
