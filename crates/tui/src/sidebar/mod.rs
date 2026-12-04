@@ -1,9 +1,10 @@
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::model::{Model, StatusMark};
+use crate::picker::{Kind, Purpose, Spec};
 use crate::prefs::Prefs;
 use crate::{theme::Role, ui};
-use hl_core::{AccountId, AccountSlot, ProjectId, SessionId, UsageState};
+use hl_core::{AccountId, AccountSlot, Notice, NoticeLevel, ProjectId, SessionId, UsageState};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
@@ -25,6 +26,7 @@ pub struct State {
     menu: Option<Menu>,
     usage_offset: usize,
     by_account: bool,
+    filter: String,
     shape_revision: u64,
     rows_cache: RefCell<Option<RowsCache>>,
     order_cache: RefCell<Option<OrderCache>>,
@@ -42,6 +44,7 @@ impl Default for State {
             menu: None,
             usage_offset: 0,
             by_account: false,
+            filter: String::new(),
             shape_revision: 0,
             rows_cache: RefCell::new(None),
             order_cache: RefCell::new(None),
@@ -79,6 +82,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Reveal(SessionId),
+    Picked { tag: String, value: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,29 +172,59 @@ fn uncached_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::Sess
         .collect()
 }
 
+fn filter_case(value: &str) -> String {
+    value.to_lowercase().replace('ς', "σ")
+}
+
 fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
+    let query = filter_case(state.filter.trim());
+    let filtering = !query.is_empty();
+    let matches = |session: &hl_core::SessionMeta| {
+        !filtering
+            || filter_case(&session.title).contains(&query)
+            || model
+                .project(session.project)
+                .is_some_and(|project| filter_case(&project.name).contains(&query))
+            || model
+                .account(session.account)
+                .is_some_and(|account| filter_case(&account.display_name()).contains(&query))
+    };
     let mut rows = Vec::new();
     if state.by_account {
         let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let sessions = pinned_first(state, sessions);
         for account in model.session_accounts() {
+            let matching: Vec<_> = sessions
+                .iter()
+                .filter(|session| session.account == account.id && matches(session))
+                .collect();
+            if filtering && matching.is_empty() {
+                continue;
+            }
             rows.push(Row::Account(account.id));
-            rows.extend(
-                sessions
-                    .iter()
-                    .filter(|session| session.account == account.id)
-                    .map(|session| Row::Session(session.id)),
-            );
+            rows.extend(matching.into_iter().map(|session| Row::Session(session.id)));
         }
         return rows;
     }
     for (project, sessions) in model.sessions_by_project_newest_first() {
+        let sessions = pinned_first(state, sessions);
+        if filtering {
+            let matching: Vec<_> = sessions
+                .into_iter()
+                .filter(|session| matches(session))
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            rows.push(Row::Project(project.id));
+            rows.extend(matching.into_iter().map(|session| Row::Session(session.id)));
+            continue;
+        }
         rows.push(Row::Project(project.id));
         if state.collapsed.contains(&project.id) {
             continue;
         }
-        let sessions = pinned_first(state, sessions);
         let pinned = sessions
             .iter()
             .take_while(|session| state.pinned.contains(&session.id))
@@ -242,6 +276,8 @@ pub fn commands() -> Vec<CommandSpec> {
             "sidebar.group",
             "Sidebar: switch between projects and accounts",
         ),
+        ("sidebar.filter", "Sidebar: filter chats"),
+        ("sidebar.clearFilter", "Sidebar: clear the chat filter"),
     ]
     .into_iter()
     .map(|(id, title)| CommandSpec::new(id, title))
@@ -450,6 +486,23 @@ fn update_menu(state: &mut State, msg: &Msg, cx: &UpdateCx, menu: Menu) -> Optio
     Some(Vec::new())
 }
 
+fn set_filter(state: &mut State, value: &str) -> Vec<Action> {
+    let value = value.trim().to_owned();
+    let clearing = value.is_empty();
+    if state.filter != value {
+        state.filter = value;
+        state.shape_revision += 1;
+        state.cursor = None;
+    }
+    if clearing {
+        return vec![Action::Notify(Notice {
+            level: NoticeLevel::Info,
+            text: "Cleared the chat filter.".into(),
+        })];
+    }
+    Vec::new()
+}
+
 pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
     if let Some(menu) = state.menu
         && let Some(actions) = update_menu(state, &msg, cx, menu)
@@ -504,7 +557,9 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             cx.model.session(*session).map(|meta| meta.project)
                         }
                     });
-                if let Some(project) = project.filter(|&id| cx.model.project(id).is_some()) {
+                if let Some(project) =
+                    project.filter(|&id| !state.by_account && cx.model.project(id).is_some())
+                {
                     if command.id == "sidebar.more" {
                         state.expanded.insert(project);
                         state.shape_revision += 1;
@@ -515,15 +570,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             state.cursor = Some(Row::Session(session.id));
                         }
                     } else {
-                        if !state.collapsed.remove(&project) {
-                            state.collapsed.insert(project);
-                        }
-                        state.shape_revision += 1;
                         state.cursor = Some(Row::Project(project));
-                        return vec![Action::Effect(Effect::SavePrefs)];
+                        if state.filter.is_empty() {
+                            if !state.collapsed.remove(&project) {
+                                state.collapsed.insert(project);
+                            }
+                            state.shape_revision += 1;
+                            return vec![Action::Effect(Effect::SavePrefs)];
+                        }
                     }
                 }
             }
+            "sidebar.filter" => {
+                if let Some(query) = command.arg.as_deref() {
+                    return set_filter(state, query);
+                }
+                return vec![Action::OpenPicker(Spec {
+                    title: "Filter chats".into(),
+                    kind: Kind::Input {
+                        initial: state.filter.clone(),
+                    },
+                    purpose: Purpose::Module {
+                        owner: "sidebar",
+                        tag: "filter".into(),
+                    },
+                })];
+            }
+            "sidebar.clearFilter" => return set_filter(state, ""),
             "sidebar.context" if cx.layout.sidebar.is_some() => {
                 if let Some(&target) = rows.get(selected)
                     && !menu_items(target).is_empty()
@@ -536,6 +609,8 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             _ => {}
         },
+        Msg::Picked { tag, value } if tag == "filter" => return set_filter(state, &value),
+        Msg::Picked { .. } => {}
         Msg::Reveal(session) => {
             let row = Row::Session(session);
             state.cursor = rows.contains(&row).then_some(row).or_else(|| {
@@ -561,7 +636,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     Some(Row::Session(session)) => cx.model.session(*session).map(|m| m.project),
                     _ => None,
                 };
-                if let Some(project) = project {
+                if state.by_account {
+                    if key.code == KeyCode::Left
+                        && let Some(Row::Session(session)) = rows.get(selected)
+                    {
+                        state.cursor = cx
+                            .model
+                            .session(*session)
+                            .map(|meta| Row::Account(meta.account));
+                    }
+                } else if let Some(project) = project {
                     let collapsed = state.collapsed.contains(&project);
                     if collapsed == (key.code == KeyCode::Right) {
                         return vec![cmd("sidebar.expand", project)];
@@ -685,9 +769,14 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             theme.fg(Role::TextMuted)
         };
         let label = if state.by_account {
-            " Accounts"
+            " Accounts".to_owned()
         } else {
-            " Chats"
+            " Chats".to_owned()
+        };
+        let label = if state.filter.is_empty() {
+            label
+        } else {
+            format!("{label} /{}", state.filter)
         };
         buf.set_stringn(title.x, title.y, label, usize::from(title.width), heading);
         for (button, label) in [
@@ -719,6 +808,15 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let selected = cursor(state, cx.model, &rows);
     let first = first_visible(selected, tree.height);
     let width = usize::from(area.width);
+    if rows.is_empty() && !state.filter.is_empty() && !tree.is_empty() {
+        buf.set_stringn(
+            tree.x + 1,
+            tree.y,
+            "No chats match",
+            width.saturating_sub(1),
+            theme.fg(Role::TextMuted),
+        );
+    }
     for (y, (index, row)) in
         (tree.y..tree.bottom()).zip(rows.iter().copied().enumerate().skip(first))
     {
@@ -744,7 +842,8 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             }
             Row::Project(project) => {
                 if let Some(project) = cx.model.project(project) {
-                    let caret = if state.collapsed.contains(&project.id) {
+                    let caret = if state.filter.is_empty() && state.collapsed.contains(&project.id)
+                    {
                         '▸'
                     } else {
                         '▾'
@@ -997,7 +1096,7 @@ mod tests {
     use crate::app::{Action, Effect, update};
     use crate::commands::Command;
     use crate::testing::{booted, press, render, type_text};
-    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
     #[test]
     fn verification_results_show_a_session_badge() {
@@ -1042,6 +1141,147 @@ mod tests {
             .apply(hl_core::EngineEvent::SessionUpserted(renamed));
 
         assert!(render(&state).contains("sideprobe"));
+    }
+
+    #[test]
+    fn sidebar_filter_narrows_chats_and_can_be_edited_or_cleared() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        assert!(render(&state).contains("pricing-table"));
+        assert!(render(&state).contains("deploy-preview"));
+
+        type_text(&mut state, "/filter pricing");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("pricing-table"));
+        assert!(!render(&state).contains("deploy-preview"));
+        assert!(render(&state).contains("Chats /pricing"));
+
+        type_text(&mut state, "/filter");
+        press(&mut state, "enter");
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "tui");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("tui-plan"));
+        assert!(!render(&state).contains("pricing-table"));
+
+        type_text(&mut state, "/filter no-such-chat");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("No chats match"));
+
+        type_text(&mut state, "/clear-filter");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("pricing-table"));
+        assert!(render(&state).contains("deploy-preview"));
+    }
+
+    #[test]
+    fn sidebar_filter_matches_greek_sigma_caselessly() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "ΚΟΣΜΟΣ".into();
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        type_text(&mut state, "/filter ΚΟΣ");
+        press(&mut state, "enter");
+
+        assert!(render(&state).contains("ΚΟΣΜΟΣ"));
+    }
+
+    #[test]
+    fn expanding_a_filtered_project_does_not_change_hidden_collapse_state() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let session = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap();
+        let project = session.project.to_string();
+        assert!(render(&state).contains("pricing-table"));
+
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "sidebar.expand",
+                project.clone(),
+            )),
+        );
+        assert!(!render(&state).contains("pricing-table"));
+
+        type_text(&mut state, "/filter pricing");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("pricing-table"));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg(
+                "sidebar.expand",
+                project,
+            )),
+        );
+
+        type_text(&mut state, "/clear-filter");
+        press(&mut state, "enter");
+        assert!(!render(&state).contains("pricing-table"));
+    }
+
+    #[test]
+    fn left_on_a_filtered_chat_selects_its_parent_project() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        type_text(&mut state, "/filter pricing");
+        press(&mut state, "enter");
+        state.focus = crate::app::Focus::Sidebar;
+        let chat = rows(&state.sidebar, &state.model)
+            .iter()
+            .position(|row| matches!(row, Row::Session(_)))
+            .expect("a filtered chat row");
+        state.sidebar.cursor = rows(&state.sidebar, &state.model).get(chat).copied();
+
+        update(
+            &mut state,
+            Action::Sidebar(super::Msg::Key(KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::NONE,
+            ))),
+        );
+
+        assert!(matches!(state.sidebar.cursor, Some(Row::Project(_))));
+    }
+
+    #[test]
+    fn left_on_a_filtered_account_grouped_chat_selects_its_account() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        type_text(&mut state, "/filter pricing");
+        press(&mut state, "enter");
+        state.focus = crate::app::Focus::Sidebar;
+        let rows = rows(&state.sidebar, &state.model);
+        let chat = rows
+            .iter()
+            .position(|row| matches!(row, Row::Session(_)))
+            .expect("a filtered chat row");
+        let session = match rows[chat] {
+            Row::Session(session) => session,
+            _ => unreachable!(),
+        };
+        let account = state.model.session(session).unwrap().account;
+        state.sidebar.cursor = rows.get(chat).copied();
+        drop(rows);
+
+        update(
+            &mut state,
+            Action::Sidebar(super::Msg::Key(KeyEvent::new(
+                KeyCode::Left,
+                KeyModifiers::NONE,
+            ))),
+        );
+
+        assert_eq!(state.sidebar.cursor, Some(Row::Account(account)));
     }
 
     #[test]
