@@ -1267,7 +1267,11 @@ impl AcpClient {
                     .and_then(Value::as_str)
                     .unwrap_or(&id)
                     .to_owned();
-                Some(ModelInfo { id, label })
+                Some(ModelInfo {
+                    id,
+                    label,
+                    efforts: Vec::new(),
+                })
             })
             .collect();
 
@@ -1371,7 +1375,11 @@ impl AcpClient {
                 }
                 parsed.models = entries
                     .into_iter()
-                    .map(|(value, label)| ModelInfo { id: value, label })
+                    .map(|(value, label)| ModelInfo {
+                        id: value,
+                        label,
+                        efforts: Vec::new(),
+                    })
                     .collect();
             } else if category == Some("mode") || id == "mode" {
                 self.mode_config_id = Some(id.to_owned());

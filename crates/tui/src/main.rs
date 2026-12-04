@@ -142,6 +142,13 @@ enum CliCommand {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
+    #[command(about = "List agent models and efforts available to each account")]
+    Models {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Only list models for an account or provider")]
+        account: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -484,6 +491,93 @@ async fn main() -> Result<()> {
                         project.root.display(),
                         sessions
                     )?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        Some(CliCommand::Models { json, account }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_ascii_lowercase);
+            let matches = |account: &hl_core::Account, wanted: &str| {
+                account.slug() == wanted
+                    || account.display_name().eq_ignore_ascii_case(wanted)
+                    || account.provider.slug() == wanted
+            };
+            if let Some(wanted) = &wanted
+                && !snapshot
+                    .accounts
+                    .iter()
+                    .any(|account| matches(account, wanted))
+            {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            for account in snapshot.accounts.iter().filter(|account| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|wanted| matches(account, wanted))
+            }) {
+                let capabilities = snapshot
+                    .capabilities
+                    .iter()
+                    .find(|(id, _)| *id == account.id)
+                    .map(|(_, capabilities)| capabilities);
+                if json {
+                    let row = serde_json::json!({
+                        "account": account.slug(),
+                        "provider": account.provider.slug(),
+                        "models": capabilities.map_or_else(Vec::new, |capabilities| capabilities.models.clone()),
+                        "efforts": capabilities.map_or_else(Vec::new, |capabilities| capabilities.efforts.clone()),
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    let models =
+                        capabilities.map_or(&[][..], |capabilities| capabilities.models.as_slice());
+                    if models.is_empty() {
+                        writeln!(
+                            out,
+                            "{}\t{}\t-\t-\t-",
+                            account.slug(),
+                            account.provider.slug(),
+                        )?;
+                    }
+                    for model in models {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}\t{}",
+                            account.slug(),
+                            account.provider.slug(),
+                            model.id,
+                            model.label,
+                            model.efforts.join(",")
+                        )?;
+                    }
                 }
             }
             out.flush()?;

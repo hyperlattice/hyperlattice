@@ -160,6 +160,8 @@ You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt
 
 List imported projects and their session counts with `hyperlattice projects`; add `--json` for newline-delimited JSON with project id, name, root, total, active, and archived session counts.
 
+List the model and reasoning-effort choices each account exposes with `hyperlattice models`. Plain output is tab-separated account/provider/model/label/model-efforts; use `--json` for newline-delimited JSON and `--account <slug-or-provider>` to filter it. Each JSON model carries the effort choices known for that model. The separate account-level `efforts` array is the cached list most recently reported for the account's selected model; it can be empty until the agent reports capabilities and is not valid for every model.
+
 **Accounts & usage** shows each signed-in account with its plan, its usage windows, reset times and the tokens it used in the last 5 hours and 7 days. Press `Enter` to sign in again, `X` to sign out, `D` to remove an added account and `R` to refresh. The sidebar shows each account's highest usage percentage and when that limit resets. A tilde marks a stale reading. A reset time appears only when the window has usage and the provider reports when it resets. Usage refreshes every five minutes.
 
 Codex usage needs the Codex CLI. Devin usage needs the Devin CLI and `curl`. It uses the same account status service as the Devin CLI. Claude shows token counts from its session logs but no limit windows.

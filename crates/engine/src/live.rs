@@ -238,6 +238,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             .map(|name| ModelInfo {
                 id: (*name).into(),
                 label: (*name).into(),
+                efforts: Vec::new(),
             })
             .collect()
     };
@@ -3434,6 +3435,7 @@ mod tests {
             models: vec![ModelInfo {
                 id: "gpt-real".into(),
                 label: "GPT Real".into(),
+                efforts: Vec::new(),
             }],
             modes: Vec::new(),
             efforts: vec!["low".into(), "max".into()],

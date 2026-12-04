@@ -452,6 +452,7 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             .map(|name| ModelInfo {
                 id: name.to_string(),
                 label: name.to_string(),
+                efforts: Vec::new(),
             })
             .collect()
     };
@@ -514,7 +515,18 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             mcp_status: true,
             in_app_login: true,
             session_list: true,
-            models: models(&["codex-large", "codex-small"]),
+            models: vec![
+                ModelInfo {
+                    id: "codex-large".into(),
+                    label: "codex-large".into(),
+                    efforts: efforts(&["low", "medium", "high"]),
+                },
+                ModelInfo {
+                    id: "codex-small".into(),
+                    label: "codex-small".into(),
+                    efforts: efforts(&["low", "medium"]),
+                },
+            ],
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["read-only", "auto", "full-access"]),
             efforts: efforts(&["low", "medium", "high", "xhigh"]),
