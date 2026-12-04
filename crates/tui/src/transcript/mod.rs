@@ -1916,6 +1916,41 @@ fn body(area: Rect, focus: Focus, raw: bool) -> Rect {
     }
 }
 
+fn set_line(buf: &mut Buffer, x: u16, y: u16, line: &ratatui::text::Line<'_>, max_width: u16) {
+    let mut x = x;
+    let mut remaining_width = max_width;
+    for span in line {
+        if remaining_width == 0 {
+            break;
+        }
+        let style = line.style.patch(span.style);
+        let content = span.content.as_ref();
+        let room = buf.area.right().saturating_sub(x).min(remaining_width);
+        let count = content.len().min(usize::from(room));
+        let boundary = count == content.len() || content.as_bytes()[count].is_ascii();
+        if boundary
+            && content.as_bytes()[..count]
+                .iter()
+                .all(|&byte| (b' '..=b'~').contains(&byte))
+        {
+            for &byte in &content.as_bytes()[..count] {
+                let cell = &mut buf[(x, y)];
+                if cell.symbol().as_bytes() != [byte] {
+                    cell.set_char(char::from(byte));
+                }
+                cell.set_style(style);
+                x += 1;
+            }
+            remaining_width = remaining_width.saturating_sub(count as u16);
+        } else {
+            let pos = buf.set_stringn(x, y, content, usize::from(remaining_width), style);
+            let used = pos.0.saturating_sub(x);
+            x = pos.0;
+            remaining_width = remaining_width.saturating_sub(used);
+        }
+    }
+}
+
 fn scrollbar(area: Rect, rows: usize, first: usize, buf: &mut Buffer, theme: &Theme) {
     let height = usize::from(area.height);
     if area.width < PADDED_MIN_WIDTH || rows <= height || height == 0 {
@@ -2025,7 +2060,7 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         if line.style.bg.is_some() {
             buf.set_style(Rect::new(area.x, y, area.width, 1), line.style);
         }
-        buf.set_line(area.x, y, line, area.width);
+        set_line(buf, area.x, y, line, area.width);
         if let Some((from, to)) = selected {
             let from = from.min(area.width);
             let to = to.min(area.width);
@@ -2046,6 +2081,34 @@ mod tests {
     use hl_core::{EngineEvent, ReviewFinding, ReviewResult};
     use hl_engine::fake::{after_permission, turn_events};
     use std::path::PathBuf;
+
+    #[test]
+    fn optimized_line_drawing_matches_ratatui() {
+        let theme = Theme::dark();
+        let line = ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("plain ascii", theme.fg(Role::Text)),
+            ratatui::text::Span::styled(" é🙂 ", theme.fg(Role::Accent)),
+            ratatui::text::Span::raw("tail"),
+        ])
+        .style(theme.fg(Role::TextMuted));
+        let area = Rect::new(0, 0, 14, 1);
+        let mut expected = Buffer::empty(area);
+        let mut actual = Buffer::empty(area);
+        expected.set_line(0, 0, &line, area.width);
+        set_line(&mut actual, 0, 0, &line, area.width);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn optimized_line_drawing_preserves_truncated_graphemes() {
+        let line = ratatui::text::Line::from("e\u{301}");
+        let area = Rect::new(0, 0, 1, 1);
+        let mut expected = Buffer::empty(area);
+        let mut actual = Buffer::empty(area);
+        expected.set_line(0, 0, &line, area.width);
+        set_line(&mut actual, 0, 0, &line, area.width);
+        assert_eq!(actual, expected);
+    }
 
     fn replay(events: &[AgentEvent]) -> Transcript {
         let mut transcript = Transcript::default();
