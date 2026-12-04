@@ -165,7 +165,25 @@ struct Open {
     spec: Spec,
     selected: usize,
     input: String,
-    filtered: Vec<usize>,
+    levels: Vec<Level>,
+}
+
+#[derive(Clone, Debug)]
+struct Level {
+    input: String,
+    query: String,
+    matches: Vec<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LABEL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn label_matches(item: &Item, query: &str) -> bool {
+    #[cfg(test)]
+    LABEL_SCANS.with(|scans| scans.set(scans.get() + 1));
+    item.lower_label.contains(query)
 }
 
 impl Open {
@@ -178,7 +196,7 @@ impl Open {
             spec,
             selected: 0,
             input,
-            filtered: Vec::new(),
+            levels: Vec::new(),
         };
         open.refilter();
         open
@@ -192,22 +210,59 @@ impl Open {
     }
 
     fn refilter(&mut self) {
+        while self
+            .levels
+            .last()
+            .is_some_and(|level| !self.input.starts_with(&level.input))
+        {
+            self.levels.pop();
+        }
+        if self
+            .levels
+            .last()
+            .is_some_and(|level| level.input == self.input)
+        {
+            return;
+        }
         let query = self.input.to_lowercase();
-        self.filtered = self
-            .source_items()
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
-            .map(|(index, _)| index)
-            .collect();
+        let items = self.source_items();
+        let matches = if query.is_empty() {
+            (0..items.len()).collect()
+        } else {
+            match self.levels.last() {
+                Some(level) if query.contains(&level.query) => level
+                    .matches
+                    .iter()
+                    .copied()
+                    .filter(|&index| label_matches(&items[index], &query))
+                    .collect(),
+                _ => items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| label_matches(item, &query))
+                    .map(|(index, _)| index)
+                    .collect(),
+            }
+        };
+        self.levels.push(Level {
+            input: self.input.clone(),
+            query,
+            matches,
+        });
+    }
+
+    fn filtered(&self) -> &[usize] {
+        self.levels
+            .last()
+            .map_or(&[], |level| level.matches.as_slice())
     }
 
     fn len(&self) -> usize {
-        self.filtered.len()
+        self.filtered().len()
     }
 
     fn item(&self, index: usize) -> Option<&Item> {
-        self.filtered
+        self.filtered()
             .get(index)
             .and_then(|source| self.source_items().get(*source))
     }
@@ -415,7 +470,7 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     }
     let first = first_visible(open.selected, list);
     for (row, item) in (list.y..list.bottom()).zip(
-        open.filtered
+        open.filtered()
             .iter()
             .skip(first)
             .filter_map(|index| open.source_items().get(*index)),
@@ -447,9 +502,9 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, Purpose, Spec};
+    use super::{Item, Kind, LABEL_SCANS, Open, Purpose, Spec};
     use crate::app::{Action, Effect, update};
-    use crate::testing::{empty, press, render};
+    use crate::testing::{empty, press, render, type_text};
     use hl_core::EngineCommand;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -486,6 +541,200 @@ mod tests {
             ),
             vec![Effect::Engine(EngineCommand::AddProject {
                 root: "path-19".into()
+            })]
+        );
+    }
+
+    fn search(labels: &[String], initial: &str) -> Open {
+        Open::new(Spec {
+            title: "Search".into(),
+            kind: Kind::Search {
+                items: labels.iter().map(|label| Item::new(label, label)).collect(),
+                initial: initial.into(),
+            },
+            purpose: Purpose::AddProject,
+        })
+    }
+
+    fn shown(open: &Open) -> Vec<String> {
+        (0..open.len())
+            .filter_map(|index| open.item(index))
+            .map(|item| item.label.clone())
+            .collect()
+    }
+
+    fn expected(labels: &[String], input: &str) -> Vec<String> {
+        let query = input.to_lowercase();
+        labels
+            .iter()
+            .filter(|label| label.to_lowercase().contains(&query))
+            .cloned()
+            .collect()
+    }
+
+    fn scans(edit: impl FnOnce()) -> usize {
+        let before = LABEL_SCANS.with(|scans| scans.get());
+        edit();
+        LABEL_SCANS.with(|scans| scans.get()) - before
+    }
+
+    #[test]
+    fn a_narrowing_query_scans_only_the_previous_matches() {
+        let labels: Vec<String> = (0..20_000)
+            .map(|index| format!("Project-{index:05}"))
+            .collect();
+        let mut open = search(&labels, "");
+        assert_eq!(open.len(), labels.len());
+
+        assert_eq!(
+            scans(|| open.edit_input(|input| input.push('1'))),
+            labels.len()
+        );
+        assert_eq!(shown(&open), expected(&labels, "1"));
+        for c in "23".chars() {
+            let previous = open.len();
+            let scanned = scans(|| open.edit_input(|input| input.push(c)));
+            assert_eq!(scanned, previous);
+            assert!(scanned < labels.len());
+        }
+        assert_eq!(shown(&open), expected(&labels, "123"));
+        let previous = open.len();
+        assert_eq!(scans(|| open.edit_input(|input| input.push('4'))), previous);
+        assert_eq!(shown(&open), expected(&labels, "1234"));
+
+        assert_eq!(
+            scans(|| open.edit_input(|input| {
+                input.pop();
+            })),
+            0
+        );
+        assert_eq!(shown(&open), expected(&labels, "123"));
+        assert_eq!(
+            scans(|| open.edit_input(|input| {
+                input.pop();
+            })),
+            0
+        );
+        assert_eq!(shown(&open), expected(&labels, "12"));
+        assert_eq!(scans(|| open.edit_input(String::clear)), 0);
+        assert_eq!(open.len(), labels.len());
+
+        let scanned = scans(|| open.edit_input(|input| input.push_str("PROJECT-1999")));
+        assert_eq!(scanned, labels.len());
+        assert_eq!(shown(&open), expected(&labels, "project-1999"));
+    }
+
+    #[test]
+    fn an_initial_query_that_is_backspaced_rescans_from_the_source() {
+        let labels: Vec<String> = ["alpha", "alps", "beta", "ALPINE"]
+            .map(String::from)
+            .to_vec();
+        let mut open = search(&labels, "alph");
+        assert_eq!(shown(&open), ["alpha"]);
+        open.edit_input(|input| {
+            input.pop();
+        });
+        assert_eq!(shown(&open), ["alpha", "alps", "ALPINE"]);
+        open.edit_input(|input| input.push('S'));
+        assert_eq!(shown(&open), ["alps"]);
+        open.edit_input(|input| {
+            input.pop();
+        });
+        assert_eq!(shown(&open), ["alpha", "alps", "ALPINE"]);
+    }
+
+    #[test]
+    fn incremental_filtering_matches_a_full_scan_for_unicode_edits() {
+        let labels: Vec<String> = [
+            "ΜΑΣ",
+            "ΑΣΑ",
+            "οδός",
+            "ΟΔΟΣ",
+            "İstanbul",
+            "istanbul",
+            "STRASSE",
+            "straße",
+            "ǄEMAL",
+            "ǆemal",
+            "Ωmega",
+            "ωmega",
+            "plain ascii",
+            "ASCII Plain",
+            "ﬁle",
+            "FILE",
+        ]
+        .map(String::from)
+        .to_vec();
+        let alphabet: Vec<char> = "aAsSΣσςΑαİiIßeEǄǅǆΩωlLﬁ ".chars().collect();
+        let mut open = search(&labels, "");
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..5_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 10 {
+                0..=5 => {
+                    let c = alphabet[(seed >> 8) as usize % alphabet.len()];
+                    open.edit_input(|input| input.push(c));
+                }
+                6..=7 => open.edit_input(|input| {
+                    input.pop();
+                }),
+                8 => {
+                    let start = (seed >> 8) as usize % alphabet.len();
+                    let text: String = alphabet.iter().cycle().skip(start).take(2).collect();
+                    open.edit_input(|input| input.push_str(&text));
+                }
+                _ => open.edit_input(String::clear),
+            }
+            if open.input.chars().count() > 6 {
+                open.edit_input(String::clear);
+            }
+            assert_eq!(
+                shown(&open),
+                expected(&labels, &open.input),
+                "{:?}",
+                open.input
+            );
+        }
+    }
+
+    #[test]
+    fn typing_after_a_final_sigma_still_finds_the_wider_lowercase_match() {
+        let mut state = empty(80, 12);
+        let items = ["ΜΑΣ", "ΑΣΑ", "ΚΑΛΟ"]
+            .map(|label| Item::new(label, label))
+            .to_vec();
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose a path".into(),
+                kind: Kind::Search {
+                    items,
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+        type_text(&mut state, "ΑΣ");
+        let frame = render(&state);
+        assert!(frame.contains("ΜΑΣ"));
+        assert!(!frame.contains("ΑΣΑ"));
+        type_text(&mut state, "Α");
+        let frame = render(&state);
+        assert!(frame.contains("ΑΣΑ"));
+        assert!(!frame.contains("ΜΑΣ"));
+        press(&mut state, "backspace");
+        let frame = render(&state);
+        assert!(frame.contains("ΜΑΣ"));
+        assert!(!frame.contains("ΑΣΑ"));
+        press(&mut state, "ctrl+u");
+        let frame = render(&state);
+        assert!(frame.contains("ΜΑΣ") && frame.contains("ΑΣΑ") && frame.contains("ΚΑΛΟ"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::AddProject {
+                root: "ΜΑΣ".into()
             })]
         );
     }
