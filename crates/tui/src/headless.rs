@@ -23,6 +23,7 @@ pub struct ExecOptions {
     pub prompt: String,
     pub attachments: Vec<Attachment>,
     pub session: Option<SessionId>,
+    pub last: bool,
     pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -77,6 +78,12 @@ pub fn load_attachments(images: &[PathBuf], files: &[PathBuf]) -> Result<Vec<Att
         attachments.push(Attachment::File(path));
     }
     Ok(attachments)
+}
+
+fn account_matches(account: &hl_core::Account, wanted: &str) -> bool {
+    account.slug() == wanted
+        || account.display_name().eq_ignore_ascii_case(wanted)
+        || account.provider.slug() == wanted
 }
 
 #[derive(Serialize)]
@@ -150,6 +157,30 @@ async fn execute(
         Ok(None) => bail!("engine stopped before startup completed"),
         Err(_) => bail!("engine startup timed out"),
     };
+    let wanted = options
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|requested| !requested.is_empty())
+        .map(str::to_ascii_lowercase);
+    if (options.session.is_some() || options.last)
+        && let Some(wanted) = &wanted
+        && !snapshot
+            .accounts
+            .iter()
+            .any(|account| account_matches(account, wanted))
+    {
+        bail!("no account matches {}", options.account.as_deref().unwrap());
+    }
+    let account_matches_session = |meta: &hl_core::SessionMeta| {
+        wanted.as_ref().is_none_or(|wanted| {
+            snapshot
+                .accounts
+                .iter()
+                .find(|account| account.id == meta.account)
+                .is_some_and(|account| account_matches(account, wanted))
+        })
+    };
     let resume = if let Some(session) = options.session {
         let meta = snapshot
             .sessions
@@ -161,25 +192,19 @@ async fn execute(
         if meta.archived {
             bail!("that session is archived; unarchive it before continuing");
         }
-        if let Some(requested) = options.account.as_deref() {
-            let wanted = requested.trim().to_ascii_lowercase();
-            let matches = |account: &hl_core::Account| {
-                account.slug() == wanted
-                    || account.display_name().eq_ignore_ascii_case(&wanted)
-                    || account.provider.slug() == wanted
-            };
-            if !snapshot.accounts.iter().any(&matches) {
-                bail!("no account matches {requested}");
-            }
-            let matches_session = snapshot
-                .accounts
-                .iter()
-                .find(|account| account.id == meta.account)
-                .is_some_and(matches);
-            if !matches_session {
-                bail!("session {session} belongs to a different account");
-            }
+        if !account_matches_session(&meta) {
+            bail!("session {session} belongs to a different account");
         }
+        Some(meta)
+    } else if options.last {
+        let meta = snapshot
+            .sessions
+            .iter()
+            .filter(|meta| !meta.archived && account_matches_session(meta))
+            .max_by_key(|meta| meta.updated_at)
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("no recent session matches --last"))?;
+        outcome.session = Some(meta.id);
         Some(meta)
     } else {
         None

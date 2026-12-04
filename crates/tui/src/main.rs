@@ -81,6 +81,12 @@ enum CliCommand {
         prompt: String,
         #[arg(long, help = "Continue an existing session instead of creating one")]
         session: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "session",
+            help = "Continue the most recent session"
+        )]
+        last: bool,
         #[arg(long)]
         account: Option<String>,
         #[arg(long)]
@@ -131,6 +137,7 @@ async fn main() -> Result<()> {
         Some(CliCommand::Exec {
             prompt,
             session,
+            last,
             account,
             cwd,
             model,
@@ -159,18 +166,18 @@ async fn main() -> Result<()> {
                             .map_err(|_| eyre!("invalid session id {value}"))
                     })
                     .transpose()?;
-                if session.is_some() && cwd.is_some() {
-                    bail!("--cwd cannot be used with --session; the existing session keeps its working directory");
+                if (session.is_some() || last) && cwd.is_some() {
+                    bail!("--cwd cannot be used with --session or --last; the existing session keeps its working directory");
                 }
                 let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
                 if !cwd.is_dir() {
                     bail!("{} is not a folder", cwd.display());
                 }
                 let attachments = headless::load_attachments(&image, &file)?;
-                Ok((paths, prompt, attachments, cwd, session))
+                Ok((paths, prompt, attachments, cwd, session, last))
             }
             .await;
-            let (paths, prompt, attachments, cwd, session) = match prepared {
+            let (paths, prompt, attachments, cwd, session, last) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
                     let code = headless::emit_result(None, "", Some(&report.to_string()))?;
@@ -183,7 +190,7 @@ async fn main() -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
-                    scan_history: session.is_some(),
+                    scan_history: session.is_some() || last,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: Some(cwd.clone()),
@@ -197,6 +204,7 @@ async fn main() -> Result<()> {
                     prompt,
                     attachments,
                     session,
+                    last,
                     account,
                     model,
                     effort,

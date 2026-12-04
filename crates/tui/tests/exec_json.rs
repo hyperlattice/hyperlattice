@@ -109,6 +109,33 @@ fn session_option_continues_the_existing_session() {
 }
 
 #[test]
+fn last_option_continues_the_latest_matching_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let latest = "00000000-0000-0000-0000-000000000c06";
+    let output = exec(dir.path(), &["--json", "--last", "continue the work"]);
+    assert_eq!(output.status.code(), Some(0));
+    let latest_lines = lines(&output);
+    assert_eq!(latest_lines[0]["session"], latest);
+    assert_eq!(latest_lines.last().unwrap()["session"], latest);
+
+    let personal = "00000000-0000-0000-0000-000000000c03";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--last",
+            "--account",
+            "codex-personal",
+            "continue the work",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let personal_lines = lines(&output);
+    assert_eq!(personal_lines[0]["session"], personal);
+    assert_eq!(personal_lines.last().unwrap()["session"], personal);
+}
+
+#[test]
 fn session_option_rejects_unknown_conflicting_and_cwd_uses() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
@@ -132,6 +159,13 @@ fn session_option_rejects_unknown_conflicting_and_cwd_uses() {
             "--json",
             "--session",
             perf_pass,
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "hello",
+        ][..],
+        &[
+            "--json",
+            "--last",
             "--cwd",
             workspace.to_str().unwrap(),
             "hello",
