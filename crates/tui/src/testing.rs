@@ -12,15 +12,23 @@ pub fn now() -> DateTime<Utc> {
 }
 
 pub fn empty(width: u16, height: u16) -> AppState {
+    with_prefs(width, height, test_prefs())
+}
+
+fn test_prefs() -> Prefs {
+    Prefs {
+        save_prompt_history: false,
+        ..Prefs::default()
+    }
+}
+
+pub fn with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
     let (actions, _) = tokio::sync::mpsc::unbounded_channel();
     AppState::new(AppOptions {
         theme: Theme::dark(),
         themes: vec!["dark".into(), "light".into()],
         keymap: Keymap::defaults(),
-        prefs: Prefs {
-            save_prompt_history: false,
-            ..Prefs::default()
-        },
+        prefs,
         size: (width, height),
         now: now(),
         actions,
@@ -28,7 +36,11 @@ pub fn empty(width: u16, height: u16) -> AppState {
 }
 
 pub fn booted(width: u16, height: u16) -> AppState {
-    let mut state = empty(width, height);
+    booted_with_prefs(width, height, test_prefs())
+}
+
+pub fn booted_with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
+    let mut state = with_prefs(width, height, prefs);
     for event in hl_engine::fake::fixture(now()).startup_events() {
         update(&mut state, Action::Engine(event));
     }
