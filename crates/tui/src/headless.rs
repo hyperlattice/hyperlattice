@@ -1,7 +1,7 @@
 use eyre::{Result, bail};
 use hl_core::{
-    Account, AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, NoticeLevel,
-    PermissionKind, ProjectId, SessionId, SessionSetting,
+    AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, NoticeLevel, PermissionKind,
+    ProjectId, SessionId, SessionSetting, SessionStatus, UsageState,
 };
 use hl_engine::{EngineHandle, history};
 use std::io::{self, Write};
@@ -33,7 +33,7 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
         Ok(None) => bail!("engine stopped before startup completed"),
         Err(_) => bail!("engine startup timed out"),
     };
-    let account = select_account(&snapshot.accounts, options.account.as_deref())?;
+    let account = select_account(&mut engine, &snapshot, options.account.as_deref()).await?;
     let project = history::project_id(&options.cwd);
     engine.commands.send(EngineCommand::AddProject {
         root: options.cwd.clone(),
@@ -44,18 +44,18 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
     let existing: std::collections::HashSet<SessionId> =
         snapshot.sessions.iter().map(|session| session.id).collect();
     let session = wait_for_session(&mut engine, account, project, &existing).await?;
-    if let Some(permission) = permission_mode(
+    let permission = permission_mode(
         snapshot
             .capabilities
             .iter()
             .find_map(|(id, capabilities)| (*id == account).then_some(capabilities)),
         options.permission,
-    ) {
-        engine.commands.send(EngineCommand::SetSessionConfig {
-            session,
-            setting: SessionSetting::Permission(permission),
-        })?;
-    }
+    )
+    .ok_or_else(|| eyre::eyre!("the selected account does not support that permission mode"))?;
+    engine.commands.send(EngineCommand::SetSessionConfig {
+        session,
+        setting: SessionSetting::Permission(permission),
+    })?;
     if let Some(model) = options.model {
         engine.commands.send(EngineCommand::SetSessionConfig {
             session,
@@ -138,6 +138,17 @@ pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> 
                 AgentEvent::TurnEnded(_) => break,
                 _ => {}
             },
+            EngineEvent::SessionStatus {
+                session: id,
+                status,
+            } if id == session => {
+                if status == SessionStatus::Failed {
+                    if failed.is_none() {
+                        failed = Some("agent turn failed".into());
+                    }
+                    break;
+                }
+            }
             EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
                 eprintln!("{}", notice.text);
                 if failed.is_none() {
@@ -178,7 +189,12 @@ async fn wait_for_session(
     bail!("session creation timed out")
 }
 
-fn select_account(accounts: &[Account], requested: Option<&str>) -> Result<AccountId> {
+async fn select_account(
+    engine: &mut EngineHandle,
+    snapshot: &hl_core::Snapshot,
+    requested: Option<&str>,
+) -> Result<AccountId> {
+    let accounts = &snapshot.accounts;
     if let Some(requested) = requested {
         let wanted = requested.trim().to_ascii_lowercase();
         return accounts
@@ -191,10 +207,31 @@ fn select_account(accounts: &[Account], requested: Option<&str>) -> Result<Accou
             .map(|account| account.id)
             .ok_or_else(|| eyre::eyre!("no account matches {requested}"));
     }
+    let mut usage: std::collections::HashMap<AccountId, UsageState> =
+        snapshot.usage.iter().cloned().collect();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5)
+        && usage.values().any(
+            |state| matches!(state, UsageState::Unavailable(text) if text == "Checking usage…"),
+        )
+    {
+        match timeout(Duration::from_secs(1), engine.events.recv()).await {
+            Ok(Some(EngineEvent::Usage { account, state })) => {
+                usage.insert(account, state);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while checking accounts"),
+            Err(_) => break,
+        }
+    }
     accounts
-        .first()
+        .iter()
+        .filter(|account| !matches!(usage.get(&account.id), Some(UsageState::SignedOut)))
         .map(|account| account.id)
-        .ok_or_else(|| eyre::eyre!("no accounts are configured; run hyperlattice login first"))
+        .next()
+        .ok_or_else(|| {
+            eyre::eyre!("no signed-in accounts are available; run hyperlattice login first")
+        })
 }
 
 fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -> Option<String> {
@@ -214,6 +251,6 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
         Permission::ReadOnly if has("read-only") => Some("read-only".into()),
         Permission::FullAccess if has("full-access") => Some("full-access".into()),
         Permission::FullAccess if has("bypass") => Some("bypass".into()),
-        _ => None,
+        Permission::Auto | Permission::ReadOnly | Permission::FullAccess => None,
     }
 }
