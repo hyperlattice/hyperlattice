@@ -23,6 +23,26 @@ struct File {
     contents: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct RecoveryJournal {
+    state: String,
+    entries: Vec<RecoveryEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoveryEntry {
+    target: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+struct PreparedFile {
+    target: PathBuf,
+    backup: Option<PathBuf>,
+    temporary: Option<tempfile::NamedTempFile>,
+    moved: bool,
+    written: bool,
+}
+
 pub fn export(paths: &Paths, output: &Path, force: bool) -> io::Result<usize> {
     if output.exists() && !force {
         return Err(io::Error::new(
@@ -87,7 +107,7 @@ pub fn import(paths: &Paths, input: &Path, force: bool) -> io::Result<usize> {
             ));
         }
         if let Ok(metadata) = fs::symlink_metadata(&target) {
-            if metadata.file_type().is_symlink() {
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
                 return Err(unsafe_path());
             }
             if !force {
@@ -112,7 +132,8 @@ pub fn import(paths: &Paths, input: &Path, force: bool) -> io::Result<usize> {
         let contents = portable_contents(&file.path, contents)?;
         decoded.push((target, contents));
     }
-    write_with_rollback(&decoded)?;
+    recover_incomplete_import(paths)?;
+    write_with_rollback(paths, &decoded)?;
     Ok(decoded.len())
 }
 
@@ -245,82 +266,158 @@ fn target_path(paths: &Paths, exported: &str) -> io::Result<PathBuf> {
     Ok(root.join(rest))
 }
 
-fn write_with_rollback(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
-    let mut backups = Vec::new();
-    for (target, _) in files {
-        match backup_file(target) {
-            Ok(backup) => backups.push((target, backup)),
-            Err(error) => {
-                for (previous, backup) in backups.into_iter().rev() {
-                    if let Some(backup) = backup {
-                        let _ = fs::rename(backup, previous);
-                    }
-                }
-                return Err(error);
-            }
-        }
+fn write_with_rollback(paths: &Paths, files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
+    let mut prepared = Vec::new();
+    for (target, contents) in files {
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("settings path has no parent"))?;
+        fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(contents)?;
+        temporary.as_file().sync_all()?;
+        let backup = fs::symlink_metadata(target).ok().map(|_| {
+            parent.join(format!(
+                ".hyperlattice-backup-{}",
+                uuid::Uuid::new_v4().as_simple()
+            ))
+        });
+        prepared.push(PreparedFile {
+            target: target.clone(),
+            backup,
+            temporary: Some(temporary),
+            moved: false,
+            written: false,
+        });
     }
-    let mut changed = vec![false; files.len()];
-    let result = (|| {
-        for (index, (target, contents)) in files.iter().enumerate() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+    write_journal(paths, "applying", &prepared)?;
+    let mut result = Ok(());
+    for item in &mut prepared {
+        if let Some(backup) = &item.backup {
+            if let Err(error) = fs::rename(&item.target, backup) {
+                result = Err(error);
+                break;
             }
-            changed[index] = true;
-            write_replacing(target, contents)?;
+            item.moved = true;
         }
-        Ok::<(), io::Error>(())
-    })();
-    for (index, (target, backup)) in backups.into_iter().enumerate().rev() {
-        let Some(backup) = backup else {
-            if result.is_err() && changed[index] {
-                let _ = fs::remove_file(target);
-            }
-            continue;
+        let Some(temporary) = item.temporary.take() else {
+            result = Err(io::Error::other("missing staged settings file"));
+            break;
         };
-        if result.is_ok() {
-            let _ = fs::remove_file(backup);
-        } else if changed[index] {
-            if fs::symlink_metadata(target).is_ok() {
-                let _ = fs::remove_file(target);
+        match temporary.persist(&item.target) {
+            Ok(_) => item.written = true,
+            Err(error) => {
+                result = Err(error.error);
+                break;
             }
-            let _ = fs::rename(backup, target);
-        } else {
-            let _ = fs::rename(backup, target);
         }
     }
-    result
-}
-
-fn backup_file(target: &Path) -> io::Result<Option<PathBuf>> {
-    if fs::symlink_metadata(target).is_err() {
-        return Ok(None);
+    if result.is_err() {
+        rollback_prepared(&mut prepared);
+        let _ = fs::remove_file(journal_path(paths));
+        return result;
     }
-    let parent = target
-        .parent()
-        .ok_or_else(|| io::Error::other("settings path has no parent"))?;
-    let backup = parent.join(format!(
-        ".hyperlattice-backup-{}",
-        uuid::Uuid::new_v4().as_simple()
-    ));
-    fs::rename(target, &backup)?;
-    Ok(Some(backup))
-}
-
-fn write_replacing(target: &Path, contents: &[u8]) -> io::Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| io::Error::other("settings path has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(contents)?;
-    temporary.as_file().sync_all()?;
-    if fs::symlink_metadata(target).is_ok() {
-        fs::remove_file(target)?;
+    if let Err(error) = write_journal(paths, "completing", &prepared) {
+        rollback_prepared(&mut prepared);
+        let _ = fs::remove_file(journal_path(paths));
+        return Err(error);
     }
-    temporary.persist(target).map_err(|error| error.error)?;
-    #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    for item in &prepared {
+        if let Some(backup) = &item.backup {
+            let _ = fs::remove_file(backup);
+        }
+    }
+    let _ = fs::remove_file(journal_path(paths));
     Ok(())
+}
+
+fn rollback_prepared(prepared: &mut [PreparedFile]) {
+    for item in prepared.iter_mut().rev() {
+        if item.written {
+            let _ = fs::remove_file(&item.target);
+        }
+        if item.moved
+            && let Some(backup) = &item.backup
+        {
+            let _ = fs::rename(backup, &item.target);
+        }
+    }
+}
+
+pub fn recover_incomplete_import(paths: &Paths) -> io::Result<()> {
+    let path = journal_path(paths);
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(());
+    };
+    let journal: RecoveryJournal = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    match journal.state.as_str() {
+        "applying" => {
+            for entry in journal.entries.iter().rev() {
+                if let Some(backup) = &entry.backup {
+                    if backup.exists() {
+                        if fs::symlink_metadata(&entry.target)
+                            .map(|metadata| {
+                                metadata.file_type().is_file() || metadata.file_type().is_symlink()
+                            })
+                            .unwrap_or(false)
+                        {
+                            let _ = fs::remove_file(&entry.target);
+                        }
+                        let _ = fs::rename(backup, &entry.target);
+                    }
+                } else if fs::symlink_metadata(&entry.target)
+                    .map(|metadata| {
+                        metadata.file_type().is_file() || metadata.file_type().is_symlink()
+                    })
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(&entry.target);
+                }
+            }
+        }
+        "completing" => {
+            for entry in &journal.entries {
+                if let Some(backup) = &entry.backup {
+                    let _ = fs::remove_file(backup);
+                }
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown settings import recovery state",
+            ));
+        }
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn write_journal(paths: &Paths, state: &str, prepared: &[PreparedFile]) -> io::Result<()> {
+    fs::create_dir_all(&paths.data)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&paths.data)?;
+    let journal = RecoveryJournal {
+        state: state.into(),
+        entries: prepared
+            .iter()
+            .map(|item| RecoveryEntry {
+                target: item.target.clone(),
+                backup: item.backup.clone(),
+            })
+            .collect(),
+    };
+    serde_json::to_writer(&mut temporary, &journal)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(journal_path(paths))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn journal_path(paths: &Paths) -> PathBuf {
+    paths.data.join("settings-import-recovery.json")
 }
 
 fn unsafe_path() -> io::Error {
@@ -397,6 +494,46 @@ mod tests {
     }
 
     #[test]
+    fn import_replaces_no_directory_and_recovers_interrupted_originals() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        fs::create_dir_all(paths.data.join("prefs.toml")).unwrap();
+        let contents = base64::engine::general_purpose::STANDARD.encode("theme = \"dark\"");
+        let bundle = root.path().join("settings.json");
+        fs::write(
+            &bundle,
+            format!(
+                r#"{{"format":"{FORMAT}","files":[{{"path":"data/prefs.toml","contents":"{contents}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(import(&paths, &bundle, true).is_err());
+        assert!(paths.data.join("prefs.toml").is_dir());
+        fs::remove_dir(paths.data.join("prefs.toml")).unwrap();
+
+        fs::create_dir_all(&paths.data).unwrap();
+        let target = paths.data.join("prefs.toml");
+        let backup = paths.data.join(".hyperlattice-backup-test");
+        fs::write(&target, "old").unwrap();
+        fs::rename(&target, &backup).unwrap();
+        let journal = RecoveryJournal {
+            state: "applying".into(),
+            entries: vec![RecoveryEntry {
+                target: target.clone(),
+                backup: Some(backup),
+            }],
+        };
+        fs::write(
+            journal_path(&paths),
+            serde_json::to_string(&journal).unwrap(),
+        )
+        .unwrap();
+        recover_incomplete_import(&paths).unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "old");
+        assert!(!journal_path(&paths).exists());
+    }
+
+    #[test]
     fn import_rejects_account_profiles_and_rollback_restores_overwrites() {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
@@ -416,10 +553,13 @@ mod tests {
         fs::write(&first, "old").unwrap();
         fs::write(&blocker, "not a directory").unwrap();
         assert!(
-            write_with_rollback(&[
-                (first.clone(), b"new".to_vec()),
-                (blocker.join("child"), b"bad".to_vec()),
-            ])
+            write_with_rollback(
+                &paths,
+                &[
+                    (first.clone(), b"new".to_vec()),
+                    (blocker.join("child"), b"bad".to_vec()),
+                ]
+            )
             .is_err()
         );
         assert_eq!(fs::read_to_string(first).unwrap(), "old");
@@ -431,6 +571,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
 
         let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
         let first = root.path().join("first");
         let link = root.path().join("link");
         let blocker = root.path().join("blocker");
@@ -439,10 +580,13 @@ mod tests {
         let inode = fs::metadata(&first).unwrap().ino();
         fs::write(&blocker, "not a directory").unwrap();
         assert!(
-            write_with_rollback(&[
-                (first.clone(), b"new".to_vec()),
-                (blocker.join("child"), b"bad".to_vec()),
-            ])
+            write_with_rollback(
+                &paths,
+                &[
+                    (first.clone(), b"new".to_vec()),
+                    (blocker.join("child"), b"bad".to_vec()),
+                ]
+            )
             .is_err()
         );
         assert_eq!(fs::metadata(&first).unwrap().ino(), inode);

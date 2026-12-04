@@ -133,6 +133,9 @@ async fn main() -> Result<()> {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
     }
     let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+    if let Err(error) = settings_transfer::recover_incomplete_import(&paths) {
+        eprintln!("Could not recover the interrupted settings import: {error}");
+    }
     runtime::install_panic_hook();
 
     let launch = launch_dir(std::env::current_dir().ok());
