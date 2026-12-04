@@ -763,7 +763,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         text: "No previous prompts to search yet.".into(),
                     })];
                 }
-                let items = seen
+                let items: Vec<Item> = seen
                     .into_iter()
                     .map(|prompt| {
                         let first = prompt.lines().next().unwrap_or(&prompt).to_owned();
@@ -773,7 +773,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return vec![Action::OpenPicker(Spec {
                     title: "Reverse search prompt history (Ctrl+R/Ctrl+S)".into(),
                     kind: Kind::Search {
-                        items,
+                        items: items.into(),
                         initial: String::new(),
                     },
                     purpose: Purpose::Module {
@@ -1035,7 +1035,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     items: paths
                         .into_iter()
                         .map(|path| Item::new(path.clone(), path))
-                        .collect(),
+                        .collect::<Vec<_>>()
+                        .into(),
                     initial,
                 },
                 purpose: Purpose::Module {

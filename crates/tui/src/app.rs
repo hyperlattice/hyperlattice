@@ -20,8 +20,10 @@ use hl_core::{
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub type ActionSender = tokio::sync::mpsc::UnboundedSender<Action>;
 
@@ -261,6 +263,13 @@ pub struct AppOptions {
     pub actions: ActionSender,
 }
 
+#[derive(Clone, Debug)]
+struct ResumePickerCache {
+    model_revision: (u64, u64),
+    shape_revision: u64,
+    items: Arc<[picker::Item]>,
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -298,6 +307,7 @@ pub struct AppState {
     last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
+    resume_picker_cache: RefCell<Option<ResumePickerCache>>,
 }
 
 macro_rules! cx {
@@ -372,6 +382,7 @@ impl AppState {
             last_prompts: std::collections::HashMap::new(),
             context_alerts: HashMap::new(),
             auto_verify: options.prefs.auto_verify,
+            resume_picker_cache: RefCell::new(None),
         };
         state.relayout();
         state
@@ -999,7 +1010,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             vec![Action::OpenPicker(picker::Spec {
                 title: "Git branch".into(),
                 kind: picker::Kind::Search {
-                    items,
+                    items: items.into(),
                     initial: String::new(),
                 },
                 purpose: Purpose::GitBranch { session, cwd },
@@ -1692,6 +1703,35 @@ fn confirm(title: String, value: &str, label: &str, purpose: Purpose) -> Action 
     })
 }
 
+fn resume_picker_items(state: &AppState) -> Arc<[picker::Item]> {
+    let model_revision = state.model.sidebar_revisions();
+    let shape_revision = sidebar::shape_revision(&state.sidebar);
+    if let Some(cache) = state.resume_picker_cache.borrow().as_ref()
+        && cache.model_revision == model_revision
+        && cache.shape_revision == shape_revision
+    {
+        return Arc::clone(&cache.items);
+    }
+    let items: Arc<[picker::Item]> = sidebar::sessions_in_order(&state.sidebar, &state.model)
+        .into_iter()
+        .filter_map(|id| state.model.session(id))
+        .map(|session| {
+            let item = picker::Item::new(session.id.to_string(), &session.title);
+            match state.model.project(session.project) {
+                Some(project) => item.detail(&project.name),
+                None => item,
+            }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    *state.resume_picker_cache.borrow_mut() = Some(ResumePickerCache {
+        model_revision,
+        shape_revision,
+        items: Arc::clone(&items),
+    });
+    items
+}
+
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let engine = |command: EngineCommand| Action::Effect(Effect::Engine(command));
     let sessions = || sidebar::sessions_in_order(&state.sidebar, &state.model);
@@ -2351,17 +2391,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
         }),
         "session.prev" => step_session(-1).map(|action| vec![action]),
         "session.resume" => {
-            let items = sessions()
-                .into_iter()
-                .filter_map(|id| state.model.session(id))
-                .map(|session| {
-                    let item = picker::Item::new(session.id.to_string(), &session.title);
-                    match state.model.project(session.project) {
-                        Some(project) => item.detail(&project.name),
-                        None => item,
-                    }
-                })
-                .collect();
+            let items = resume_picker_items(state);
             Some(vec![Action::OpenPicker(picker::Spec {
                 title: "Resume a session".into(),
                 kind: picker::Kind::Search {
@@ -2469,7 +2499,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                     Some(vec![Action::OpenPicker(picker::Spec {
                         title: "Restore an archived session".into(),
                         kind: picker::Kind::Search {
-                            items,
+                            items: items.into(),
                             initial: String::new(),
                         },
                         purpose: Purpose::UnarchiveSession,
@@ -3208,7 +3238,7 @@ fn open_account_picker(state: &AppState, initial: String) -> Action {
     Action::OpenPicker(picker::Spec {
         title: "Switch account (type to filter)".into(),
         kind: picker::Kind::Search {
-            items: account_picker_items(state),
+            items: account_picker_items(state).into(),
             initial,
         },
         purpose: Purpose::SwitchAccount,
@@ -4325,6 +4355,23 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::RunVerification { .. })),
             "{effects:?}"
         );
+    }
+
+    #[test]
+    fn resume_picker_refreshes_renamed_sessions() {
+        let mut state = booted(120, 30);
+        type_text(&mut state, "/resume");
+        press(&mut state, "enter");
+        press(&mut state, "esc");
+
+        let session = state.model.sessions().next().expect("session").id;
+        let mut renamed = state.model.session(session).expect("session").clone();
+        renamed.title = "resume-cache-renamed".into();
+        renamed.updated_at = Utc::now();
+        state.model.apply(EngineEvent::SessionUpserted(renamed));
+        type_text(&mut state, "/resume");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("resume-cache-renamed"));
     }
 
     #[test]
