@@ -1497,6 +1497,27 @@ fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<En
             text.push_str(&next_text);
             None
         }
+        (
+            EngineEvent::Agent {
+                session,
+                event: AgentEvent::ToolUpdate(update),
+            },
+            EngineEvent::Agent {
+                session: next_session,
+                event: AgentEvent::ToolUpdate(next_update),
+            },
+        ) if session == &next_session && update.id == next_update.id => {
+            if next_update.status.is_some() {
+                update.status = next_update.status;
+            }
+            if next_update.title.is_some() {
+                update.title = next_update.title;
+            }
+            if next_update.content.is_some() {
+                update.content = next_update.content;
+            }
+            None
+        }
         (_, next) => Some(next),
     }
 }
@@ -2699,6 +2720,43 @@ mod tests {
             event: AgentEvent::ThoughtDelta("thinking".into()),
         };
         assert!(merge_engine_event(&mut current, other).is_some());
+    }
+
+    #[test]
+    fn adjacent_tool_updates_coalesce() {
+        use hl_core::{ToolCallId, ToolStatus, ToolUpdate};
+
+        let session = SessionId::random();
+        let id = ToolCallId::new("tool");
+        let mut current = EngineEvent::Agent {
+            session,
+            event: AgentEvent::ToolUpdate(ToolUpdate {
+                id: id.clone(),
+                status: Some(ToolStatus::InProgress),
+                title: None,
+                content: Some(Vec::new()),
+            }),
+        };
+        let next = EngineEvent::Agent {
+            session,
+            event: AgentEvent::ToolUpdate(ToolUpdate {
+                id,
+                status: None,
+                title: Some("finished".into()),
+                content: None,
+            }),
+        };
+        assert!(merge_engine_event(&mut current, next).is_none());
+        let EngineEvent::Agent {
+            event: AgentEvent::ToolUpdate(update),
+            ..
+        } = &current
+        else {
+            panic!("tool update remains");
+        };
+        assert_eq!(update.status, Some(ToolStatus::InProgress));
+        assert_eq!(update.title.as_deref(), Some("finished"));
+        assert_eq!(update.content, Some(Vec::new()));
     }
 
     fn git_ok(cwd: &Path, args: &[&str]) {

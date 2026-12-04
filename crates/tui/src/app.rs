@@ -4289,11 +4289,11 @@ mod tests {
                     kind: hl_core::ToolKind::Edit,
                     title: "Edit src/lib.rs".into(),
                     status: hl_core::ToolStatus::InProgress,
-                    content: vec![hl_core::ToolContent::Diff(hl_core::FileDiff {
+                    content: vec![hl_core::ToolContent::Diff(Box::new(hl_core::FileDiff {
                         path: PathBuf::from("src/lib.rs"),
                         old_text: None,
                         new_text: "changed".into(),
-                    })],
+                    }))],
                 }),
             }),
         );
