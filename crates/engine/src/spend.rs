@@ -1,0 +1,518 @@
+use crate::history::Stores;
+use chrono::{DateTime, Utc};
+use hl_core::{AccountId, TokenSpend};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::thread;
+
+const RECENT_SECONDS: i64 = 5 * 3600;
+const WEEK_SECONDS: i64 = 7 * 24 * 3600;
+const READ_BUFFER: usize = 64 * 1024;
+const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum Format {
+    Codex,
+    Claude,
+}
+
+impl Format {
+    fn marker(self) -> &'static str {
+        match self {
+            Format::Codex => "\"token_count\"",
+            Format::Claude => "\"usage\"",
+        }
+    }
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Tally {
+    offset: u64,
+    running_total: u64,
+    last_message: Option<(String, u64)>,
+    spent: Vec<(i64, u64)>,
+}
+
+impl Tally {
+    fn read(&mut self, path: &Path, listed: Option<u64>, format: Format) -> bool {
+        if listed == Some(self.offset) {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let len = file.metadata().map_or(0, |meta| meta.len());
+        if len < self.offset {
+            *self = Tally::default();
+        }
+        if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return false;
+        }
+        let mut reader = BufReader::with_capacity(READ_BUFFER, file.take(len - self.offset));
+        let start = self.offset;
+        let marker = format.marker();
+        let mut line = Vec::new();
+        while let Ok((count, true)) = read_capped_line(&mut reader, &mut line) {
+            self.offset += count as u64;
+            if line.len() <= MAX_LOG_LINE_BYTES
+                && let Ok(text) = std::str::from_utf8(&line)
+                && text.contains(marker)
+            {
+                self.record(text, format);
+            }
+        }
+        self.offset != start
+    }
+
+    fn record(&mut self, line: &str, format: Format) {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(at) = entry["timestamp"]
+            .as_str()
+            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+            .map(|time| time.timestamp())
+        else {
+            return;
+        };
+        let tokens = match format {
+            Format::Codex => {
+                let payload = &entry["payload"];
+                if payload["type"] != "token_count" {
+                    return;
+                }
+                let Some(total) = payload["info"]["total_token_usage"]["total_tokens"].as_u64()
+                else {
+                    return;
+                };
+                let spent = if total >= self.running_total {
+                    total - self.running_total
+                } else {
+                    total
+                };
+                self.running_total = total;
+                spent
+            }
+            Format::Claude => {
+                if entry["type"] != "assistant" {
+                    return;
+                }
+                let message = &entry["message"];
+                let usage = &message["usage"];
+                let tokens: u64 = [
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                ]
+                .iter()
+                .filter_map(|key| usage[*key].as_u64())
+                .sum();
+                let id = message["id"].as_str().unwrap_or_default();
+                match &mut self.last_message {
+                    Some((last, counted)) if !id.is_empty() && last == id => {
+                        let extra = tokens.saturating_sub(*counted);
+                        *counted = (*counted).max(tokens);
+                        extra
+                    }
+                    last => {
+                        *last = Some((id.to_owned(), tokens));
+                        tokens
+                    }
+                }
+            }
+        };
+        if tokens > 0 {
+            self.spent.push((at, tokens));
+        }
+    }
+}
+
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> std::io::Result<(usize, bool)> {
+    line.clear();
+    let mut consumed = 0;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((consumed, false));
+        }
+        let newline = memchr::memchr(b'\n', buffer);
+        let count = newline.map_or(buffer.len(), |index| index + 1);
+        let room = (MAX_LOG_LINE_BYTES + 1).saturating_sub(line.len());
+        line.extend_from_slice(&buffer[..count.min(room)]);
+        consumed += count;
+        reader.consume(count);
+        if newline.is_some() {
+            return Ok((consumed, true));
+        }
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Ledger {
+    files: HashMap<PathBuf, Tally>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedLedger {
+    version: u32,
+    files: HashMap<PathBuf, Tally>,
+}
+
+impl Ledger {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<SavedLedger>(&text).ok())
+            .filter(|saved| saved.version == 1)
+            .map(|saved| Self { files: saved.files })
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let saved = SavedLedger {
+            version: 1,
+            files: self.files.clone(),
+        };
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
+            return;
+        };
+        let mut writer = BufWriter::new(&mut temporary);
+        if serde_json::to_writer(&mut writer, &saved).is_ok()
+            && std::io::Write::flush(&mut writer).is_ok()
+        {
+            drop(writer);
+            let _ = temporary.persist(path);
+        }
+    }
+
+    pub fn tally(
+        &mut self,
+        stores: &Stores,
+        now: DateTime<Utc>,
+    ) -> (Vec<(AccountId, TokenSpend)>, bool) {
+        let now = now.timestamp();
+        let since = now - WEEK_SECONDS;
+        let codex = stores
+            .codex
+            .iter()
+            .map(|(account, home)| (account.id, home.join("sessions"), Format::Codex));
+        let claude = stores
+            .claude
+            .iter()
+            .map(|(account, home)| (account.id, home.join("projects"), Format::Claude));
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        let mut any_changed = false;
+        for (account, root, format) in codex.chain(claude) {
+            let mut files = Vec::new();
+            collect(&root, 0, since, &mut files);
+            let mut work = Vec::new();
+            for (path, listed) in files {
+                visited.insert(path.clone());
+                let tally = self.files.remove(&path).unwrap_or_default();
+                work.push((path, listed, tally, false));
+            }
+            parallel_each(&mut work, |(path, listed, tally, changed)| {
+                *changed = tally.read(path, *listed, format);
+            });
+            let mut changed = false;
+            let mut spend = TokenSpend::default();
+            for (path, _, tally, read) in work {
+                changed |= read;
+                let mut tally = tally;
+                tally.spent.retain(|(at, _)| *at >= since);
+                for &(at, tokens) in &tally.spent {
+                    spend.week += tokens;
+                    if now - at <= RECENT_SECONDS {
+                        spend.five_hours += tokens;
+                    }
+                }
+                self.files.insert(path, tally);
+            }
+            any_changed |= changed;
+            out.push((account, spend));
+        }
+        self.files.retain(|path, _| visited.contains(path));
+        (out, any_changed)
+    }
+}
+
+fn parallel_each<T>(items: &mut [T], apply: impl Fn(&mut T) + Sync)
+where
+    T: Send,
+{
+    if items.len() < 8 {
+        items.iter_mut().for_each(apply);
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(items.len());
+    if threads == 1 {
+        items.iter_mut().for_each(apply);
+        return;
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    thread::scope(|scope| {
+        let jobs: Vec<_> = items
+            .chunks_mut(chunk_size)
+            .map(|chunk| {
+                let apply = &apply;
+                scope.spawn(move || chunk.iter_mut().for_each(apply))
+            })
+            .collect();
+        for job in jobs {
+            job.join().unwrap();
+        }
+    });
+}
+
+fn collect(dir: &Path, depth: usize, since: i64, files: &mut Vec<(PathBuf, Option<u64>)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            if depth < 5 {
+                collect(&path, depth + 1, since, files);
+            }
+        } else if path.extension().is_some_and(|ext| ext == "jsonl")
+            && meta
+                .modified()
+                .is_ok_and(|time| DateTime::<Utc>::from(time).timestamp() >= since)
+        {
+            files.push((path, (!meta.is_symlink()).then_some(meta.len())));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::AccountRef;
+    use chrono::Duration;
+    use hl_core::{AccountSlot, ProviderId};
+    use std::io::Write;
+
+    fn account(slot: AccountSlot) -> AccountRef {
+        AccountRef {
+            id: slot.id(),
+            provider: slot.provider(),
+            slug: slot.slug().into(),
+        }
+    }
+
+    fn codex_line(at: DateTime<Utc>, total: u64) -> String {
+        format!(
+            "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":{total}}}}}}}}}\n",
+            at.to_rfc3339()
+        )
+    }
+
+    fn claude_line(at: DateTime<Utc>, id: &str, input: u64, output: u64) -> String {
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"message\":{{\"id\":\"{id}\",\"usage\":{{\"input_tokens\":{input},\"cache_read_input_tokens\":1000,\"output_tokens\":{output}}}}}}}\n",
+            at.to_rfc3339()
+        )
+    }
+
+    #[test]
+    fn sums_codex_and_claude_tokens_by_window_and_reads_only_what_was_appended() {
+        let home = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let codex_home = home.path().join("codex");
+        let day = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("11")
+            .join("30");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-a.jsonl");
+        std::fs::write(
+            &rollout,
+            [
+                "{\"timestamp\":\"x\",\"type\":\"session_meta\",\"payload\":{}}\n".to_owned(),
+                codex_line(now - Duration::days(8), 9_000),
+                codex_line(now - Duration::days(2), 10_000),
+                codex_line(now - Duration::hours(1), 10_500),
+                codex_line(now - Duration::hours(1), 10_500),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let claude_home = home.path().join("claude");
+        let project = claude_home.join("projects").join("C--code");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("chat.jsonl"),
+            [
+                "{\"type\":\"user\",\"message\":{\"content\":\"usage\"}}\n".to_owned(),
+                claude_line(now - Duration::days(1), "msg_1", 10, 5),
+                claude_line(now - Duration::days(1), "msg_1", 10, 40),
+                claude_line(now - Duration::minutes(5), "msg_2", 20, 30),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: vec![(account(AccountSlot::ClaudeMain), claude_home)],
+            devin: None,
+        };
+        assert_eq!(AccountSlot::ClaudeMain.provider(), ProviderId::Claude);
+        let mut ledger = Ledger::default();
+        let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();
+        assert_eq!(
+            spend[&AccountSlot::CodexMain.id()],
+            TokenSpend {
+                five_hours: 500,
+                week: 1_500
+            }
+        );
+        assert_eq!(
+            spend[&AccountSlot::ClaudeMain.id()],
+            TokenSpend {
+                five_hours: 1_050,
+                week: 1_050 + 1_050
+            }
+        );
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout)
+            .unwrap();
+        file.write_all(codex_line(now, 10_800).as_bytes()).unwrap();
+        file.write_all(b"{\"timestamp\":\"partial").unwrap();
+        drop(file);
+        let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();
+        assert_eq!(
+            spend[&AccountSlot::CodexMain.id()],
+            TokenSpend {
+                five_hours: 800,
+                week: 1_800
+            }
+        );
+    }
+
+    #[test]
+    fn ledgers_restore_offsets_and_token_state() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let now = Utc::now();
+        std::fs::write(day.join("rollout-a.jsonl"), codex_line(now, 1_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let cache = home.path().join("token-spend.json");
+        let mut ledger = Ledger::default();
+        let (first, changed) = ledger.tally(&stores, now);
+        assert!(changed);
+        ledger.save(&cache);
+
+        let mut restored = Ledger::load(&cache);
+        let (second, changed) = restored.tally(&stores, now);
+        assert!(!changed);
+        assert_eq!(second, first);
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(day.join("rollout-a.jsonl"))
+            .unwrap();
+        file.write_all(codex_line(now, 1_500).as_bytes()).unwrap();
+        drop(file);
+        let (_, changed) = restored.tally(&stores, now);
+        assert!(changed);
+        let spend: HashMap<_, _> = restored.tally(&stores, now).0.into_iter().collect();
+        assert_eq!(spend[&AccountSlot::CodexMain.id()].week, 1_500);
+    }
+
+    #[test]
+    fn ledgers_drop_logs_outside_the_usage_window() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let now = Utc::now();
+        std::fs::write(day.join("rollout-a.jsonl"), codex_line(now, 1_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home.clone())],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let mut ledger = Ledger::default();
+        let stale = codex_home.join("sessions/2025/01/01/rollout-old.jsonl");
+        ledger.files.insert(stale.clone(), Tally::default());
+        ledger.tally(&stores, now);
+        assert!(!ledger.files.contains_key(&stale));
+    }
+
+    #[test]
+    fn oversized_log_lines_are_skipped_without_buffering_the_rest() {
+        let mut data = vec![b'x'; MAX_LOG_LINE_BYTES + 32];
+        data.extend_from_slice(b"\n");
+        let mut line = Vec::new();
+        let mut reader = BufReader::new(data.as_slice());
+        let (count, complete) = read_capped_line(&mut reader, &mut line).unwrap();
+        assert_eq!(count, MAX_LOG_LINE_BYTES + 33);
+        assert!(complete);
+        assert_eq!(line.len(), MAX_LOG_LINE_BYTES + 1);
+
+        let mut data = vec![b'x'; MAX_LOG_LINE_BYTES + 32];
+        data.extend_from_slice(b"\n");
+        data.extend(codex_line(Utc::now(), 500).into_bytes());
+        let len = data.len() as u64;
+        let path = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(path.path(), data).unwrap();
+        let mut tally = Tally::default();
+        assert!(tally.read(path.path(), None, Format::Codex));
+        assert_eq!(tally.spent.len(), 1);
+        assert_eq!(tally.offset, len);
+    }
+
+    #[test]
+    fn parallel_file_scans_count_every_file_once() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let now = Utc::now();
+        for file in 0..12 {
+            std::fs::write(
+                day.join(format!("rollout-{file}.jsonl")),
+                codex_line(now, 100 + file),
+            )
+            .unwrap();
+        }
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home)],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let mut ledger = Ledger::default();
+        let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();
+        assert_eq!(spend[&AccountSlot::CodexMain.id()].week, 12 * 100 + 66);
+        assert_eq!(ledger.files.len(), 12);
+    }
+}

@@ -1,0 +1,713 @@
+use crate::app::{Action, UpdateCx, ViewCx};
+use crate::commands::{Command, CommandSpec};
+use crate::theme::Role;
+use crate::ui;
+use hl_core::{AgentQuestion, PlanDecision, PlanProposal, PlanStatus, RequestId, SessionId};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use ratatui::widgets::{Paragraph, Widget, Wrap};
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    open: Option<Dialog>,
+}
+
+#[derive(Clone, Debug)]
+enum Dialog {
+    Question(QuestionDialog),
+    Plan(PlanDialog),
+}
+
+#[derive(Clone, Debug)]
+struct QuestionDialog {
+    session: SessionId,
+    request: RequestId,
+    title: String,
+    questions: Vec<AgentQuestion>,
+    step: usize,
+    cursor: usize,
+    selected: Vec<HashSet<usize>>,
+    custom: Vec<String>,
+    typing_other: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PlanDialog {
+    session: SessionId,
+    proposal: PlanProposal,
+    cursor: usize,
+    feedback: String,
+    revising: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Command(Command),
+    OpenQuestion {
+        session: SessionId,
+        request: RequestId,
+        title: String,
+        questions: Vec<AgentQuestion>,
+    },
+    OpenPlan {
+        session: SessionId,
+        proposal: PlanProposal,
+    },
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Paste(String),
+    SessionChanged,
+}
+
+pub fn commands() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec::new("dialog.open", "Dialog: open the pending agent prompt"),
+        CommandSpec::new("dialog.close", "Dialog: close").hidden(),
+    ]
+}
+
+pub fn captures_input(state: &State) -> bool {
+    state.open.is_some()
+}
+
+pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+    match msg {
+        Msg::SessionChanged => {
+            state.open = None;
+            Vec::new()
+        }
+        Msg::Command(command) => match command.id.as_str() {
+            "dialog.close" => {
+                state.open = None;
+                Vec::new()
+            }
+            "dialog.open" => {
+                let Some(session) = cx.model.active else {
+                    return Vec::new();
+                };
+                let Some(transcript) = cx.model.active_transcript() else {
+                    return Vec::new();
+                };
+                if let Some(prompt) = transcript.pending_question() {
+                    let count = prompt.questions.len();
+                    state.open = Some(Dialog::Question(QuestionDialog {
+                        session,
+                        request: prompt.id.clone(),
+                        title: prompt.title.clone(),
+                        questions: prompt.questions.clone(),
+                        step: 0,
+                        cursor: 0,
+                        selected: vec![HashSet::new(); count],
+                        custom: vec![String::new(); count],
+                        typing_other: false,
+                    }));
+                } else if let Some(proposal) = transcript.pending_plan() {
+                    state.open = Some(Dialog::Plan(PlanDialog {
+                        session,
+                        proposal: proposal.proposal.clone(),
+                        cursor: 0,
+                        feedback: String::new(),
+                        revising: false,
+                    }));
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        },
+        Msg::OpenQuestion {
+            session,
+            request,
+            title,
+            questions,
+        } => {
+            if !questions.is_empty() {
+                let count = questions.len();
+                state.open = Some(Dialog::Question(QuestionDialog {
+                    session,
+                    request,
+                    title,
+                    questions,
+                    step: 0,
+                    cursor: 0,
+                    selected: vec![HashSet::new(); count],
+                    custom: vec![String::new(); count],
+                    typing_other: false,
+                }));
+            }
+            Vec::new()
+        }
+        Msg::OpenPlan { session, proposal } => {
+            state.open = Some(Dialog::Plan(PlanDialog {
+                session,
+                proposal,
+                cursor: 0,
+                feedback: String::new(),
+                revising: false,
+            }));
+            Vec::new()
+        }
+        Msg::Paste(text) => {
+            match &mut state.open {
+                Some(Dialog::Question(dialog)) if dialog.typing_other => {
+                    dialog.custom[dialog.step].extend(text.chars().filter(|c| !c.is_control()));
+                }
+                Some(Dialog::Plan(dialog)) if dialog.revising => {
+                    dialog
+                        .feedback
+                        .extend(text.chars().filter(|c| !c.is_control()));
+                }
+                _ => {}
+            }
+            Vec::new()
+        }
+        Msg::Key(key) => {
+            let Some(mut dialog) = state.open.take() else {
+                return Vec::new();
+            };
+            match &mut dialog {
+                Dialog::Question(q) => {
+                    if let Some(actions) = update_question_key(q, key) {
+                        return actions;
+                    }
+                    state.open = Some(dialog);
+                }
+                Dialog::Plan(p) => {
+                    if let Some(actions) = update_plan_key(p, key) {
+                        return actions;
+                    }
+                    state.open = Some(dialog);
+                }
+            }
+            Vec::new()
+        }
+        Msg::Mouse(mouse) => {
+            if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+                return Vec::new();
+            }
+            let Some(dialog) = &state.open else {
+                return Vec::new();
+            };
+            let panel = dialog_bounds(dialog, cx.layout.area);
+            if !ui::contains(panel, mouse.column, mouse.row) {
+                state.open = None;
+            }
+            Vec::new()
+        }
+    }
+}
+
+fn update_question_key(dialog: &mut QuestionDialog, key: KeyEvent) -> Option<Vec<Action>> {
+    let question = &dialog.questions[dialog.step];
+    let option_count = question.options.len() + 1;
+    let other_index = question.options.len();
+    if dialog.typing_other {
+        match key.code {
+            KeyCode::Esc => {
+                dialog.typing_other = false;
+            }
+            KeyCode::Backspace => {
+                dialog.custom[dialog.step].pop();
+            }
+            KeyCode::Enter => {
+                dialog.typing_other = false;
+                if !dialog.custom[dialog.step].trim().is_empty() {
+                    dialog.selected[dialog.step].clear();
+                    dialog.selected[dialog.step].insert(other_index);
+                    return advance_or_submit_question(dialog);
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                dialog.custom[dialog.step].push(c);
+            }
+            _ => {}
+        }
+        return None;
+    }
+    match key.code {
+        KeyCode::Esc => return Some(Vec::new()),
+        KeyCode::Up | KeyCode::Char('k') => {
+            dialog.cursor = dialog.cursor.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            dialog.cursor = (dialog.cursor + 1).min(option_count.saturating_sub(1));
+        }
+        KeyCode::Left if dialog.step > 0 => {
+            dialog.step -= 1;
+            dialog.cursor = 0;
+        }
+        KeyCode::Right | KeyCode::Tab if dialog.step + 1 < dialog.questions.len() => {
+            dialog.step += 1;
+            dialog.cursor = 0;
+        }
+        KeyCode::Char(' ') if question.multi_select => {
+            if dialog.cursor == other_index {
+                dialog.typing_other = true;
+            } else if !dialog.selected[dialog.step].remove(&dialog.cursor) {
+                dialog.selected[dialog.step].insert(dialog.cursor);
+            }
+        }
+        KeyCode::Char(c @ '1'..='9') => {
+            let idx = (c as usize) - ('1' as usize);
+            if idx < option_count {
+                dialog.cursor = idx;
+                if idx == other_index {
+                    dialog.typing_other = true;
+                } else if question.multi_select {
+                    if !dialog.selected[dialog.step].remove(&idx) {
+                        dialog.selected[dialog.step].insert(idx);
+                    }
+                } else {
+                    dialog.selected[dialog.step].clear();
+                    dialog.selected[dialog.step].insert(idx);
+                    return advance_or_submit_question(dialog);
+                }
+            }
+        }
+        KeyCode::Enter => {
+            if dialog.cursor == other_index {
+                dialog.typing_other = true;
+                return None;
+            }
+            if !question.multi_select {
+                dialog.selected[dialog.step].clear();
+                dialog.selected[dialog.step].insert(dialog.cursor);
+            } else if dialog.selected[dialog.step].is_empty() {
+                dialog.selected[dialog.step].insert(dialog.cursor);
+            }
+            return advance_or_submit_question(dialog);
+        }
+        _ => {}
+    }
+    None
+}
+
+fn advance_or_submit_question(dialog: &mut QuestionDialog) -> Option<Vec<Action>> {
+    if dialog.step + 1 < dialog.questions.len() {
+        dialog.step += 1;
+        dialog.cursor = 0;
+        return None;
+    }
+    let answers = dialog
+        .questions
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            let other_index = question.options.len();
+            let chosen = &dialog.selected[index];
+            let mut parts: Vec<String> = question
+                .options
+                .iter()
+                .enumerate()
+                .filter(|(opt_idx, _)| chosen.contains(opt_idx))
+                .map(|(_, option)| option.label.clone())
+                .collect();
+            if chosen.contains(&other_index) && !dialog.custom[index].trim().is_empty() {
+                parts.push(dialog.custom[index].trim().to_owned());
+            }
+            let value = if parts.is_empty() {
+                question
+                    .options
+                    .first()
+                    .map(|o| o.label.clone())
+                    .unwrap_or_default()
+            } else {
+                parts.join(", ")
+            };
+            (question.header.clone(), value)
+        })
+        .collect();
+    Some(vec![Action::AnswerQuestion {
+        session: dialog.session,
+        request: dialog.request.clone(),
+        answers,
+    }])
+}
+
+fn update_plan_key(dialog: &mut PlanDialog, key: KeyEvent) -> Option<Vec<Action>> {
+    if dialog.revising {
+        match key.code {
+            KeyCode::Esc => dialog.revising = false,
+            KeyCode::Backspace => {
+                dialog.feedback.pop();
+            }
+            KeyCode::Enter => {
+                let feedback = dialog.feedback.trim().to_owned();
+                if !feedback.is_empty() {
+                    return Some(vec![Action::AnswerPlan {
+                        session: dialog.session,
+                        request: dialog.proposal.id.clone(),
+                        decision: PlanDecision::Revise(feedback),
+                    }]);
+                }
+                dialog.revising = false;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                dialog.feedback.push(c);
+            }
+            _ => {}
+        }
+        return None;
+    }
+    let submit = |choice: usize, dialog: &mut PlanDialog| -> Option<Vec<Action>> {
+        match choice {
+            0 => Some(vec![Action::AnswerPlan {
+                session: dialog.session,
+                request: dialog.proposal.id.clone(),
+                decision: PlanDecision::Approve,
+            }]),
+            1 => Some(vec![Action::AnswerPlan {
+                session: dialog.session,
+                request: dialog.proposal.id.clone(),
+                decision: PlanDecision::ApproveAutoAccept,
+            }]),
+            2 => {
+                dialog.revising = true;
+                None
+            }
+            _ => Some(Vec::new()),
+        }
+    };
+    match key.code {
+        KeyCode::Esc => Some(Vec::new()),
+        KeyCode::Up | KeyCode::Char('k') => {
+            dialog.cursor = dialog.cursor.saturating_sub(1);
+            None
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            dialog.cursor = (dialog.cursor + 1).min(2);
+            None
+        }
+        KeyCode::Char('1') => submit(0, dialog),
+        KeyCode::Char('2') => submit(1, dialog),
+        KeyCode::Char('3') => submit(2, dialog),
+        KeyCode::Enter => submit(dialog.cursor, dialog),
+        _ => None,
+    }
+}
+
+fn dialog_bounds(dialog: &Dialog, area: Rect) -> Rect {
+    match dialog {
+        Dialog::Question(q) => {
+            let opts = q
+                .questions
+                .get(q.step)
+                .map_or(2, |item| item.options.len() * 2 + 2);
+            ui::centered(area, 76, (opts as u16 + 8).min(24))
+        }
+        Dialog::Plan(p) => {
+            let steps = p.proposal.steps.len().min(10) as u16;
+            ui::centered(area, 78, (steps + 12).min(26))
+        }
+    }
+}
+
+pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    let Some(dialog) = &state.open else {
+        return;
+    };
+    let panel = dialog_bounds(dialog, area);
+    match dialog {
+        Dialog::Question(q) => {
+            let title = if q.questions.len() > 1 {
+                format!("{} ({}/{})", q.title, q.step + 1, q.questions.len())
+            } else {
+                q.title.clone()
+            };
+            let Some(inner) = ui::panel(panel, buf, &title, cx.theme) else {
+                return;
+            };
+            let Some(question) = q.questions.get(q.step) else {
+                return;
+            };
+            let mut y = inner.y;
+            let width = usize::from(inner.width);
+            if y < inner.bottom() {
+                buf.set_stringn(
+                    inner.x,
+                    y,
+                    format!("[{}] {}", question.header, question.question),
+                    width,
+                    cx.theme.fg(Role::Text).add_modifier(Modifier::BOLD),
+                );
+                y += 2;
+            }
+            let other_index = question.options.len();
+            for (idx, option) in question.options.iter().enumerate() {
+                if y >= inner.bottom().saturating_sub(1) {
+                    break;
+                }
+                let active = idx == q.cursor && !q.typing_other;
+                let style = if active {
+                    cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+                } else {
+                    cx.theme.fg(Role::Text)
+                };
+                let mark = if question.multi_select {
+                    if q.selected[q.step].contains(&idx) {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    }
+                } else if q.selected[q.step].contains(&idx) {
+                    "(●)"
+                } else {
+                    "( )"
+                };
+                buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
+                buf.set_stringn(
+                    inner.x,
+                    y,
+                    format!(" {}. {mark} {}", idx + 1, option.label),
+                    width,
+                    style,
+                );
+                y += 1;
+                if y < inner.bottom().saturating_sub(1) && !option.description.is_empty() {
+                    buf.set_stringn(
+                        inner.x + 5,
+                        y,
+                        &option.description,
+                        width.saturating_sub(5),
+                        cx.theme.fg(Role::TextMuted),
+                    );
+                    y += 1;
+                }
+            }
+            if y < inner.bottom().saturating_sub(1) {
+                let active = q.cursor == other_index || q.typing_other;
+                let style = if active {
+                    cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+                } else {
+                    cx.theme.fg(Role::Text)
+                };
+                let label = if q.typing_other {
+                    format!(" {}. Other: {}_", other_index + 1, q.custom[q.step])
+                } else if !q.custom[q.step].is_empty() {
+                    format!(" {}. Other: {}", other_index + 1, q.custom[q.step])
+                } else {
+                    format!(" {}. Other (type custom answer)", other_index + 1)
+                };
+                buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
+                buf.set_stringn(inner.x, y, label, width, style);
+            }
+            if inner.height > 1 {
+                let hint = if q.typing_other {
+                    "Enter confirm custom answer  ·  Esc back"
+                } else if question.multi_select {
+                    "Space toggle  ·  Enter confirm  ·  Tab next  ·  Esc dismiss"
+                } else {
+                    "1-9 or Enter select  ·  Arrows move  ·  Esc dismiss"
+                };
+                buf.set_stringn(
+                    inner.x,
+                    inner.bottom() - 1,
+                    hint,
+                    width,
+                    cx.theme.fg(Role::TextFaint),
+                );
+            }
+        }
+        Dialog::Plan(p) => {
+            let Some(inner) = ui::panel(panel, buf, &p.proposal.title, cx.theme) else {
+                return;
+            };
+            let width = usize::from(inner.width);
+            let mut y = inner.y;
+            if y < inner.bottom().saturating_sub(4) && !p.proposal.summary.is_empty() {
+                let summary_area = Rect::new(inner.x, y, inner.width, 2.min(inner.height));
+                Paragraph::new(p.proposal.summary.as_str())
+                    .style(cx.theme.fg(Role::TextMuted))
+                    .wrap(Wrap { trim: true })
+                    .render(summary_area, buf);
+                y += 2;
+            }
+            for (idx, step) in p.proposal.steps.iter().enumerate() {
+                if y >= inner.bottom().saturating_sub(5) {
+                    break;
+                }
+                let mark = match step.status {
+                    PlanStatus::Completed => "✓",
+                    PlanStatus::InProgress => "▸",
+                    PlanStatus::Pending => "○",
+                };
+                buf.set_stringn(
+                    inner.x + 1,
+                    y,
+                    format!("{mark} {}. {}", idx + 1, step.content),
+                    width.saturating_sub(1),
+                    cx.theme.fg(Role::Text),
+                );
+                y += 1;
+            }
+            y = y.saturating_add(1);
+            if p.revising {
+                if y < inner.bottom().saturating_sub(1) {
+                    buf.set_stringn(
+                        inner.x,
+                        y,
+                        format!("Revision feedback: {}_", p.feedback),
+                        width,
+                        cx.theme.fg(Role::Accent),
+                    );
+                }
+            } else {
+                let choices = [
+                    "1. Approve plan and start building",
+                    "2. Approve plan and auto-accept edits",
+                    "3. Revise plan with feedback",
+                ];
+                for (idx, label) in choices.iter().enumerate() {
+                    if y >= inner.bottom().saturating_sub(1) {
+                        break;
+                    }
+                    let style = if idx == p.cursor {
+                        cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+                    } else {
+                        cx.theme.fg(Role::Text)
+                    };
+                    buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
+                    buf.set_stringn(inner.x + 1, y, *label, width.saturating_sub(1), style);
+                    y += 1;
+                }
+            }
+            if inner.height > 1 {
+                let hint = if p.revising {
+                    "Enter send revision  ·  Esc back"
+                } else {
+                    "1-3 or Enter choose  ·  Arrows move  ·  Esc dismiss"
+                };
+                buf.set_stringn(
+                    inner.x,
+                    inner.bottom() - 1,
+                    hint,
+                    width,
+                    cx.theme.fg(Role::TextFaint),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{Action, Effect, update};
+    use crate::testing::{booted, press, render, type_text};
+    use hl_core::{
+        AgentEvent, AgentQuestion, EngineCommand, EngineEvent, PlanDecision, PlanItem,
+        PlanProposal, PlanStatus, QuestionOption, RequestId, SessionSetting,
+    };
+
+    #[test]
+    fn question_dialog_submits_selected_and_custom_answers() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::QuestionRequest {
+                    id: RequestId::new("q1"),
+                    title: "Pick strategy".into(),
+                    questions: vec![AgentQuestion {
+                        header: "Retry".into(),
+                        question: "Which backoff?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Exponential".into(),
+                                description: "Doubles each wait".into(),
+                            },
+                            QuestionOption {
+                                label: "Linear".into(),
+                                description: "Constant wait".into(),
+                            },
+                        ],
+                        multi_select: false,
+                    }],
+                },
+            }),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("Pick strategy") && screen.contains("Exponential"));
+        assert_eq!(
+            press(&mut state, "2"),
+            vec![Effect::Engine(EngineCommand::RespondQuestion {
+                session,
+                request: RequestId::new("q1"),
+                answers: vec![("Retry".into(), "Linear".into())],
+            })]
+        );
+        assert!(render(&state).contains("Retry: Linear"));
+    }
+
+    #[test]
+    fn plan_dialog_supports_auto_accept_and_revision() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let proposal = PlanProposal {
+            id: RequestId::new("p1"),
+            title: "Retry refactor".into(),
+            summary: "Extract retry helper".into(),
+            steps: vec![PlanItem {
+                content: "Create src/retry.rs".into(),
+                status: PlanStatus::Pending,
+            }],
+        };
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PlanProposal(proposal.clone()),
+            }),
+        );
+        assert!(render(&state).contains("Approve plan and auto-accept edits"));
+        assert_eq!(
+            press(&mut state, "2"),
+            vec![
+                Effect::Engine(EngineCommand::SetSessionConfig {
+                    session,
+                    setting: SessionSetting::Permission("accept-edits".into()),
+                }),
+                Effect::Engine(EngineCommand::RespondPlan {
+                    session,
+                    request: RequestId::new("p1"),
+                    decision: PlanDecision::ApproveAutoAccept,
+                }),
+            ]
+        );
+
+        let proposal2 = PlanProposal {
+            id: RequestId::new("p2"),
+            ..proposal
+        };
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::Agent {
+                session,
+                event: AgentEvent::PlanProposal(proposal2),
+            }),
+        );
+        press(&mut state, "3");
+        type_text(&mut state, "add jitter");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::RespondPlan {
+                session,
+                request: RequestId::new("p2"),
+                decision: PlanDecision::Revise("add jitter".into()),
+            })]
+        );
+    }
+}
