@@ -79,6 +79,10 @@ fn json_mode_streams_events_then_a_result_and_saves_the_last_message() {
     let response = text_deltas(agent);
     assert!(!response.is_empty());
     assert_eq!(result["response"], response.as_str());
+    let usage = &result["usage"];
+    assert!(usage["input_tokens"].as_u64().unwrap() > 0, "{result}");
+    assert!(usage["output_tokens"].as_u64().unwrap() > 0, "{result}");
+    assert!(usage["cost_usd"].as_f64().unwrap() > 0.0, "{result}");
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), response);
 }
 
