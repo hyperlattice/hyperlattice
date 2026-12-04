@@ -34,7 +34,10 @@ impl Paths {
         let needs_home =
             (config.is_none() && config_env.is_none()) || (data.is_none() && data_env.is_none());
         let home = if needs_home {
-            home.or(env_path("HYPERLATTICE_HOME")?)
+            match home {
+                Some(home) => Some(home),
+                None => env_path("HYPERLATTICE_HOME")?,
+            }
         } else {
             None
         };

@@ -86,7 +86,10 @@ enum CliCommand {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let adopt_defaults = args.data_dir.is_none();
+    let adopt_defaults = args.data_dir.is_none()
+        && args.home.is_none()
+        && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
+        && std::env::var_os("HYPERLATTICE_HOME").is_none();
     if let Some(CliCommand::Login {
         target,
         label,
