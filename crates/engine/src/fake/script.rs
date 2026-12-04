@@ -90,6 +90,15 @@ pub fn turn_events(prompt: &str, turn: u32) -> Vec<AgentEvent> {
     if lower.contains("fail") {
         return failing_turn(turn);
     }
+    if lower.contains("refuse the request") {
+        return stopped_turn("I cannot help with that request.", StopReason::Refusal);
+    }
+    if lower.contains("stop because of cancellation") {
+        return stopped_turn("The turn was interrupted.", StopReason::Cancelled);
+    }
+    if lower.contains("hit the token limit") {
+        return stopped_turn("The response is incomplete.", StopReason::MaxTokens);
+    }
     if lower.contains("question") || lower.contains("ask me") {
         return question_turn(turn);
     }
@@ -231,6 +240,12 @@ pub fn after_permission(allowed: bool, turn: u32) -> Vec<AgentEvent> {
         ));
     }
     events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
+    events
+}
+
+fn stopped_turn(text: &str, reason: StopReason) -> Vec<AgentEvent> {
+    let mut events: Vec<AgentEvent> = stream(text).collect();
+    events.push(AgentEvent::TurnEnded(reason));
     events
 }
 

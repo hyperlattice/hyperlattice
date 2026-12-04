@@ -207,3 +207,44 @@ fn a_stdin_timeout_is_a_json_result() {
         "timed out waiting for the prompt on standard input"
     );
 }
+
+#[test]
+fn unsuccessful_stop_reasons_fail_without_saving_the_last_message() {
+    for (prompt, reason, error) in [
+        ("refuse the request", "Refusal", "agent refused the request"),
+        (
+            "stop because of cancellation",
+            "Cancelled",
+            "agent turn was cancelled",
+        ),
+        (
+            "hit the token limit",
+            "MaxTokens",
+            "agent stopped because the output token limit was reached",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("answer.md");
+        let output = exec(
+            dir.path(),
+            &[
+                "--json",
+                "--output-last-message",
+                saved.to_str().unwrap(),
+                prompt,
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{prompt}");
+        let lines = lines(&output);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["event"]["TurnEnded"] == reason)
+        );
+        let result = lines.last().unwrap();
+        assert_eq!(result["type"], "result");
+        assert_eq!(result["success"], false);
+        assert_eq!(result["error"], error);
+        assert!(!saved.exists(), "{prompt}");
+    }
+}
