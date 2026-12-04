@@ -16,6 +16,12 @@ pub fn path_with_user_bins() -> Option<OsString> {
     {
         candidates.push("/opt/homebrew/bin".into());
         candidates.push("/usr/local/bin".into());
+        candidates.push("/usr/bin".into());
+        candidates.push("/bin".into());
+    }
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        candidates.push(std::path::PathBuf::from(root).join("System32"));
     }
     for candidate in candidates {
         if candidate.is_dir() && !entries.contains(&candidate) {
