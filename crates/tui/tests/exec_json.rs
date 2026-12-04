@@ -150,3 +150,20 @@ fn a_startup_failure_is_a_json_result() {
         assert!(!lines[0]["error"].as_str().unwrap().is_empty());
     }
 }
+
+#[test]
+fn a_timed_out_run_ends_with_a_failed_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &["--json", "--timeout", "1", "explain the token refresh"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let lines = lines(&output);
+    assert_eq!(lines[0]["type"], "turn_started");
+    let result = lines.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["success"], false);
+    assert_eq!(result["session"], lines[0]["session"]);
+    assert_eq!(result["error"], "headless run timed out");
+}
