@@ -459,10 +459,25 @@ impl Model {
     }
 
     pub fn attention_count(&self) -> usize {
-        self.sessions()
-            .filter(|session| !session.archived)
-            .filter(|session| Some(session.id) != self.active)
-            .filter(|session| self.attention(session.id).is_some())
+        let mut candidates = HashSet::new();
+        candidates.extend(self.attention_pending.iter().copied());
+        candidates.extend(self.unread.iter().copied());
+        candidates.extend(self.status.iter().filter_map(|(&session, status)| {
+            matches!(
+                status,
+                SessionStatus::WaitingPermission | SessionStatus::Failed
+            )
+            .then_some(session)
+        }));
+        candidates
+            .into_iter()
+            .filter(|&session| {
+                self.session(session).is_some_and(|meta| {
+                    !meta.archived
+                        && Some(session) != self.active
+                        && self.attention(session).is_some()
+                })
+            })
             .count()
     }
 
