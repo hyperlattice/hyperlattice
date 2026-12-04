@@ -52,11 +52,19 @@ fn zsh_install_preserves_profile_symlinks_and_permissions() {
         .env("XDG_DATA_HOME", &xdg)
         .output()
         .unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(home.path().join(".zshrc").is_symlink());
     assert_eq!(
         std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert!(std::fs::read_to_string(&real).unwrap().contains("Hyperlattice completions"));
+    assert!(
+        std::fs::read_to_string(&real)
+            .unwrap()
+            .contains("Hyperlattice completions")
+    );
 }
