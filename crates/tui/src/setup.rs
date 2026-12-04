@@ -145,9 +145,18 @@ pub fn run(
             .filter(|tool| !tool.found)
             .map(|tool| tool.name)
             .collect();
-        for name in missing {
+        for name in &missing {
             eprintln!("Installing {name}...");
-            match install_agent(name) {
+        }
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = missing
+                .iter()
+                .map(|name| scope.spawn(|| install_agent(name)))
+                .collect();
+            jobs.into_iter().map(|job| job.join().unwrap()).collect()
+        });
+        for (name, result) in missing.into_iter().zip(results) {
+            match result {
                 Ok(()) => eprintln!("{name} installed."),
                 Err(error) => eprintln!("Could not install {name}: {error}"),
             }
