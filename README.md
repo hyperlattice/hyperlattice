@@ -6,19 +6,19 @@ When you send a message, Hyperlattice runs that account's agent in the backgroun
 
 ## Run
 
-Install the current release on macOS or Linux with one command:
+Hyperlattice's repository is private, so install through GitHub CLI. Install `gh`, run `gh auth login` once, then install the current release on macOS or Linux with one command:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hyperlattice/hyperlattice-cli/main/scripts/install.sh | sh
+gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.sh --header 'Accept: application/vnd.github.raw' | sh
 ```
 
 On Windows, run PowerShell and install with:
 
 ```powershell
-irm https://raw.githubusercontent.com/hyperlattice/hyperlattice-cli/main/scripts/install.ps1 | iex
+iex (gh api repos/hyperlattice/hyperlattice-cli/contents/scripts/install.ps1 --header 'Accept: application/vnd.github.raw' | Out-String)
 ```
 
-The installer picks the correct build for your machine, verifies its checksum, installs Hyperlattice for your user, and prints a PATH command when your shell cannot find it yet. Rerun the installer to update. If no prebuilt release exists for your machine, the macOS and Linux installer falls back to building with Cargo.
+The installer authenticates release downloads with GitHub CLI, picks the correct build for your machine, verifies its checksum, installs Hyperlattice for your user, and prints a PATH command when your shell cannot find it yet. Rerun the installer to update. If no prebuilt release exists for your machine, the macOS and Linux installer falls back to building with Cargo through your GitHub credentials.
 
 To build from source instead, install Rust 1.95 or newer and run this from the repository root:
 

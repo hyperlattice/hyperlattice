@@ -61,8 +61,17 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
+download_with_gh() {
+    command -v gh >/dev/null 2>&1 || return 1
+    if [ -n "$tag" ]; then
+        gh release download "$tag" --repo "$repo" --pattern "$asset" --pattern "$checksum" --dir "$tmp" --clobber >/dev/null 2>&1
+    else
+        gh release download --repo "$repo" --pattern "$asset" --pattern "$checksum" --dir "$tmp" --clobber >/dev/null 2>&1
+    fi
+}
+
 echo "Installing Hyperlattice for $target..."
-if download "$base_url/$asset" "$tmp/$asset" && download "$base_url/$checksum" "$tmp/$checksum"; then
+if download_with_gh || { download "$base_url/$asset" "$tmp/$asset" && download "$base_url/$checksum" "$tmp/$checksum"; }; then
     if command -v sha256sum >/dev/null 2>&1; then
         actual=$(sha256sum "$tmp/$asset" | awk '{print $1}')
     elif command -v shasum >/dev/null 2>&1; then
@@ -81,16 +90,18 @@ if download "$base_url/$asset" "$tmp/$asset" && download "$base_url/$checksum" "
     cp "$tmp/hyperlattice" "$install_dir/hyperlattice"
     chmod 755 "$install_dir/hyperlattice"
 else
+    echo "The release download failed. For this private repository, sign in with GitHub CLI first: gh auth login" >&2
     if ! command -v cargo >/dev/null 2>&1; then
         echo "No prebuilt release was available, and Cargo is not installed." >&2
         echo "Install Rust from https://rustup.rs/ and rerun this installer." >&2
         exit 1
     fi
     echo "No prebuilt release was available; building with Cargo instead..."
+    echo "If Cargo cannot read the private repository, run: gh auth setup-git" >&2
     if [ -n "$tag" ]; then
-        cargo install --locked --git "https://github.com/$repo.git" --tag "$tag" hyperlattice
+        CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git "https://github.com/$repo.git" --tag "$tag" hyperlattice
     else
-        cargo install --locked --git "https://github.com/$repo.git" hyperlattice
+        CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git "https://github.com/$repo.git" hyperlattice
     fi
     install_dir="${CARGO_HOME:-$HOME/.cargo}/bin"
 fi

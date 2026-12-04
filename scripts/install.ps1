@@ -34,8 +34,22 @@ try {
     Write-Host "Installing Hyperlattice for $target..."
     $assetPath = Join-Path $tmp $asset
     $checksumPath = Join-Path $tmp $checksum
-    Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $assetPath
-    Invoke-WebRequest -Uri "$baseUrl/$checksum" -OutFile $checksumPath
+    $downloaded = $false
+    if (Get-Command gh -ErrorAction SilentlyContinue) {
+        $ghArgs = @("release", "download")
+        if ($tag) { $ghArgs += $tag }
+        $ghArgs += @("--repo", $Repo, "--pattern", $asset, "--pattern", $checksum, "--dir", $tmp, "--clobber")
+        & gh @ghArgs 2>$null | Out-Null
+        $downloaded = ($LASTEXITCODE -eq 0) -and (Test-Path $assetPath) -and (Test-Path $checksumPath)
+    }
+    if (-not $downloaded) {
+        try {
+            Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $assetPath
+            Invoke-WebRequest -Uri "$baseUrl/$checksum" -OutFile $checksumPath
+        } catch {
+            throw "Could not download the Hyperlattice release. For this private repository, run 'gh auth login' and retry. $_"
+        }
+    }
 
     $expected = ((Get-Content $checksumPath -TotalCount 1) -split "\s+")[0].ToLowerInvariant()
     $actual = (Get-FileHash -Path $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
