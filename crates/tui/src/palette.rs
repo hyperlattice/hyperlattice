@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Margin, Rect};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -52,8 +53,8 @@ const UNLISTED: [&str; 7] = [
 #[derive(Clone, Debug)]
 struct Entry {
     label: String,
-    detail: String,
-    search: Option<String>,
+    detail: Arc<str>,
+    search: Option<Arc<str>>,
     command: Command,
     order: usize,
 }
@@ -158,13 +159,16 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
     let (entries, previous_query, previous_fuzzy, previous_matches) = if let Some(cached) = cached {
         cached
     } else {
+        let empty_detail: Arc<str> = Arc::from("");
+        let project_detail: Arc<str> = Arc::from("Project");
+        let settings_detail: Arc<str> = Arc::from("Settings");
         let commands = registry
             .specs()
             .iter()
             .filter(|spec| spec.listed && !UNLISTED.contains(&spec.id.as_str()))
             .map(|spec| Entry {
                 label: spec.title.clone(),
-                detail: String::new(),
+                detail: Arc::clone(&empty_detail),
                 search: None,
                 command: Command::new(&spec.id),
                 order: 0,
@@ -173,9 +177,9 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
             .projects_newest_first()
             .into_iter()
             .map(|project| Entry {
-                search: Some(format!("Project {}", project.name)),
+                search: Some(Arc::from(format!("Project {}", project.name))),
                 label: project.name.clone(),
-                detail: "Project".into(),
+                detail: Arc::clone(&project_detail),
                 command: Command::with_arg("project.select", project.id.to_string()),
                 order: 0,
             });
@@ -183,22 +187,23 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
             .sessions_by_project_newest_first()
             .into_iter()
             .flat_map(|(project, sessions)| {
-                sessions.into_iter().map(move |session| (project, session))
-            })
-            .map(|(project, session)| Entry {
-                search: Some(format!("Session / {} {}", project.name, session.title)),
-                label: session.title.clone(),
-                detail: format!("Session / {}", project.name),
-                command: Command::with_arg("session.select", session.id.to_string()),
-                order: 0,
+                let detail: Arc<str> = Arc::from(format!("Session / {}", project.name));
+                let search_prefix = format!("Session / {} ", project.name);
+                sessions.into_iter().map(move |session| Entry {
+                    search: Some(Arc::from(format!("{}{}", search_prefix, session.title))),
+                    label: session.title.clone(),
+                    detail: Arc::clone(&detail),
+                    command: Command::with_arg("session.select", session.id.to_string()),
+                    order: 0,
+                })
             });
         let settings = Page::ALL
             .into_iter()
             .filter(|page| *page != Page::Accounts)
             .map(|page| Entry {
-                search: Some(format!("Settings {}", page.title())),
+                search: Some(Arc::from(format!("Settings {}", page.title()))),
                 label: page.title().into(),
-                detail: "Settings".into(),
+                detail: Arc::clone(&settings_detail),
                 command: Command::with_arg("settings.open", page.id()),
                 order: 0,
             });
@@ -217,15 +222,16 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         (entries, String::new(), true, matches)
     };
     if state.query.trim().is_empty() {
+        let matches = MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
         *state.entries.borrow_mut() = Some(EntryCache {
             commands: command_revision,
             sessions: session_revision,
             entries: Arc::clone(&entries),
             query: state.query.clone(),
             fuzzy: true,
-            matches: MatchList::new(Arc::clone(&entries), (0..entries.len()).collect()),
+            matches: matches.clone(),
         });
-        return MatchList::new(Arc::clone(&entries), (0..entries.len()).collect());
+        return matches;
     }
 
     let pattern = Pattern::parse(&state.query, CaseMatching::Ignore, Normalization::Smart);
@@ -421,13 +427,15 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
         };
         buf.set_style(Rect::new(inner.x, row, inner.width, 1), style);
         let hint = if !entry.detail.is_empty() {
-            entry.detail.clone()
+            Cow::Borrowed(entry.detail.as_ref())
         } else {
-            cx.keymap
-                .key_for(&entry.command.id)
-                .map_or_else(String::new, |key| key.to_string())
+            Cow::Owned(
+                cx.keymap
+                    .key_for(&entry.command.id)
+                    .map_or_else(String::new, |key| key.to_string()),
+            )
         };
-        let hint_width = unicode_width::UnicodeWidthStr::width(hint.as_str());
+        let hint_width = unicode_width::UnicodeWidthStr::width(hint.as_ref());
         let width = usize::from(inner.width);
         let show_hint = hint_width > 0 && hint_width + 4 < width;
         let label_width = if show_hint {

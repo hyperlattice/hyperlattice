@@ -13,9 +13,9 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders, Widget};
 use std::path::PathBuf;
-use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_width::UnicodeWidthStr;
 
 const MIN_PANE_WIDTH: u16 = 17;
@@ -76,7 +76,7 @@ pub enum Operation {
     },
     Acknowledge {
         pane: PaneId,
-        bytes: usize,
+        bytes: Vec<u8>,
     },
     Close(PaneId),
 }
@@ -203,6 +203,7 @@ pub enum Msg {
     Output {
         pane: PaneId,
         bytes: Vec<u8>,
+        len: usize,
     },
     Exited(PaneId),
     Drained(PaneId),
@@ -1314,15 +1315,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             actions.push(Action::Focus(Focus::Terminal));
             return actions;
         }
-        Msg::Output { pane, bytes } => {
+        Msg::Output { pane, bytes, len } => {
             if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
-                let consumed = bytes.len();
-                parser.process(&bytes);
+                let consumed = len.min(bytes.len());
+                parser.process(&bytes[..consumed]);
                 let replies = std::mem::take(&mut parser.callbacks_mut().0);
-                let mut actions = vec![effect(Operation::Acknowledge {
-                    pane,
-                    bytes: consumed,
-                })];
+                let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
                 if !replies.is_empty() {
                     actions.push(effect(Operation::Write {
                         pane,
@@ -1608,6 +1606,88 @@ fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
     }
 }
 
+fn terminal_color(color: vt100::Color) -> ratatui::style::Color {
+    match color {
+        vt100::Color::Default => ratatui::style::Color::Reset,
+        vt100::Color::Idx(index) => ratatui::style::Color::Indexed(index),
+        vt100::Color::Rgb(red, green, blue) => ratatui::style::Color::Rgb(red, green, blue),
+    }
+}
+
+fn render_screen(
+    screen: &vt100::Screen,
+    area: Rect,
+    buf: &mut Buffer,
+    show_cursor: bool,
+    cursor_style: Style,
+) {
+    for row in 0..area.height {
+        let Some(cells) = screen.row_cells(row) else {
+            continue;
+        };
+        for (col, screen_cell) in cells.take(usize::from(area.width)).enumerate() {
+            if !screen_cell.has_contents()
+                && screen_cell.fgcolor() == vt100::Color::Default
+                && screen_cell.bgcolor() == vt100::Color::Default
+                && !screen_cell.bold()
+                && !screen_cell.italic()
+                && !screen_cell.underline()
+                && !screen_cell.inverse()
+                && !screen_cell.dim()
+            {
+                continue;
+            }
+            let cell = &mut buf[(area.x + col as u16, area.y + row)];
+            cell.set_symbol(if screen_cell.has_contents() {
+                screen_cell.contents()
+            } else {
+                " "
+            });
+            let mut modifier = Modifier::empty();
+            if screen_cell.bold() {
+                modifier |= Modifier::BOLD;
+            }
+            if screen_cell.italic() {
+                modifier |= Modifier::ITALIC;
+            }
+            if screen_cell.underline() {
+                modifier |= Modifier::UNDERLINED;
+            }
+            if screen_cell.inverse() {
+                modifier |= Modifier::REVERSED;
+            }
+            if screen_cell.dim() {
+                modifier |= Modifier::DIM;
+            }
+            cell.set_style(
+                Style::reset()
+                    .fg(terminal_color(screen_cell.fgcolor()))
+                    .bg(terminal_color(screen_cell.bgcolor()))
+                    .add_modifier(modifier),
+            );
+        }
+    }
+    if !show_cursor || screen.hide_cursor() {
+        return;
+    }
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    let cursor_row =
+        cursor_row.saturating_add(u16::try_from(screen.scrollback()).unwrap_or(u16::MAX));
+    if cursor_row >= area.height || cursor_col >= area.width {
+        return;
+    }
+    let cell = &mut buf[(area.x + cursor_col, area.y + cursor_row)];
+    if screen
+        .cell(cursor_row, cursor_col)
+        .is_some_and(vt100::Cell::has_contents)
+    {
+        cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+    } else {
+        cell.set_symbol("█");
+        cell.set_style(cursor_style);
+    }
+}
+
 pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
     let focused = cx.focus == Focus::Terminal;
     let Some(tab) = state.tabs.get(state.tab) else {
@@ -1740,14 +1820,13 @@ pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
             continue;
         }
         if let Some(parser) = &pane.parser {
-            let mut cursor = Cursor::default();
-            if !focused || !is_active || pane.ended || parser.screen().scrollback() > 0 {
-                cursor.hide();
-            }
-            PseudoTerminal::new(parser.screen())
-                .style(style)
-                .cursor(cursor)
-                .render(content, buf);
+            render_screen(
+                parser.screen(),
+                content,
+                buf,
+                focused && is_active && !pane.ended && parser.screen().scrollback() == 0,
+                cx.theme.fg(Role::TextMuted),
+            );
         }
     }
 }
@@ -1757,6 +1836,21 @@ mod tests {
     use super::{Msg, Operation, PaneId, PaneKind, Replies, search_scrollback};
     use crate::app::{Action, Effect, update};
     use crate::testing::{booted, press, render, type_text};
+
+    #[test]
+    fn vt100_cells_preserve_unicode_and_combining_content() {
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process("e\u{301}🙂".as_bytes());
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "e\u{301}");
+        assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "🙂");
+        assert!(parser.screen().cell(0, 1).unwrap().is_wide());
+        assert!(parser.screen().cell(0, 2).unwrap().is_wide_continuation());
+
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        let text = format!("e{}", "\u{301}".repeat(8));
+        parser.process(text.as_bytes());
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), text);
+    }
 
     #[test]
     fn a_shell_gets_cursor_position_reports_even_across_reads() {
@@ -1769,17 +1863,24 @@ mod tests {
         let output = |bytes: &[u8]| {
             Action::Terminal(Msg::Output {
                 pane,
+                len: bytes.len(),
                 bytes: bytes.to_vec(),
             })
         };
         assert_eq!(
             update(&mut state, output(b"abc\x1b[6")),
-            vec![Effect::Terminal(Operation::Acknowledge { pane, bytes: 6 })]
+            vec![Effect::Terminal(Operation::Acknowledge {
+                pane,
+                bytes: b"abc\x1b[6".to_vec(),
+            })]
         );
         assert_eq!(
             update(&mut state, output(b"n")),
             vec![
-                Effect::Terminal(Operation::Acknowledge { pane, bytes: 1 }),
+                Effect::Terminal(Operation::Acknowledge {
+                    pane,
+                    bytes: b"n".to_vec(),
+                }),
                 Effect::Terminal(Operation::Write {
                     pane,
                     bytes: b"\x1b[1;4R".to_vec(),
@@ -1855,6 +1956,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 15,
                 bytes: b"finished output".to_vec(),
             }),
         );
@@ -1886,6 +1988,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: output.len(),
                 bytes: output.into_bytes(),
             }),
         );
@@ -2045,6 +2148,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 7,
                 bytes: b"copy me".to_vec(),
             }),
         );
@@ -2085,6 +2189,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 8,
                 bytes: b"clear me".to_vec(),
             }),
         );
@@ -2125,6 +2230,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 14,
                 bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
             }),
         );
@@ -2153,6 +2259,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 7,
                 bytes: b"keep me".to_vec(),
             }),
         );
@@ -2186,6 +2293,7 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
+                len: 9 + wrapped.len(),
                 bytes: format!("copy me\r\n{wrapped}").into_bytes(),
             }),
         );

@@ -262,8 +262,8 @@ impl Model {
             }
             EngineEvent::History { session, events } => {
                 let mut transcript = Transcript::default();
-                for event in &events {
-                    transcript.apply(event);
+                for event in events {
+                    transcript.apply_owned(event);
                 }
                 self.transcripts.insert(session, transcript);
                 self.refresh_attention(session);
@@ -283,8 +283,12 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let error = matches!(&event, AgentEvent::Error(_));
+                self.transcripts
+                    .entry(session)
+                    .or_default()
+                    .apply_owned(event);
+                if error {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
@@ -482,12 +486,18 @@ impl Model {
     }
 
     pub fn sessions_of(&self, project: ProjectId) -> Vec<&SessionMeta> {
-        let mut sessions: Vec<&SessionMeta> = self
-            .sessions()
-            .filter(|session| session.project == project && !session.archived)
-            .collect();
-        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.title.cmp(&b.title)));
-        sessions
+        let order = self.session_order();
+        order
+            .groups
+            .iter()
+            .find(|(candidate, _)| self.projects[*candidate].id == project)
+            .map(|(_, sessions)| {
+                sessions
+                    .iter()
+                    .map(|&index| &self.sessions[index])
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn session_order(&self) -> Rc<SessionOrder> {

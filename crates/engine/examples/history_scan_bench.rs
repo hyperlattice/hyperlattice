@@ -5,14 +5,18 @@ use std::path::Path;
 use std::time::Instant;
 
 fn main() {
-    let root = std::env::temp_dir().join("hl-history-scan-bench");
+    let count = std::env::args()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(200);
+    let root = std::env::temp_dir().join(format!("hl-history-scan-bench-{count}"));
     let _ = fs::remove_dir_all(&root);
     let codex = root.join("codex");
     let claude = root.join("claude/projects/project");
     fs::create_dir_all(codex.join("sessions/2026/01")).unwrap();
     fs::create_dir_all(&claude).unwrap();
-    write_codex(&codex.join("sessions/2026/01"), 200);
-    write_claude(&claude, 200);
+    write_codex(&codex.join("sessions/2026/01"), count);
+    write_claude(&claude, count);
     let stores = Stores {
         codex: vec![(AccountRef::from_slot(AccountSlot::CodexMain), codex.clone())],
         claude: vec![(
@@ -25,7 +29,7 @@ fn main() {
         let start = Instant::now();
         let found = scan(&stores);
         println!(
-            "uncached round={round} sessions={} elapsed_ms={:.3}",
+            "uncached count={count} round={round} sessions={} elapsed_ms={:.3}",
             found.len(),
             start.elapsed().as_secs_f64() * 1000.0
         );
@@ -35,7 +39,7 @@ fn main() {
         let start = Instant::now();
         let found = scan_cached(&stores, &cache);
         println!(
-            "cached round={round} sessions={} elapsed_ms={:.3}",
+            "cached count={count} round={round} sessions={} elapsed_ms={:.3}",
             found.len(),
             start.elapsed().as_secs_f64() * 1000.0
         );

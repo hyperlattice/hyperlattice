@@ -1,6 +1,7 @@
 use ratatui::style::{Color, Style};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 const DARK: &str = include_str!("../themes/dark.toml");
 const LIGHT: &str = include_str!("../themes/light.toml");
@@ -121,8 +122,8 @@ impl ColorDepth {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Theme {
-    pub name: String,
-    colors: Vec<Color>,
+    pub name: Arc<str>,
+    colors: Arc<Vec<Color>>,
 }
 
 impl Theme {
@@ -142,8 +143,8 @@ impl Theme {
             })
             .collect();
         Self {
-            name: name.into(),
-            colors,
+            name: Arc::from(name),
+            colors: Arc::new(colors),
         }
     }
 
@@ -177,10 +178,12 @@ impl Theme {
             }
         };
         let mut warnings = Vec::new();
-        theme.name = name.into();
+        theme.name = Arc::from(name);
         for (key, value) in roles {
             match (Role::from_name(&key), parse_color(&value)) {
-                (Some(role), Some(color)) => theme.colors[role as usize] = color,
+                (Some(role), Some(color)) => {
+                    Arc::make_mut(&mut theme.colors)[role as usize] = color
+                }
                 (Some(_), None) => {
                     warnings.push(format!("Theme {name}: {key} needs a #RRGGBB color."))
                 }
@@ -211,7 +214,7 @@ impl Theme {
     }
 
     pub(crate) fn for_terminal(mut self, depth: ColorDepth) -> Self {
-        for color in &mut self.colors {
+        for color in Arc::make_mut(&mut self.colors) {
             if let Color::Rgb(red, green, blue) = *color {
                 *color = match depth {
                     ColorDepth::TrueColor => continue,
@@ -330,7 +333,7 @@ mod tests {
         for name in ["light", "dark"] {
             let (theme, warnings) = Theme::load(path, Some(name));
             assert!(warnings.is_empty());
-            assert_eq!(theme.name, name);
+            assert_eq!(theme.name.as_ref(), name);
             let fallback = theme.clone().for_terminal(ColorDepth::Basic);
             let indexed = theme.clone().for_terminal(ColorDepth::Indexed);
             assert_eq!(theme.clone().for_terminal(ColorDepth::TrueColor), theme);

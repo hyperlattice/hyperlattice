@@ -1,6 +1,6 @@
 use crate::agent::{
     AgentHandle, BoxedReader, BoxedWriter, Connector, LaunchSpec, RpcLines, SessionControl,
-    SessionNotice, auto_approval, cancel_startup, clip_tail, fail_session, last_stderr,
+    SessionNotice, auto_approval, cancel_startup, clip_tail, fail_session, last_stderr, push_tail,
     startup_failed,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -12,6 +12,26 @@ use hl_core::{
     ToolUpdate,
 };
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamEnvelope<'a> {
+    #[serde(borrow)]
+    method: Option<Cow<'a, str>>,
+    params: Option<StreamParams<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamParams<'a> {
+    #[serde(borrow)]
+    thread_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    item_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    delta: Option<Cow<'a, str>>,
+}
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -60,6 +80,31 @@ enum Ask {
     },
 }
 
+#[derive(Default)]
+struct CommandOutputState {
+    command: String,
+    output: String,
+    truncated: bool,
+}
+
+impl CommandOutputState {
+    fn new(command: String) -> Self {
+        Self {
+            command,
+            output: String::new(),
+            truncated: false,
+        }
+    }
+
+    fn streamed_output(&self) -> String {
+        if self.truncated {
+            format!("…{}", self.output)
+        } else {
+            self.output.clone()
+        }
+    }
+}
+
 struct Client {
     session: SessionId,
     account: AccountId,
@@ -82,7 +127,7 @@ struct Client {
     cancelling: bool,
     cancel_deadline: Option<Pin<Box<Sleep>>>,
     asks: HashMap<RequestId, Ask>,
-    tools: HashMap<String, (String, String)>,
+    tools: HashMap<String, CommandOutputState>,
     seen_tools: HashSet<String>,
     streamed: HashSet<String>,
     last_text: Option<String>,
@@ -484,7 +529,14 @@ impl Client {
             tokio::select! {
                 line = self.lines.next_line() => match line {
                     Ok(Some(raw)) => {
-                        if let Ok(message) = serde_json::from_str::<Value>(raw.trim()) {
+                        let trimmed = raw.trim();
+                        if let Ok(envelope) = serde_json::from_str::<StreamEnvelope<'_>>(trimmed)
+                            && let (Some(method), Some(params)) = (envelope.method, envelope.params)
+                            && self.stream_notification(&method, &params)
+                        {
+                            continue;
+                        }
+                        if let Ok(message) = serde_json::from_str::<Value>(trimmed) {
                             self.handle(message).await?;
                         }
                     }
@@ -730,11 +782,11 @@ impl Client {
 
     async fn handle(&mut self, message: Value) -> Result<(), String> {
         if let Some(method) = message.get("method").and_then(Value::as_str) {
-            let method = method.to_owned();
-            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            static NULL: Value = Value::Null;
+            let params = message.get("params").unwrap_or(&NULL);
             return match message.get("id").cloned() {
-                Some(rpc) => self.server_request(rpc, &method, &params).await,
-                None => self.notification(&method, &params).await,
+                Some(rpc) => self.server_request(rpc, method, params).await,
+                None => self.notification(method, params).await,
             };
         }
         let Some(call) = message["id"].as_u64().and_then(|id| self.calls.remove(&id)) else {
@@ -761,6 +813,60 @@ impl Client {
             _ => {}
         }
         Ok(())
+    }
+
+    fn stream_notification(&mut self, method: &str, params: &StreamParams<'_>) -> bool {
+        if !matches!(
+            method,
+            "item/agentMessage/delta"
+                | "item/reasoning/summaryTextDelta"
+                | "item/reasoning/textDelta"
+                | "item/commandExecution/outputDelta"
+        ) {
+            return false;
+        }
+        if params
+            .thread_id
+            .as_deref()
+            .is_some_and(|thread| thread != self.thread)
+        {
+            return true;
+        }
+        match method {
+            "item/agentMessage/delta" => {
+                let item = params.item_id.as_deref().unwrap_or_default();
+                if !self.streamed.contains(item) {
+                    self.streamed.insert(item.to_owned());
+                }
+                self.text(item, params.delta.as_deref().unwrap_or_default());
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let delta = params.delta.as_deref().unwrap_or_default();
+                if !delta.is_empty() {
+                    self.emit(AgentEvent::ThoughtDelta(delta.to_owned()));
+                }
+            }
+            "item/commandExecution/outputDelta" => {
+                let item = params.item_id.as_deref().unwrap_or_default();
+                let delta = params.delta.as_deref().unwrap_or_default();
+                if let Some((command, output)) = self.tools.get_mut(item) {
+                    output.push_str(delta);
+                    let content = vec![ToolContent::Terminal {
+                        command: command.clone(),
+                        output: clip_tail(output, MAX_TOOL_OUTPUT),
+                        exit_code: None,
+                    }];
+                    self.emit(AgentEvent::ToolUpdate(ToolUpdate {
+                        id: ToolCallId::new(item),
+                        status: None,
+                        title: None,
+                        content: Some(content),
+                    }));
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     async fn notification(&mut self, method: &str, params: &Value) -> Result<(), String> {
@@ -798,11 +904,11 @@ impl Client {
             "item/commandExecution/outputDelta" => {
                 let item = text("itemId").to_owned();
                 let delta = text("delta").to_owned();
-                if let Some((command, output)) = self.tools.get_mut(&item) {
-                    output.push_str(&delta);
+                if let Some(state) = self.tools.get_mut(&item) {
+                    state.truncated |= push_tail(&mut state.output, &delta, MAX_TOOL_OUTPUT);
                     let content = vec![ToolContent::Terminal {
-                        command: command.clone(),
-                        output: clip_tail(output, MAX_TOOL_OUTPUT),
+                        command: state.command.clone(),
+                        output: state.streamed_output(),
                         exit_code: None,
                     }];
                     self.emit(AgentEvent::ToolUpdate(ToolUpdate {
@@ -888,10 +994,12 @@ impl Client {
         if delta.is_empty() {
             return;
         }
-        if self.last_text.as_deref().is_some_and(|last| last != item) {
-            self.emit(AgentEvent::TextDelta("\n\n".into()));
+        if self.last_text.as_deref() != Some(item) {
+            if self.last_text.is_some() {
+                self.emit(AgentEvent::TextDelta("\n\n".into()));
+            }
+            self.last_text = Some(item.to_owned());
         }
-        self.last_text = Some(item.to_owned());
         self.emit(AgentEvent::TextDelta(delta.to_owned()));
     }
 
@@ -918,7 +1026,8 @@ impl Client {
         };
         if item["type"] == "commandExecution" {
             let command = item["command"].as_str().unwrap_or_default().to_owned();
-            self.tools.insert(id.to_owned(), (command, String::new()));
+            self.tools
+                .insert(id.to_owned(), CommandOutputState::new(command));
         }
         self.start_tool(id, kind, title, content);
     }
@@ -969,11 +1078,16 @@ impl Client {
         self.start_tool(id, tool_kind, title, Vec::new());
         let content = match kind {
             "commandExecution" => {
-                let (command, streamed) = self.tools.remove(id).unwrap_or_default();
-                let output = item["aggregatedOutput"].as_str().unwrap_or(&streamed);
+                let state = self.tools.remove(id).unwrap_or_default();
+                let output = item["aggregatedOutput"].as_str().map_or_else(
+                    || state.streamed_output(),
+                    |output| clip_tail(output, MAX_TOOL_OUTPUT),
+                );
                 vec![ToolContent::Terminal {
-                    command: item["command"].as_str().map_or(command, str::to_owned),
-                    output: clip_tail(output, MAX_TOOL_OUTPUT),
+                    command: item["command"]
+                        .as_str()
+                        .map_or(state.command, str::to_owned),
+                    output,
                     exit_code: item["exitCode"]
                         .as_i64()
                         .and_then(|code| i32::try_from(code).ok()),
@@ -1027,7 +1141,7 @@ impl Client {
                 if let (Some(id), Some(command)) = (&item, command) {
                     self.tools
                         .entry(id.0.clone())
-                        .or_insert_with(|| (command.to_owned(), String::new()));
+                        .or_insert_with(|| CommandOutputState::new(command.to_owned()));
                     self.start_tool(&id.0, ToolKind::Execute, command_title(command), Vec::new());
                 }
                 let title = params
@@ -1790,6 +1904,12 @@ mod tests {
                         json!({ "threadId": thread, "itemId": "c1", "delta": "hi" }),
                     )
                     .await;
+                    let long_output = format!("{}tail", "x".repeat(4500));
+                    peer.notify(
+                        "item/commandExecution/outputDelta",
+                        json!({ "threadId": thread, "itemId": "c1", "delta": long_output }),
+                    )
+                    .await;
                     peer.notify(
                         "item/completed",
                         json!({ "threadId": thread, "item": {
@@ -1902,6 +2022,17 @@ mod tests {
             panic!("expected streamed output");
         };
         assert_eq!(streaming.status, None);
+        let AgentEvent::ToolUpdate(large) = watch.agent().await else {
+            panic!("expected large streamed output");
+        };
+        let Some(ToolContent::Terminal { output, .. }) =
+            large.content.as_ref().and_then(|c| c.first())
+        else {
+            panic!("expected terminal content");
+        };
+        assert!(output.starts_with('…'));
+        assert!(output.ends_with("tail"));
+        assert!(output.len() <= MAX_TOOL_OUTPUT + '…'.len_utf8());
         let AgentEvent::ToolUpdate(done) = watch.agent().await else {
             panic!("expected the finished command");
         };
