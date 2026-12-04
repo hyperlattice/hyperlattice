@@ -1369,7 +1369,15 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
+            if !state.model.session_tags(*session).is_empty() {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
+        }
+        EngineEvent::SessionReplaced { old, .. } => {
+            if !state.model.session_tags(*old).is_empty() {
+                follow_ups.push(Action::Effect(Effect::SavePrefs));
+            }
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {
@@ -5144,5 +5152,40 @@ mod tests {
         let effects = press(&mut state, "enter");
         assert_eq!(effects, vec![Effect::SavePrefs]);
         assert!(state.model.session_tags(other).is_empty());
+    }
+
+    #[test]
+    fn session_replaced_persists_migrated_tags_across_reload() {
+        let mut state = booted(120, 30);
+        let old = state.model.active.unwrap();
+        let mut replacement = state.model.session(old).unwrap().clone();
+        replacement.id = SessionId::from_u128(999);
+
+        type_text(&mut state, "/tag release");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+
+        let effects = update(
+            &mut state,
+            Action::Engine(EngineEvent::SessionReplaced {
+                old,
+                new: replacement.clone(),
+            }),
+        );
+        assert!(effects.contains(&Effect::SavePrefs));
+        let saved = state.prefs();
+        assert_eq!(
+            saved.session_tags.get(&replacement.id),
+            Some(&vec!["release".to_owned()])
+        );
+        assert!(!saved.session_tags.contains_key(&old));
+
+        let reload = Action::ConfigReloaded {
+            theme: state.theme.clone(),
+            keymap: state.keymap.clone(),
+            prefs: saved,
+            themes: state.themes.clone(),
+        };
+        update(&mut state, reload);
+        assert_eq!(state.model.session_tags(replacement.id), &["release"]);
     }
 }
