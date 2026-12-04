@@ -19,14 +19,14 @@ fn sessions(dir: &Path, args: &[&str]) -> Output {
 #[test]
 fn sessions_lists_imported_chats_as_json_lines() {
     let dir = tempfile::tempdir().unwrap();
-    let output = sessions(dir.path(), &["--json"]);
+    let output = sessions(dir.path(), &["--json", "--account", "codex"]);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
     let rows: Vec<Value> = stdout
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(rows.len(), 17, "{stdout}");
+    assert_eq!(rows.len(), 8, "{stdout}");
     assert_eq!(rows[0]["session"], "00000000-0000-0000-0000-000000000c06");
     assert_eq!(rows[0]["title"], "Workspace");
     assert_eq!(rows[0]["account"], "codex-work");
@@ -34,6 +34,7 @@ fn sessions_lists_imported_chats_as_json_lines() {
     assert_eq!(rows[0]["archived"], false);
     assert!(rows.iter().all(|row| row["cwd"].is_string()));
     assert!(rows.iter().all(|row| row["updated_at"].is_string()));
+    assert!(rows.iter().all(|row| row["provider"] == "codex"));
 }
 
 #[test]
@@ -54,4 +55,14 @@ fn sessions_human_output_is_tab_separated_and_copyable() {
         ]
     );
     assert!(rows.iter().all(|row| row.split('\t').count() == 3));
+}
+
+#[test]
+fn sessions_rejects_an_unknown_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json", "--account", "missing"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no account matches"), "{stderr}");
 }

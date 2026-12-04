@@ -82,6 +82,8 @@ enum CliCommand {
         json: bool,
         #[arg(long, help = "Include archived sessions")]
         archived: bool,
+        #[arg(long, help = "Only list sessions for an account or provider")]
+        account: Option<String>,
     },
 }
 
@@ -109,7 +111,11 @@ async fn main() -> Result<()> {
             )
             .await;
         }
-        Some(CliCommand::Sessions { json, archived }) => {
+        Some(CliCommand::Sessions {
+            json,
+            archived,
+            account,
+        }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {
@@ -132,10 +138,38 @@ async fn main() -> Result<()> {
             let _ = engine.commands.send(EngineCommand::Shutdown);
             let mut out = std::io::stdout().lock();
             use std::io::Write;
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_ascii_lowercase);
+            if let Some(wanted) = &wanted {
+                let matches = |account: &hl_core::Account| {
+                    account.slug() == *wanted
+                        || account.display_name().eq_ignore_ascii_case(wanted)
+                        || account.provider.slug() == *wanted
+                };
+                if !snapshot.accounts.iter().any(matches) {
+                    bail!("no account matches {}", account.as_deref().unwrap());
+                }
+            }
             let mut sessions: Vec<_> = snapshot
                 .sessions
                 .iter()
                 .filter(|session| archived || !session.archived)
+                .filter(|session| {
+                    wanted.as_ref().is_none_or(|wanted| {
+                        snapshot
+                            .accounts
+                            .iter()
+                            .find(|account| account.id == session.account)
+                            .is_some_and(|account| {
+                                account.slug() == *wanted
+                                    || account.display_name().eq_ignore_ascii_case(wanted)
+                                    || account.provider.slug() == *wanted
+                            })
+                    })
+                })
                 .collect();
             sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             for session in sessions {
