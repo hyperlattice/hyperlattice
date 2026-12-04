@@ -136,7 +136,7 @@ async fn main() -> Result<()> {
             let prepared = async {
                 let paths = Paths::resolve(args.config_dir, args.data_dir)?;
                 let prompt = if prompt == "-" {
-                    read_stdin_prompt(timeout).await?
+                    read_stdin_prompt(timeout, json).await?
                 } else {
                     prompt
                 };
@@ -223,7 +223,7 @@ async fn main() -> Result<()> {
     runtime::run(engine, paths, live, launch).await
 }
 
-async fn read_stdin_prompt(timeout_seconds: Option<u64>) -> Result<String> {
+async fn read_stdin_prompt(timeout_seconds: Option<u64>, json: bool) -> Result<String> {
     let reading = tokio::task::spawn_blocking(|| {
         let mut input = String::new();
         stdin().read_to_string(&mut input)?;
@@ -233,6 +233,11 @@ async fn read_stdin_prompt(timeout_seconds: Option<u64>) -> Result<String> {
         match tokio::time::timeout(std::time::Duration::from_secs(seconds), reading).await {
             Ok(result) => result?,
             Err(_) => {
+                let message = "timed out waiting for the prompt on standard input";
+                if json {
+                    let code = headless::emit_result(None, "", Some(message))?;
+                    std::process::exit(code);
+                }
                 eprintln!("Timed out waiting for the prompt on standard input.");
                 std::process::exit(1);
             }

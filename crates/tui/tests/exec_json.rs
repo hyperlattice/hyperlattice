@@ -167,3 +167,43 @@ fn a_timed_out_run_ends_with_a_failed_result() {
     assert_eq!(result["session"], lines[0]["session"]);
     assert_eq!(result["error"], "headless run timed out");
 }
+
+#[test]
+fn a_stdin_timeout_is_a_json_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(&workspace)
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .arg("exec")
+        .args(["--json", "--timeout", "1", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let status = child.wait().unwrap();
+    drop(stdin);
+    let mut stdout = Vec::new();
+    std::io::Read::read_to_end(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    let output = Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    };
+    assert_eq!(output.status.code(), Some(1));
+    let lines = lines(&output);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["type"], "result");
+    assert_eq!(lines[0]["success"], false);
+    assert_eq!(
+        lines[0]["error"],
+        "timed out waiting for the prompt on standard input"
+    );
+}
