@@ -443,12 +443,14 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
     }
 }
 
-fn record_prompt(state: &mut State, input: &str) -> Option<Action> {
+fn record_prompt(state: &mut State, cx: &UpdateCx, input: &str) -> Option<Action> {
     if !state.save_prompts || !prompt_history::should_save(input) {
         return None;
     }
     let text = input.trim();
-    if text.starts_with('/') && !text.contains(char::is_whitespace) {
+    if !text.contains(char::is_whitespace)
+        && resolve_slash_command(text, cx, cx.active, None).is_some()
+    {
         return None;
     }
     prompt_history::remember(&mut state.saved_prompts, text);
@@ -1414,7 +1416,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 }
                 KeyCode::Tab if key.modifiers.is_empty() && running && !is_empty(state) => {
                     let input = state.input.lines().join("\n");
-                    let remembered = record_prompt(state, &input);
+                    let remembered = record_prompt(state, cx, &input);
                     let mut actions = enqueue(state, cx, input.trim().to_owned());
                     actions.extend(remembered);
                     return actions;
@@ -1566,7 +1568,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
 
 fn submit_current_input(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
     let input = state.input.lines().join("\n");
-    let remembered = record_prompt(state, &input);
+    let remembered = record_prompt(state, cx, &input);
     let mut actions = submit_input(state, cx, &input);
     actions.extend(remembered);
     actions
@@ -4967,6 +4969,18 @@ mod tests {
         assert!(saved_prompts(&press(&mut state, "enter")).is_empty());
         type_text(&mut state, "/search");
         assert!(saved_prompts(&press(&mut state, "enter")).is_empty());
+    }
+
+    #[test]
+    fn an_absolute_path_prompt_is_saved() {
+        let mut state = booted(120, 30);
+        press(&mut state, "alt+4");
+        save_prompts(&mut state);
+        type_text(&mut state, "/tmp/notes.txt");
+        assert_eq!(
+            saved_prompts(&press(&mut state, "enter")),
+            vec!["/tmp/notes.txt"]
+        );
     }
 
     #[test]
