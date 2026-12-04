@@ -42,9 +42,10 @@ Run one prompt without opening the interface, for scripts or CI-like automation:
 
 ```sh
 hyperlattice exec --timeout 300 "summarize this repository"
+cat prompt.md | hyperlattice exec -
 ```
 
-The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run.
+The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `-` as the prompt to read it from standard input. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run.
 
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,

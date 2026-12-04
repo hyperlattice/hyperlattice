@@ -7,7 +7,7 @@ use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
-use std::io::{IsTerminal, stdin, stdout};
+use std::io::{IsTerminal, Read, stdin, stdout};
 use std::path::PathBuf;
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
@@ -128,6 +128,16 @@ async fn main() -> Result<()> {
             timeout,
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let prompt = if prompt == "-" {
+                let mut input = String::new();
+                stdin().read_to_string(&mut input)?;
+                input
+            } else {
+                prompt
+            };
+            if prompt.trim().is_empty() {
+                bail!("the prompt is empty");
+            }
             let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
             if !cwd.is_dir() {
                 bail!("{} is not a folder", cwd.display());
