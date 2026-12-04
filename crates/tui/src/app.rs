@@ -307,6 +307,7 @@ pub struct AppState {
     auto_verify: Vec<PathBuf>,
     pending_global_search: Option<PendingGlobalSearch>,
     last_global_search: Option<String>,
+    global_search_dirty: bool,
     search_preloaded_histories: HashSet<SessionId>,
 }
 
@@ -384,6 +385,7 @@ impl AppState {
             auto_verify: options.prefs.auto_verify,
             pending_global_search: None,
             last_global_search: None,
+            global_search_dirty: false,
             search_preloaded_histories: HashSet::new(),
         };
         state.relayout();
@@ -821,6 +823,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.model.now = now;
             let mut actions = notices::update(&mut state.notices, notices::Msg::Tick, &cx!(state));
             actions.extend(pump_pending_global_search(state, None));
+            actions.extend(flush_global_search_refresh(state));
             actions
         }
         Action::Engine(event) => on_engine(state, event),
@@ -1495,13 +1498,10 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     state.model.apply(event);
     if history_session.is_some() {
         follow_ups.extend(pump_pending_global_search(state, history_session));
-        if let Some(query) = state.last_global_search.clone()
+        if state.last_global_search.is_some()
             && picker::has_open_purpose(&state.picker, &Purpose::GlobalSearchResult)
         {
-            follow_ups.push(Action::Picker(picker::Msg::ReplaceSearch {
-                purpose: Purpose::GlobalSearchResult,
-                items: global_search_results(state, &query),
-            }));
+            state.global_search_dirty = true;
         }
     }
     if let Some(session) = auto_verify_session
@@ -1823,6 +1823,23 @@ fn global_search_results(state: &AppState, query: &str) -> Vec<picker::Item> {
     titles.extend(content);
     titles.truncate(200);
     titles
+}
+
+fn flush_global_search_refresh(state: &mut AppState) -> Vec<Action> {
+    if !state.global_search_dirty {
+        return Vec::new();
+    }
+    state.global_search_dirty = false;
+    let Some(query) = state.last_global_search.clone() else {
+        return Vec::new();
+    };
+    if !picker::has_open_purpose(&state.picker, &Purpose::GlobalSearchResult) {
+        return Vec::new();
+    }
+    vec![Action::Picker(picker::Msg::ReplaceSearch {
+        purpose: Purpose::GlobalSearchResult,
+        items: global_search_results(state, &query),
+    })]
 }
 
 fn pump_pending_global_search(state: &mut AppState, loaded: Option<SessionId>) -> Vec<Action> {
@@ -4640,6 +4657,11 @@ mod tests {
                 session: late,
                 events: vec![AgentEvent::UserMessage("zxqneedle arrived late".into())],
             }),
+        );
+        assert!(!render(&state).contains(&late_title));
+        update(
+            &mut state,
+            Action::Tick(expired + Duration::milliseconds(200)),
         );
         assert!(render(&state).contains(&late_title));
 
