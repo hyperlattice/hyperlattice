@@ -1622,10 +1622,6 @@ fn dynamic_completer(
     }
 }
 
-fn checking(state: &UsageState) -> bool {
-    matches!(state, UsageState::Unavailable(reason) if reason == "Checking usage…")
-}
-
 async fn read_stdin_prompt(timeout_seconds: Option<u64>, json: bool) -> Result<String> {
     let reading = tokio::task::spawn_blocking(|| {
         let mut input = String::new();
