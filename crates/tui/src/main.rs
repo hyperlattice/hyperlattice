@@ -6,6 +6,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
+use hyperlattice::setup;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
 
@@ -75,31 +76,42 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(about = "Check this machine, install steps, and connect a first account")]
+    Setup {
+        #[arg(long, help = "Print diagnostics without prompting")]
+        check: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
-    if let Some(CliCommand::Login {
-        target,
-        label,
-        method,
-        api_key,
-        folder,
-    }) = args.command
-    {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-        return run_cli_login(
-            paths.data,
-            adopt_defaults,
+    match args.command {
+        Some(CliCommand::Login {
             target,
             label,
             method,
             api_key,
             folder,
-        )
-        .await;
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return run_cli_login(
+                paths.data,
+                adopt_defaults,
+                target,
+                label,
+                method,
+                api_key,
+                folder,
+            )
+            .await;
+        }
+        Some(CliCommand::Setup { check }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return Ok(setup::run(paths, adopt_defaults, check)?);
+        }
+        None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");

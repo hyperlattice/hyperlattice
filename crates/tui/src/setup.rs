@@ -1,0 +1,363 @@
+use crate::paths::{Paths, display};
+use hl_core::{AccountSlot, ProviderId};
+use hl_engine::accounts::Profiles;
+use std::io::{self, IsTerminal, stdin, stdout};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCheck {
+    pub name: &'static str,
+    pub found: bool,
+    pub detail: String,
+    pub install: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountCheck {
+    pub provider: ProviderId,
+    pub label: &'static str,
+    pub signed_in: bool,
+    pub official_cli_sign_in: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupReport {
+    pub config: PathBuf,
+    pub data: PathBuf,
+    pub tools: Vec<ToolCheck>,
+    pub support: Vec<ToolCheck>,
+    pub accounts: Vec<AccountCheck>,
+}
+
+pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
+    let profiles = Profiles::load(paths.data.clone(), adopt);
+    let slots = [
+        AccountSlot::CodexMain,
+        AccountSlot::ClaudeMain,
+        AccountSlot::DevinMain,
+    ];
+    let accounts = slots
+        .into_iter()
+        .map(|slot| {
+            let id = slot.id();
+            let signed_in = profiles.credentials_present(id);
+            let official_cli_sign_in = profiles.adopted(id);
+            let detail = if signed_in {
+                if profiles.adopted(id) {
+                    "using the existing CLI login"
+                } else {
+                    "using a Hyperlattice profile"
+                }
+            } else {
+                "not signed in"
+            };
+            AccountCheck {
+                provider: slot.provider(),
+                label: slot.label(),
+                signed_in,
+                official_cli_sign_in,
+                detail: detail.into(),
+            }
+        })
+        .collect();
+    SetupReport {
+        config: paths.config.clone(),
+        data: paths.data.clone(),
+        tools: ["codex", "claude", "devin"].into_iter().map(tool).collect(),
+        support: ["git", "gh", "npx"].into_iter().map(tool).collect(),
+        accounts,
+    }
+}
+
+pub fn render(report: &SetupReport) -> String {
+    let mut out = String::from("Hyperlattice setup\n\nFolders\n");
+    line(&mut out, true, "config", &display(&report.config));
+    line(&mut out, true, "data", &display(&report.data));
+    out.push_str("\nAgent CLIs\n");
+    for tool in &report.tools {
+        line(&mut out, tool.found, tool.name, &tool.detail);
+        if !tool.found {
+            out.push_str(&format!("       install: {}\n", tool.install));
+        }
+    }
+    out.push_str("\nSupport tools\n");
+    for tool in &report.support {
+        line(&mut out, tool.found, tool.name, &tool.detail);
+        if !tool.found {
+            out.push_str(&format!("       install: {}\n", tool.install));
+        }
+    }
+    out.push_str("\nAccounts\n");
+    for account in &report.accounts {
+        let name = format!("{} {}", account.provider.name(), account.label);
+        line(&mut out, account.signed_in, &name, &account.detail);
+    }
+    out.push('\n');
+    if report.tools.iter().any(|tool| !tool.found) {
+        out.push_str("Next: install any missing agent CLIs with the commands above, then rerun `hyperlattice setup`.\n");
+    }
+    if report.accounts.iter().any(|account| !account.signed_in) {
+        out.push_str(
+            "Next: connect at least one account, then start Hyperlattice with `hyperlattice`.\n",
+        );
+    } else {
+        out.push_str("Ready: start Hyperlattice with `hyperlattice`.\n");
+    }
+    out
+}
+
+pub fn run(paths: Paths, adopt: bool, check_only: bool) -> io::Result<()> {
+    let report = collect(&paths, adopt);
+    print!("{}", render(&report));
+    if check_only || !stdin().is_terminal() || !stdout().is_terminal() {
+        return Ok(());
+    }
+    let choices: Vec<&AccountCheck> = report
+        .accounts
+        .iter()
+        .filter(|account| {
+            !account.signed_in
+                && account.official_cli_sign_in
+                && report
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == account.provider.slug() && tool.found)
+        })
+        .collect();
+    if choices.is_empty() {
+        return Ok(());
+    }
+    println!("\nConnect an account now, or press Enter to finish:");
+    for (index, account) in choices.iter().enumerate() {
+        println!(
+            "  {}. {} ({})",
+            index + 1,
+            account.provider.name(),
+            sign_in_command(account.provider).join(" ")
+        );
+    }
+    print!("Choice: ");
+    io::Write::flush(&mut stdout())?;
+    let mut answer = String::new();
+    stdin().read_line(&mut answer)?;
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return Ok(());
+    }
+    let Ok(index) = answer.parse::<usize>() else {
+        println!("Setup finished without connecting an account.");
+        return Ok(());
+    };
+    let Some(account) = index
+        .checked_sub(1)
+        .and_then(|index| choices.get(index).copied())
+    else {
+        println!("Setup finished without connecting an account.");
+        return Ok(());
+    };
+    sign_in(account.provider)?;
+    let profiles = Profiles::load(paths.data, adopt);
+    if profiles.credentials_present(main_slot(account.provider).id()) {
+        println!(
+            "{} is connected. Run `hyperlattice` to start.",
+            account.provider.name()
+        );
+    } else {
+        println!(
+            "Sign-in finished, but no {} login was found. Run `hyperlattice setup --check` for diagnostics.",
+            account.provider.name()
+        );
+    }
+    Ok(())
+}
+
+fn line(out: &mut String, ok: bool, name: &str, detail: &str) {
+    let state = if ok { "ok" } else { "missing" };
+    out.push_str(&format!("  {state:7} {name:12} {detail}\n"));
+}
+
+fn tool(name: &'static str) -> ToolCheck {
+    let Some(path) = find_executable(name) else {
+        return ToolCheck {
+            name,
+            found: false,
+            detail: "not found on PATH".into(),
+            install: install_hint(name),
+        };
+    };
+    ToolCheck {
+        name,
+        found: true,
+        detail: version(&path).unwrap_or_else(|| format!("found at {}", path.display())),
+        install: install_hint(name),
+    }
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        if cfg!(windows) {
+            for extension in ["exe", "cmd", "bat"] {
+                let candidate = dir.join(format!("{name}.{extension}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        } else {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn is_executable(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+fn version(path: &std::path::Path) -> Option<String> {
+    let mut child = Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + VERSION_TIMEOUT;
+    loop {
+        match child.try_wait().ok()? {
+            Some(_) => {
+                let output = child.wait_with_output().ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                let text = String::from_utf8_lossy(&output.stdout);
+                let version = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+                return Some(format!("{} · {}", path.display(), version));
+            }
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn install_hint(name: &str) -> &'static str {
+    if cfg!(windows) {
+        match name {
+            "codex" => "irm https://chatgpt.com/codex/install.ps1 | iex",
+            "claude" => "irm https://claude.ai/install.ps1 | iex",
+            "devin" => "irm https://static.devin.ai/cli/setup.ps1 | iex",
+            "git" => "winget install Git.Git",
+            "gh" => "winget install GitHub.cli",
+            "npx" => "install Node.js from https://nodejs.org/",
+            _ => "install the tool and reopen the terminal",
+        }
+    } else {
+        match name {
+            "codex" => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            "claude" => "curl -fsSL https://claude.ai/install.sh | bash",
+            "devin" => "curl -fsSL https://cli.devin.ai/install.sh | bash",
+            "git" => "install Git with your OS package manager",
+            "gh" => "install GitHub CLI from https://cli.github.com/",
+            "npx" => "install Node.js from https://nodejs.org/",
+            _ => "install the tool and reopen the terminal",
+        }
+    }
+}
+
+fn main_slot(provider: ProviderId) -> AccountSlot {
+    match provider {
+        ProviderId::Codex => AccountSlot::CodexMain,
+        ProviderId::Claude => AccountSlot::ClaudeMain,
+        ProviderId::Devin => AccountSlot::DevinMain,
+    }
+}
+
+fn sign_in_command(provider: ProviderId) -> Vec<&'static str> {
+    match provider {
+        ProviderId::Codex => vec!["codex", "login", "--device-auth"],
+        ProviderId::Claude => vec!["claude", "auth", "login"],
+        ProviderId::Devin => vec!["devin", "auth", "login"],
+    }
+}
+
+fn sign_in(provider: ProviderId) -> io::Result<()> {
+    let args = sign_in_command(provider);
+    let Some(program) = find_executable(args[0]) else {
+        return Ok(());
+    };
+    println!("Running {}...", args.join(" "));
+    let status = Command::new(program).args(&args[1..]).status()?;
+    if !status.success() {
+        println!("{} sign-in did not finish.", provider.name());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_gives_machine_specific_next_steps() {
+        let report = SetupReport {
+            config: PathBuf::from("/tmp/config"),
+            data: PathBuf::from("/tmp/data"),
+            tools: vec![ToolCheck {
+                name: "codex",
+                found: false,
+                detail: "not found on PATH".into(),
+                install: "install codex",
+            }],
+            support: Vec::new(),
+            accounts: vec![AccountCheck {
+                provider: ProviderId::Codex,
+                label: "Main",
+                signed_in: false,
+                official_cli_sign_in: true,
+                detail: "not signed in".into(),
+            }],
+        };
+        let text = render(&report);
+        assert!(text.contains("install: install codex"));
+        assert!(text.contains("rerun `hyperlattice setup`"));
+        assert!(text.contains("connect at least one account"));
+    }
+
+    #[test]
+    fn sign_in_commands_use_the_official_cli_flows() {
+        assert_eq!(
+            sign_in_command(ProviderId::Codex),
+            ["codex", "login", "--device-auth"]
+        );
+        assert_eq!(
+            sign_in_command(ProviderId::Claude),
+            ["claude", "auth", "login"]
+        );
+        assert_eq!(
+            sign_in_command(ProviderId::Devin),
+            ["devin", "auth", "login"]
+        );
+    }
+}

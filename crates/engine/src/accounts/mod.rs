@@ -332,6 +332,26 @@ impl Profiles {
         devin::stored_key(&self.login_file(id)?)
     }
 
+    pub fn credentials_present(&self, id: AccountId) -> bool {
+        let Some(record) = self.get(id) else {
+            return false;
+        };
+        if !self.adopted(id) {
+            return self.has_isolated_login(id);
+        }
+        match record.provider {
+            ProviderId::Codex => self
+                .codex_store(id)
+                .is_some_and(|dir| dir.join("auth.json").is_file()),
+            ProviderId::Devin => devin::default_credentials()
+                .ok()
+                .is_some_and(|path| path.is_file()),
+            ProviderId::Claude => self
+                .claude_store(id)
+                .is_some_and(|dir| claude::has_login(&dir)),
+        }
+    }
+
     pub fn account(&self, id: AccountId, identity: Option<Identity>) -> Option<Account> {
         let record = self.get(id)?;
         let profile = if self.adopted(id) {
@@ -621,6 +641,18 @@ mod tests {
         let after = Profiles::load(data.path().to_owned(), false);
         assert!(after.get(claude.id).is_none());
         assert!(after.get(dup.id).is_some());
+    }
+
+    #[test]
+    fn credentials_present_tracks_isolated_profile_files() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let codex = AccountSlot::CodexAlt.id();
+        assert!(!profiles.credentials_present(codex));
+        let dir = profiles.directory(codex).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        assert!(profiles.credentials_present(codex));
     }
 
     #[test]

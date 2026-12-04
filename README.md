@@ -26,6 +26,14 @@ cargo run -p hyperlattice
 
 Hyperlattice opens a new chat in the folder you start it from. If that folder is a system folder, such as `C:\Windows\System32` or a drive root, it opens your home folder instead and says so.
 
+On a new machine, run the setup wizard first. It shows where Hyperlattice keeps its per-user config and data, checks the Codex, Claude Code and Devin CLIs, prints the right install command for your operating system, and can start the official sign-in flow for your first account.
+
+```sh
+hyperlattice setup
+```
+
+Use `hyperlattice setup --check` for the same diagnostics without prompts.
+
 Pick an earlier chat in the sidebar to read it, or type a message and press `Enter` to continue it in its CLI. Press `?` on an empty prompt to see every shortcut. Use `/quit` to leave.
 
 Hyperlattice imports the 200 most recent chats from each store:

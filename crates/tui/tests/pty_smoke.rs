@@ -498,3 +498,67 @@ fn sending_a_prompt_streams_the_reply_inside_hyperlattice() {
     let _ = fs::remove_dir_all(&home);
     checks.unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn setup_guides_a_first_sign_in_with_the_official_cli() {
+    let home = std::env::temp_dir().join(format!("hl-setup-smoke-{}", uuid::Uuid::new_v4()));
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    fs::write(
+        &codex,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex 1.0.0'; exit 0; fi\nif [ \"$1\" = \"login\" ]; then mkdir -p \"$HOME/.codex\" && echo '{}' > \"$HOME/.codex/auth.json\"; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a pseudo terminal");
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command.arg("setup");
+    command.env("HOME", &home);
+    command.env(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+    );
+    let mut child = pty.slave.spawn_command(command).expect("setup starts");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let (sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        while let Ok(count) = reader.read(&mut buffer) {
+            if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut screen = Screen {
+        output,
+        input: pty.master.take_writer().unwrap(),
+        parser: vt100::Parser::new(ROWS, COLS, 0),
+        raw: Vec::new(),
+    };
+
+    let result: Result<(), String> = (|| {
+        screen.wait_for("Hyperlattice setup")?;
+        screen.wait_for("codex 1.0.0")?;
+        screen.wait_for("Choice:")?;
+        screen.send(b"1\r");
+        screen.wait_for("Codex is connected")?;
+        Ok(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result.unwrap();
+    assert!(home.join(".codex/auth.json").is_file());
+}
