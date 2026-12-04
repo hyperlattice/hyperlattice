@@ -96,6 +96,8 @@ enum CliCommand {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
+    let default_paths = args.config_dir.is_none() && args.data_dir.is_none();
+    let live_engine = matches!(args.engine, EngineKind::Live);
     match args.command {
         Some(CliCommand::Login {
             target,
@@ -138,6 +140,10 @@ async fn main() -> Result<()> {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
     }
     let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+    if default_paths && live_engine && needs_guided_setup(&paths, adopt_defaults) {
+        eprintln!("No signed-in agent accounts were found. Starting guided setup first.");
+        setup::run(paths.clone(), adopt_defaults, false, false, false, false)?;
+    }
     runtime::install_panic_hook();
 
     let launch = launch_dir(std::env::current_dir().ok());
@@ -166,6 +172,14 @@ async fn main() -> Result<()> {
         ),
     };
     runtime::run(engine, paths, live, launch).await
+}
+
+fn needs_guided_setup(paths: &Paths, adopt: bool) -> bool {
+    let profiles = accounts::Profiles::load(paths.data.clone(), adopt);
+    !profiles
+        .accounts()
+        .iter()
+        .any(|record| profiles.credentials_present(record.id))
 }
 
 fn env_api_key() -> Option<String> {

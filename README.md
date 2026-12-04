@@ -26,7 +26,7 @@ cargo run -p hyperlattice
 
 Hyperlattice opens a new chat in the folder you start it from. If that folder is a system folder, such as `C:\Windows\System32` or a drive root, it opens your home folder instead and says so.
 
-On a new machine, run the setup wizard first. It shows where Hyperlattice keeps its per-user config and data, checks the Codex, Claude Code and Devin CLIs, prints the right install command for your operating system, and can start the official sign-in flow for your first account.
+On a new machine, Hyperlattice starts the setup wizard when no signed-in agent account is found. It shows where Hyperlattice keeps its per-user config and data, checks the Codex, Claude Code and Devin CLIs, prints the right install command for your operating system, and can start the official sign-in flow for your first account.
 
 ```sh
 hyperlattice setup
