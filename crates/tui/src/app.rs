@@ -171,6 +171,9 @@ pub enum Effect {
     CopyText(String),
     ReadClipboard,
     SavePrefs,
+    LoadPromptHistory,
+    AppendPromptHistory(String),
+    ClearPromptHistory,
     OpenInEditor(PathBuf),
     LoadTheme(String),
     ReadProviderVersions,
@@ -1070,6 +1073,9 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             state.theme = theme;
             state.themes = themes;
             state.theme_pref = prefs.theme.clone();
+            if prefs.save_prompt_history && !state.prefs().save_prompt_history {
+                effects.push(Effect::LoadPromptHistory);
+            }
             sidebar::apply_prefs(&mut state.sidebar, &prefs);
             settings::apply_prefs(&mut state.settings, &prefs);
             composer::apply_prefs(&mut state.composer, &prefs);
