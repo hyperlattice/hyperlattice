@@ -758,6 +758,8 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 state.modal = Some(Modal::Presets { cursor: 0 });
             }
             "composer.saveTemplate" => {
+                let target = command.target.or(cx.active);
+                let foreground = target == cx.active;
                 let arg = command.arg.unwrap_or_default();
                 let (name, body) = match arg.split_once('\n') {
                     Some((name, body)) => (name.trim(), body.trim_start_matches(['\r', '\n'])),
@@ -768,11 +770,12 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .map(str::to_owned)
                     .or_else(|| {
                         Some(state.input.lines().join("\n"))
-                            .filter(|text| !text.trim().is_empty())
+                            .filter(|text| foreground && !text.trim().is_empty())
                             .map(|text| text.trim_end().to_owned())
                     })
                     .or_else(|| {
-                        cx.active_transcript()
+                        target
+                            .and_then(|session| cx.model.transcripts.get(&session))
                             .and_then(|transcript| transcript.user_messages().next())
                             .filter(|text| !text.trim().is_empty())
                             .map(|text| text.trim_end().to_owned())
@@ -810,12 +813,19 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     })];
                 }
                 let query = command.arg.as_deref().map(str::trim).unwrap_or("");
+                let background = command.target.filter(|session| Some(*session) != cx.active);
                 if let Some(index) = find_template(&state.templates, query) {
                     return if delete {
                         delete_template(state, index)
                     } else {
-                        insert_template(state, index)
+                        insert_template(state, index, background)
                     };
+                }
+                if background.is_some() {
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!("No prompt template named \"{query}\"."),
+                    })];
                 }
                 let items = state
                     .templates
@@ -1221,7 +1231,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::Picked { tag, value } if tag == "template" || tag == "delete_template" => {
             if let Some(index) = find_template(&state.templates, &value) {
                 return if tag == "template" {
-                    insert_template(state, index)
+                    insert_template(state, index, None)
                 } else {
                     delete_template(state, index)
                 };
@@ -1750,13 +1760,24 @@ fn save_template(state: &mut State, name: &str, text: String) -> Vec<Action> {
     ]
 }
 
-fn insert_template(state: &mut State, index: usize) -> Vec<Action> {
-    let text = state.templates[index].text.clone();
+fn insert_template(state: &mut State, index: usize, background: Option<SessionId>) -> Vec<Action> {
+    let text = state.templates[index]
+        .text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if let Some(session) = background {
+        let draft = state.drafts.entry(session).or_insert_with(|| Draft {
+            input: TextArea::default(),
+            attachments: Vec::new(),
+            history: None,
+            suppress_input_shortcuts: false,
+        });
+        draft.input.insert_str(text);
+        return Vec::new();
+    }
     state.slash = None;
     state.history = None;
-    state
-        .input
-        .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
+    state.input.insert_str(text);
     vec![Action::Focus(Focus::Composer)]
 }
 
@@ -5340,5 +5361,45 @@ mod tests {
             templates(&state),
             vec![("review".into(), "Review the diff".into())]
         );
+    }
+
+    #[test]
+    fn deferred_template_commands_use_the_originating_chat() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        let active = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions
+            .iter()
+            .find(|meta| meta.id != active)
+            .unwrap()
+            .id;
+        type_text(&mut state, "/save-template plan");
+        press(&mut state, "alt+enter");
+        type_text(&mut state, "Plan before coding");
+        press(&mut state, "enter");
+
+        type_text(&mut state, "Foreground draft");
+        let deferred = |id: &str, arg: &str| {
+            let mut command = Command::with_arg(id, arg);
+            command.target = Some(other);
+            Action::Command(command)
+        };
+        update(&mut state, deferred("composer.saveTemplate", "background"));
+        let expected = state.model.transcripts[&other]
+            .user_messages()
+            .next()
+            .map(str::to_owned);
+        let saved = templates(&state)
+            .into_iter()
+            .find(|(name, _)| name == "background")
+            .map(|(_, text)| text);
+        assert_eq!(saved, expected);
+
+        update(&mut state, deferred("composer.template", "plan"));
+        assert_eq!(send(&mut state), "Foreground draft");
+        update(&mut state, Action::SelectSession(other));
+        assert!(render(&state).contains("│ Plan before coding"));
     }
 }
