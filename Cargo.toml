@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/engine", "crates/tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+hashbrown = "0.17"
+hl-core = { path = "crates/core" }
+hl-engine = { path = "crates/engine" }
+
+arboard = "3.7"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4.6", features = ["derive"] }
+eyre = "0.6"
+crossterm = { version = "0.29", features = ["event-stream"] }
+dirs = "7"
+futures-util = { version = "0.3", default-features = false }
+form_urlencoded = "1.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+memchr = "2.7"
+nucleo-matcher = "0.3"
+open = "5"
+portable-pty = "0.9"
+process-wrap = { version = "11", default-features = false, features = ["std", "job-object"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+rayon = "1.10"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "std"] }
+ratatui-textarea = "0.9"
+rpassword = "7.5"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rustix = { version = "1.1", features = ["event", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+similar = "3"
+tempfile = "3"
+tikv-jemallocator = "=0.7.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
+toml = "1.2"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4", "serde"] }
+vt100 = "0.16"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
+ratatui-core = { path = "vendor/ratatui-core" }

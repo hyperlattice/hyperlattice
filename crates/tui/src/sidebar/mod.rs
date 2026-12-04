@@ -1,0 +1,1290 @@
+use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
+use crate::commands::{Command, CommandSpec};
+use crate::model::{Model, StatusMark};
+use crate::prefs::Prefs;
+use crate::{theme::Role, ui};
+use hl_core::{AccountId, AccountSlot, ProjectId, SessionId, UsageState};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Margin, Rect};
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+const INITIAL_SESSIONS: usize = 10;
+
+#[derive(Clone, Debug)]
+pub struct State {
+    open: bool,
+    cursor: Option<Row>,
+    collapsed: HashSet<ProjectId>,
+    expanded: HashSet<ProjectId>,
+    pinned: HashSet<SessionId>,
+    menu: Option<Menu>,
+    usage_offset: usize,
+    by_account: bool,
+    shape_revision: u64,
+    rows_cache: RefCell<Option<RowsCache>>,
+    cursor_cache: RefCell<Option<CursorCache>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            open: true,
+            cursor: None,
+            collapsed: HashSet::new(),
+            expanded: HashSet::new(),
+            pinned: HashSet::new(),
+            menu: None,
+            usage_offset: 0,
+            by_account: false,
+            shape_revision: 0,
+            rows_cache: RefCell::new(None),
+            cursor_cache: RefCell::new(None),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RowsCache {
+    model_revision: (u64, u64),
+    shape_revision: u64,
+    rows: Rc<Vec<Row>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CursorCache {
+    model_revision: (u64, u64),
+    shape_revision: u64,
+    cursor: Row,
+    index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Command(Command),
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Reveal(SessionId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Account(AccountId),
+    Project(ProjectId),
+    Session(SessionId),
+    More(ProjectId),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Menu {
+    target: Row,
+    selected: usize,
+}
+
+fn pinned_first<'a>(
+    state: &State,
+    sessions: impl IntoIterator<Item = &'a hl_core::SessionMeta>,
+) -> Vec<&'a hl_core::SessionMeta> {
+    let mut pinned = Vec::new();
+    let mut rest = Vec::new();
+    for session in sessions {
+        if state.pinned.contains(&session.id) {
+            pinned.push(session);
+        } else {
+            rest.push(session);
+        }
+    }
+    pinned.extend(rest);
+    pinned
+}
+
+pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
+    if state.by_account {
+        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        let sessions = pinned_first(state, sessions);
+        let mut ordered = Vec::new();
+        for account in model.session_accounts() {
+            ordered.extend(
+                sessions
+                    .iter()
+                    .filter(|session| session.account == account.id)
+                    .map(|session| session.id),
+            );
+        }
+        let grouped: HashSet<_> = ordered.iter().copied().collect();
+        ordered.extend(
+            model
+                .projects_newest_first()
+                .into_iter()
+                .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
+                .map(|session| session.id)
+                .filter(|session| !grouped.contains(session)),
+        );
+        return ordered;
+    }
+    model
+        .projects_newest_first()
+        .into_iter()
+        .flat_map(|project| pinned_first(state, model.sessions_of(project.id)))
+        .map(|session| session.id)
+        .collect()
+}
+
+fn uncached_rows(state: &State, model: &Model) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if state.by_account {
+        let mut sessions: Vec<_> = model.sessions().filter(|meta| !meta.archived).collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        let sessions = pinned_first(state, sessions);
+        for account in model.session_accounts() {
+            rows.push(Row::Account(account.id));
+            rows.extend(
+                sessions
+                    .iter()
+                    .filter(|session| session.account == account.id)
+                    .map(|session| Row::Session(session.id)),
+            );
+        }
+        return rows;
+    }
+    for (project, sessions) in model.sessions_by_project_newest_first() {
+        rows.push(Row::Project(project.id));
+        if state.collapsed.contains(&project.id) {
+            continue;
+        }
+        let sessions = pinned_first(state, sessions);
+        let pinned = sessions
+            .iter()
+            .take_while(|session| state.pinned.contains(&session.id))
+            .count();
+        let initial = pinned.max(INITIAL_SESSIONS);
+        let show_more = sessions.len() > initial && !state.expanded.contains(&project.id);
+        let limit = if show_more { initial } else { sessions.len() };
+        rows.extend(
+            sessions
+                .into_iter()
+                .take(limit)
+                .map(|session| Row::Session(session.id)),
+        );
+        if show_more {
+            rows.push(Row::More(project.id));
+        }
+    }
+    rows
+}
+
+fn rows(state: &State, model: &Model) -> Rc<Vec<Row>> {
+    let model_revision = model.sidebar_revisions();
+    let shape_revision = state.shape_revision;
+    let cached = state.rows_cache.borrow().as_ref().and_then(|cache| {
+        (cache.model_revision == model_revision && cache.shape_revision == shape_revision)
+            .then(|| Rc::clone(&cache.rows))
+    });
+    if let Some(rows) = cached {
+        return rows;
+    }
+
+    let rows = Rc::new(uncached_rows(state, model));
+    *state.rows_cache.borrow_mut() = Some(RowsCache {
+        model_revision,
+        shape_revision,
+        rows: Rc::clone(&rows),
+    });
+    rows
+}
+
+pub fn commands() -> Vec<CommandSpec> {
+    [
+        ("sidebar.toggle", "Sidebar: show or hide"),
+        ("sidebar.expand", "Sidebar: expand or collapse a project"),
+        ("sidebar.more", "Sidebar: show more sessions"),
+        ("sidebar.pin", "Sidebar: pin or unpin the active chat"),
+        ("sidebar.context", "Sidebar: open the context menu"),
+        (
+            "sidebar.group",
+            "Sidebar: switch between projects and accounts",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, title)| CommandSpec::new(id, title))
+    .collect()
+}
+
+pub fn is_open(state: &State) -> bool {
+    state.open
+}
+
+pub fn captures_input(state: &State) -> bool {
+    state.menu.is_some()
+}
+
+pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
+    state.open = prefs.sidebar_open;
+    state.collapsed = prefs.collapsed_projects.iter().copied().collect();
+    state.pinned = prefs.pinned_sessions.iter().copied().collect();
+    state.by_account = prefs.sidebar_by_account;
+    state.shape_revision += 1;
+}
+
+pub fn write_prefs(state: &State, prefs: &mut Prefs) {
+    prefs.sidebar_open = state.open;
+    prefs.collapsed_projects = state.collapsed.iter().copied().collect();
+    prefs.collapsed_projects.sort_unstable();
+    prefs.pinned_sessions = state.pinned.iter().copied().collect();
+    prefs.pinned_sessions.sort_unstable();
+    prefs.sidebar_by_account = state.by_account;
+}
+
+fn cmd(id: &str, arg: impl ToString) -> Action {
+    Action::Command(Command::with_arg(id, arg.to_string()))
+}
+
+fn row_command(row: Row) -> Action {
+    match row {
+        Row::Account(_) => Action::Command(Command::new("accounts.open")),
+        Row::Project(project) => cmd("sidebar.expand", project),
+        Row::Session(session) => cmd("session.select", session),
+        Row::More(project) => cmd("sidebar.more", project),
+    }
+}
+
+fn cursor(state: &State, model: &Model, rows: &[Row]) -> usize {
+    let model_revision = model.sidebar_revisions();
+    let shape_revision = state.shape_revision;
+    if let Some(cursor) = state.cursor
+        && let Some(cache) = *state.cursor_cache.borrow()
+        && cache.model_revision == model_revision
+        && cache.shape_revision == shape_revision
+        && cache.cursor == cursor
+    {
+        return cache.index.min(rows.len().saturating_sub(1));
+    }
+    let index = state
+        .cursor
+        .and_then(|cursor| rows.iter().position(|&row| row == cursor))
+        .unwrap_or(0);
+    if let Some(cursor) = state.cursor {
+        *state.cursor_cache.borrow_mut() = Some(CursorCache {
+            model_revision,
+            shape_revision,
+            cursor,
+            index,
+        });
+    }
+    index
+}
+
+fn first_visible(cursor: usize, height: u16) -> usize {
+    (cursor + 1).saturating_sub(usize::from(height))
+}
+
+const NEW_BUTTON: &str = "+";
+const COLLAPSE_BUTTON: &str = "«";
+const FULL_CHROME_HEIGHT: u16 = 16;
+const LINKS: [(&str, &str, Option<&str>); 1] = [("≡ Settings", "settings.open", None)];
+
+fn content(sidebar: Rect) -> Rect {
+    Rect::new(
+        sidebar.x,
+        sidebar.y,
+        sidebar.width.saturating_sub(1),
+        sidebar.height,
+    )
+}
+
+struct Areas {
+    title: Rect,
+    tree: Rect,
+    usage: Rect,
+    links: Rect,
+    rules: [Rect; 2],
+}
+
+fn areas(sidebar: Rect, accounts: usize) -> Areas {
+    let area = content(sidebar);
+    let full = area.height >= FULL_CHROME_HEIGHT;
+    let top = if full { 2 } else { area.height.min(1) };
+    let links = if full { LINKS.len() as u16 } else { 0 };
+    let links_rule = u16::from(full);
+    let usage_rule = u16::from(full && accounts > 0);
+    let body = area.height - top - links - links_rule - usage_rule;
+    let usage = u16::try_from(accounts.saturating_add(1))
+        .unwrap_or(u16::MAX)
+        .min(body / 2);
+    let row = |y: u16, height: u16| Rect::new(area.x, y, area.width, height);
+    let tree = row(area.y + top, body - usage);
+    let links = row(area.bottom() - links, links);
+    Areas {
+        title: row(area.y, top.min(1)),
+        tree,
+        usage: row(tree.bottom() + usage_rule, usage),
+        links,
+        rules: [
+            row(tree.bottom(), usage_rule),
+            row(links.y - links_rule, links_rule),
+        ],
+    }
+}
+
+fn collapse_button(title: Rect) -> Rect {
+    let width = 3.min(title.width);
+    Rect::new(title.right() - width, title.y, width, title.height)
+}
+
+fn new_button(title: Rect) -> Rect {
+    let right = collapse_button(title).x;
+    let width = (NEW_BUTTON.len() as u16 + 2).min(right - title.x);
+    Rect::new(right - width, title.y, width, title.height)
+}
+
+fn plus_column(tree: Rect) -> u16 {
+    tree.right().saturating_sub(2)
+}
+
+fn menu_items(row: Row) -> &'static [(&'static str, &'static str)] {
+    match row {
+        Row::Account(_) => &[],
+        Row::Session(_) => &[
+            ("Pin or unpin", "sidebar.pin"),
+            ("Rename", "session.rename"),
+            ("Archive", "session.archive"),
+            ("Delete", "session.delete"),
+            ("Copy path", "session.copyPath"),
+            ("Fork", "session.fork"),
+            ("Open in CLI", "session.openInCli"),
+        ],
+        Row::Project(_) => &[
+            ("New session", "session.new"),
+            ("New worktree", "session.newWorktree"),
+            ("Open in editor", "project.openInEditor"),
+            ("Remove", "project.remove"),
+        ],
+        Row::More(_) => &[],
+    }
+}
+
+fn menu_bounds(area: Rect, menu: Menu) -> Rect {
+    ui::centered(area, 34, menu_items(menu.target).len() as u16 + 2)
+}
+
+fn choose_menu(state: &mut State, menu: Menu) -> Vec<Action> {
+    state.menu = None;
+    let Some(&(_, id)) = menu_items(menu.target).get(menu.selected) else {
+        return Vec::new();
+    };
+    let action = match menu.target {
+        Row::Project(project) => cmd(id, project),
+        Row::Session(session) => cmd(id, session),
+        Row::Account(_) | Row::More(_) => return Vec::new(),
+    };
+    vec![action]
+}
+
+fn update_menu(state: &mut State, msg: &Msg, cx: &UpdateCx, menu: Menu) -> Option<Vec<Action>> {
+    let mut menu = menu;
+    match msg {
+        Msg::Key(key) => match key.code {
+            KeyCode::Esc => state.menu = None,
+            KeyCode::Enter => return Some(choose_menu(state, menu)),
+            KeyCode::Up => {
+                menu.selected = menu.selected.saturating_sub(1);
+                state.menu = Some(menu);
+            }
+            KeyCode::Down => {
+                menu.selected =
+                    (menu.selected + 1).min(menu_items(menu.target).len().saturating_sub(1));
+                state.menu = Some(menu);
+            }
+            _ => {}
+        },
+        Msg::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+            let inner = menu_bounds(cx.layout.area, menu).inner(Margin::new(1, 1));
+            if ui::contains(inner, mouse.column, mouse.row) {
+                menu.selected =
+                    first_visible(menu.selected, inner.height) + usize::from(mouse.row - inner.y);
+                return Some(choose_menu(state, menu));
+            }
+            state.menu = None;
+        }
+        Msg::Mouse(_) => {}
+        _ => return None,
+    }
+    Some(Vec::new())
+}
+
+pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+    if let Some(menu) = state.menu
+        && let Some(actions) = update_menu(state, &msg, cx, menu)
+    {
+        return actions;
+    }
+    let rows = rows(state, cx.model);
+    let selected = cursor(state, cx.model, &rows);
+    match msg {
+        Msg::Command(command) => match command.id.as_str() {
+            "sidebar.toggle" if cx.layout.sidebar_can_open => {
+                state.open = !state.open;
+                return vec![Action::Effect(Effect::SavePrefs)];
+            }
+            "sidebar.group" => {
+                state.by_account = !state.by_account;
+                state.shape_revision += 1;
+                state.cursor = cx.model.active.map(Row::Session);
+                return vec![Action::Effect(Effect::SavePrefs)];
+            }
+            "sidebar.pin" => {
+                let session = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.parse().ok())
+                    .or(cx.model.active);
+                if let Some(session) = session.filter(|&id| cx.model.session(id).is_some()) {
+                    if !state.pinned.remove(&session) {
+                        state.pinned.insert(session);
+                    }
+                    state.shape_revision += 1;
+                    state.cursor =
+                        if crate::sidebar::rows(state, cx.model).contains(&Row::Session(session)) {
+                            Some(Row::Session(session))
+                        } else {
+                            cx.model
+                                .session(session)
+                                .map(|meta| Row::Project(meta.project))
+                        };
+                    return vec![Action::Effect(Effect::SavePrefs)];
+                }
+            }
+            "sidebar.expand" | "sidebar.more" => {
+                let project = command
+                    .arg
+                    .as_deref()
+                    .and_then(|arg| arg.parse().ok())
+                    .or_else(|| match rows.get(selected)? {
+                        Row::Account(_) => None,
+                        Row::Project(project) | Row::More(project) => Some(*project),
+                        Row::Session(session) => {
+                            cx.model.session(*session).map(|meta| meta.project)
+                        }
+                    });
+                if let Some(project) = project.filter(|&id| cx.model.project(id).is_some()) {
+                    if command.id == "sidebar.more" {
+                        state.expanded.insert(project);
+                        state.shape_revision += 1;
+                        if state.cursor == Some(Row::More(project))
+                            && let Some(session) =
+                                cx.model.sessions_of(project).get(INITIAL_SESSIONS)
+                        {
+                            state.cursor = Some(Row::Session(session.id));
+                        }
+                    } else {
+                        if !state.collapsed.remove(&project) {
+                            state.collapsed.insert(project);
+                        }
+                        state.shape_revision += 1;
+                        state.cursor = Some(Row::Project(project));
+                        return vec![Action::Effect(Effect::SavePrefs)];
+                    }
+                }
+            }
+            "sidebar.context" if cx.layout.sidebar.is_some() => {
+                if let Some(&target) = rows.get(selected)
+                    && !menu_items(target).is_empty()
+                {
+                    state.menu = Some(Menu {
+                        target,
+                        selected: 0,
+                    });
+                }
+            }
+            _ => {}
+        },
+        Msg::Reveal(session) => {
+            let row = Row::Session(session);
+            state.cursor = rows.contains(&row).then_some(row).or_else(|| {
+                cx.model
+                    .session(session)
+                    .map(|meta| Row::Project(meta.project))
+            });
+        }
+        Msg::Key(key) => match key.code {
+            KeyCode::Down => {
+                state.cursor = rows
+                    .get((selected + 1).min(rows.len().saturating_sub(1)))
+                    .copied()
+            }
+            KeyCode::Up => state.cursor = rows.get(selected.saturating_sub(1)).copied(),
+            KeyCode::Home => state.cursor = rows.first().copied(),
+            KeyCode::End => state.cursor = rows.last().copied(),
+            KeyCode::Esc => return vec![Action::Focus(Focus::Composer)],
+            KeyCode::Char('?') => return vec![Action::Command(Command::new("help.open"))],
+            KeyCode::Left | KeyCode::Right => {
+                let project = match rows.get(selected) {
+                    Some(Row::Project(project) | Row::More(project)) => Some(*project),
+                    Some(Row::Session(session)) => cx.model.session(*session).map(|m| m.project),
+                    _ => None,
+                };
+                if let Some(project) = project {
+                    let collapsed = state.collapsed.contains(&project);
+                    if collapsed == (key.code == KeyCode::Right) {
+                        return vec![cmd("sidebar.expand", project)];
+                    }
+                    state.cursor = Some(Row::Project(project));
+                }
+            }
+            KeyCode::Enter => {
+                return rows
+                    .get(selected)
+                    .copied()
+                    .map(row_command)
+                    .into_iter()
+                    .collect();
+            }
+            _ => {}
+        },
+        Msg::Mouse(mouse) => {
+            let Some(area) = cx.layout.sidebar else {
+                return Vec::new();
+            };
+            let Areas {
+                title,
+                tree,
+                usage,
+                links,
+                ..
+            } = areas(area, cx.model.usage_accounts().count());
+            let click = mouse.kind == MouseEventKind::Down(MouseButton::Left);
+            if click && ui::contains(new_button(title), mouse.column, mouse.row) {
+                return vec![Action::Command(Command::new("session.new"))];
+            }
+            if click && ui::contains(collapse_button(title), mouse.column, mouse.row) {
+                return vec![Action::Command(Command::new("sidebar.toggle"))];
+            }
+            if click && ui::contains(links, mouse.column, mouse.row) {
+                let (_, id, arg) = LINKS[usize::from(mouse.row - links.y)];
+                return vec![Action::Command(match arg {
+                    Some(arg) => Command::with_arg(id, arg),
+                    None => Command::new(id),
+                })];
+            }
+            if ui::contains(usage, mouse.column, mouse.row) {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        state.usage_offset = state.usage_offset.saturating_sub(1)
+                    }
+                    MouseEventKind::ScrollDown => {
+                        let limit = cx
+                            .model
+                            .usage_accounts()
+                            .count()
+                            .saturating_sub(usize::from(usage.height.saturating_sub(1)));
+                        state.usage_offset = (state.usage_offset + 1).min(limit);
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        return vec![Action::Command(Command::new("usage.open"))];
+                    }
+                    _ => {}
+                }
+            } else if ui::contains(tree, mouse.column, mouse.row) {
+                let index = first_visible(selected, tree.height) + usize::from(mouse.row - tree.y);
+                match (mouse.kind, rows.get(index).copied()) {
+                    (
+                        MouseEventKind::Down(MouseButton::Left),
+                        Some(row @ Row::Project(project)),
+                    ) if mouse.column + 1 >= plus_column(tree) => {
+                        state.cursor = Some(row);
+                        return vec![cmd("session.new", project)];
+                    }
+                    (MouseEventKind::Down(MouseButton::Left), Some(row)) => {
+                        state.cursor = Some(row);
+                        return vec![row_command(row)];
+                    }
+                    (MouseEventKind::Down(MouseButton::Right), Some(row)) => {
+                        state.cursor = Some(row);
+                        return vec![Action::Command(Command::new("sidebar.context"))];
+                    }
+                    (MouseEventKind::ScrollUp, _) => {
+                        state.cursor = rows.get(selected.saturating_sub(3)).copied()
+                    }
+                    (MouseEventKind::ScrollDown, _) => {
+                        state.cursor = rows
+                            .get((selected + 3).min(rows.len().saturating_sub(1)))
+                            .copied();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    let theme = cx.theme;
+    buf.set_style(area, theme.pair(Role::Text, Role::SidebarBg));
+    let focused_pane = cx.focus == Focus::Sidebar;
+    let Areas {
+        title,
+        tree,
+        usage,
+        links,
+        rules,
+    } = areas(area, cx.model.usage_accounts().count());
+    for rule in rules.into_iter().filter(|rule| rule.width > 2) {
+        for y in rule.y..rule.bottom() {
+            buf.set_stringn(
+                rule.x + 1,
+                y,
+                "─".repeat(usize::from(rule.width - 2)),
+                usize::from(rule.width - 2),
+                theme.fg(Role::Border),
+            );
+        }
+    }
+    if !title.is_empty() {
+        let heading = if focused_pane {
+            theme.fg(Role::Accent).add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg(Role::TextMuted)
+        };
+        let label = if state.by_account {
+            " Accounts"
+        } else {
+            " Chats"
+        };
+        buf.set_stringn(title.x, title.y, label, usize::from(title.width), heading);
+        for (button, label) in [
+            (new_button(title), NEW_BUTTON),
+            (collapse_button(title), COLLAPSE_BUTTON),
+        ] {
+            if button.x > title.x + 10 {
+                buf.set_stringn(
+                    button.x,
+                    button.y,
+                    format!(" {label} "),
+                    usize::from(button.width),
+                    theme.fg(Role::TextMuted),
+                );
+            }
+        }
+    }
+    for (y, (label, _, _)) in (links.y..links.bottom()).zip(LINKS) {
+        buf.set_stringn(
+            links.x,
+            y,
+            format!(" {label}"),
+            usize::from(links.width),
+            theme.fg(Role::TextMuted),
+        );
+    }
+    let area = content(area);
+    let rows = rows(state, cx.model);
+    let selected = cursor(state, cx.model, &rows);
+    let first = first_visible(selected, tree.height);
+    let width = usize::from(area.width);
+    for (y, (index, row)) in
+        (tree.y..tree.bottom()).zip(rows.iter().copied().enumerate().skip(first))
+    {
+        let focused = cx.focus == Focus::Sidebar && selected == index;
+        let active = matches!(row, Row::Session(session) if cx.model.active == Some(session));
+        let style = if focused || active {
+            theme.pair(Role::SelectionFg, Role::SelectionBg)
+        } else {
+            theme.fg(Role::Text)
+        };
+        buf.set_style(Rect::new(tree.x, y, tree.width, 1), style);
+        match row {
+            Row::Account(account) => {
+                if let Some(account) = cx.model.account(account) {
+                    buf.set_stringn(
+                        area.x,
+                        y,
+                        format!(" {}", account.display_name()),
+                        width,
+                        style.fg(theme.color(Role::SidebarHeading)),
+                    );
+                }
+            }
+            Row::Project(project) => {
+                if let Some(project) = cx.model.project(project) {
+                    let caret = if state.collapsed.contains(&project.id) {
+                        '▸'
+                    } else {
+                        '▾'
+                    };
+                    buf.set_stringn(
+                        area.x,
+                        y,
+                        format!(" {caret}"),
+                        width,
+                        style.fg(theme.color(Role::TextFaint)),
+                    );
+                    buf.set_stringn(
+                        area.x + 3,
+                        y,
+                        &project.name,
+                        width.saturating_sub(6),
+                        style.fg(theme.color(Role::SidebarHeading)),
+                    );
+                    if tree.width > 12 {
+                        buf.set_stringn(
+                            plus_column(tree),
+                            y,
+                            "+",
+                            1,
+                            style.fg(theme.color(Role::TextFaint)),
+                        );
+                    }
+                }
+            }
+            Row::Session(session) => {
+                let Some(session) = cx.model.session(session) else {
+                    continue;
+                };
+                let (mark, role) = match cx.model.mark(session.id) {
+                    StatusMark::Idle => (' ', Role::StatusIdle),
+                    StatusMark::Running => ('●', Role::StatusRunning),
+                    StatusMark::Waiting => ('?', Role::StatusWaiting),
+                    StatusMark::Failed => ('!', Role::StatusFailed),
+                    StatusMark::Unread => ('●', Role::StatusUnread),
+                };
+                buf.set_stringn(
+                    area.x + 2,
+                    y,
+                    mark.to_string(),
+                    1,
+                    style.fg(theme.color(role)),
+                );
+                let title = if focused || active {
+                    style
+                } else {
+                    style.fg(theme.color(Role::TextMuted))
+                };
+                buf.set_stringn(
+                    area.x + 4,
+                    y,
+                    &session.title,
+                    width.saturating_sub(14),
+                    title,
+                );
+                let badge = cx
+                    .model
+                    .account(session.account)
+                    .map(|account| account.badge())
+                    .unwrap_or_default();
+                if area.width > 18
+                    && let Some(passed) = cx
+                        .model
+                        .transcripts
+                        .get(&session.id)
+                        .and_then(|transcript| transcript.latest_verification_status())
+                {
+                    let (mark, role) = if passed {
+                        ('✓', Role::Success)
+                    } else {
+                        ('×', Role::Error)
+                    };
+                    buf.set_stringn(
+                        area.right() - 11,
+                        y,
+                        mark.to_string(),
+                        1,
+                        style.fg(theme.color(role)),
+                    );
+                }
+                if state.pinned.contains(&session.id) && area.width > 12 {
+                    buf.set_stringn(
+                        area.right() - 10,
+                        y,
+                        "*",
+                        1,
+                        style.fg(theme.color(Role::Accent)),
+                    );
+                }
+                buf.set_stringn(
+                    area.right() - 9,
+                    y,
+                    badge,
+                    2,
+                    style.fg(theme.color(Role::TextFaint)),
+                );
+                buf.set_stringn(
+                    area.right() - 5,
+                    y,
+                    format!("{:>4}", age(cx.model, session.updated_at)),
+                    4,
+                    style.fg(theme.color(Role::TextFaint)),
+                );
+            }
+            Row::More(_) => {
+                buf.set_stringn(
+                    area.x + 4,
+                    y,
+                    "Show more",
+                    width.saturating_sub(4),
+                    style.fg(theme.color(Role::TextFaint)),
+                );
+            }
+        }
+    }
+    view_usage(state, cx, usage, buf);
+}
+
+fn age(model: &Model, time: chrono::DateTime<chrono::Utc>) -> String {
+    let elapsed = (model.now - time).num_minutes().max(0);
+    match elapsed {
+        0..=59 => format!("{elapsed}m"),
+        60..=1439 => format!("{}h", elapsed / 60),
+        _ => format!("{}d", elapsed / 1440),
+    }
+}
+
+fn view_usage(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    if area.is_empty() {
+        return;
+    }
+    let theme = cx.theme;
+    let width = usize::from(area.width);
+    buf.set_stringn(area.x, area.y, " Usage", width, theme.fg(Role::TextMuted));
+    let week: u64 = cx.model.spend.values().map(|spend| spend.week).sum();
+    if week > 0 {
+        let total = format!("{} this week", ui::tokens(week));
+        let total_width = total.chars().count() as u16;
+        if area.width > total_width + 8 {
+            buf.set_stringn(
+                area.right() - total_width,
+                area.y,
+                total,
+                usize::from(total_width),
+                theme.fg(Role::TextFaint),
+            );
+        }
+    }
+    let mut accounts: Vec<_> = cx.model.usage_accounts().collect();
+    let peak = |id| {
+        cx.model.usage.get(&id).and_then(|usage| {
+            usage
+                .windows()
+                .iter()
+                .max_by(|left, right| left.used_pct.total_cmp(&right.used_pct))
+        })
+    };
+    let pct = |id| peak(id).map_or(-1.0, |window| window.used_pct);
+    let live = accounts
+        .iter()
+        .any(|account| AccountSlot::for_id(account.id).is_some());
+    if !live {
+        accounts.sort_by(|left, right| pct(right.id).total_cmp(&pct(left.id)));
+    }
+    let offset = state.usage_offset.min(
+        accounts
+            .len()
+            .saturating_sub(usize::from(area.height.saturating_sub(1))),
+    );
+    const METER: u16 = 14;
+    let name_width = usize::from(area.width.saturating_sub(METER + 2)).min(width);
+    for (y, account) in (area.y + 1..area.bottom()).zip(accounts.into_iter().skip(offset)) {
+        let (label_end, _) = buf.set_stringn(
+            area.x,
+            y,
+            format!(" {}", account.display_name()),
+            name_width,
+            theme.fg(Role::TextMuted),
+        );
+        match peak(account.id) {
+            Some(window) if area.width > METER + 6 => {
+                let stale = live
+                    && matches!(
+                        cx.model.usage.get(&account.id),
+                        Some(UsageState::Stale { .. })
+                    );
+                let [filled, track] = ui::meter(window.used_pct, 5, theme);
+                let reset = ui::reset_at(cx.model.now, window)
+                    .map(|at| ui::until_short(cx.model.now, at))
+                    .unwrap_or_default();
+                let line = Line::from(vec![
+                    filled,
+                    track,
+                    Span::styled(
+                        format!(
+                            " {:>4}",
+                            format!("{}{:.0}%", if stale { "~" } else { "" }, window.used_pct)
+                        ),
+                        theme.fg(ui::usage_role(window.used_pct)),
+                    ),
+                    Span::styled(format!(" {reset:>3}"), theme.fg(Role::TextFaint)),
+                ]);
+                buf.set_line(area.right() - METER, y, &line, METER);
+            }
+            Some(_) => {}
+            None => {
+                let summary = cx.model.usage_summary(account.id);
+                let room = area.right().saturating_sub(label_end + 1);
+                let width = (summary.chars().count() as u16).min(room);
+                buf.set_stringn(
+                    area.right() - width,
+                    y,
+                    summary,
+                    usize::from(width),
+                    theme.fg(Role::TextFaint),
+                );
+            }
+        }
+    }
+}
+
+pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    let Some(menu) = state.menu else {
+        return;
+    };
+    let Some(inner) = ui::panel(menu_bounds(area, menu), buf, "Actions", cx.theme) else {
+        return;
+    };
+    let first = first_visible(menu.selected, inner.height);
+    for (y, (index, &(title, _))) in
+        (inner.y..inner.bottom()).zip(menu_items(menu.target).iter().enumerate().skip(first))
+    {
+        let style = if index == menu.selected {
+            cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+        } else {
+            cx.theme.fg(Role::Text)
+        };
+        buf.set_style(Rect::new(inner.x, y, inner.width, 1), style);
+        buf.set_stringn(inner.x, y, format!(" {title}"), inner.width as usize, style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INITIAL_SESSIONS, Row, rows, sessions_in_order};
+    use crate::app::{Action, Effect, update};
+    use crate::commands::Command;
+    use crate::testing::{booted, press, render, type_text};
+    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+    #[test]
+    fn verification_results_show_a_session_badge() {
+        let mut state = booted(120, 30);
+        press(&mut state, "ctrl+b");
+        let session = state.model.active.unwrap();
+        let title = state.model.session(session).unwrap().title.clone();
+        let row = |state: &_| {
+            render(state)
+                .lines()
+                .find(|line| line.starts_with("    ") && line.trim_start().starts_with(&title))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(!row(&state).contains('✓'));
+        crate::app::update(
+            &mut state,
+            Action::ShellCompleted {
+                session,
+                command: "cargo test --workspace".into(),
+                output: "ok".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: true,
+            },
+        );
+        assert!(row(&state).contains('✓'));
+    }
+
+    #[test]
+    fn sidebar_rows_refresh_after_session_upserts() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let _ = render(&state);
+        let session = state.model.sessions().next().unwrap().id;
+        let mut renamed = state.model.session(session).unwrap().clone();
+        renamed.title = "sideprobe".into();
+        renamed.updated_at = chrono::Utc::now();
+        renamed.archived = false;
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(renamed));
+
+        assert!(render(&state).contains("sideprobe"));
+    }
+
+    #[test]
+    fn the_sidebar_expands_projects_and_dispatches_session_menu_commands() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let mouse = |button, row| {
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(button),
+                column: 6,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let line = |state: &_, row| render(state).lines().nth(row).unwrap().to_owned();
+        assert!(line(&state, 0).starts_with(" Chats"));
+        assert_eq!(
+            update(&mut state, mouse(MouseButton::Left, 2)),
+            vec![Effect::SavePrefs]
+        );
+        assert!(line(&state, 2).starts_with(" ▸ hyperlattice"));
+        assert!(!render(&state).contains("tui-plan"));
+        assert_eq!(state.prefs().collapsed_projects.len(), 1);
+        update(&mut state, mouse(MouseButton::Left, 2));
+        update(&mut state, mouse(MouseButton::Right, 3));
+        assert!(render(&state).contains("Copy path"));
+        for _ in 0..4 {
+            press(&mut state, "down");
+        }
+        let path = state
+            .model
+            .active_session()
+            .unwrap()
+            .cwd
+            .display()
+            .to_string();
+        assert_eq!(press(&mut state, "enter"), vec![Effect::CopyText(path)]);
+        let screen = render(&state);
+        let row = screen
+            .lines()
+            .position(|line| line.contains("Show more"))
+            .unwrap();
+        update(&mut state, mouse(MouseButton::Left, row as u16));
+        assert!(render(&state).contains("redirects"));
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        assert!(state.prefs().sidebar_by_account);
+        assert!(render(&state).contains(" Claude main"));
+    }
+
+    #[test]
+    fn pinned_chats_move_to_the_top_and_stay_in_preferences() {
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let active = state.model.active.unwrap();
+        type_text(&mut state, "/pin");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(state.prefs().pinned_sessions.contains(&active));
+
+        let pinned = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+        let before = render(&state);
+        let deploy_before = before
+            .lines()
+            .position(|line| line.contains("deploy-preview"));
+        let pricing_before = before
+            .lines()
+            .position(|line| line.contains("pricing-table"));
+        assert!(pricing_before > deploy_before);
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.pin", pinned.to_string()))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        let after = render(&state);
+        let deploy = after
+            .lines()
+            .position(|line| line.contains("deploy-preview"));
+        let pricing = after
+            .lines()
+            .position(|line| line.contains("pricing-table"));
+        assert!(pricing < deploy);
+        assert!(
+            after
+                .lines()
+                .any(|line| line.contains("pricing-table") && line.contains('*'))
+        );
+
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.pin", pinned.to_string()))
+            ),
+            vec![Effect::SavePrefs]
+        );
+        assert!(!state.prefs().pinned_sessions.contains(&pinned));
+    }
+
+    #[test]
+    fn pinning_updates_numeric_session_shortcuts() {
+        let mut state = booted(100, 30);
+        let older = state
+            .model
+            .sessions()
+            .find(|session| session.title == "tui-plan")
+            .unwrap()
+            .id;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.pin", older.to_string())),
+        );
+        press(&mut state, "alt+1");
+        assert_eq!(state.model.active, Some(older));
+    }
+
+    #[test]
+    fn every_pinned_chat_stays_before_show_more_and_unpinning_keeps_a_visible_cursor() {
+        let mut state = booted(100, 30);
+        let project = state
+            .model
+            .projects()
+            .find(|project| project.name == "website")
+            .unwrap()
+            .id;
+        let pinned: Vec<_> = state
+            .model
+            .sessions_of(project)
+            .into_iter()
+            .take(INITIAL_SESSIONS + 1)
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(pinned.len(), INITIAL_SESSIONS + 1);
+        for session in &pinned {
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("sidebar.pin", session.to_string())),
+            );
+        }
+        let visible = rows(&state.sidebar, &state.model);
+        let more = visible
+            .iter()
+            .position(|row| matches!(row, Row::More(row_project) if *row_project == project))
+            .unwrap();
+        for session in &pinned {
+            let position = visible
+                .iter()
+                .position(|row| *row == Row::Session(*session))
+                .unwrap();
+            assert!(position < more);
+        }
+
+        let hidden_after_unpin = pinned[INITIAL_SESSIONS];
+        update(
+            &mut state,
+            Action::Command(Command::with_arg(
+                "sidebar.pin",
+                hidden_after_unpin.to_string(),
+            )),
+        );
+        assert_eq!(state.sidebar.cursor, Some(Row::Project(project)));
+    }
+
+    #[test]
+    fn account_grouping_keeps_saved_chats_from_signed_out_accounts_in_session_order() {
+        let mut state = booted(100, 30);
+        let saved = state
+            .model
+            .sessions()
+            .find(|session| session.title == "deploy-preview")
+            .unwrap()
+            .id;
+        let account = state.model.session(saved).unwrap().account;
+        update(&mut state, Action::Command(Command::new("sidebar.group")));
+        state
+            .model
+            .usage
+            .insert(account, hl_core::UsageState::SignedOut);
+        assert!(sessions_in_order(&state.sidebar, &state.model).contains(&saved));
+    }
+
+    #[test]
+    fn the_project_plus_and_the_settings_links_dispatch_their_commands() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let click = |state: &mut _, column, row| {
+            update(
+                state,
+                Action::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+        };
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let screen = render(&state);
+        let plus = screen
+            .lines()
+            .nth(2)
+            .unwrap()
+            .chars()
+            .position(|c| c == '+')
+            .unwrap() as u16;
+        click(&mut state, plus, 2);
+        assert!(crate::picker::captures_input(&state.picker));
+        press(&mut state, "esc");
+        let screen = render(&state);
+        let row = screen
+            .lines()
+            .position(|line| line.contains("≡ Settings"))
+            .unwrap() as u16;
+        assert!(!screen.contains("Keybindings"));
+        click(&mut state, 4, row);
+        assert!(crate::settings::captures_input(&state.settings));
+    }
+
+    #[test]
+    fn the_collapse_button_hides_the_sidebar() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let title = render(&state).lines().next().unwrap().to_owned();
+        let column = title.chars().position(|c| c == '«').unwrap() as u16;
+        let effects = update(
+            &mut state,
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert!(state.layout.sidebar.is_none());
+        assert!(render(&state).starts_with(" ≡"));
+    }
+
+    #[test]
+    fn a_rule_separates_the_chats_from_usage_and_the_links() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton};
+        let mut state = booted(100, 30);
+        press(&mut state, "ctrl+b");
+        let screen = render(&state);
+        let lines: Vec<&str> = screen.lines().collect();
+        let usage = lines
+            .iter()
+            .position(|line| line.starts_with(" Usage"))
+            .unwrap();
+        let links = lines
+            .iter()
+            .position(|line| line.starts_with(" ≡ Settings"))
+            .unwrap();
+        for row in [usage - 1, links - 1] {
+            let sidebar: String = lines[row].chars().take(31).collect();
+            let sidebar = sidebar.trim_end();
+            assert_eq!(sidebar, format!(" {}", "─".repeat(29)));
+        }
+        let click = |row: usize| {
+            Action::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert_eq!(update(&mut state, click(usage - 1)), Vec::new());
+        assert_eq!(update(&mut state, click(links - 1)), Vec::new());
+        assert!(!crate::settings::captures_input(&state.settings));
+        update(&mut state, click(usage));
+        assert!(crate::settings::captures_input(&state.settings));
+    }
+}

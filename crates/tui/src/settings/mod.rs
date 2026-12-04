@@ -1,0 +1,678 @@
+mod usage;
+
+use crate::app::{Action, Effect, UpdateCx, ViewCx};
+use crate::commands::{Command, CommandSpec};
+use crate::picker::{Kind, Purpose, Spec};
+use crate::prefs::Prefs;
+use crate::{theme::Role, ui};
+use hl_core::{AccountId, EngineCommand, ProviderId};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Margin, Rect};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Page {
+    Accounts,
+    Providers,
+    Theme,
+    Keybindings,
+    Defaults,
+}
+
+impl Page {
+    pub const ALL: [Self; 5] = [
+        Self::Accounts,
+        Self::Providers,
+        Self::Theme,
+        Self::Keybindings,
+        Self::Defaults,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Accounts => "accounts",
+            Self::Providers => "providers",
+            Self::Theme => "theme",
+            Self::Keybindings => "keybindings",
+            Self::Defaults => "defaults",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Accounts => usage::TITLE,
+            Page::Providers => "Providers",
+            Page::Theme => "Theme",
+            Page::Keybindings => "Keybindings",
+            Page::Defaults => "Default account",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    open: Option<Page>,
+    cursor: usize,
+    default_account: Option<AccountId>,
+    versions: HashMap<ProviderId, String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Command(Command),
+    Open(Page),
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Paste(String),
+    Picked {
+        tag: String,
+        value: String,
+    },
+    ProviderVersion {
+        provider: ProviderId,
+        version: String,
+    },
+}
+
+pub fn commands() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec::new("settings.open", "Settings: open"),
+        CommandSpec::new("settings.close", "Settings: close").hidden(),
+        CommandSpec::new("settings.apply", "Settings: apply the selected option").hidden(),
+    ]
+}
+
+pub fn captures_input(state: &State) -> bool {
+    state.open.is_some()
+}
+
+pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
+    state.default_account = prefs.default_account;
+}
+
+pub fn write_prefs(state: &State, prefs: &mut Prefs) {
+    prefs.default_account = state.default_account;
+}
+
+pub(crate) fn default_account(state: &State) -> Option<AccountId> {
+    state.default_account
+}
+
+fn show(state: &mut State, page: Page, cx: &UpdateCx) -> Vec<Action> {
+    state.open = Some(page);
+    state.cursor = match page {
+        Page::Theme => cx
+            .themes
+            .iter()
+            .position(|name| name.as_str() == cx.theme.name.as_ref())
+            .unwrap_or(0),
+        Page::Defaults => cx
+            .model
+            .session_accounts()
+            .position(|account| Some(account.id) == state.default_account)
+            .map_or(0, |i| i + 1),
+        _ => 0,
+    };
+    if page == Page::Providers && state.versions.is_empty() {
+        return vec![Action::Effect(Effect::ReadProviderVersions)];
+    }
+    Vec::new()
+}
+
+fn select(state: &mut State, cx: &UpdateCx) -> Vec<Action> {
+    match state.open {
+        Some(Page::Accounts) => {
+            if state.cursor == 0 {
+                state.open = None;
+                return vec![Action::Command(Command::new("accounts.add"))];
+            }
+            let actions: Vec<Action> = usage::accounts(cx.model)
+                .get(state.cursor - 1)
+                .map(|account| {
+                    Action::Command(Command::with_arg("accounts.signIn", account.id.to_string()))
+                })
+                .into_iter()
+                .collect();
+            if !actions.is_empty() {
+                state.open = None;
+            }
+            actions
+        }
+        Some(Page::Theme) => cx
+            .themes
+            .get(state.cursor)
+            .map(|name| Action::Effect(Effect::LoadTheme(name.clone())))
+            .into_iter()
+            .collect(),
+        Some(Page::Defaults) => {
+            state.default_account = state
+                .cursor
+                .checked_sub(1)
+                .and_then(|index| cx.model.session_accounts().nth(index))
+                .map(|account| account.id);
+            vec![Action::Effect(Effect::SavePrefs)]
+        }
+        Some(Page::Keybindings) => {
+            if let Some(binding) = cx.keymap.bindings().get(state.cursor) {
+                return vec![Action::OpenPicker(Spec {
+                    title: format!("Rebind {} (e.g. ctrl+k, alt+p)", binding.command.id),
+                    kind: Kind::Input {
+                        initial: binding.key.to_string().to_lowercase(),
+                    },
+                    purpose: Purpose::RebindKey {
+                        command: binding.command.id.clone(),
+                        arg: binding.command.arg.clone(),
+                        when: binding.when.as_ref().map(ToString::to_string),
+                    },
+                })];
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn count(page: Page, cx: &UpdateCx) -> usize {
+    match page {
+        Page::Accounts => usage::accounts(cx.model).len() + 1,
+        Page::Providers => ProviderId::ALL.len(),
+        Page::Theme => cx.themes.len(),
+        Page::Keybindings => cx.keymap.bindings().len(),
+        Page::Defaults => cx.model.session_accounts().count() + 1,
+    }
+}
+
+fn body(inner: Rect) -> Rect {
+    let header = inner.height.min(1);
+    Rect::new(
+        inner.x,
+        inner.y + header,
+        inner.width,
+        inner.height - header,
+    )
+}
+
+fn first_visible(cursor: usize, area: Rect) -> usize {
+    (cursor + 1).saturating_sub(usize::from(area.height))
+}
+
+pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+    match msg {
+        Msg::Command(command) => match command.id.as_str() {
+            "settings.open" => {
+                let page = Page::ALL
+                    .into_iter()
+                    .find(|page| Some(page.id()) == command.arg.as_deref())
+                    .unwrap_or(Page::Accounts);
+                return show(state, page, cx);
+            }
+            "settings.close" => state.open = None,
+            "settings.apply" => return select(state, cx),
+            _ => {}
+        },
+        Msg::Open(page) => return show(state, page, cx),
+        Msg::ProviderVersion { provider, version } => {
+            state.versions.insert(provider, version);
+        }
+        Msg::Key(key) => {
+            let Some(page) = state.open else {
+                return Vec::new();
+            };
+            let limit = count(page, cx).saturating_sub(1);
+            match key.code {
+                KeyCode::Esc => state.open = None,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                    let index = Page::ALL.iter().position(|&p| p == page).unwrap_or(0);
+                    let len = Page::ALL.len();
+                    let offset = if matches!(key.code, KeyCode::BackTab | KeyCode::Left) {
+                        len - 1
+                    } else {
+                        1
+                    };
+                    return show(state, Page::ALL[(index + offset) % len], cx);
+                }
+                KeyCode::Up => state.cursor = state.cursor.saturating_sub(1).min(limit),
+                KeyCode::Down => state.cursor = (state.cursor + 1).min(limit),
+                KeyCode::Home => state.cursor = 0,
+                KeyCode::End => state.cursor = limit,
+                KeyCode::Enter => return vec![Action::Command(Command::new("settings.apply"))],
+                KeyCode::Char('r') if page == Page::Accounts => {
+                    return vec![Action::Command(Command::new("usage.refresh"))];
+                }
+                KeyCode::Char('a' | '+') if page == Page::Accounts => {
+                    state.open = None;
+                    return vec![Action::Command(Command::new("accounts.add"))];
+                }
+                KeyCode::Char('d') | KeyCode::Delete if page == Page::Accounts => {
+                    if let Some(account) = state
+                        .cursor
+                        .checked_sub(1)
+                        .and_then(|index| usage::accounts(cx.model).get(index).copied())
+                    {
+                        state.open = None;
+                        return vec![Action::Command(Command::with_arg(
+                            "accounts.remove",
+                            account.id.to_string(),
+                        ))];
+                    }
+                }
+                KeyCode::Char('x') if page == Page::Accounts => {
+                    if let Some(account) = state
+                        .cursor
+                        .checked_sub(1)
+                        .and_then(|index| usage::accounts(cx.model).get(index).copied())
+                    {
+                        return vec![Action::Effect(Effect::Engine(EngineCommand::SignOut {
+                            account: account.id,
+                        }))];
+                    }
+                }
+                _ => {}
+            }
+        }
+        Msg::Mouse(mouse) => {
+            let Some(page) = state.open else {
+                return Vec::new();
+            };
+            let limit = count(page, cx).saturating_sub(1);
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    state.cursor = state.cursor.saturating_sub(3).min(limit)
+                }
+                MouseEventKind::ScrollDown => state.cursor = (state.cursor + 3).min(limit),
+                MouseEventKind::Down(MouseButton::Left) if page == Page::Accounts => {
+                    match usage::hit(
+                        state.cursor.min(limit),
+                        cx.model,
+                        cx.theme,
+                        cx.layout.area,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        None => state.open = None,
+                        Some(Some(0)) => {
+                            state.cursor = 0;
+                            return vec![Action::Command(Command::new("settings.apply"))];
+                        }
+                        Some(Some(item)) => state.cursor = item,
+                        Some(None) => {}
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let inner = cx.layout.area.inner(Margin::new(1, 1));
+                    let area = body(inner);
+                    if count(page, cx) > 0 && ui::contains(area, mouse.column, mouse.row) {
+                        let index = first_visible(state.cursor.min(limit), area)
+                            + usize::from(mouse.row - area.y);
+                        if index <= limit {
+                            state.cursor = index;
+                            return vec![Action::Command(Command::new("settings.apply"))];
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Msg::Paste(_) | Msg::Picked { .. } => {}
+    }
+    Vec::new()
+}
+
+fn lines(state: &State, page: Page, cx: &ViewCx) -> Vec<String> {
+    match page {
+        Page::Accounts => Vec::new(),
+        Page::Providers => ProviderId::ALL
+            .into_iter()
+            .map(|provider| {
+                let version = state
+                    .versions
+                    .get(&provider)
+                    .map_or("Checking…", String::as_str);
+                format!("{}  ·  {version}", provider.name())
+            })
+            .collect(),
+        Page::Theme => cx
+            .themes
+            .iter()
+            .map(|name| {
+                if name.as_str() == cx.theme.name.as_ref() {
+                    format!("{name}  ·  Active")
+                } else {
+                    name.clone()
+                }
+            })
+            .collect(),
+        Page::Keybindings => cx
+            .keymap
+            .bindings()
+            .iter()
+            .map(|binding| {
+                let arg = binding.command.arg.as_deref().unwrap_or("");
+                let when = binding
+                    .when
+                    .as_ref()
+                    .map_or_else(String::new, |when| format!("when {when}"));
+                format!(
+                    "{:<18} {:<24} {:<4} {when}",
+                    binding.key.to_string(),
+                    binding.command.id,
+                    arg
+                )
+            })
+            .collect(),
+        Page::Defaults => std::iter::once((None, "No preferred account".to_owned()))
+            .chain(
+                cx.model
+                    .session_accounts()
+                    .map(|account| (Some(account.id), account.display_name())),
+            )
+            .map(|(id, label)| {
+                if id == state.default_account {
+                    format!("{label}  ·  Default")
+                } else {
+                    label
+                }
+            })
+            .collect(),
+    }
+}
+
+pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    let Some(page) = state.open else {
+        return;
+    };
+    if page == Page::Accounts {
+        return usage::view(state.cursor, cx, area, buf);
+    }
+    let Some(inner) = ui::panel(area, buf, page.title(), cx.theme) else {
+        return;
+    };
+    let area = body(inner);
+    let hint = match page {
+        Page::Theme | Page::Defaults => "Enter apply   ·   Tab next page   ·   Esc close",
+        Page::Keybindings => "Enter rebind   ·   Tab next page   ·   Esc close",
+        _ => "Tab next page   ·   Esc close",
+    };
+    buf.set_stringn(
+        inner.x,
+        inner.y,
+        hint,
+        usize::from(inner.width),
+        cx.theme.fg(Role::TextMuted),
+    );
+    let rows = lines(state, page, cx);
+    let cursor = state.cursor.min(rows.len().saturating_sub(1));
+    let first = first_visible(cursor, area);
+    for (y, (index, line)) in (area.y..area.bottom()).zip(rows.into_iter().enumerate().skip(first))
+    {
+        let style = if index == cursor {
+            cx.theme.pair(Role::SelectionFg, Role::SelectionBg)
+        } else {
+            cx.theme.fg(Role::Text)
+        };
+        buf.set_style(Rect::new(area.x, y, area.width, 1), style);
+        buf.set_stringn(area.x, y, line, usize::from(area.width), style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{Action, Effect, update};
+    use crate::commands::Command;
+    use crate::testing::{booted, press, render};
+    use hl_core::{AccountSlot, EngineCommand, LoginMethod, Profile, UsageState};
+
+    #[test]
+    fn theme_and_account_defaults_use_the_settings_commands() {
+        let mut state = booted(100, 30);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("settings.open", "theme")),
+        );
+        assert!(render(&state).contains("dark  ·  Active"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::LoadTheme("light".into())]
+        );
+
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("settings.open", "defaults")),
+        );
+        press(&mut state, "down");
+        press(&mut state, "down");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert!(render(&state).contains("Codex work  ·  Default"));
+        press(&mut state, "esc");
+        press(&mut state, "ctrl+n");
+        let [Effect::Engine(EngineCommand::CreateSession { account, .. })] =
+            press(&mut state, "enter")[..]
+        else {
+            panic!("the account picker did not create a session");
+        };
+        assert_eq!(state.model.account(account).unwrap().label, "work");
+    }
+
+    #[test]
+    fn the_usage_screen_shows_windows_and_refreshes() {
+        let mut state = booted(100, 40);
+        press(&mut state, "alt+3");
+        press(&mut state, "ctrl+u");
+        let screen = render(&state);
+        assert!(screen.contains("All     2.5M last 5h  ·  63M last 7 days"));
+        assert!(screen.contains("Claude main  Max") && screen.contains("updated just now"));
+        let row = |label: &str| {
+            screen
+                .lines()
+                .find(|line| line.contains(label))
+                .unwrap_or_else(|| panic!("no row for {label}"))
+        };
+        assert!(row("resets in 2h 10m").contains("5h") && row("resets in 2h 10m").contains("62%"));
+        assert!(row("resets in 4d 1h").contains("Week") && row("resets in 4d 1h").contains("21%"));
+        assert!(screen.contains("Tokens  1.8M last 5h  ·  21M last 7 days"));
+        assert!(screen.contains("stale · read 25m ago"));
+        assert!(screen.contains("Tokens  not reported"));
+        assert_eq!(
+            press(&mut state, "r"),
+            vec![Effect::Engine(EngineCommand::RefreshUsage {
+                account: None
+            })]
+        );
+    }
+
+    #[test]
+    fn connects_only_the_selected_account_slot() {
+        let mut state = crate::testing::empty(100, 30);
+        let accounts = AccountSlot::USAGE
+            .into_iter()
+            .map(|slot| hl_core::Account {
+                id: slot.id(),
+                provider: slot.provider(),
+                label: slot.label().into(),
+                identity: None,
+                profile: Profile::Isolated(slot.slug().into()),
+                login: vec![LoginMethod::Token, LoginMethod::Terminal],
+                removable: false,
+            })
+            .collect();
+        let usage = AccountSlot::USAGE
+            .into_iter()
+            .map(|slot| {
+                let state = if slot == AccountSlot::CodexMain {
+                    UsageState::Fresh(vec![hl_core::UsageWindow {
+                        label: "7d".into(),
+                        used_pct: 33.0,
+                        resets_at: Some(state.model.now + chrono::Duration::minutes(816)),
+                    }])
+                } else {
+                    UsageState::SignedOut
+                };
+                (slot.id(), state)
+            })
+            .collect();
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::Snapshot(hl_core::Snapshot {
+                accounts,
+                usage,
+                ..hl_core::Snapshot::default()
+            })),
+        );
+        press(&mut state, "ctrl+b");
+        let screen = render(&state);
+        let row: String = screen
+            .lines()
+            .find(|line| line.contains("Codex Main"))
+            .expect("the signed-in account is listed")
+            .chars()
+            .take(31)
+            .collect();
+        assert!(
+            row.contains("33%") && row.trim_end().ends_with("14h"),
+            "{row}"
+        );
+        for name in ["Codex Alt", "Devin Main", "Devin Alt"] {
+            assert!(!screen.contains(name), "{name} is signed out but shown");
+        }
+        update(&mut state, Action::Command(Command::new("accounts.open")));
+        let screen = render(&state);
+        assert!(
+            screen.contains("Codex Main") && screen.contains("resets in 13h 36m"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Devin Alt"));
+        press(&mut state, "home");
+        press(&mut state, "enter");
+        let screen = render(&state);
+        assert!(screen.contains("Sign in to Devin Alt") && screen.contains("signed out"));
+        assert!(!screen.contains("Sign in to Codex Main"));
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Connect Devin Alt"));
+        assert!(render(&state).contains("Sign in with the official CLI"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SignIn {
+                account: AccountSlot::DevinAlt.id(),
+                method: LoginMethod::Terminal,
+                value: None,
+            })]
+        );
+
+        update(&mut state, Action::Command(Command::new("accounts.add")));
+        press(&mut state, "down");
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        press(&mut state, "enter");
+        crate::testing::type_text(&mut state, "secret-key");
+        let screen = render(&state);
+        assert!(!screen.contains("secret-key") && screen.contains("••••"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::SignIn {
+                account: AccountSlot::DevinAlt.id(),
+                method: LoginMethod::Token,
+                value: Some("secret-key".into()),
+            })]
+        );
+    }
+
+    #[test]
+    fn accounts_are_added_signed_out_and_removed_from_settings_and_the_switcher() {
+        let mut state = booted(110, 30);
+        update(&mut state, Action::Command(Command::new("accounts.open")));
+        let screen = render(&state);
+        assert!(screen.contains("+ Add account"));
+        assert!(screen.contains("Claude main"));
+
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Add account: choose a provider"));
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Account name for Claude"));
+        press(&mut state, "ctrl+u");
+        crate::testing::type_text(&mut state, "Work");
+        press(&mut state, "enter");
+        let methods = render(&state);
+        assert!(methods.contains("Sign in to Claude Work"));
+        assert!(methods.contains("Sign in with browser"));
+        assert!(methods.contains("Enter API key or token"));
+
+        press(&mut state, "down");
+        press(&mut state, "enter");
+        crate::testing::type_text(&mut state, "sk-ant-secret");
+        let masked = render(&state);
+        assert!(!masked.contains("sk-ant-secret") && masked.contains("••••"));
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::AddAccount {
+                provider: hl_core::ProviderId::Claude,
+                label: "Work".into(),
+                method: LoginMethod::Token,
+                value: Some("sk-ant-secret".into()),
+            })]
+        );
+
+        crate::testing::type_text(&mut state, "/add-account devin");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Account name for Devin"));
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Sign in with ACP"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::AddAccount {
+                provider: hl_core::ProviderId::Devin,
+                label: "Alt".into(),
+                method: LoginMethod::Acp,
+                value: None,
+            })]
+        );
+
+        let custom_id = hl_core::AccountId::from_u128(0x9999);
+        update(
+            &mut state,
+            Action::Engine(hl_core::EngineEvent::AccountUpserted(hl_core::Account {
+                id: custom_id,
+                provider: hl_core::ProviderId::Claude,
+                label: "Work".into(),
+                identity: Some(hl_core::Identity {
+                    email: "API key".into(),
+                    plan: Some("API".into()),
+                }),
+                profile: Profile::ApiKey {
+                    secret_ref: "claude-work".into(),
+                },
+                login: hl_core::ProviderId::Claude.login_methods().to_vec(),
+                removable: true,
+            })),
+        );
+        update(&mut state, Action::Command(Command::new("accounts.open")));
+        press(&mut state, "end");
+        assert_eq!(
+            press(&mut state, "x"),
+            vec![Effect::Engine(EngineCommand::SignOut {
+                account: custom_id
+            })]
+        );
+        press(&mut state, "d");
+        assert!(render(&state).contains("Remove Claude Work"));
+        press(&mut state, "down");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::RemoveAccount {
+                account: custom_id,
+            })]
+        );
+
+        press(&mut state, "alt+s");
+        assert!(render(&state).contains("+ Add account"));
+        crate::testing::type_text(&mut state, "add");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Add account: choose a provider"));
+    }
+}
