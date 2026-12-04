@@ -2414,7 +2414,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             items => vec![Action::OpenPicker(picker::Spec {
                 title: format!("Inbox: {} need attention", items.len()),
                 kind: picker::Kind::Search {
-                    items,
+                    items: items.into_iter().collect(),
                     initial: String::new(),
                 },
                 purpose: Purpose::ResumeSession,
