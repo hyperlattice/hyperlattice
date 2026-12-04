@@ -246,34 +246,47 @@ fn target_path(paths: &Paths, exported: &str) -> io::Result<PathBuf> {
 }
 
 fn write_with_rollback(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
-    let backups_dir = tempfile::tempdir()?;
     let mut backups = Vec::new();
-    for (index, (target, _)) in files.iter().enumerate() {
-        let backup = if fs::symlink_metadata(target).is_ok() {
-            let backup = backups_dir.path().join(index.to_string());
-            fs::copy(target, &backup)?;
-            Some(backup)
-        } else {
-            None
-        };
-        backups.push((target, backup));
+    for (target, _) in files {
+        backups.push((target, backup_file(target)?));
     }
-    let result = files.iter().try_for_each(|(target, contents)| {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+    let mut changed = vec![false; files.len()];
+    let result = (|| {
+        for (index, (target, contents)) in files.iter().enumerate() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            changed[index] = true;
+            write_replacing(target, contents)?;
         }
-        write_replacing(target, contents)
-    });
+        Ok::<(), io::Error>(())
+    })();
     if result.is_err() {
-        for (target, backup) in backups.iter().rev() {
+        for (index, (target, backup)) in backups.into_iter().enumerate().rev() {
+            if !changed[index] {
+                continue;
+            }
             if let Some(backup) = backup {
-                let _ = fs::copy(backup, target);
+                let _ = backup.persist(target);
             } else {
                 let _ = fs::remove_file(target);
             }
         }
     }
     result
+}
+
+fn backup_file(target: &Path) -> io::Result<Option<tempfile::NamedTempFile>> {
+    if fs::symlink_metadata(target).is_err() {
+        return Ok(None);
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::other("settings path has no parent"))?;
+    let backup = tempfile::NamedTempFile::new_in(parent)?;
+    fs::copy(target, backup.path())?;
+    backup.as_file().sync_all()?;
+    Ok(Some(backup))
 }
 
 fn write_replacing(target: &Path, contents: &[u8]) -> io::Result<()> {
