@@ -214,6 +214,7 @@ pub fn run(
     json: bool,
     install: bool,
     strict: bool,
+    pause_before_launch: bool,
 ) -> io::Result<()> {
     let mut report = collect(&paths, adopt);
     let mut install_error = None;
@@ -264,7 +265,7 @@ pub fn run(
         })
         .collect();
     if choices.is_empty() {
-        if report.tools.iter().any(|tool| !tool.found) {
+        if pause_before_launch && report.tools.iter().any(|tool| !tool.found) {
             print!("Install an agent CLI above, then press Enter to open Hyperlattice: ");
             io::Write::flush(&mut stdout())?;
             let mut answer = String::new();

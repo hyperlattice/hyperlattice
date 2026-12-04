@@ -132,6 +132,7 @@ async fn main() -> Result<()> {
                 json,
                 install,
                 strict,
+                false,
             )?);
         }
         None => {}
@@ -142,7 +143,15 @@ async fn main() -> Result<()> {
     let paths = Paths::resolve(args.config_dir, args.data_dir)?;
     if default_paths && live_engine && needs_guided_setup(&paths, adopt_defaults) {
         eprintln!("No signed-in agent accounts were found. Starting guided setup first.");
-        setup::run(paths.clone(), adopt_defaults, false, false, false, false)?;
+        setup::run(
+            paths.clone(),
+            adopt_defaults,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )?;
     }
     runtime::install_panic_hook();
 
