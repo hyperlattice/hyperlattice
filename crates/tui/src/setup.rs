@@ -325,7 +325,7 @@ fn tool(name: &'static str) -> ToolCheck {
         return ToolCheck {
             name,
             found: false,
-            detail: "not found on PATH".into(),
+            detail: "not found".into(),
             install: install_hint(name),
             path: None,
         };
@@ -339,9 +339,30 @@ fn tool(name: &'static str) -> ToolCheck {
     }
 }
 
+fn executable_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    let mut candidates = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local").join("bin"));
+        candidates.push(home.join("bin"));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push("/opt/homebrew/bin".into());
+        candidates.push("/usr/local/bin".into());
+    }
+    for candidate in candidates {
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
 fn find_executable(name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
+    for dir in executable_dirs() {
         if cfg!(windows) {
             for extension in ["exe", "cmd", "bat"] {
                 let candidate = dir.join(format!("{name}.{extension}"));
@@ -499,7 +520,7 @@ mod tests {
             tools: vec![ToolCheck {
                 name: "codex",
                 found: false,
-                detail: "not found on PATH".into(),
+                detail: "not found".into(),
                 install: "install codex",
                 path: None,
             }],
