@@ -527,7 +527,7 @@ async fn event_loop(
                 },
                 Effect::LoadTheme(name) => {
                     let (theme, warnings) = Theme::load(&paths.config, Some(&name));
-                    if theme.name == name {
+                    if theme.name.as_ref() == name {
                         let _ = actions.send(Action::ThemeLoaded {
                             name,
                             theme: theme.for_terminal(color_depth),
