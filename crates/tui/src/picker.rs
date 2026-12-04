@@ -7,6 +7,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Margin, Rect};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -18,7 +19,7 @@ pub struct Spec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     List(Vec<Item>),
-    Search { items: Vec<Item>, initial: String },
+    Search { items: Arc<[Item]>, initial: String },
     Input { initial: String },
 }
 
@@ -45,6 +46,11 @@ impl Item {
         self.detail = detail.into();
         self
     }
+
+    pub fn search(mut self, text: &str) -> Self {
+        self.lower_label = text.to_lowercase();
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +68,8 @@ pub enum Purpose {
     },
     ResumeSession,
     UnarchiveSession,
+    ComparePrompt,
+    Compare,
     RenameSession(SessionId),
     DeleteSession(SessionId),
     FinishWorktree(SessionId),
@@ -186,7 +194,8 @@ impl Open {
 
     fn source_items(&self) -> &[Item] {
         match &self.spec.kind {
-            Kind::List(items) | Kind::Search { items, .. } => items,
+            Kind::List(items) => items.as_slice(),
+            Kind::Search { items, .. } => items.as_ref(),
             Kind::Input { .. } => &[],
         }
     }
@@ -195,7 +204,8 @@ impl Open {
         let query = self.input.to_lowercase();
         if narrowed && query.is_ascii() && !query.is_empty() {
             let items = match &self.spec.kind {
-                Kind::List(items) | Kind::Search { items, .. } => items.as_slice(),
+                Kind::List(items) => items.as_slice(),
+                Kind::Search { items, .. } => items.as_ref(),
                 Kind::Input { .. } => &[],
             };
             self.filtered.retain(|index| {
@@ -512,7 +522,7 @@ mod tests {
             Action::OpenPicker(Spec {
                 title: "Choose".into(),
                 kind: Kind::Search {
-                    items: vec![Item::new("ost", "ΟΣΤ")],
+                    items: vec![Item::new("ost", "ΟΣΤ")].into(),
                     initial: String::new(),
                 },
                 purpose: Purpose::AddProject,
@@ -534,7 +544,8 @@ mod tests {
                         Item::new("apple", "apple"),
                         Item::new("application", "application"),
                         Item::new("banana", "banana"),
-                    ],
+                    ]
+                    .into(),
                     initial: String::new(),
                 },
                 purpose: Purpose::AddProject,

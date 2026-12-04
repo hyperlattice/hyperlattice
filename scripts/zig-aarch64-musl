@@ -1,0 +1,9 @@
+#!/bin/bash
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --target=aarch64-unknown-linux-musl|-Wl,--fix-cortex-a53-843419) ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec "${ZIG_PYTHON:-python3}" -m ziglang cc -target aarch64-linux-musl "${args[@]}"
