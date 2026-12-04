@@ -1,0 +1,66 @@
+param(
+    [string]$Version = "latest",
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Hyperlattice\bin"),
+    [string]$Repo = "hyperlattice/hyperlattice-cli",
+    [string]$ReleaseBase = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+switch -Regex ($arch) {
+    "^(AMD64|x86_64)$" { $rustArch = "x86_64" }
+    "^(ARM64|aarch64)$" { $rustArch = "x86_64" }
+    default { throw "Unsupported architecture: $arch" }
+}
+
+$target = "$rustArch-pc-windows-msvc"
+$asset = "hyperlattice-$target.zip"
+$checksum = "$asset.sha256"
+
+if ($ReleaseBase) {
+    $baseUrl = $ReleaseBase.TrimEnd("/")
+} elseif ($Version -eq "latest") {
+    $baseUrl = "https://github.com/$Repo/releases/latest/download"
+} else {
+    $tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
+    $baseUrl = "https://github.com/$Repo/releases/download/$tag"
+}
+
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("hyperlattice-install-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+try {
+    Write-Host "Installing Hyperlattice for $target..."
+    $assetPath = Join-Path $tmp $asset
+    $checksumPath = Join-Path $tmp $checksum
+    Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $assetPath
+    Invoke-WebRequest -Uri "$baseUrl/$checksum" -OutFile $checksumPath
+
+    $expected = ((Get-Content $checksumPath -TotalCount 1) -split "\s+")[0].ToLowerInvariant()
+    $actual = (Get-FileHash -Path $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "Checksum verification failed for $asset."
+    }
+
+    $packageDir = Join-Path $tmp "package"
+    Expand-Archive -Path $assetPath -DestinationPath $packageDir -Force
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Copy-Item (Join-Path $packageDir "hyperlattice.exe") (Join-Path $InstallDir "hyperlattice.exe") -Force
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $entries = @()
+    if ($userPath) { $entries = $userPath -split ";" }
+    if ($entries -notcontains $InstallDir) {
+        $newPath = if ($userPath) { "$userPath;$InstallDir" } else { $InstallDir }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    }
+    if (($env:Path -split ";") -notcontains $InstallDir) {
+        $env:Path = "$InstallDir;$env:Path"
+    }
+
+    Write-Host "Hyperlattice is installed at $(Join-Path $InstallDir 'hyperlattice.exe')"
+    Write-Host "Open a new terminal, then run: hyperlattice"
+} finally {
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}

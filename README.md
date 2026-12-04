@@ -6,13 +6,27 @@ When you send a message, Hyperlattice runs that account's agent in the backgroun
 
 ## Run
 
-Install Hyperlattice from the repository root with Rust 1.95 or newer.
+Install the current release on macOS or Linux with one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hyperlattice/hyperlattice-cli/main/scripts/install.sh | sh
+```
+
+On Windows, run PowerShell and install with:
+
+```powershell
+irm https://raw.githubusercontent.com/hyperlattice/hyperlattice-cli/main/scripts/install.ps1 | iex
+```
+
+The installer picks the correct build for your machine, verifies its checksum, installs Hyperlattice for your user, and prints a PATH command when your shell cannot find it yet. Rerun the installer to update. If no prebuilt release exists for your machine, the macOS and Linux installer falls back to building with Cargo.
+
+To build from source instead, install Rust 1.95 or newer and run this from the repository root:
 
 ```sh
 cargo install --locked --path crates/tui
 ```
 
-With Cargo's bin directory on your `PATH`, start Hyperlattice from any directory in an interactive terminal.
+With Hyperlattice on your `PATH`, start it from any directory in an interactive terminal.
 
 ```sh
 hyperlattice
