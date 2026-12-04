@@ -82,6 +82,8 @@ enum CliCommand {
         check: bool,
         #[arg(long, help = "Print machine-readable diagnostics without prompting")]
         json: bool,
+        #[arg(long, help = "Install missing agent CLIs before connecting accounts")]
+        install: bool,
     },
 }
 
@@ -109,9 +111,13 @@ async fn main() -> Result<()> {
             )
             .await;
         }
-        Some(CliCommand::Setup { check, json }) => {
+        Some(CliCommand::Setup {
+            check,
+            json,
+            install,
+        }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-            return Ok(setup::run(paths, adopt_defaults, check, json)?);
+            return Ok(setup::run(paths, adopt_defaults, check, json, install)?);
         }
         None => {}
     }

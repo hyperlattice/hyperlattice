@@ -32,6 +32,8 @@ On a new machine, run the setup wizard first. It shows where Hyperlattice keeps 
 hyperlattice setup
 ```
 
+Use `hyperlattice setup --install` to run the official installers for missing agent CLIs.
+
 Use `hyperlattice setup --json` for machine-readable diagnostics in bootstrap scripts.
 
 Use `hyperlattice setup --check` for the same diagnostics without prompts.

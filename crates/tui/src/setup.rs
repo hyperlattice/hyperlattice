@@ -129,8 +129,30 @@ pub fn render(report: &SetupReport) -> String {
     out
 }
 
-pub fn run(paths: Paths, adopt: bool, check_only: bool, json: bool) -> io::Result<()> {
-    let report = collect(&paths, adopt);
+pub fn run(
+    paths: Paths,
+    adopt: bool,
+    check_only: bool,
+    json: bool,
+    install: bool,
+) -> io::Result<()> {
+    let mut report = collect(&paths, adopt);
+    if install {
+        let missing: Vec<&'static str> = report
+            .tools
+            .iter()
+            .filter(|tool| !tool.found)
+            .map(|tool| tool.name)
+            .collect();
+        for name in missing {
+            println!("Installing {name}...");
+            match install_agent(name) {
+                Ok(()) => println!("{name} installed."),
+                Err(error) => println!("Could not install {name}: {error}"),
+            }
+        }
+        report = collect(&paths, adopt);
+    }
     if json {
         let text = serde_json::to_string_pretty(&report).map_err(io::Error::other)?;
         println!("{text}");
@@ -205,6 +227,59 @@ pub fn run(paths: Paths, adopt: bool, check_only: bool, json: bool) -> io::Resul
         );
     }
     Ok(())
+}
+
+fn install_agent(name: &str) -> Result<(), String> {
+    let status = match name {
+        "codex" => {
+            if find_executable("npm").is_none() {
+                return Err("npm is not installed".into());
+            }
+            Command::new("npm")
+                .args(["install", "-g", "@openai/codex"])
+                .status()
+        }
+        "claude" => install_script(
+            "https://claude.ai/install.sh",
+            "https://claude.ai/install.ps1",
+        ),
+        "devin" => install_script(
+            "https://cli.devin.ai/install.sh",
+            "https://static.devin.ai/cli/setup.ps1",
+        ),
+        _ => return Err("unknown agent CLI".into()),
+    }
+    .map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("the installer exited with {status}"));
+    }
+    if find_executable(name).is_some() {
+        Ok(())
+    } else {
+        Err("the installer finished, but the CLI is still not on PATH".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn install_script(
+    unix: &'static str,
+    _windows: &'static str,
+) -> io::Result<std::process::ExitStatus> {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("curl -fsSL {unix} | bash"))
+        .status()
+}
+
+#[cfg(windows)]
+fn install_script(
+    _unix: &'static str,
+    windows: &'static str,
+) -> io::Result<std::process::ExitStatus> {
+    Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+        .arg(format!("irm {windows} | iex"))
+        .status()
 }
 
 fn line(out: &mut String, ok: bool, name: &str, detail: &str) {
