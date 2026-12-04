@@ -1674,46 +1674,55 @@ fn inbox_items(state: &AppState) -> Vec<picker::Item> {
         .attention_inbox()
         .into_iter()
         .map(|(need, session)| {
-            let mut detail = vec![
-                attention_detail(model, need, session.id),
-                format!("{} ago", ui::age(model.now, session.updated_at)),
-            ];
+            let (tag, reason) = attention_reason(model, need, session.id);
+            let mut detail: Vec<String> = reason
+                .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
+            detail.push(format!("{} ago", ui::age(model.now, session.updated_at)));
             if let Some(project) = model.project(session.project) {
                 detail.push(project.name.clone());
             }
-            picker::Item::new(session.id.to_string(), &session.title).detail(detail.join(" · "))
+            picker::Item::new(
+                session.id.to_string(),
+                format!("{tag:<11} {}", session.title),
+            )
+            .detail(detail.join(" · "))
         })
         .collect()
 }
 
-fn attention_detail(model: &Model, need: Attention, session: SessionId) -> String {
+fn attention_reason(
+    model: &Model,
+    need: Attention,
+    session: SessionId,
+) -> (&'static str, Option<&str>) {
     let transcript = model.transcripts.get(&session);
-    let labelled = |label: &str, text: &str| match text.trim() {
-        "" => label.to_owned(),
-        text => format!("{label}: {}", text.lines().next().unwrap_or(text)),
-    };
     match need {
         Attention::Waiting => {
             if let Some(prompt) = transcript.and_then(|t| t.pending_permission()) {
-                labelled("Needs permission", &prompt.title)
+                ("Permission", Some(&prompt.title))
             } else if let Some(prompt) = transcript.and_then(|t| t.pending_question()) {
-                labelled("Asked a question", &prompt.title)
+                ("Question", Some(&prompt.title))
             } else if let Some(plan) = transcript.and_then(|t| t.pending_plan()) {
-                labelled("Plan to review", &plan.proposal.title)
+                ("Plan", Some(&plan.proposal.title))
             } else {
-                "Waiting for input".to_owned()
+                ("Waiting", None)
             }
         }
-        Attention::Failed => match transcript.and_then(|t| t.last_error()) {
-            Some(error) => labelled("Failed", &error.message),
-            None => "Failed".to_owned(),
-        },
+        Attention::Failed => (
+            "Failed",
+            transcript
+                .and_then(|t| t.last_error())
+                .map(|error| error.message.as_str()),
+        ),
         Attention::Unread => match transcript.and_then(|t| t.last_stop()) {
-            Some(StopReason::EndTurn) => "Finished".to_owned(),
-            Some(StopReason::MaxTokens) => "Stopped at the token limit".to_owned(),
-            Some(StopReason::Refusal) => "Refused by the provider".to_owned(),
-            Some(StopReason::Cancelled) => "Cancelled".to_owned(),
-            None => "New activity".to_owned(),
+            Some(StopReason::EndTurn) => ("Finished", None),
+            Some(StopReason::MaxTokens) => ("Token limit", None),
+            Some(StopReason::Refusal) => ("Refused", None),
+            Some(StopReason::Cancelled) => ("Cancelled", None),
+            None => ("Unread", None),
         },
     }
 }
@@ -4070,7 +4079,13 @@ mod tests {
         };
         let now = state.model.now;
         for (minutes, (session, title)) in [
-            (90, (waiting, "Inbox waiting chat")),
+            (
+                90,
+                (
+                    waiting,
+                    "Inbox waiting chat with a title long enough to fill the whole picker row",
+                ),
+            ),
             (5, (failed, "Inbox failed chat")),
             (40, (older, "Inbox older finished chat")),
             (2, (newer, "Inbox newer finished chat")),
@@ -4140,11 +4155,17 @@ mod tests {
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{screen}");
         assert!(!screen.contains("Inbox quiet chat"), "{screen}");
         let line = |index: usize| screen.lines().nth(rows[index]).unwrap();
-        assert!(line(0).contains("Needs permission: Run cargo test"));
-        assert!(line(0).contains("Run cargo test · 1h ago"));
-        assert!(line(1).contains("Failed: rate limited · 5m ago · api"));
-        assert!(line(2).contains("Stopped at the token limit"));
-        assert!(line(3).contains("Finished"));
+        assert!(
+            line(0).contains("Permission  Inbox waiting chat"),
+            "{screen}"
+        );
+        assert!(
+            line(1).contains("Failed      Inbox failed chat"),
+            "{screen}"
+        );
+        assert!(line(1).contains("rate limited · 5m ago · api"), "{screen}");
+        assert!(line(2).contains("Token limit Inbox newer finished chat"));
+        assert!(line(3).contains("Finished    Inbox older finished chat  40m ago"));
 
         press(&mut state, "down");
         press(&mut state, "enter");
@@ -4154,7 +4175,10 @@ mod tests {
         update(&mut state, Action::Command(Command::new("session.inbox")));
         let screen = render(&state);
         assert!(screen.contains("Inbox: 3 need attention"), "{screen}");
-        assert!(!screen.contains("Failed: rate limited"), "{screen}");
+        assert!(
+            !screen.contains("Failed      Inbox failed chat"),
+            "{screen}"
+        );
         type_text(&mut state, "older");
         press(&mut state, "enter");
         assert_eq!(state.model.active, Some(older));
