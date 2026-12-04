@@ -245,7 +245,7 @@ pub fn run(
         .and_then(|index| choices.get(index).copied())
     else {
         println!("Setup finished without connecting an account.");
-        return Ok(());
+        return strict_result(&report, strict);
     };
     sign_in(account.provider)?;
     let refreshed = collect(&paths, adopt);
