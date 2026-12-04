@@ -1,0 +1,2439 @@
+use crate::app::{Action, ActionSender, Effect, Focus, UpdateCx, ViewCx};
+use crate::commands::{Command, CommandSpec};
+use crate::layout::{
+    Direction, Layout, MIN_RIGHT_TERMINAL_WIDTH, MIN_SIDE_CHAT_WIDTH, SplitAxis, Splits,
+    TerminalDock, terminal_neighbor, terminal_regions, terminal_tabs,
+};
+use crate::picker::{Kind, Purpose, Spec};
+use crate::prefs::Prefs;
+use crate::{theme::Role, ui};
+use hl_core::{Notice, NoticeLevel, SessionId};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Block, Borders, Widget};
+use std::path::PathBuf;
+use unicode_width::UnicodeWidthStr;
+
+const MIN_PANE_WIDTH: u16 = 17;
+const MIN_PANE_HEIGHT: u16 = 5;
+const SCROLLBACK: usize = 2000;
+const SCROLLBACK_BUDGET: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PaneId(u64);
+
+impl PaneId {
+    fn number(self) -> u64 {
+        self.0
+    }
+
+    fn from_number(number: u64) -> Self {
+        Self(number)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellTask {
+    pub id: u64,
+    pub label: String,
+    pub ended: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneKind {
+    Shell,
+    Chat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneView {
+    pub id: PaneId,
+    pub kind: PaneKind,
+    pub session: Option<SessionId>,
+    pub area: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Spawn {
+        pane: PaneId,
+        cwd: Option<PathBuf>,
+        rows: u16,
+        cols: u16,
+    },
+    Resize {
+        pane: PaneId,
+        rows: u16,
+        cols: u16,
+    },
+    Write {
+        pane: PaneId,
+        bytes: Vec<u8>,
+    },
+    Acknowledge {
+        pane: PaneId,
+        bytes: Vec<u8>,
+    },
+    Close(PaneId),
+}
+
+pub struct State {
+    open: bool,
+    side_chat_width: Option<u16>,
+    dragging: bool,
+    split_drag: Option<usize>,
+    broadcast: bool,
+    tabs: Vec<Tab>,
+    tab: usize,
+    next_id: u64,
+}
+
+struct Tab {
+    panes: Vec<Pane>,
+    active: usize,
+    splits: Splits<PaneId>,
+    zoomed: bool,
+}
+
+struct Pane {
+    id: PaneId,
+    kind: PaneKind,
+    session: Option<SessionId>,
+    label: Option<String>,
+    cwd: Option<PathBuf>,
+    parser: Option<vt100::Parser<Replies>>,
+    ended: bool,
+    pending_input: Option<String>,
+}
+
+#[derive(Default)]
+struct Replies(Vec<u8>);
+
+impl vt100::Callbacks for Replies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        final_char: char,
+    ) {
+        if first.is_none() && second.is_none() && final_char == 'n' {
+            match params {
+                [[5]] => self.0.extend_from_slice(b"\x1b[0n"),
+                [[6]] => {
+                    let (row, column) = screen.cursor_position();
+                    self.0
+                        .extend_from_slice(format!("\x1b[{};{}R", row + 1, column + 1).as_bytes());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl State {
+    pub fn new(_actions: ActionSender) -> Self {
+        Self {
+            open: false,
+            side_chat_width: None,
+            dragging: false,
+            split_drag: None,
+            broadcast: false,
+            tabs: Vec::new(),
+            tab: 0,
+            next_id: 1,
+        }
+    }
+
+    fn pane(&mut self, cx: &UpdateCx, kind: PaneKind) -> Pane {
+        let id = PaneId(self.next_id);
+        self.next_id += 1;
+        Pane {
+            id,
+            kind,
+            session: None,
+            label: None,
+            cwd: cx.model.active_session().map(|session| session.cwd.clone()),
+            parser: None,
+            ended: false,
+            pending_input: None,
+        }
+    }
+
+    fn add_tab(&mut self, cx: &UpdateCx, kind: PaneKind) {
+        let pane = self.pane(cx, kind);
+        self.tab = self.tabs.len();
+        self.tabs.push(Tab {
+            splits: Splits::Pane(pane.id),
+            panes: vec![pane],
+            active: 0,
+            zoomed: false,
+        });
+    }
+
+    fn active(&mut self) -> Option<&mut Pane> {
+        let tab = self.tabs.get_mut(self.tab)?;
+        tab.panes.get_mut(tab.active)
+    }
+
+    fn by_id(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.tabs
+            .iter_mut()
+            .flat_map(|tab| &mut tab.panes)
+            .find(|pane| pane.id == id)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Command(Command),
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Paste(String),
+    Layout(Option<Rect>),
+    Run {
+        cwd: Option<PathBuf>,
+        command: String,
+    },
+    Output {
+        pane: PaneId,
+        bytes: Vec<u8>,
+        len: usize,
+    },
+    Exited(PaneId),
+    Drained(PaneId),
+    Bind {
+        pane: PaneId,
+        session: Option<SessionId>,
+    },
+    Activate(PaneId),
+    Picked {
+        tag: String,
+        value: String,
+    },
+}
+
+pub fn commands() -> Vec<CommandSpec> {
+    [
+        (
+            "terminal.toggle",
+            "Split screen: open or close a chat on the right",
+        ),
+        (
+            "terminal.grid",
+            "Split screen: show a grid of chats on the right",
+        ),
+        (
+            "terminal.broadcast",
+            "Terminal: broadcast command or toggle sync input to all panes",
+        ),
+        (
+            "terminal.spawn",
+            "Terminal: spawn a new pane running a CLI or command",
+        ),
+        ("terminal.focusPane", "Terminal: focus pane by number (1-9)"),
+        ("terminal.renamePane", "Terminal: label the active pane"),
+        ("terminal.new", "Terminal: new terminal tab"),
+        ("terminal.newShell", "Terminal: new shell tab"),
+        ("terminal.split", "Terminal: split the selected tab"),
+        ("terminal.splitShell", "Terminal: split with a shell"),
+        ("terminal.splitDown", "Terminal: split below"),
+        ("terminal.zoom", "Terminal: toggle split zoom"),
+        (
+            "terminal.focusLeft",
+            "Terminal: focus the split to the left",
+        ),
+        (
+            "terminal.focusRight",
+            "Terminal: focus the split to the right",
+        ),
+        ("terminal.focusUp", "Terminal: focus the split above"),
+        ("terminal.focusDown", "Terminal: focus the split below"),
+        ("terminal.selectTab", "Terminal: select a tab by number"),
+        ("terminal.selectPane", "Terminal: select a pane by number"),
+        ("terminal.close", "Terminal: close the focused terminal"),
+        ("terminal.copy", "Terminal: copy visible terminal text"),
+        ("terminal.clear", "Terminal: clear the focused terminal"),
+        ("terminal.search", "Terminal: search scrollback"),
+        ("terminal.stopTask", "Terminal: stop a background terminal"),
+        (
+            "terminal.stopAll",
+            "Terminal: stop all background terminals",
+        ),
+        ("terminal.nextTab", "Terminal: next terminal tab"),
+        ("terminal.prevTab", "Terminal: previous terminal tab"),
+        ("terminal.nextPane", "Terminal: focus the next split"),
+    ]
+    .into_iter()
+    .map(|(id, title)| {
+        let spec = CommandSpec::new(id, title);
+        if matches!(
+            id,
+            "terminal.selectTab" | "terminal.selectPane" | "terminal.stopTask"
+        ) {
+            spec.hidden()
+        } else {
+            spec
+        }
+    })
+    .collect()
+}
+
+pub fn is_open(state: &State) -> bool {
+    state.open
+}
+
+pub fn side_chat_width(state: &State) -> Option<u16> {
+    state.side_chat_width
+}
+
+pub fn is_dragging(state: &State) -> bool {
+    state.dragging || state.split_drag.is_some()
+}
+
+pub fn shell_tasks(state: &State) -> Vec<ShellTask> {
+    state
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.panes)
+        .filter(|pane| pane.kind == PaneKind::Shell)
+        .map(|pane| ShellTask {
+            id: pane.id.number(),
+            label: pane
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("Shell {}", pane.id.number())),
+            ended: pane.ended,
+        })
+        .collect()
+}
+
+pub fn active_pane(state: &State) -> Option<(PaneId, PaneKind)> {
+    let tab = state.tabs.get(state.tab).filter(|_| state.open)?;
+    let pane = tab.panes.get(tab.active)?;
+    Some((pane.id, pane.kind))
+}
+
+pub fn panes(state: &State, layout: &Layout) -> Vec<PaneView> {
+    let (Some(tab), Some(area)) = (state.tabs.get(state.tab), layout.terminal) else {
+        return Vec::new();
+    };
+    if !state.open || area.is_empty() {
+        return Vec::new();
+    }
+    let count = tab.panes.len();
+    terminal_regions(
+        area,
+        &tab.splits,
+        tab.panes[tab.active].id,
+        tab.zoomed,
+        has_left_border(layout.terminal_dock, layout.chat_shown),
+    )
+    .panes
+    .into_iter()
+    .filter_map(|(id, rect)| {
+        let pane = tab.panes.iter().find(|pane| pane.id == id)?;
+        Some(PaneView {
+            id,
+            kind: pane.kind,
+            session: pane.session,
+            area: pane_content(pane.kind, count, tab.zoomed, rect),
+        })
+    })
+    .filter(|view| !view.area.is_empty())
+    .collect()
+}
+
+pub fn apply_prefs(state: &mut State, prefs: &Prefs) {
+    state.side_chat_width = prefs.side_chat_width;
+}
+
+pub fn write_prefs(state: &State, prefs: &mut Prefs) {
+    prefs.side_chat_width = state.side_chat_width;
+}
+
+pub fn preferred_height(_state: &State) -> u16 {
+    12
+}
+
+fn effect(op: Operation) -> Action {
+    Action::Effect(Effect::Terminal(op))
+}
+
+fn pane_has_header(kind: PaneKind, pane_count: usize, zoomed: bool, rect: Rect) -> bool {
+    rect.height >= 3 && (kind == PaneKind::Chat || (pane_count > 1 && !zoomed))
+}
+
+fn pane_content(kind: PaneKind, pane_count: usize, zoomed: bool, rect: Rect) -> Rect {
+    if pane_has_header(kind, pane_count, zoomed, rect) {
+        Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1)
+    } else {
+        rect
+    }
+}
+
+fn has_left_border(dock: TerminalDock, chat_shown: bool) -> bool {
+    dock == TerminalDock::Right && chat_shown
+}
+
+fn estimated_terminal_area(state: &State, cx: &UpdateCx) -> Rect {
+    if state.open
+        && let Some(area) = cx.layout.terminal
+    {
+        return area;
+    }
+    let workspace_x = cx.layout.header.x;
+    let workspace_width = cx.layout.header.width;
+    let body_y = cx.layout.header.bottom();
+    let body_height = cx
+        .layout
+        .area
+        .height
+        .saturating_sub(cx.layout.header.height);
+    if cx.layout.chat_shown && workspace_width >= MIN_SIDE_CHAT_WIDTH + MIN_RIGHT_TERMINAL_WIDTH {
+        let chat_width = state.side_chat_width.unwrap_or(workspace_width / 2).clamp(
+            MIN_SIDE_CHAT_WIDTH,
+            workspace_width - MIN_RIGHT_TERMINAL_WIDTH,
+        );
+        Rect::new(
+            workspace_x + chat_width,
+            body_y,
+            workspace_width - chat_width,
+            body_height,
+        )
+    } else {
+        let terminal_height = 12.min(body_height / 2);
+        Rect::new(
+            workspace_x,
+            body_y + body_height - terminal_height,
+            workspace_width,
+            terminal_height,
+        )
+    }
+}
+
+fn scrollback_for_panes(pane_count: usize) -> usize {
+    (SCROLLBACK_BUDGET / pane_count.max(1)).clamp(100, SCROLLBACK)
+}
+
+fn grid_dimensions(area: Rect) -> (usize, usize) {
+    let width = area.width.saturating_sub(1);
+    let height = area.height.saturating_sub(1);
+    let columns = (usize::from(width) + 1) / (usize::from(MIN_PANE_WIDTH) + 1);
+    let rows = (usize::from(height) + 1) / (usize::from(MIN_PANE_HEIGHT) + 1);
+    (columns.max(1), rows.max(1))
+}
+
+fn pane_capacity(area: Rect) -> usize {
+    let (columns, rows) = grid_dimensions(area);
+    columns * rows
+}
+
+fn fitted_grid_columns(count: usize, area: Rect) -> usize {
+    let (max_columns, max_rows) = grid_dimensions(area);
+    let root = count.isqrt();
+    let balanced = if root * root == count { root } else { root + 1 };
+    let mut columns = balanced.clamp(1, max_columns);
+    while count.div_ceil(columns) > max_rows && columns < max_columns {
+        columns += 1;
+    }
+    columns
+}
+
+fn split_capacity(state: &State, cx: &UpdateCx) -> usize {
+    pane_capacity(estimated_terminal_area(state, cx))
+}
+
+fn sync_layout(
+    state: &mut State,
+    area: Option<Rect>,
+    dock: TerminalDock,
+    chat_shown: bool,
+) -> Vec<Action> {
+    let (Some(tab), Some(area)) = (state.tabs.get_mut(state.tab), area) else {
+        return Vec::new();
+    };
+    let pane_count = tab.panes.len();
+    let zoomed = tab.zoomed;
+    let regions = terminal_regions(
+        area,
+        &tab.splits,
+        tab.panes[tab.active].id,
+        zoomed,
+        has_left_border(dock, chat_shown),
+    );
+    let mut actions = Vec::new();
+    for (id, place) in regions.panes {
+        let Some(pane) = tab.panes.iter_mut().find(|pane| pane.id == id) else {
+            continue;
+        };
+        let content = pane_content(pane.kind, pane_count, zoomed, place);
+        if content.is_empty() || pane.kind == PaneKind::Chat {
+            continue;
+        }
+        let (rows, cols) = (content.height, content.width);
+        if let Some(parser) = &mut pane.parser {
+            if !pane.ended && parser.screen().size() != (rows, cols) {
+                parser.screen_mut().set_size(rows, cols);
+                actions.push(effect(Operation::Resize {
+                    pane: pane.id,
+                    rows,
+                    cols,
+                }));
+            }
+        } else {
+            pane.parser = Some(vt100::Parser::new_with_callbacks(
+                rows,
+                cols,
+                scrollback_for_panes(pane_count),
+                Replies::default(),
+            ));
+            actions.push(effect(Operation::Spawn {
+                pane: pane.id,
+                cwd: pane.cwd.clone(),
+                rows,
+                cols,
+            }));
+            if let Some(cmd) = pane.pending_input.take() {
+                actions.push(effect(Operation::Write {
+                    pane: pane.id,
+                    bytes: format!("{cmd}\r").into_bytes(),
+                }));
+            }
+        }
+    }
+    actions
+}
+
+fn arrange_grid(state: &mut State, count: usize, cx: &UpdateCx) {
+    let area = estimated_terminal_area(state, cx);
+    let target = count.clamp(1, pane_capacity(area));
+    state.open = true;
+    if state.tabs.is_empty() {
+        state.add_tab(cx, PaneKind::Chat);
+    }
+    while state.tabs[state.tab].panes.len() < target {
+        let pane = state.pane(cx, PaneKind::Chat);
+        state.tabs[state.tab].panes.push(pane);
+    }
+    let tab = &mut state.tabs[state.tab];
+    while tab.panes.len() > target
+        && let Some(index) = tab
+            .panes
+            .iter()
+            .rposition(|pane| pane.kind == PaneKind::Chat && pane.session.is_none())
+    {
+        tab.panes.remove(index);
+    }
+    tab.active = tab.active.min(tab.panes.len() - 1);
+    let ids: Vec<PaneId> = tab.panes.iter().map(|pane| pane.id).collect();
+    if let Some(splits) = Splits::grid_with_columns(&ids, fitted_grid_columns(ids.len(), area)) {
+        tab.splits = splits;
+    }
+    tab.zoomed = false;
+}
+
+fn header_buttons(area: Rect, chat_shown: bool) -> Vec<(Rect, &'static str, &'static str)> {
+    if area.height == 0 {
+        return Vec::new();
+    }
+    let items: [(&'static str, &'static str); 3] = [
+        (" Grid ", "terminal.grid"),
+        (" + Shell ", "terminal.splitShell"),
+        (
+            if chat_shown {
+                " Hide chat "
+            } else {
+                " Show chat "
+            },
+            "chat.toggle",
+        ),
+    ];
+    let total: u16 = items
+        .iter()
+        .map(|(label, _)| label.width() as u16 + 1)
+        .sum();
+    if total + 12 > area.width {
+        return Vec::new();
+    }
+    let mut x = area.right() - total;
+    items
+        .into_iter()
+        .map(|(label, command)| {
+            let width = label.width() as u16;
+            let rect = Rect::new(x, area.y, width, 1);
+            x += width + 1;
+            (rect, label, command)
+        })
+        .collect()
+}
+
+fn search_normalized(text: &str) -> String {
+    text.to_lowercase().replace('ς', "σ")
+}
+
+fn row_contents(screen: &vt100::Screen, row: u16, cols: u16) -> String {
+    let mut contents = String::new();
+    let mut previous_wide = false;
+    let mut previous_col = 0;
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if previous_wide {
+            previous_wide = false;
+            continue;
+        }
+        previous_wide = cell.is_wide();
+        if cell.has_contents() {
+            for _ in previous_col..col {
+                contents.push(' ');
+            }
+            contents.push_str(cell.contents());
+            previous_col = col + if cell.is_wide() { 2 } else { 1 };
+        }
+    }
+    contents
+}
+
+fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
+    let needle = search_normalized(query);
+    if needle.is_empty() {
+        return false;
+    }
+    let screen = parser.screen_mut();
+    let (rows, cols) = screen.size();
+    let original = screen.scrollback();
+    screen.set_scrollback(usize::MAX);
+    let furthest = screen.scrollback();
+    let bottom = rows.saturating_sub(1);
+    let start_offset = original.min(furthest);
+    let cutoff = furthest.saturating_sub(start_offset) + usize::from(rows.saturating_sub(1));
+    let mut normalized = String::new();
+    let mut row_positions = Vec::with_capacity(usize::from(rows) + furthest);
+    let mut physical_index = 0;
+    let scan_row = |screen: &vt100::Screen,
+                    row: u16,
+                    joined: bool,
+                    normalized: &mut String,
+                    row_positions: &mut Vec<(usize, usize)>,
+                    physical_index: usize| {
+        row_positions.push((normalized.len(), physical_index));
+        normalized.push_str(&search_normalized(&row_contents(screen, row, cols)));
+        if !joined {
+            normalized.push('\n');
+        }
+    };
+    for index in 0..rows {
+        let clipped = screen.cell(index, cols).is_some();
+        scan_row(
+            screen,
+            index,
+            screen.row_wrapped(index) && !clipped,
+            &mut normalized,
+            &mut row_positions,
+            physical_index,
+        );
+        physical_index += 1;
+    }
+    for offset in (0..furthest).rev() {
+        screen.set_scrollback(offset);
+        let clipped = screen.cell(bottom, cols).is_some();
+        scan_row(
+            screen,
+            bottom,
+            screen.row_wrapped(bottom) && !clipped,
+            &mut normalized,
+            &mut row_positions,
+            physical_index,
+        );
+        physical_index += 1;
+    }
+    let mut matched_row = None;
+    let row_at = |position: usize| {
+        let index = row_positions.partition_point(|(start, _)| *start <= position);
+        index
+            .checked_sub(1)
+            .and_then(|index| row_positions.get(index))
+            .map(|(_, row)| *row)
+    };
+    let mut search_from = 0;
+    while let Some(relative) = normalized
+        .get(search_from..)
+        .and_then(|text| text.find(&needle))
+    {
+        let start = search_from + relative;
+        let end = start + needle.len();
+        if let (Some(row), Some(end_row)) = (row_at(start), row_at(end.saturating_sub(1)))
+            && end_row <= cutoff
+            && end_row.saturating_sub(row) < usize::from(rows)
+        {
+            matched_row = Some(row);
+        }
+        search_from = start + normalized[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    if let Some(row) = matched_row {
+        screen.set_scrollback(start_offset.max(furthest.saturating_sub(row)));
+        true
+    } else {
+        screen.set_scrollback(original);
+        false
+    }
+}
+
+fn terminal_hint() -> Action {
+    Action::StatusNote("/terminal opens a regular terminal window".into())
+}
+
+fn close_pane_at(
+    state: &mut State,
+    tab_index: usize,
+    pane_index: usize,
+    actions: &mut Vec<Action>,
+) {
+    if tab_index >= state.tabs.len() || pane_index >= state.tabs[tab_index].panes.len() {
+        return;
+    }
+    let tab = &mut state.tabs[tab_index];
+    let pane = tab.panes.remove(pane_index);
+    actions.push(effect(Operation::Close(pane.id)));
+    if tab.panes.is_empty() {
+        let selected_tab = state.tab;
+        state.tabs.remove(tab_index);
+        state.tab = if tab_index < selected_tab {
+            selected_tab - 1
+        } else {
+            selected_tab.min(state.tabs.len().saturating_sub(1))
+        };
+        state.open = !state.tabs.is_empty();
+    } else {
+        if let Some(splits) = tab.splits.clone().without(pane.id) {
+            tab.splits = splits;
+        }
+        if tab.active > pane_index {
+            tab.active -= 1;
+        } else {
+            tab.active = tab.active.min(tab.panes.len() - 1);
+        }
+        tab.zoomed &= tab.panes.len() > 1;
+    }
+}
+
+fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
+    let mut actions = Vec::new();
+    match command.id.as_str() {
+        "terminal.toggle" => {
+            state.open = !state.open;
+            if state.open && state.tabs.is_empty() {
+                state.add_tab(cx, PaneKind::Chat);
+                actions.push(terminal_hint());
+            }
+        }
+        "terminal.grid" => {
+            let parsed = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|arg| !arg.is_empty())
+                .map(str::parse::<usize>);
+            if let Some(Err(_)) = parsed {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Use a positive chat count, for example /grid 6.".into(),
+                })];
+            }
+            let Some(count) = parsed.transpose().ok().flatten() else {
+                return vec![Action::OpenPicker(Spec {
+                    title: "Split the right side into how many chats? Type any count.".into(),
+                    kind: Kind::Input {
+                        initial: String::new(),
+                    },
+                    purpose: Purpose::Module {
+                        owner: "terminal",
+                        tag: "grid".into(),
+                    },
+                })];
+            };
+            arrange_grid(state, count, cx);
+            actions.push(terminal_hint());
+            actions.push(Action::Effect(Effect::SavePrefs));
+            let panes = state.tabs[state.tab].panes.len();
+            actions.push(Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: format!("{panes} chats on the right. Ctrl+Shift+B hides the main chat."),
+            }));
+        }
+        "terminal.broadcast" => {
+            if let Some(cmd) = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if cmd.eq_ignore_ascii_case("off") {
+                    state.broadcast = false;
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Sync input off.".into(),
+                    })];
+                }
+                if cmd.eq_ignore_ascii_case("on") {
+                    state.broadcast = true;
+                    return vec![Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "Sync input on. Typing goes to every shell.".into(),
+                    })];
+                }
+                let mut sent = 0usize;
+                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                    for pane in &mut tab.panes {
+                        if pane.ended || pane.kind == PaneKind::Chat {
+                            continue;
+                        }
+                        if pane.parser.is_some() {
+                            actions.push(effect(Operation::Write {
+                                pane: pane.id,
+                                bytes: format!("{cmd}\r").into_bytes(),
+                            }));
+                        } else {
+                            pane.pending_input = Some(cmd.to_owned());
+                        }
+                        sent += 1;
+                    }
+                }
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: if sent == 0 {
+                        "Open terminals first (e.g. /grid 4) before broadcasting.".into()
+                    } else {
+                        format!("Broadcasted `{cmd}` to {sent} pane(s).")
+                    },
+                }));
+                return actions;
+            }
+            state.broadcast = !state.broadcast;
+            return vec![Action::Notify(Notice {
+                level: NoticeLevel::Info,
+                text: if state.broadcast {
+                    "Sync input on. Typing goes to every shell.".into()
+                } else {
+                    "Sync input off.".into()
+                },
+            })];
+        }
+        "terminal.spawn" => {
+            let cmd = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let label = cmd
+                .as_deref()
+                .and_then(|c| c.split_whitespace().next())
+                .map(str::to_owned);
+            state.open = true;
+            if state.tabs.is_empty() {
+                let mut pane = state.pane(cx, PaneKind::Shell);
+                pane.label = label;
+                pane.pending_input = cmd;
+                state.tab = 0;
+                state.tabs.push(Tab {
+                    splits: Splits::Pane(pane.id),
+                    panes: vec![pane],
+                    active: 0,
+                    zoomed: false,
+                });
+            } else if state.tabs[state.tab].panes.len() < split_capacity(state, cx) {
+                let mut pane = state.pane(cx, PaneKind::Shell);
+                pane.label = label;
+                pane.pending_input = cmd;
+                let tab = &mut state.tabs[state.tab];
+                tab.panes.push(pane);
+                tab.active = tab.panes.len() - 1;
+                let ids: Vec<PaneId> = tab.panes.iter().map(|p| p.id).collect();
+                if let Some(splits) = Splits::grid(&ids) {
+                    tab.splits = splits;
+                }
+                tab.zoomed = false;
+            } else {
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!(
+                        "Maximum of {} panes that fit this terminal reached in this tab.",
+                        split_capacity(state, cx)
+                    ),
+                }));
+            }
+            actions.push(Action::Effect(Effect::SavePrefs));
+        }
+        "terminal.focusPane" => {
+            if let Some(index) = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.trim().parse::<usize>().ok())
+                .and_then(|index| index.checked_sub(1))
+                && let Some(tab) = state.tabs.get_mut(state.tab)
+                && index < tab.panes.len()
+            {
+                tab.active = index;
+                state.open = true;
+            } else {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Type the pane number after /pane, for example /pane 2.".into(),
+                })];
+            }
+        }
+        "terminal.renamePane" => {
+            if let Some(name) = command
+                .arg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(pane) = state.active() {
+                    pane.label = Some(name.to_owned());
+                }
+                return Vec::new();
+            }
+            let initial = state
+                .active()
+                .and_then(|pane| pane.label.clone())
+                .unwrap_or_default();
+            return vec![Action::OpenPicker(Spec {
+                title: "Rename active terminal pane".into(),
+                kind: Kind::Input { initial },
+                purpose: Purpose::Module {
+                    owner: "terminal",
+                    tag: "rename".into(),
+                },
+            })];
+        }
+        "terminal.new" | "terminal.newShell" => {
+            let kind = if command.id == "terminal.newShell" {
+                PaneKind::Shell
+            } else {
+                PaneKind::Chat
+            };
+            state.open = true;
+            state.add_tab(cx, kind);
+            actions.push(terminal_hint());
+        }
+        "terminal.stopAll" => {
+            let mut stopped = 0usize;
+            for tab_index in (0..state.tabs.len()).rev() {
+                let shell_panes: Vec<usize> = state.tabs[tab_index]
+                    .panes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pane)| pane.kind == PaneKind::Shell)
+                    .map(|(index, _)| index)
+                    .collect();
+                for pane_index in shell_panes.into_iter().rev() {
+                    close_pane_at(state, tab_index, pane_index, &mut actions);
+                    stopped += 1;
+                }
+            }
+            if state.tabs.is_empty() {
+                actions.push(Action::Focus(Focus::Composer));
+            }
+            actions.push(Action::Notify(hl_core::Notice {
+                level: hl_core::NoticeLevel::Info,
+                text: if stopped == 0 {
+                    "No background terminals running.".into()
+                } else {
+                    format!("Stopped {stopped} background terminal(s).")
+                },
+            }));
+        }
+        "terminal.split" | "terminal.splitDown" | "terminal.splitShell" => {
+            let axis = if command.id == "terminal.splitDown" {
+                SplitAxis::Rows
+            } else {
+                SplitAxis::Columns
+            };
+            let kind = if command.id == "terminal.splitShell" {
+                PaneKind::Shell
+            } else {
+                PaneKind::Chat
+            };
+            let fits = |tab: &Tab| {
+                let Some(area) = cx.layout.terminal.filter(|_| state.open) else {
+                    return !state.open;
+                };
+                let active = tab.panes[tab.active].id;
+                terminal_regions(
+                    area,
+                    &tab.splits,
+                    active,
+                    false,
+                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
+                )
+                .panes
+                .into_iter()
+                .find(|(id, _)| *id == active)
+                .is_some_and(|(_, pane_area)| match axis {
+                    SplitAxis::Columns => pane_area.width >= MIN_PANE_WIDTH,
+                    SplitAxis::Rows => pane_area.height >= MIN_PANE_HEIGHT,
+                })
+            };
+            let mut created = false;
+            if state.tabs.is_empty() {
+                state.add_tab(cx, kind);
+                created = true;
+            } else if let Some(tab) = state.tabs.get(state.tab)
+                && tab.panes.len() < split_capacity(state, cx)
+                && fits(tab)
+            {
+                let cwd = tab.panes[tab.active].cwd.clone();
+                let mut pane = state.pane(cx, kind);
+                pane.cwd = cwd;
+                let tab = &mut state.tabs[state.tab];
+                tab.splits.split(tab.panes[tab.active].id, pane.id, axis);
+                tab.active += 1;
+                tab.panes.insert(tab.active, pane);
+                tab.zoomed = false;
+                created = true;
+            }
+            if created {
+                actions.push(terminal_hint());
+            }
+            state.open = true;
+        }
+        "terminal.zoom" => {
+            if let Some(tab) = state.tabs.get_mut(state.tab)
+                && tab.panes.len() > 1
+            {
+                tab.zoomed = !tab.zoomed;
+            }
+        }
+        "terminal.focusLeft"
+        | "terminal.focusRight"
+        | "terminal.focusUp"
+        | "terminal.focusDown" => {
+            let direction = match command.id.as_str() {
+                "terminal.focusLeft" => Direction::Left,
+                "terminal.focusRight" => Direction::Right,
+                "terminal.focusUp" => Direction::Up,
+                _ => Direction::Down,
+            };
+            if let Some(tab) = state.tabs.get_mut(state.tab)
+                && let Some(area) = cx.layout.terminal
+            {
+                let active = tab.panes[tab.active].id;
+                let regions = terminal_regions(
+                    area,
+                    &tab.splits,
+                    active,
+                    false,
+                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
+                );
+                if let Some(id) = terminal_neighbor(&regions.panes, active, direction)
+                    && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
+                {
+                    tab.active = index;
+                }
+            }
+        }
+        "terminal.stopTask" => {
+            if let Some(id) = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.trim().parse::<u64>().ok())
+            {
+                let target = PaneId::from_number(id);
+                let mut found = false;
+                for tab_index in 0..state.tabs.len() {
+                    let Some(pane_index) = state.tabs[tab_index]
+                        .panes
+                        .iter()
+                        .position(|pane| pane.id == target && pane.kind == PaneKind::Shell)
+                    else {
+                        continue;
+                    };
+                    let tab = &mut state.tabs[tab_index];
+                    let pane = tab.panes.remove(pane_index);
+                    actions.push(effect(Operation::Close(pane.id)));
+                    if tab.panes.is_empty() {
+                        state.tabs.remove(tab_index);
+                        if tab_index < state.tab {
+                            state.tab -= 1;
+                        } else {
+                            state.tab = state.tab.min(state.tabs.len().saturating_sub(1));
+                        }
+                        state.open = !state.tabs.is_empty();
+                    } else {
+                        if let Some(splits) = tab.splits.clone().without(pane.id) {
+                            tab.splits = splits;
+                        }
+                        if pane_index < tab.active {
+                            tab.active -= 1;
+                        } else {
+                            tab.active = tab.active.min(tab.panes.len() - 1);
+                        }
+                        tab.zoomed &= tab.panes.len() > 1;
+                    }
+                    actions.push(Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: format!(
+                            "Stopped {}.",
+                            pane.label.unwrap_or_else(|| format!("Shell {id}"))
+                        ),
+                    }));
+                    found = true;
+                    break;
+                }
+                if !found {
+                    actions.push(Action::Notify(Notice {
+                        level: NoticeLevel::Info,
+                        text: "That background terminal is no longer running.".into(),
+                    }));
+                }
+            }
+        }
+        "terminal.search" => {
+            if !state.open
+                || state
+                    .active()
+                    .and_then(|pane| pane.parser.as_ref())
+                    .is_none()
+            {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Open a shell terminal before searching scrollback.".into(),
+                })];
+            }
+            return vec![Action::OpenPicker(Spec {
+                title: "Search terminal scrollback".into(),
+                kind: Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::Module {
+                    owner: "terminal",
+                    tag: "search".into(),
+                },
+            })];
+        }
+        "terminal.copy" => {
+            let active = state
+                .tabs
+                .get(state.tab)
+                .and_then(|tab| tab.panes.get(tab.active))
+                .map(|pane| pane.id);
+            let area = active.and_then(|active| {
+                panes(state, cx.layout)
+                    .into_iter()
+                    .find(|pane| pane.id == active)
+                    .map(|pane| pane.area)
+            });
+            let text = if state.open {
+                area.and_then(|area| {
+                    state
+                        .active()
+                        .and_then(|pane| pane.parser.as_ref())
+                        .map(|parser| {
+                            let rows = parser
+                                .screen()
+                                .rows(0, area.width)
+                                .take(usize::from(area.height))
+                                .collect::<Vec<_>>();
+                            let mut text = String::new();
+                            for (index, row) in rows.iter().enumerate() {
+                                if index > 0 && !parser.screen().row_wrapped((index - 1) as u16) {
+                                    text.push('\n');
+                                }
+                                text.push_str(row);
+                            }
+                            text.trim_end().to_owned()
+                        })
+                })
+                .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if text.trim().is_empty() {
+                actions.push(Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "The focused terminal has no visible text to copy.".into(),
+                }));
+            } else {
+                actions.push(Action::Effect(Effect::CopyText(text)));
+            }
+        }
+        "terminal.clear" => {
+            if !state.open {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Open a shell terminal before clearing it.".into(),
+                })];
+            }
+            let pane_count = state.tabs.get(state.tab).map_or(1, |tab| tab.panes.len());
+            if let Some(parser) = state.active().and_then(|pane| pane.parser.as_mut()) {
+                let (rows, cols) = parser.screen().size();
+                let (cursor_row, cursor_col) = parser.screen().cursor_position();
+                let application_cursor = parser.screen().application_cursor();
+                let bracketed_paste = parser.screen().bracketed_paste();
+                let mut cleared = vt100::Parser::new_with_callbacks(
+                    rows,
+                    cols,
+                    scrollback_for_panes(pane_count),
+                    Replies::default(),
+                );
+                if application_cursor {
+                    cleared.process(b"\x1b[?1h");
+                }
+                if bracketed_paste {
+                    cleared.process(b"\x1b[?2004h");
+                }
+                cleared.process(format!("\x1b[{};{}H", cursor_row + 1, cursor_col + 1).as_bytes());
+                *parser = cleared;
+            }
+        }
+        "terminal.close" => {
+            if state.tabs.get(state.tab).is_some() {
+                let pane_index = state.tabs[state.tab].active;
+                close_pane_at(state, state.tab, pane_index, &mut actions);
+            }
+        }
+        "terminal.selectTab" => {
+            if let Some(index) = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.parse::<usize>().ok())
+                .and_then(|index| index.checked_sub(1))
+                && index < state.tabs.len()
+            {
+                state.tab = index;
+            }
+        }
+        "terminal.selectPane" => {
+            if let Some(id) = command
+                .arg
+                .as_deref()
+                .and_then(|arg| arg.parse::<u64>().ok())
+                && let Some(tab) = state.tabs.get_mut(state.tab)
+                && let Some(index) = tab.panes.iter().position(|pane| pane.id == PaneId(id))
+            {
+                tab.active = index;
+            }
+        }
+        "terminal.nextTab" | "terminal.prevTab" => {
+            let count = state.tabs.len();
+            if count > 0 {
+                let step = if command.id == "terminal.nextTab" {
+                    1
+                } else {
+                    count - 1
+                };
+                state.tab = (state.tab + step) % count;
+            }
+        }
+        "terminal.nextPane" => {
+            if let Some(tab) = state.tabs.get_mut(state.tab) {
+                tab.active = (tab.active + 1) % tab.panes.len();
+            }
+        }
+        _ => return actions,
+    }
+    actions.push(Action::Focus(if state.open {
+        Focus::Terminal
+    } else {
+        Focus::Composer
+    }));
+    if state.open {
+        actions.extend(sync_layout(
+            state,
+            cx.layout.terminal,
+            cx.layout.terminal_dock,
+            cx.layout.chat_shown,
+        ));
+    }
+    actions
+}
+
+pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
+    match msg {
+        Msg::Command(cmd) => return command(state, &cmd, cx),
+        Msg::Layout(area) => {
+            return sync_layout(state, area, cx.layout.terminal_dock, cx.layout.chat_shown);
+        }
+        Msg::Picked { tag, value } if tag == "rename" => {
+            if let Some(pane) = state.active() {
+                let trimmed = value.trim();
+                pane.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+        }
+        Msg::Picked { tag, value } if tag == "search" => {
+            let found = state
+                .active()
+                .and_then(|pane| pane.parser.as_mut())
+                .is_some_and(|parser| search_scrollback(parser, value.trim()));
+            return vec![Action::Notify(Notice {
+                level: if found {
+                    NoticeLevel::Success
+                } else {
+                    NoticeLevel::Info
+                },
+                text: if found {
+                    "Terminal scrollback match found.".into()
+                } else {
+                    "No terminal scrollback match.".into()
+                },
+            })];
+        }
+        Msg::Picked { tag, value } if tag == "grid" => {
+            return command(state, &Command::with_arg("terminal.grid", value), cx);
+        }
+        Msg::Picked { .. } => {}
+        Msg::Run { cwd, command } => {
+            state.open = true;
+            let mut pane = state.pane(cx, PaneKind::Shell);
+            if let Some(dir) = cwd {
+                pane.cwd = Some(dir);
+            }
+            pane.label = command.split_whitespace().next().map(str::to_owned);
+            pane.pending_input = Some(command);
+            state.tab = state.tabs.len();
+            state.tabs.push(Tab {
+                splits: Splits::Pane(pane.id),
+                panes: vec![pane],
+                active: 0,
+                zoomed: false,
+            });
+            let mut actions = sync_layout(
+                state,
+                cx.layout.terminal,
+                cx.layout.terminal_dock,
+                cx.layout.chat_shown,
+            );
+            actions.push(Action::Focus(Focus::Terminal));
+            return actions;
+        }
+        Msg::Output { pane, bytes, len } => {
+            if let Some(parser) = state.by_id(pane).and_then(|pane| pane.parser.as_mut()) {
+                let consumed = len.min(bytes.len());
+                parser.process(&bytes[..consumed]);
+                let replies = std::mem::take(&mut parser.callbacks_mut().0);
+                let mut actions = vec![effect(Operation::Acknowledge { pane, bytes })];
+                if !replies.is_empty() {
+                    actions.push(effect(Operation::Write {
+                        pane,
+                        bytes: replies,
+                    }));
+                }
+                return actions;
+            }
+        }
+        Msg::Exited(pane) => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.ended = true;
+            }
+        }
+        Msg::Drained(_) => {}
+        Msg::Bind { pane, session } => {
+            if let Some(pane) = state.by_id(pane) {
+                pane.session = session;
+            }
+        }
+        Msg::Activate(id) => {
+            if let Some((index, tab)) = state
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .find(|(_, tab)| tab.panes.iter().any(|pane| pane.id == id))
+                && let Some(active) = tab.panes.iter().position(|pane| pane.id == id)
+            {
+                tab.active = active;
+                state.tab = index;
+            }
+        }
+        Msg::Key(key) => {
+            if state.broadcast {
+                let mut actions = Vec::new();
+                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                    for pane in &mut tab.panes {
+                        if !pane.ended
+                            && let Some(parser) = &mut pane.parser
+                            && let Some(bytes) =
+                                key_bytes(key, parser.screen().application_cursor())
+                        {
+                            parser.screen_mut().set_scrollback(0);
+                            actions.push(effect(Operation::Write {
+                                pane: pane.id,
+                                bytes,
+                            }));
+                        }
+                    }
+                }
+                return actions;
+            }
+            if let Some(pane) = state.active()
+                && !pane.ended
+                && let Some(parser) = &mut pane.parser
+                && let Some(bytes) = key_bytes(key, parser.screen().application_cursor())
+            {
+                parser.screen_mut().set_scrollback(0);
+                return vec![effect(Operation::Write {
+                    pane: pane.id,
+                    bytes,
+                })];
+            }
+        }
+        Msg::Paste(text) => {
+            if state.broadcast {
+                let mut actions = Vec::new();
+                if let Some(tab) = state.tabs.get_mut(state.tab) {
+                    for pane in &mut tab.panes {
+                        if !pane.ended
+                            && let Some(parser) = &mut pane.parser
+                        {
+                            let bytes = if parser.screen().bracketed_paste() {
+                                format!("\x1b[200~{text}\x1b[201~").into_bytes()
+                            } else {
+                                text.as_bytes().to_vec()
+                            };
+                            parser.screen_mut().set_scrollback(0);
+                            actions.push(effect(Operation::Write {
+                                pane: pane.id,
+                                bytes,
+                            }));
+                        }
+                    }
+                }
+                return actions;
+            }
+            if let Some(pane) = state.active()
+                && !pane.ended
+                && let Some(parser) = &mut pane.parser
+            {
+                let bytes = if parser.screen().bracketed_paste() {
+                    format!("\x1b[200~{text}\x1b[201~").into_bytes()
+                } else {
+                    text.into_bytes()
+                };
+                parser.screen_mut().set_scrollback(0);
+                return vec![effect(Operation::Write {
+                    pane: pane.id,
+                    bytes,
+                })];
+            }
+        }
+        Msg::Mouse(mouse) => {
+            if state.dragging || state.split_drag.is_some() {
+                match mouse.kind {
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if state.dragging {
+                            state.side_chat_width =
+                                Some(mouse.column.saturating_sub(cx.layout.header.x));
+                        } else if let Some(node) = state.split_drag {
+                            let left_border =
+                                has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown);
+                            let resized = cx.layout.terminal.is_some_and(|area| {
+                                state.tabs.get_mut(state.tab).is_some_and(|tab| {
+                                    tab.splits.resize_terminal(
+                                        area,
+                                        left_border,
+                                        node,
+                                        mouse.column,
+                                        mouse.row,
+                                    )
+                                })
+                            });
+                            if resized {
+                                return sync_layout(
+                                    state,
+                                    cx.layout.terminal,
+                                    cx.layout.terminal_dock,
+                                    cx.layout.chat_shown,
+                                );
+                            }
+                        }
+                    }
+                    MouseEventKind::Up(_) | MouseEventKind::Down(_) => {
+                        if state.dragging {
+                            state.dragging = false;
+                            return vec![Action::Effect(Effect::SavePrefs)];
+                        }
+                        state.split_drag = None;
+                    }
+                    _ => {}
+                }
+                return Vec::new();
+            }
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown)
+                && cx
+                    .layout
+                    .terminal
+                    .is_some_and(|area| mouse.column == area.x)
+            {
+                state.dragging = true;
+                return Vec::new();
+            }
+            if let Some(area) = cx.layout.terminal
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            {
+                if let Some((_, _, cmd)) = header_buttons(area, cx.layout.chat_shown)
+                    .into_iter()
+                    .find(|(rect, _, _)| ui::contains(*rect, mouse.column, mouse.row))
+                {
+                    return vec![Action::Command(Command::new(cmd))];
+                }
+                if let Some((index, _)) = terminal_tabs(area, state.tabs.len(), state.tab)
+                    .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
+                {
+                    return vec![Action::Command(Command::with_arg(
+                        "terminal.selectTab",
+                        (index + 1).to_string(),
+                    ))];
+                }
+                let hit = state.tabs.get(state.tab).and_then(|tab| {
+                    terminal_regions(
+                        area,
+                        &tab.splits,
+                        tab.panes[tab.active].id,
+                        tab.zoomed,
+                        has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
+                    )
+                    .dividers
+                    .into_iter()
+                    .find(|divider| ui::contains(divider.area, mouse.column, mouse.row))
+                    .map(|divider| divider.node)
+                });
+                if let Some(node) = hit {
+                    state.split_drag = Some(node);
+                    return Vec::new();
+                }
+            }
+            if let Some(area) = cx.layout.terminal
+                && let Some(tab) = state.tabs.get_mut(state.tab)
+                && let Some((id, _)) = terminal_regions(
+                    area,
+                    &tab.splits,
+                    tab.panes[tab.active].id,
+                    tab.zoomed,
+                    has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown),
+                )
+                .panes
+                .into_iter()
+                .find(|(_, rect)| ui::contains(*rect, mouse.column, mouse.row))
+                && let Some(index) = tab.panes.iter().position(|pane| pane.id == id)
+            {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    return vec![Action::Command(Command::with_arg(
+                        "terminal.selectPane",
+                        id.0.to_string(),
+                    ))];
+                } else if let Some(parser) = tab.panes[index].parser.as_mut() {
+                    let screen = parser.screen_mut();
+                    let offset = screen.scrollback();
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => screen.set_scrollback(offset.saturating_add(3)),
+                        MouseEventKind::ScrollDown => {
+                            screen.set_scrollback(offset.saturating_sub(3))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
+    let cursor = |c| format!("\x1b{}{c}", if application_cursor { 'O' } else { '[' });
+    let text = match key.code {
+        KeyCode::Enter => "\r".into(),
+        KeyCode::Backspace => "\x7f".into(),
+        KeyCode::Tab => "\t".into(),
+        KeyCode::BackTab => "\x1b[Z".into(),
+        KeyCode::Esc => "\x1b".into(),
+        KeyCode::Up => cursor('A'),
+        KeyCode::Down => cursor('B'),
+        KeyCode::Right => cursor('C'),
+        KeyCode::Left => cursor('D'),
+        KeyCode::Home => cursor('H'),
+        KeyCode::End => cursor('F'),
+        KeyCode::Insert => "\x1b[2~".into(),
+        KeyCode::Delete => "\x1b[3~".into(),
+        KeyCode::PageUp => "\x1b[5~".into(),
+        KeyCode::PageDown => "\x1b[6~".into(),
+        KeyCode::F(n @ 1..=4) => format!("\x1bO{}", char::from(b'P' + n - 1)),
+        KeyCode::F(n @ 5..=12) => {
+            let code = [15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)];
+            format!("\x1b[{code}~")
+        }
+        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            match c.to_ascii_uppercase() {
+                c @ ('@'..='_') => char::from(c as u8 & 0x1f).to_string(),
+                ' ' => "\0".into(),
+                '?' => "\x7f".into(),
+                _ => return None,
+            }
+        }
+        KeyCode::Char(c) => c.to_string(),
+        _ => return None,
+    };
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        bytes.push(0x1b);
+    }
+    bytes.extend_from_slice(text.as_bytes());
+    Some(bytes)
+}
+
+fn pane_name(pane: &Pane, cx: &ViewCx) -> String {
+    match pane.kind {
+        PaneKind::Shell => pane
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("Shell {}", pane.id.0)),
+        PaneKind::Chat => {
+            let session = pane.session.and_then(|id| cx.model.session(id));
+            let title = session.map_or_else(|| "New chat".to_owned(), |s| s.title.clone());
+            match session.and_then(|s| cx.model.account(s.account)) {
+                Some(account) => format!("{title} · {}", account.display_name()),
+                None => title,
+            }
+        }
+    }
+}
+
+fn terminal_color(color: vt100::Color) -> ratatui::style::Color {
+    match color {
+        vt100::Color::Default => ratatui::style::Color::Reset,
+        vt100::Color::Idx(index) => ratatui::style::Color::Indexed(index),
+        vt100::Color::Rgb(red, green, blue) => ratatui::style::Color::Rgb(red, green, blue),
+    }
+}
+
+fn render_screen(
+    screen: &vt100::Screen,
+    area: Rect,
+    buf: &mut Buffer,
+    show_cursor: bool,
+    cursor_style: Style,
+) {
+    for row in 0..area.height {
+        let Some(cells) = screen.row_cells(row) else {
+            continue;
+        };
+        for (col, screen_cell) in cells.take(usize::from(area.width)).enumerate() {
+            if !screen_cell.has_contents()
+                && screen_cell.fgcolor() == vt100::Color::Default
+                && screen_cell.bgcolor() == vt100::Color::Default
+                && !screen_cell.bold()
+                && !screen_cell.italic()
+                && !screen_cell.underline()
+                && !screen_cell.inverse()
+                && !screen_cell.dim()
+            {
+                continue;
+            }
+            let cell = &mut buf[(area.x + col as u16, area.y + row)];
+            cell.set_symbol(if screen_cell.has_contents() {
+                screen_cell.contents()
+            } else {
+                " "
+            });
+            let mut modifier = Modifier::empty();
+            if screen_cell.bold() {
+                modifier |= Modifier::BOLD;
+            }
+            if screen_cell.italic() {
+                modifier |= Modifier::ITALIC;
+            }
+            if screen_cell.underline() {
+                modifier |= Modifier::UNDERLINED;
+            }
+            if screen_cell.inverse() {
+                modifier |= Modifier::REVERSED;
+            }
+            if screen_cell.dim() {
+                modifier |= Modifier::DIM;
+            }
+            cell.set_style(
+                Style::reset()
+                    .fg(terminal_color(screen_cell.fgcolor()))
+                    .bg(terminal_color(screen_cell.bgcolor()))
+                    .add_modifier(modifier),
+            );
+        }
+    }
+    if !show_cursor || screen.hide_cursor() {
+        return;
+    }
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    let cursor_row =
+        cursor_row.saturating_add(u16::try_from(screen.scrollback()).unwrap_or(u16::MAX));
+    if cursor_row >= area.height || cursor_col >= area.width {
+        return;
+    }
+    let cell = &mut buf[(area.x + cursor_col, area.y + cursor_row)];
+    if screen
+        .cell(cursor_row, cursor_col)
+        .is_some_and(vt100::Cell::has_contents)
+    {
+        cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+    } else {
+        cell.set_symbol("█");
+        cell.set_style(cursor_style);
+    }
+}
+
+pub fn view(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
+    let focused = cx.focus == Focus::Terminal;
+    let Some(tab) = state.tabs.get(state.tab) else {
+        return;
+    };
+    let theme = cx.theme;
+    let style = theme.pair(Role::Text, Role::TerminalBg);
+    let shell = &tab.panes[tab.active];
+    let status = if shell.ended { " · Exited" } else { "" };
+    let zoom = if tab.zoomed { " · Zoomed" } else { "" };
+    let sync = if state.broadcast { " · SYNC" } else { "" };
+    let active_label = pane_name(shell, cx);
+    let title = format!(
+        " Terminal {}/{}{zoom}{sync}{status} · {active_label} · {} pane(s) ",
+        state.tab + 1,
+        state.tabs.len(),
+        tab.panes.len()
+    );
+    let buttons = header_buttons(area, cx.layout.chat_shown);
+    let tabs_right = buttons.first().map_or(area.right(), |(rect, _, _)| rect.x);
+    let room = usize::from(tabs_right.saturating_sub(area.x + 2));
+    let title: String = title.chars().take(room).collect();
+    let left_border = has_left_border(cx.layout.terminal_dock, cx.layout.chat_shown);
+    let borders = if left_border {
+        Borders::TOP | Borders::LEFT
+    } else {
+        Borders::TOP
+    };
+    Block::new()
+        .borders(borders)
+        .title(title)
+        .border_style(theme.fg(if focused || state.dragging {
+            Role::BorderFocus
+        } else {
+            Role::Border
+        }))
+        .style(style)
+        .render(area, buf);
+    let tabs_area = Rect::new(
+        area.x,
+        area.y,
+        tabs_right.saturating_sub(area.x),
+        area.height.min(1),
+    );
+    for (index, rect) in terminal_tabs(tabs_area, state.tabs.len(), state.tab) {
+        let style = if index == state.tab {
+            theme.pair(Role::SelectionFg, Role::SelectionBg)
+        } else {
+            style
+        };
+        buf.set_style(rect, style);
+        buf.set_stringn(
+            rect.x,
+            rect.y,
+            format!(" {} ", index + 1),
+            usize::from(rect.width),
+            style,
+        );
+    }
+    for (rect, label, _) in buttons {
+        buf.set_stringn(
+            rect.x,
+            rect.y,
+            label,
+            usize::from(rect.width),
+            theme.pair(Role::TextMuted, Role::HeaderBg),
+        );
+    }
+    let pane_count = tab.panes.len();
+    let regions = terminal_regions(area, &tab.splits, shell.id, tab.zoomed, left_border);
+    for divider in regions.dividers {
+        let symbol = match divider.axis {
+            SplitAxis::Columns => "│",
+            SplitAxis::Rows => "─",
+        };
+        let role = if state.split_drag == Some(divider.node) {
+            Role::BorderFocus
+        } else {
+            Role::Border
+        };
+        for y in divider.area.y..divider.area.bottom() {
+            for x in divider.area.x..divider.area.right() {
+                buf.set_stringn(x, y, symbol, 1, theme.fg(role));
+            }
+        }
+    }
+    for (id, rect) in regions.panes {
+        if rect.is_empty() {
+            continue;
+        }
+        let Some((pane_index, pane)) = tab.panes.iter().enumerate().find(|(_, pane)| pane.id == id)
+        else {
+            continue;
+        };
+        let is_active = id == shell.id;
+        if pane_has_header(pane.kind, pane_count, tab.zoomed, rect) {
+            let mark = if pane.ended {
+                "×"
+            } else if is_active && focused {
+                "●"
+            } else {
+                "○"
+            };
+            let name = pane_name(pane, cx);
+            let ended_note = if pane.ended { " · exited" } else { "" };
+            let sync_note = if state.broadcast && !pane.ended {
+                " · sync"
+            } else {
+                ""
+            };
+            let bar_style = if is_active && focused {
+                theme.pair(Role::SelectionFg, Role::SelectionBg)
+            } else if pane.ended {
+                theme.pair(Role::Error, Role::HeaderBg)
+            } else {
+                theme.pair(Role::TextMuted, Role::HeaderBg)
+            };
+            let bar = Rect::new(rect.x, rect.y, rect.width, 1);
+            buf.set_style(bar, bar_style);
+            buf.set_stringn(
+                rect.x,
+                rect.y,
+                format!(" {mark} [{}] {name}{ended_note}{sync_note}", pane_index + 1),
+                usize::from(rect.width),
+                bar_style,
+            );
+        }
+        let content = pane_content(pane.kind, pane_count, tab.zoomed, rect);
+        if content.is_empty() {
+            continue;
+        }
+        if let Some(parser) = &pane.parser {
+            render_screen(
+                parser.screen(),
+                content,
+                buf,
+                focused && is_active && !pane.ended && parser.screen().scrollback() == 0,
+                cx.theme.fg(Role::TextMuted),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Msg, Operation, PaneId, PaneKind, Replies, search_scrollback};
+    use crate::app::{Action, Effect, update};
+    use crate::testing::{booted, press, render, type_text};
+
+    #[test]
+    fn vt100_cells_preserve_unicode_and_combining_content() {
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process("e\u{301}🙂".as_bytes());
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "e\u{301}");
+        assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "🙂");
+        assert!(parser.screen().cell(0, 1).unwrap().is_wide());
+        assert!(parser.screen().cell(0, 2).unwrap().is_wide_continuation());
+
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        let text = format!("e{}", "\u{301}".repeat(8));
+        parser.process(text.as_bytes());
+        assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), text);
+    }
+
+    #[test]
+    fn a_shell_gets_cursor_position_reports_even_across_reads() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        assert!(render(&state).contains("Terminal 1/1"));
+        let output = |bytes: &[u8]| {
+            Action::Terminal(Msg::Output {
+                pane,
+                len: bytes.len(),
+                bytes: bytes.to_vec(),
+            })
+        };
+        assert_eq!(
+            update(&mut state, output(b"abc\x1b[6")),
+            vec![Effect::Terminal(Operation::Acknowledge {
+                pane,
+                bytes: b"abc\x1b[6".to_vec(),
+            })]
+        );
+        assert_eq!(
+            update(&mut state, output(b"n")),
+            vec![
+                Effect::Terminal(Operation::Acknowledge {
+                    pane,
+                    bytes: b"n".to_vec(),
+                }),
+                Effect::Terminal(Operation::Write {
+                    pane,
+                    bytes: b"\x1b[1;4R".to_vec(),
+                })
+            ]
+        );
+        assert!(render(&state).contains("abc"));
+        assert_eq!(
+            press(&mut state, "ctrl+w"),
+            vec![Effect::Terminal(Operation::Close(pane))]
+        );
+        assert!(!render(&state).contains("Terminal 1/1"));
+    }
+
+    #[test]
+    fn nested_splits_focus_and_zoom_the_shell_that_receives_input() {
+        let mut state = booted(120, 30);
+        let [Effect::Terminal(Operation::Spawn { pane: left, .. })] =
+            press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("expected the first shell");
+        };
+        let side_by_side = press(&mut state, "ctrl+alt+d");
+        let Some(&Effect::Terminal(Operation::Spawn {
+            pane: right, rows, ..
+        })) = side_by_side.last()
+        else {
+            panic!("expected the right shell");
+        };
+        let stacked = press(&mut state, "ctrl+shift+d");
+        assert!(
+            !stacked
+                .iter()
+                .any(|e| matches!(e, Effect::Terminal(Operation::Spawn { .. })))
+        );
+        assert!(stacked.iter().any(|e| matches!(
+            e,
+            Effect::Terminal(Operation::Resize { pane, rows: shorter, .. })
+                if *pane == right && *shorter < rows
+        )));
+        assert!(state.when_context().get("paneFocus"));
+        assert!(render(&state).contains("New chat"));
+        press(&mut state, "ctrl+alt+left");
+        assert_eq!(
+            press(&mut state, "x"),
+            vec![Effect::Terminal(Operation::Write {
+                pane: left,
+                bytes: b"x".to_vec()
+            })]
+        );
+        assert!(press(&mut state, "ctrl+shift+z").iter().any(
+            |e| matches!(e, Effect::Terminal(Operation::Resize { pane, .. }) if *pane == left)
+        ));
+        assert!(render(&state).contains("Zoomed"));
+        press(&mut state, "ctrl+alt+right");
+        assert_eq!(
+            press(&mut state, "x"),
+            vec![Effect::Terminal(Operation::Write {
+                pane: right,
+                bytes: b"x".to_vec()
+            })]
+        );
+    }
+
+    #[test]
+    fn exited_shells_keep_their_output_across_resizes() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 15,
+                bytes: b"finished output".to_vec(),
+            }),
+        );
+        let before = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| (parser.screen().size(), parser.screen().contents()));
+        update(&mut state, Action::Terminal(Msg::Exited(pane)));
+        update(&mut state, Action::Resize(60, 30));
+        let after = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| (parser.screen().size(), parser.screen().contents()));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn searching_scrollback_scrolls_to_the_match() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::new();
+        for index in 0..100 {
+            output.push_str(&format!("line{index:03}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Picked {
+                tag: "search".into(),
+                value: "line002".into(),
+            }),
+        );
+        let offset = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().scrollback());
+        assert!(offset.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn scrollback_search_matches_wrapped_text() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        parser.process(b"12345678needle\r\n");
+        assert!(search_scrollback(&mut parser, "needle"));
+    }
+
+    #[test]
+    fn scrollback_search_keeps_matches_inside_wrapped_output_visible() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 200, Replies::default());
+        parser.process(b"needleaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+        for _ in 0..20 {
+            parser.process(b"filler\r\n");
+        }
+        assert!(search_scrollback(&mut parser, "needle"));
+        assert!(
+            parser
+                .screen()
+                .rows(0, 10)
+                .any(|row| row.contains("needle"))
+        );
+    }
+
+    #[test]
+    fn scrollback_search_from_an_old_viewport_does_not_jump_to_newer_output() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 40, 200, Replies::default());
+        parser.process(b"needle-old\r\n");
+        for _ in 0..30 {
+            parser.process(b"filler\r\n");
+        }
+        parser.process(b"needle-new\r\n");
+        for _ in 0..30 {
+            parser.process(b"filler\r\n");
+        }
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert!(search_scrollback(&mut parser, "needle"));
+        let visible = parser.screen().rows(0, 40).collect::<Vec<_>>().join("\n");
+        assert!(visible.contains("needle-old"), "{visible}");
+        assert!(!visible.contains("needle-new"), "{visible}");
+    }
+
+    #[test]
+    fn scrollback_search_does_not_report_matches_ending_below_the_search_range() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 200, Replies::default());
+        let mut long = "a".repeat(38);
+        long.push_str("needle");
+        long.push_str(&"a".repeat(100));
+        parser.process(long.as_bytes());
+        parser.process(b"\r\n");
+        for _ in 0..20 {
+            parser.process(b"filler\r\n");
+        }
+        parser.screen_mut().set_scrollback(usize::MAX);
+        let furthest = parser.screen().scrollback();
+        let mut found = false;
+        for offset in 0..=furthest {
+            parser.screen_mut().set_scrollback(offset);
+            if search_scrollback(&mut parser, "needle") {
+                found = true;
+                let visible = parser.screen().rows(0, 10).collect::<String>();
+                assert!(visible.contains("needle"), "offset {offset}: {visible}");
+            }
+        }
+        assert!(found);
+    }
+
+    #[test]
+    fn scrollback_search_includes_overlapping_matches() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 1, 200, Replies::default());
+        parser.process(b"ababa\r\n");
+        for _ in 0..20 {
+            parser.process(b"filler\r\n");
+        }
+        parser.screen_mut().set_scrollback(usize::MAX);
+        let furthest = parser.screen().scrollback();
+        parser.screen_mut().set_scrollback(0);
+        assert!(search_scrollback(&mut parser, "aba"));
+        assert_eq!(parser.screen().scrollback(), furthest - 2);
+    }
+
+    #[test]
+    fn scrollback_search_matches_sigma_variants() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        parser.process("ς".as_bytes());
+        assert!(search_scrollback(&mut parser, "σ"));
+    }
+
+    #[test]
+    fn scrollback_search_does_not_invent_text_after_narrowing() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
+        let mut output = String::from("abcdefghijK\r\n");
+        for index in 0..10 {
+            output.push_str(&format!(" filler{index}\r\n"));
+        }
+        parser.process(output.as_bytes());
+        parser.screen_mut().set_size(3, 5);
+        assert!(!search_scrollback(&mut parser, "abcdefghijK"));
+        assert!(!search_scrollback(&mut parser, "eK"));
+        assert!(!search_scrollback(&mut parser, "fghijK"));
+    }
+
+    #[test]
+    fn scrollback_search_preserves_wrapped_text_after_widening() {
+        let mut parser = vt100::Parser::new_with_callbacks(3, 5, 20, Replies::default());
+        let mut output = String::from("abcdeX\r\n");
+        for index in 0..10 {
+            output.push_str(&format!(" filler{index}\r\n"));
+        }
+        parser.process(output.as_bytes());
+        parser.screen_mut().set_size(3, 10);
+        assert!(search_scrollback(&mut parser, "abcdeX"));
+    }
+
+    #[test]
+    fn widening_a_shell_reuses_scrollback_rows_at_the_new_width() {
+        let mut parser = vt100::Parser::new_with_callbacks(2, 5, 1, Replies::default());
+        for _ in 0..10 {
+            parser.process(b"abcde\r\n");
+        }
+        parser.screen_mut().set_size(2, 10);
+        for _ in 0..4 {
+            parser.process(b"0123456789\r\n");
+        }
+        assert!(
+            parser
+                .screen()
+                .rows(0, 10)
+                .any(|row| row.contains("0123456789"))
+        );
+    }
+
+    #[test]
+    fn copying_a_shell_copies_its_visible_text() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 7,
+                bytes: b"copy me".to_vec(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(text) if text.contains("copy me"))),
+            "{effects:?}"
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.close")),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn clearing_a_shell_discards_visible_text_and_scrollback() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 8,
+                bytes: b"clear me".to_vec(),
+            }),
+        );
+        let cursor_before = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .map(|parser| parser.screen().cursor_position());
+        press(&mut state, "alt+shift+k");
+        let cursor_after = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .map(|parser| parser.screen().cursor_position());
+        assert_eq!(cursor_after, cursor_before);
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn clearing_a_shell_preserves_terminal_input_modes() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 14,
+                bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.clear")),
+        );
+        let parser = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .expect("shell parser missing");
+        assert!(parser.screen().application_cursor());
+        assert!(parser.screen().bracketed_paste());
+    }
+
+    #[test]
+    fn clearing_a_closed_terminal_leaves_its_output_alone() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 7,
+                bytes: b"keep me".to_vec(),
+            }),
+        );
+        press(&mut state, "ctrl+t");
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.clear")),
+        );
+        press(&mut state, "ctrl+t");
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(text) if text.contains("keep me"))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn copying_a_shell_preserves_wrapped_lines() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let wrapped = "x".repeat(180);
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 9 + wrapped.len(),
+                bytes: format!("copy me\r\n{wrapped}").into_bytes(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(text) if text == &format!("copy me\n{wrapped}"))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn stop_all_closes_shells_but_keeps_chat_panes() {
+        let mut state = booted(120, 30);
+        let first = press(&mut state, "ctrl+alt+d");
+        let second = press(&mut state, "ctrl+alt+d");
+        let shells: Vec<PaneId> = first
+            .iter()
+            .chain(&second)
+            .filter_map(|effect| match effect {
+                Effect::Terminal(Operation::Spawn { pane, .. }) => Some(*pane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shells.len(), 2, "{first:?} {second:?}");
+        press(&mut state, "ctrl+shift+d");
+        let chats = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .filter(|pane| pane.kind == PaneKind::Chat)
+            .count();
+        assert!(chats > 0);
+
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.stopAll")),
+        );
+        let closed: Vec<PaneId> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Terminal(Operation::Close(pane)) => Some(*pane),
+                _ => None,
+            })
+            .collect();
+        for shell in shells {
+            assert!(closed.contains(&shell), "{closed:?}");
+        }
+        assert_eq!(closed.len(), 2, "{closed:?}");
+        let tab = &state.terminal.tabs[state.terminal.tab];
+        assert_eq!(tab.panes.len(), chats);
+        assert!(tab.panes.iter().all(|pane| pane.kind == PaneKind::Chat));
+        assert!(state.terminal.open);
+    }
+
+    #[test]
+    fn scrollback_is_budgeted_across_dense_terminal_grids() {
+        assert_eq!(super::scrollback_for_panes(1), super::SCROLLBACK);
+        assert_eq!(super::scrollback_for_panes(8), super::SCROLLBACK);
+        assert_eq!(super::scrollback_for_panes(32), 512);
+        assert_eq!(super::scrollback_for_panes(1024), 100);
+    }
+
+    #[test]
+    fn dense_grids_fit_the_available_terminal_space() {
+        let area = ratatui::layout::Rect::new(0, 0, 64, 32);
+        assert_eq!(super::pane_capacity(area), 15);
+        assert_eq!(super::fitted_grid_columns(12, area), 3);
+
+        let mut state = booted(160, 34);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg("terminal.grid", "12")),
+        );
+        let tab = &state.terminal.tabs[state.terminal.tab];
+        assert_eq!(tab.panes.len(), 12);
+        let screen = render(&state);
+        assert!(screen.contains("[12] New chat"), "{screen}");
+    }
+
+    #[test]
+    fn the_grid_opens_hyperlattice_panes_and_sync_input_reaches_only_shells() {
+        let mut state = booted(160, 34);
+        press(&mut state, "ctrl+shift+g");
+        assert!(render(&state).contains("Type any count"));
+        type_text(&mut state, "4");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::Terminal(Operation::Spawn { .. })))
+        );
+        assert!(state.layout.chat_shown);
+        assert_eq!(
+            state.layout.terminal_dock,
+            crate::layout::TerminalDock::Right
+        );
+        let screen = render(&state);
+        for pane in 1..=4 {
+            assert!(screen.contains(&format!("[{pane}] New chat")), "{screen}");
+        }
+        assert!(!screen.contains("Shell 1"));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg("terminal.grid", "2")),
+        );
+        let screen = render(&state);
+        assert!(screen.contains("[2] New chat") && !screen.contains("[3]"));
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::with_arg("terminal.grid", "4")),
+        );
+
+        press(&mut state, "ctrl+shift+b");
+        assert!(!state.layout.chat_shown);
+        assert!(render(&state).contains("+ Chat"));
+        assert!(state.when_context().get("paneFocus"));
+
+        let spawned = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.splitShell")),
+        );
+        let [Effect::Terminal(Operation::Spawn { pane: shell, .. })] = spawned[..] else {
+            panic!("splitting with a shell did not spawn one: {spawned:?}");
+        };
+        press(&mut state, "ctrl+alt+s");
+        assert!(render(&state).contains("SYNC"));
+        assert_eq!(
+            press(&mut state, "z"),
+            vec![Effect::Terminal(Operation::Write {
+                pane: shell,
+                bytes: b"z".to_vec()
+            })]
+        );
+
+        press(&mut state, "ctrl+shift+b");
+        assert!(state.layout.chat_shown);
+        assert!(render(&state).contains("Ask Codex work anything"));
+    }
+}
