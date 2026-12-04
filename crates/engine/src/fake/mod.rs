@@ -862,8 +862,13 @@ impl World {
                     text: format!("{name} connected via {}.", method.short_label()),
                 }));
             }
+            EngineCommand::LoadHistory { session } => {
+                if self.sessions.iter().any(|meta| meta.id == session) {
+                    let events = self.histories.get(&session).cloned().unwrap_or_default();
+                    self.emit(EngineEvent::History { session, events });
+                }
+            }
             EngineCommand::RefreshPromptCommands { .. }
-            | EngineCommand::LoadHistory { .. }
             | EngineCommand::OpenInCli { .. }
             | EngineCommand::LaunchEnded { .. }
             | EngineCommand::Shutdown => {}

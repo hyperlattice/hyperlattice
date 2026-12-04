@@ -38,6 +38,15 @@ Hyperlattice imports the 200 most recent chats from each store:
 
 `hyperlattice --engine fake` runs the demo engine with sample chats instead.
 
+List imported chats without opening the interface, newest first:
+
+```sh
+hyperlattice sessions
+hyperlattice sessions --json
+```
+
+The plain output is tab-separated: session id, account slug, then title. `--json` prints one object per line with the id, title, account, provider, project id/name/root, folder, branch, update time, and archive state. Add `--archived` to include archived chats. Use `--account <slug-or-provider>` to list only chats owned by one account or provider, and `--project <name-id-or-folder>` to list chats in one project. `--search <text>` case-insensitively searches transcript contents concurrently (`--jobs 1..32`, default 8) and includes a match count in JSON rows.
+
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,
 `$\alpha_i^2$` displays as αᵢ² and `$e^x$` as eˣ. The transcript draws Greek letters, operators, arrows,
