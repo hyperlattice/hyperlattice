@@ -7,7 +7,7 @@ use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
 use std::io::{IsTerminal, Write, stdin, stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
 
@@ -64,7 +64,7 @@ enum CliCommand {
     Completion {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
-        #[arg(long, help = "Install completions for bash or fish")]
+        #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
     },
     #[command(about = "Add or connect an account (provider name or account slug)")]
@@ -162,6 +162,111 @@ async fn main() -> Result<()> {
     runtime::run(engine, paths, live, launch).await
 }
 
+fn backup_file(path: &Path, label: &str) -> Result<Option<PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let Some(file_name) = path.file_name() else {
+        bail!("{label} path has no file name");
+    };
+    let mut backup_name = file_name.to_os_string();
+    backup_name.push(".backup");
+    let backup = (0..100)
+        .map(|index| {
+            if index == 0 {
+                path.with_file_name(backup_name.clone())
+            } else {
+                let mut numbered = backup_name.clone();
+                numbered.push(format!(".{index}"));
+                path.with_file_name(numbered)
+            }
+        })
+        .find(|path| !path.exists())
+        .ok_or_else(|| eyre!("too many {label} backups"))?;
+    std::fs::copy(path, &backup)?;
+    eprintln!("Existing {} were backed up to {}.", label, backup.display());
+    Ok(Some(backup))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| eyre!("path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn zsh_quote(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+}
+
+fn zsh_completion_block(path: &Path) -> String {
+    format!(
+        "# >>> Hyperlattice completions >>>\nif (( ! ${{+functions[compdef]}} )); then\n  autoload -Uz compinit\n  compinit\nfi\nsource \"{}\"\n# <<< Hyperlattice completions <<<\n",
+        zsh_quote(path)
+    )
+}
+
+fn update_zsh_profile(profile: &Path, completion: &Path) -> Result<bool> {
+    const BEGIN: &str = "# >>> Hyperlattice completions >>>";
+    const END: &str = "# <<< Hyperlattice completions <<<";
+    let block = zsh_completion_block(completion);
+    let existing = std::fs::read_to_string(profile).unwrap_or_default();
+    if existing.contains(&block) {
+        return Ok(false);
+    }
+    let mut out = Vec::new();
+    let mut lines = existing.lines();
+    let mut replaced = false;
+    while let Some(line) = lines.next() {
+        if line != BEGIN {
+            out.push(line.to_owned());
+            continue;
+        }
+        if replaced {
+            bail!(
+                "multiple Hyperlattice completion blocks in {}",
+                profile.display()
+            );
+        }
+        out.extend(block.lines().map(str::to_owned));
+        let mut closed = false;
+        for following in lines.by_ref() {
+            if following == END {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            bail!(
+                "unfinished Hyperlattice completion block in {}",
+                profile.display()
+            );
+        }
+        replaced = true;
+    }
+    if !replaced {
+        if !out.is_empty() && out.last().is_some_and(|line| !line.is_empty()) {
+            out.push(String::new());
+        }
+        out.extend(block.lines().map(str::to_owned));
+    }
+    let mut updated = out.join("\n");
+    updated.push('\n');
+    if updated == existing {
+        return Ok(false);
+    }
+    backup_file(profile, "shell profile")?;
+    atomic_write(profile, updated.as_bytes())?;
+    Ok(true)
+}
+
 fn install_completion(
     shell: clap_complete::Shell,
     completer: &'static dyn clap_complete::env::EnvCompleter,
@@ -188,7 +293,11 @@ fn install_completion(
             .join("fish")
             .join("completions")
             .join("hyperlattice.fish"),
-        _ => bail!("automatic completion installation is available for bash and fish"),
+        clap_complete::Shell::Zsh => xdg_data
+            .join("zsh")
+            .join("site-functions")
+            .join("_hyperlattice"),
+        _ => bail!("automatic completion installation is available for bash, fish, and zsh"),
     };
     let mut registration = Vec::new();
     completer.write_registration(
@@ -198,42 +307,31 @@ fn install_completion(
         "hyperlattice",
         &mut registration,
     )?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| eyre!("completion path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
     if let Ok(existing) = std::fs::read(&path)
         && existing != registration
-        && let Some(file_name) = path.file_name()
     {
-        let mut backup_name = file_name.to_os_string();
-        backup_name.push(".backup");
-        let backup = (0..100)
-            .map(|index| {
-                if index == 0 {
-                    path.with_file_name(backup_name.clone())
-                } else {
-                    let mut numbered = backup_name.clone();
-                    numbered.push(format!(".{index}"));
-                    path.with_file_name(numbered)
-                }
-            })
-            .find(|path| !path.exists())
-            .ok_or_else(|| eyre!("too many completion backups"))?;
-        std::fs::copy(&path, &backup)?;
-        eprintln!(
-            "Existing completions were backed up to {}.",
-            backup.display()
+        backup_file(&path, "completions")?;
+    }
+    atomic_write(&path, &registration)?;
+    let profile = if shell == clap_complete::Shell::Zsh {
+        let profile = home.join(".zshrc");
+        update_zsh_profile(&profile, &path)?;
+        Some(profile)
+    } else {
+        None
+    };
+    if let Some(profile) = profile {
+        println!(
+            "Installed completions at {} and registered them in {}. Open a new shell to use them.",
+            path.display(),
+            profile.display()
+        );
+    } else {
+        println!(
+            "Installed completions at {}. Open a new shell to use them.",
+            path.display()
         );
     }
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(&registration)?;
-    file.as_file().sync_all()?;
-    file.persist(&path).map_err(|error| error.error)?;
-    println!(
-        "Installed completions at {}. Open a new shell to use them.",
-        path.display()
-    );
     Ok(())
 }
 
