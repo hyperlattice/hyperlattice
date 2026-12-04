@@ -141,4 +141,48 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn modules_register_only_the_namespaces_they_own() {
+        let cases: &[(&str, Vec<CommandSpec>, &[&str])] = &[
+            (
+                "app",
+                app::commands(),
+                &[
+                    "app",
+                    "session",
+                    "project",
+                    "turn",
+                    "permission",
+                    "focus",
+                    "usage",
+                    "accounts",
+                    "chat",
+                    "git",
+                ],
+            ),
+            ("sidebar", sidebar::commands(), &["sidebar"]),
+            ("transcript", transcript::commands(), &["transcript"]),
+            ("composer", composer::commands(), &["composer"]),
+            ("dialog", dialog::commands(), &["dialog"]),
+            ("inspector", inspector::commands(), &["inspector"]),
+            ("palette", palette::commands(), &["palette"]),
+            ("terminal", terminal::commands(), &["terminal"]),
+            ("settings", settings::commands(), &["settings"]),
+            ("review", review::commands(), &["review"]),
+            ("notices", notices::commands(), &["notices"]),
+            ("help", help::commands(), &["help"]),
+            ("tree", tree::commands(), &["session"]),
+        ];
+        for (module, specs, namespaces) in cases {
+            for spec in specs {
+                let namespace = spec.id.split('.').next().unwrap_or_default();
+                assert!(
+                    namespaces.contains(&namespace),
+                    "{module} registers {} outside its namespaces",
+                    spec.id
+                );
+            }
+        }
+    }
 }
