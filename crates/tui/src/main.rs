@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{LoginMethod, ProviderId};
 use hl_engine::accounts;
@@ -60,6 +60,11 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(about = "Print shell completions", visible_alias = "completions")]
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
         target: String,
@@ -81,25 +86,33 @@ enum CliCommand {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
-    if let Some(CliCommand::Login {
-        target,
-        label,
-        method,
-        api_key,
-        folder,
-    }) = args.command
-    {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-        return run_cli_login(
-            paths.data,
-            adopt_defaults,
+    match args.command {
+        Some(CliCommand::Completion { shell }) => {
+            let mut command = Args::command();
+            let name = command.get_name().to_owned();
+            clap_complete::generate(shell, &mut command, name, &mut stdout());
+            return Ok(());
+        }
+        Some(CliCommand::Login {
             target,
             label,
             method,
             api_key,
             folder,
-        )
-        .await;
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return run_cli_login(
+                paths.data,
+                adopt_defaults,
+                target,
+                label,
+                method,
+                api_key,
+                folder,
+            )
+            .await;
+        }
+        None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");

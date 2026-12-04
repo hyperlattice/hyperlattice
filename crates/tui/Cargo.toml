@@ -12,6 +12,7 @@ workspace = true
 arboard.workspace = true
 chrono.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 eyre.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
