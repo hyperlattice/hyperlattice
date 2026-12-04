@@ -231,21 +231,20 @@ pub fn run(
 
 fn install_agent(name: &str) -> Result<(), String> {
     let status = match name {
-        "codex" => {
-            if find_executable("npm").is_none() {
-                return Err("npm is not installed".into());
-            }
-            Command::new("npm")
-                .args(["install", "-g", "@openai/codex"])
-                .status()
-        }
+        "codex" => install_script(
+            "https://chatgpt.com/codex/install.sh",
+            "https://chatgpt.com/codex/install.ps1",
+            "sh",
+        ),
         "claude" => install_script(
             "https://claude.ai/install.sh",
             "https://claude.ai/install.ps1",
+            "bash",
         ),
         "devin" => install_script(
             "https://cli.devin.ai/install.sh",
             "https://static.devin.ai/cli/setup.ps1",
+            "bash",
         ),
         _ => return Err("unknown agent CLI".into()),
     }
@@ -264,10 +263,11 @@ fn install_agent(name: &str) -> Result<(), String> {
 fn install_script(
     unix: &'static str,
     _windows: &'static str,
+    shell: &'static str,
 ) -> io::Result<std::process::ExitStatus> {
     Command::new("sh")
         .arg("-c")
-        .arg(format!("curl -fsSL {unix} | bash"))
+        .arg(format!("curl -fsSL {unix} | {shell}"))
         .status()
 }
 
@@ -275,6 +275,7 @@ fn install_script(
 fn install_script(
     _unix: &'static str,
     windows: &'static str,
+    _shell: &'static str,
 ) -> io::Result<std::process::ExitStatus> {
     Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
