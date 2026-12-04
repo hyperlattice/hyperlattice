@@ -2241,7 +2241,13 @@ impl Live {
             }
             Job::History(session, result) => match result {
                 Ok(events) => self.emit(EngineEvent::History { session, events }),
-                Err(error) => self.notice(NoticeLevel::Warning, error),
+                Err(error) => {
+                    self.emit(EngineEvent::HistoryError {
+                        session,
+                        error: error.clone(),
+                    });
+                    self.notice(NoticeLevel::Warning, error);
+                }
             },
             Job::PromptCommands(session, commands) => {
                 if self.sessions.contains_key(&session) {
@@ -2699,6 +2705,28 @@ mod tests {
             events,
         };
         (data, live, event_rx, notice_rx)
+    }
+
+    #[test]
+    fn history_errors_include_the_session() {
+        let (_data, mut live, mut events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async {}));
+        let session = SessionId::random();
+        live.complete(Job::History(session, Err("missing history".into())));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            EngineEvent::HistoryError {
+                session,
+                error: "missing history".into()
+            }
+        );
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            EngineEvent::Notice(Notice {
+                level: NoticeLevel::Warning,
+                ..
+            })
+        ));
     }
 
     fn codex_rewind_fixture(

@@ -247,6 +247,10 @@ pub enum EngineEvent {
         session: SessionId,
         events: Vec<AgentEvent>,
     },
+    HistoryError {
+        session: SessionId,
+        error: String,
+    },
     Agent {
         session: SessionId,
         event: AgentEvent,

@@ -290,6 +290,10 @@ async fn main() -> Result<()> {
                             pending.insert(next.id, next);
                         }
                     }
+                    Ok(Some(EngineEvent::HistoryError { session, error })) => {
+                        let _ = engine.commands.send(EngineCommand::Shutdown);
+                        bail!("failed to load history for {session}: {error}");
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => bail!("engine stopped while exporting sessions"),
                     Err(_) => bail!("exporting sessions timed out"),
@@ -377,6 +381,10 @@ async fn main() -> Result<()> {
                         session: id,
                         events,
                     })) if id == meta.id => break events,
+                    Ok(Some(EngineEvent::HistoryError { session: id, error })) if id == meta.id => {
+                        let _ = engine.commands.send(EngineCommand::Shutdown);
+                        bail!("failed to load history for {id}: {error}");
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => bail!("engine stopped while loading the session"),
                     Err(_) => bail!("loading the session timed out"),
@@ -545,6 +553,10 @@ async fn main() -> Result<()> {
                                     .send(EngineCommand::LoadHistory { session: next.id })?;
                                 pending.insert(next.id);
                             }
+                        }
+                        Ok(Some(EngineEvent::HistoryError { session, error })) => {
+                            let _ = engine.commands.send(EngineCommand::Shutdown);
+                            bail!("failed to load history for {session}: {error}");
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => bail!("engine stopped while searching sessions"),
