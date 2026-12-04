@@ -176,10 +176,15 @@ async fn main() -> Result<()> {
 
 fn needs_guided_setup(paths: &Paths, adopt: bool) -> bool {
     let profiles = accounts::Profiles::load(paths.data.clone(), adopt);
-    !profiles
+    if profiles
         .accounts()
         .iter()
         .any(|record| profiles.credentials_present(record.id))
+    {
+        return false;
+    }
+    let report = setup::collect(paths, adopt);
+    !report.accounts.iter().any(|account| account.signed_in)
 }
 
 fn env_api_key() -> Option<String> {
