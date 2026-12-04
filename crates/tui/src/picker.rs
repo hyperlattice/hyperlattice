@@ -70,6 +70,8 @@ pub enum Purpose {
     GlobalSearch,
     GlobalSearchResult,
     UnarchiveSession,
+    ComparePrompt,
+    Compare,
     RenameSession(SessionId),
     DeleteSession(SessionId),
     FinishWorktree(SessionId),

@@ -12,11 +12,12 @@ use chrono::{DateTime, Duration, Utc};
 use hl_core::{
     Attachment, EngineCommand, Notice, NoticeLevel, SessionId, SessionSetting, SessionStatus,
 };
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Margin, Rect};
+use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use std::cell::RefCell;
@@ -72,6 +73,22 @@ struct InputRenderCache {
     width: u16,
     height: u16,
     input: TextArea<'static>,
+    frame: Option<RenderedInput>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RenderKey {
+    style: Style,
+    cursor: Style,
+    cursor_line: Style,
+    selection: Style,
+}
+
+#[derive(Clone, Debug)]
+struct RenderedInput {
+    key: RenderKey,
+    before: Vec<Cell>,
+    after: Vec<Cell>,
 }
 
 #[derive(Clone, Debug)]
@@ -2496,9 +2513,11 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
             width: editor.width,
             height: editor.height,
             input,
+            frame: None,
         });
     }
-    let input = &mut cache.as_mut().expect("input cache initialized").input;
+    let cache = cache.as_mut().expect("input cache initialized");
+    let input = &mut cache.input;
     input.set_style(cx.theme.pair(Role::Text, Role::ComposerBg));
     input.set_cursor_style(if focused {
         cx.theme.pair(Role::Bg, Role::Text)
@@ -2513,7 +2532,42 @@ fn render_input(state: &State, cx: &ViewCx, editor: Rect, buf: &mut Buffer) {
     } else {
         input.set_placeholder_text("");
     }
+    let key = RenderKey {
+        style: input.style(),
+        cursor: input.cursor_style(),
+        cursor_line: input.cursor_line_style(),
+        selection: input.selection_style(),
+    };
+    let cacheable = !input.is_empty() && editor.intersection(buf.area) == editor;
+    if cacheable
+        && let Some(frame) = &cache.frame
+        && frame.key == key
+        && region_cells(buf, editor).eq(frame.before.chunks(usize::from(editor.width)))
+    {
+        for (row, cells) in region_rows(editor).zip(frame.after.chunks(usize::from(editor.width))) {
+            let start = buf.index_of(editor.x, row);
+            buf.content[start..start + cells.len()].clone_from_slice(cells);
+        }
+        return;
+    }
+    let before = cacheable.then(|| region_cells(buf, editor).flatten().cloned().collect());
     (&*input).render(editor, buf);
+    cache.frame = before.map(|before| RenderedInput {
+        key,
+        before,
+        after: region_cells(buf, editor).flatten().cloned().collect(),
+    });
+}
+
+fn region_rows(area: Rect) -> std::ops::Range<u16> {
+    area.top()..area.bottom()
+}
+
+fn region_cells(buf: &Buffer, area: Rect) -> impl Iterator<Item = &[Cell]> {
+    region_rows(area).map(move |row| {
+        let start = buf.index_of(area.x, row);
+        &buf.content[start..start + usize::from(area.width)]
+    })
 }
 
 const NEWLINE_HINT: &str = "Alt+Enter new line";
@@ -2814,7 +2868,7 @@ struct SlashEntry {
 
 fn slash_usage(name: &str) -> &'static str {
     match name {
-        "side" | "steer" | "queue" => " <prompt>",
+        "side" | "steer" | "queue" | "compare" => " <prompt>",
         "research" => " <topic>",
         "grid" => " <count>",
         "compact" => " [instructions]",
@@ -2844,6 +2898,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("fork", "session.fork"),
     ("clone", "session.clone"),
     ("side", "session.side"),
+    ("compare", "session.compare"),
     ("rewind", "session.rewind"),
     ("compact", "session.compact"),
     ("recap", "session.recap"),
@@ -3330,6 +3385,74 @@ mod tests {
         SessionStatus, StopReason,
     };
     use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+
+    #[test]
+    fn a_cached_composer_frame_matches_a_fresh_render() {
+        use crate::app::AppState;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::Buffer;
+        type Step = fn(&mut AppState);
+        fn draw(terminal: &mut Terminal<TestBackend>, state: &AppState) -> Buffer {
+            terminal
+                .draw(|frame| crate::app::view(state, frame))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        }
+        fn fresh(steps: &[Step]) -> Buffer {
+            let mut state = booted(120, 40);
+            for step in steps {
+                step(&mut state);
+            }
+            let (width, height) = state.size;
+            draw(
+                &mut Terminal::new(TestBackend::new(width, height)).unwrap(),
+                &state,
+            )
+        }
+        let steps: [Step; 5] = [
+            |state| {
+                update(state, Action::Focus(Focus::Transcript));
+            },
+            |state| {
+                update(state, Action::Focus(Focus::Composer));
+                update(state, Action::Paste("abcdefghij ".repeat(400)));
+            },
+            |state| {
+                update(state, Action::Focus(Focus::Transcript));
+            },
+            |state| {
+                update(state, Action::Focus(Focus::Composer));
+                type_text(state, "xyz");
+            },
+            |state| {
+                update(state, Action::Resize(90, 30));
+            },
+        ];
+        let mut warm = booted(120, 40);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut previous = draw(&mut terminal, &warm);
+        assert_eq!(draw(&mut terminal, &warm), previous);
+        assert_eq!(fresh(&[]), previous);
+        for (done, step) in steps.iter().enumerate() {
+            step(&mut warm);
+            if warm.size
+                != (
+                    terminal.backend().buffer().area.width,
+                    terminal.backend().buffer().area.height,
+                )
+            {
+                terminal = Terminal::new(TestBackend::new(warm.size.0, warm.size.1)).unwrap();
+                draw(&mut terminal, &warm);
+            }
+            let frame = draw(&mut terminal, &warm);
+            assert_ne!(frame, previous, "step {done} changes the frame");
+            assert_eq!(draw(&mut terminal, &warm), frame);
+            assert_eq!(frame, fresh(&steps[..=done]), "step {done}");
+            previous = frame;
+        }
+        assert!(render(&warm).contains("xyz"));
+    }
 
     #[test]
     fn the_footer_opens_the_active_accounts_model_picker() {
