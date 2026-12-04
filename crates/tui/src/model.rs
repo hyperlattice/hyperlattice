@@ -40,6 +40,7 @@ pub struct Model {
     pub configs: HashMap<SessionId, SessionConfig>,
     pub goals: HashMap<SessionId, SessionGoal>,
     pub transcripts: HashMap<SessionId, Transcript>,
+    cleared_histories: HashSet<SessionId>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
     pub spend: HashMap<AccountId, TokenSpend>,
@@ -113,6 +114,7 @@ impl Model {
             configs: HashMap::new(),
             goals: HashMap::new(),
             transcripts: HashMap::new(),
+            cleared_histories: HashSet::new(),
             prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
             spend: HashMap::new(),
@@ -253,6 +255,7 @@ impl Model {
                 self.refresh_attention(session);
             }
             EngineEvent::SessionCleared { session } => {
+                self.cleared_histories.insert(session);
                 self.transcripts.insert(session, Transcript::default());
                 self.token_usage.remove(&session);
                 self.goals.remove(&session);
@@ -261,11 +264,20 @@ impl Model {
                 self.status.insert(session, SessionStatus::Idle);
             }
             EngineEvent::History { session, events } => {
+                if self.cleared_histories.contains(&session) {
+                    return;
+                }
                 let mut transcript = Transcript::default();
                 for event in events {
                     transcript.apply_owned(event);
                 }
-                self.transcripts.insert(session, transcript);
+                let replace = self.transcripts.get(&session).is_none_or(|existing| {
+                    existing.items.len() <= transcript.items.len()
+                        && transcript.items[..existing.items.len()] == existing.items[..]
+                });
+                if replace {
+                    self.transcripts.insert(session, transcript);
+                }
                 self.refresh_attention(session);
             }
             EngineEvent::Launch(_) | EngineEvent::LoginLink { .. } => {}
@@ -712,5 +724,42 @@ mod tests {
 
         model.apply(EngineEvent::SessionRemoved(session_id));
         assert!(model.session(session_id).is_none());
+    }
+
+    #[test]
+    fn stale_history_does_not_overwrite_live_or_cleared_transcripts() {
+        let id = SessionId::from_u128(1);
+        let mut model = Model::new(Utc::now());
+        let history = |events| EngineEvent::History {
+            session: id,
+            events,
+        };
+
+        model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
+        model.apply(EngineEvent::Agent {
+            session: id,
+            event: AgentEvent::UserMessage("live".into()),
+        });
+        model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
+        let items = &model.transcripts[&id].items;
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "live"))
+        );
+
+        model.apply(history(vec![
+            AgentEvent::UserMessage("old".into()),
+            AgentEvent::UserMessage("live".into()),
+            AgentEvent::TextDelta("external".into()),
+        ]));
+        let items = &model.transcripts[&id].items;
+        assert!(items.iter().any(
+            |item| matches!(item, crate::transcript::Item::Assistant(text) if text == "external")
+        ));
+
+        model.apply(EngineEvent::SessionCleared { session: id });
+        model.apply(history(vec![AgentEvent::UserMessage("old".into())]));
+        assert!(model.transcripts[&id].items.is_empty());
     }
 }
