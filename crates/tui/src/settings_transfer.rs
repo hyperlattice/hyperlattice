@@ -87,6 +87,7 @@ pub fn export(paths: &Paths, output: &Path, force: bool) -> io::Result<usize> {
 }
 
 pub fn import(paths: &Paths, input: &Path, force: bool) -> io::Result<usize> {
+    recover_incomplete_import(paths)?;
     let bytes = read_limited(input, MAX_BUNDLE_BYTES)?;
     let bundle: Bundle = serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -132,7 +133,6 @@ pub fn import(paths: &Paths, input: &Path, force: bool) -> io::Result<usize> {
         let contents = portable_contents(&file.path, contents)?;
         decoded.push((target, contents));
     }
-    recover_incomplete_import(paths)?;
     write_with_rollback(paths, &decoded)?;
     Ok(decoded.len())
 }
@@ -263,6 +263,7 @@ fn target_path(paths: &Paths, exported: &str) -> io::Result<PathBuf> {
             return Err(unsafe_path());
         }
     }
+    let root = root.canonicalize().unwrap_or_else(|_| root.clone());
     Ok(root.join(rest))
 }
 
@@ -316,6 +317,16 @@ fn write_with_rollback(paths: &Paths, files: &[(PathBuf, Vec<u8>)]) -> io::Resul
         rollback_prepared(&mut prepared);
         let _ = fs::remove_file(journal_path(paths));
         return result;
+    }
+    #[cfg(unix)]
+    for item in &prepared {
+        if let Some(parent) = item.target.parent()
+            && let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all())
+        {
+            rollback_prepared(&mut prepared);
+            let _ = fs::remove_file(journal_path(paths));
+            return Err(error);
+        }
     }
     if let Err(error) = write_journal(paths, "completing", &prepared) {
         rollback_prepared(&mut prepared);
