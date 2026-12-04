@@ -207,16 +207,32 @@ fn install_missing(
     (report, error)
 }
 
-pub fn run(
+pub struct RunOptions {
+    pub check_only: bool,
+    pub json: bool,
+    pub install: bool,
+    pub strict: bool,
+    pub pause_before_launch: bool,
+}
+
+pub fn run(paths: Paths, adopt: bool, options: RunOptions) -> io::Result<()> {
+    let report = collect(&paths, adopt);
+    run_with_report(paths, adopt, options, report)
+}
+
+pub fn run_with_report(
     paths: Paths,
     adopt: bool,
-    check_only: bool,
-    json: bool,
-    install: bool,
-    strict: bool,
-    pause_before_launch: bool,
+    options: RunOptions,
+    mut report: SetupReport,
 ) -> io::Result<()> {
-    let mut report = collect(&paths, adopt);
+    let RunOptions {
+        check_only,
+        json,
+        install,
+        strict,
+        pause_before_launch,
+    } = options;
     let mut install_error = None;
     if install {
         let (updated, error) = install_missing(&report, &paths, adopt);

@@ -128,11 +128,13 @@ async fn main() -> Result<()> {
             return Ok(setup::run(
                 paths,
                 adopt_defaults,
-                check,
-                json,
-                install,
-                strict,
-                false,
+                setup::RunOptions {
+                    check_only: check,
+                    json,
+                    install,
+                    strict,
+                    pause_before_launch: false,
+                },
             )?);
         }
         None => {}
@@ -141,16 +143,22 @@ async fn main() -> Result<()> {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
     }
     let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-    if default_paths && live_engine && needs_guided_setup(&paths, adopt_defaults) {
+    if default_paths
+        && live_engine
+        && let Some(report) = guided_setup_report(&paths, adopt_defaults)
+    {
         eprintln!("No signed-in agent accounts were found. Starting guided setup first.");
-        setup::run(
+        setup::run_with_report(
             paths.clone(),
             adopt_defaults,
-            false,
-            false,
-            false,
-            false,
-            true,
+            setup::RunOptions {
+                check_only: false,
+                json: false,
+                install: false,
+                strict: false,
+                pause_before_launch: true,
+            },
+            report,
         )?;
     }
     runtime::install_panic_hook();
@@ -183,17 +191,17 @@ async fn main() -> Result<()> {
     runtime::run(engine, paths, live, launch).await
 }
 
-fn needs_guided_setup(paths: &Paths, adopt: bool) -> bool {
+fn guided_setup_report(paths: &Paths, adopt: bool) -> Option<setup::SetupReport> {
     let profiles = accounts::Profiles::load(paths.data.clone(), adopt);
     if profiles
         .accounts()
         .iter()
         .any(|record| profiles.credentials_present(record.id))
     {
-        return false;
+        return None;
     }
     let report = setup::collect(paths, adopt);
-    !report.accounts.iter().any(|account| account.signed_in)
+    (!report.accounts.iter().any(|account| account.signed_in)).then_some(report)
 }
 
 fn env_api_key() -> Option<String> {
