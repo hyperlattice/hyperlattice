@@ -1681,10 +1681,8 @@ fn resolve_slash_command(
     target: Option<SessionId>,
 ) -> Option<Command> {
     let rest = text.strip_prefix('/')?;
-    let (name, arg) = match rest.split_once(char::is_whitespace) {
-        Some((name, arg)) => (name, Some(arg.trim()).filter(|s| !s.is_empty())),
-        None => (rest, None),
-    };
+    let (name, tail) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+    let arg = Some(tail.trim()).filter(|s| !s.is_empty());
     let mut entry = SLASH_NAMES
         .iter()
         .chain(SLASH_ALIASES)
@@ -1698,6 +1696,8 @@ fn resolve_slash_command(
     if let Some(arg) = arg {
         if entry.command.id == "composer.slash" {
             entry.command.arg = Some(format!("{} {arg}", entry.name));
+        } else if entry.command.id == "composer.saveTemplate" {
+            entry.command.arg = Some(tail.trim_start_matches([' ', '\t']).trim_end().to_owned());
         } else if entry.command.arg.is_none() {
             entry.command.arg = Some(arg.to_owned());
         }
@@ -5321,6 +5321,24 @@ mod tests {
                 (format!("{prefix}one"), "First body".into()),
                 (format!("{prefix}two"), "Second body".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn save_template_with_text_below_a_bare_slash_line_asks_for_a_name() {
+        let mut state = booted(100, 30);
+        press(&mut state, "alt+4");
+        type_text(&mut state, "/save-template");
+        press(&mut state, "alt+enter");
+        type_text(&mut state, "Review the diff");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("Save prompt template as"));
+        assert!(templates(&state).is_empty());
+        type_text(&mut state, "review");
+        assert_eq!(press(&mut state, "enter"), vec![Effect::SavePrefs]);
+        assert_eq!(
+            templates(&state),
+            vec![("review".into(), "Review the diff".into())]
         );
     }
 }
