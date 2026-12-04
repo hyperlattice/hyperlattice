@@ -3054,6 +3054,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 vec![Action::Command(Command::with_arg("accounts.remove", value))]
             }
             "composer" => vec![Action::Composer(composer::Msg::Picked { tag, value })],
+            "sidebar" => vec![Action::Sidebar(sidebar::Msg::Picked { tag, value })],
             "settings" => vec![Action::Settings(settings::Msg::Picked { tag, value })],
             "tree" => vec![Action::Tree(tree::Msg::Picked { tag, value })],
             "terminal" => vec![Action::Terminal(terminal::Msg::Picked { tag, value })],

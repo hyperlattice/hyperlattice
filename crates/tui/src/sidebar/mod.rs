@@ -1,9 +1,13 @@
 use crate::app::{Action, Effect, Focus, UpdateCx, ViewCx};
 use crate::commands::{Command, CommandSpec};
 use crate::model::{Model, StatusMark};
+use crate::picker::{self, Purpose};
 use crate::prefs::Prefs;
 use crate::{theme::Role, ui};
-use hl_core::{AccountId, AccountSlot, ProjectId, SessionId, UsageState};
+use hl_core::{
+    AccountId, AccountSlot, EngineCommand, Notice, NoticeLevel, ProjectId, SessionId,
+    SessionStatus, UsageState,
+};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
@@ -14,6 +18,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 const INITIAL_SESSIONS: usize = 10;
+const ARCHIVE_READ: &str = "archive-read";
 
 #[derive(Clone, Debug)]
 pub struct State {
@@ -69,6 +74,7 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Reveal(SessionId),
+    Picked { tag: String, value: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +215,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "sidebar.group",
             "Sidebar: switch between projects and accounts",
         ),
+        ("sidebar.archiveRead", "Sidebar: archive read idle chats"),
     ]
     .into_iter()
     .map(|(id, title)| CommandSpec::new(id, title))
@@ -242,6 +249,86 @@ pub fn write_prefs(state: &State, prefs: &mut Prefs) {
 
 fn cmd(id: &str, arg: impl ToString) -> Action {
     Action::Command(Command::with_arg(id, arg.to_string()))
+}
+
+fn notify(level: NoticeLevel, text: impl Into<String>) -> Action {
+    Action::Notify(Notice {
+        level,
+        text: text.into(),
+    })
+}
+
+fn chats(count: usize) -> String {
+    if count == 1 {
+        "1 chat".to_owned()
+    } else {
+        format!("{count} chats")
+    }
+}
+
+fn read_idle_chats(state: &State, cx: &UpdateCx) -> Vec<SessionId> {
+    let model = cx.model;
+    model
+        .sessions()
+        .filter(|meta| !meta.archived)
+        .map(|meta| meta.id)
+        .filter(|&id| {
+            model.status_of(id) == SessionStatus::Idle
+                && model.attention(id).is_none()
+                && !model.unread.contains(&id)
+                && !model.attention_pending.contains(&id)
+                && model.active != Some(id)
+                && cx.active != Some(id)
+                && !state.pinned.contains(&id)
+        })
+        .collect()
+}
+
+fn no_read_idle_chats() -> Vec<Action> {
+    vec![notify(NoticeLevel::Info, "No read idle chats to archive.")]
+}
+
+fn confirm_archive_read(state: &State, cx: &UpdateCx) -> Vec<Action> {
+    let candidates = read_idle_chats(state, cx);
+    if candidates.is_empty() {
+        return no_read_idle_chats();
+    }
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!(
+            "Archive {} read idle {}?",
+            candidates.len(),
+            if candidates.len() == 1 {
+                "chat"
+            } else {
+                "chats"
+            }
+        ),
+        kind: picker::Kind::List(vec![
+            picker::Item::new("cancel", "Cancel"),
+            picker::Item::new("archive", "Archive them"),
+        ]),
+        purpose: Purpose::Module {
+            owner: "sidebar",
+            tag: ARCHIVE_READ.into(),
+        },
+    })]
+}
+
+fn archive_read(state: &State, cx: &UpdateCx) -> Vec<Action> {
+    let candidates = read_idle_chats(state, cx);
+    if candidates.is_empty() {
+        return no_read_idle_chats();
+    }
+    let count = candidates.len();
+    let mut actions: Vec<Action> = candidates
+        .into_iter()
+        .map(|session| Action::Effect(Effect::Engine(EngineCommand::ArchiveSession { session })))
+        .collect();
+    actions.push(notify(
+        NoticeLevel::Success,
+        format!("Archived {}. /unarchive restores them.", chats(count)),
+    ));
+    actions
 }
 
 fn row_command(row: Row) -> Action {
@@ -491,6 +578,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     }
                 }
             }
+            "sidebar.archiveRead" => return confirm_archive_read(state, cx),
             "sidebar.context" if cx.layout.sidebar.is_some() => {
                 if let Some(&target) = rows.get(selected)
                     && !menu_items(target).is_empty()
@@ -503,6 +591,11 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
             _ => {}
         },
+        Msg::Picked { tag, value } => {
+            if tag == ARCHIVE_READ && value == "archive" {
+                return archive_read(state, cx);
+            }
+        }
         Msg::Reveal(session) => {
             let row = Row::Session(session);
             state.cursor = rows.contains(&row).then_some(row).or_else(|| {
@@ -1286,5 +1379,185 @@ mod tests {
         assert!(!crate::settings::captures_input(&state.settings));
         update(&mut state, click(usage));
         assert!(crate::settings::captures_input(&state.settings));
+    }
+
+    fn archived_by(effects: &[Effect]) -> std::collections::HashSet<hl_core::SessionId> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Engine(hl_core::EngineCommand::ArchiveSession { session }) => {
+                    Some(*session)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn set_status(
+        state: &mut crate::app::AppState,
+        session: hl_core::SessionId,
+        status: hl_core::SessionStatus,
+    ) {
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionStatus { session, status });
+    }
+
+    struct ArchiveReadSetup {
+        state: crate::app::AppState,
+        excluded: Vec<hl_core::SessionId>,
+        candidates: std::collections::HashSet<hl_core::SessionId>,
+    }
+
+    fn archive_read_setup() -> ArchiveReadSetup {
+        use hl_core::SessionStatus;
+        let mut state = booted(120, 30);
+        let active = state.model.active.unwrap();
+        let all: Vec<_> = state.model.sessions().map(|meta| meta.id).collect();
+        for &session in &all {
+            set_status(&mut state, session, SessionStatus::Idle);
+        }
+        state.model.unread.clear();
+        state.model.attention_pending.clear();
+        let others: Vec<_> = sessions_in_order(&state.sidebar, &state.model)
+            .into_iter()
+            .filter(|&session| session != active)
+            .collect();
+        let [running, waiting, failed, unread, pinned, archived] = others[..6] else {
+            panic!("the fixture has enough chats");
+        };
+        set_status(&mut state, running, SessionStatus::Running);
+        set_status(&mut state, waiting, SessionStatus::WaitingPermission);
+        set_status(&mut state, failed, SessionStatus::Failed);
+        state.model.acknowledge_failure(failed);
+        state.model.unread.insert(unread);
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("sidebar.pin", pinned.to_string())),
+        );
+        let mut meta = state.model.session(archived).unwrap().clone();
+        meta.archived = true;
+        state
+            .model
+            .apply(hl_core::EngineEvent::SessionUpserted(meta));
+        let excluded = vec![active, running, waiting, failed, unread, pinned, archived];
+        let candidates = all
+            .into_iter()
+            .filter(|session| !excluded.contains(session))
+            .collect();
+        ArchiveReadSetup {
+            state,
+            excluded,
+            candidates,
+        }
+    }
+
+    #[test]
+    fn archive_read_confirms_then_archives_only_read_idle_chats() {
+        let ArchiveReadSetup {
+            mut state,
+            excluded,
+            candidates,
+        } = archive_read_setup();
+        assert!(!candidates.is_empty());
+        type_text(&mut state, "/archive-read");
+        let effects = press(&mut state, "enter");
+        assert!(archived_by(&effects).is_empty());
+        assert!(crate::picker::captures_input(&state.picker));
+        assert!(render(&state).contains(&format!("Archive {} read idle chats?", candidates.len())));
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        let archived = archived_by(&effects);
+        assert_eq!(archived, candidates);
+        for session in excluded {
+            assert!(!archived.contains(&session));
+        }
+    }
+
+    #[test]
+    fn cancelling_archive_read_archives_nothing() {
+        let ArchiveReadSetup { mut state, .. } = archive_read_setup();
+        update(
+            &mut state,
+            Action::Command(Command::new("sidebar.archiveRead")),
+        );
+        assert!(crate::picker::captures_input(&state.picker));
+        let effects = press(&mut state, "enter");
+        assert!(archived_by(&effects).is_empty());
+        assert!(!crate::picker::captures_input(&state.picker));
+    }
+
+    #[test]
+    fn archive_read_recomputes_candidates_when_confirmed() {
+        let ArchiveReadSetup {
+            mut state,
+            mut candidates,
+            ..
+        } = archive_read_setup();
+        update(
+            &mut state,
+            Action::Command(Command::new("sidebar.archiveRead")),
+        );
+        let mut changed = candidates.iter().copied().take(2);
+        let became_unread = changed.next().unwrap();
+        let became_running = changed.next().unwrap();
+        state.model.unread.insert(became_unread);
+        set_status(&mut state, became_running, hl_core::SessionStatus::Running);
+        candidates.remove(&became_unread);
+        candidates.remove(&became_running);
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert_eq!(archived_by(&effects), candidates);
+    }
+
+    #[test]
+    fn archive_read_with_no_candidates_only_reports_it() {
+        let ArchiveReadSetup {
+            mut state,
+            candidates,
+            ..
+        } = archive_read_setup();
+        for session in candidates {
+            state.model.unread.insert(session);
+        }
+        let effects = update(
+            &mut state,
+            Action::Command(Command::new("sidebar.archiveRead")),
+        );
+        assert!(archived_by(&effects).is_empty());
+        assert!(!crate::picker::captures_input(&state.picker));
+        assert!(render(&state).contains("No read idle chats to archive."));
+    }
+
+    #[test]
+    fn chats_archived_in_bulk_come_back_through_unarchive() {
+        let ArchiveReadSetup {
+            mut state,
+            candidates,
+            ..
+        } = archive_read_setup();
+        update(
+            &mut state,
+            Action::Command(Command::new("sidebar.archiveRead")),
+        );
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        let restored = *archived_by(&effects).iter().next().unwrap();
+        for session in candidates {
+            let mut meta = state.model.session(session).unwrap().clone();
+            meta.archived = true;
+            state
+                .model
+                .apply(hl_core::EngineEvent::SessionUpserted(meta));
+        }
+        assert_eq!(
+            update(
+                &mut state,
+                Action::Command(Command::with_arg("session.unarchive", restored.to_string())),
+            ),
+            vec![Effect::Engine(hl_core::EngineCommand::UnarchiveSession {
+                session: restored
+            })]
+        );
     }
 }
