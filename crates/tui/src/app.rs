@@ -2173,8 +2173,9 @@ fn pump_pending_global_search(state: &mut AppState, loaded: Option<SessionId>) -
         .pending_global_search
         .take()
         .expect("pending global search");
+    let wait_incomplete = !pending.waiting.is_empty();
     state.last_global_search = Some(pending.query.clone());
-    open_global_search(state, &pending.query)
+    open_global_search(state, &pending.query, wait_incomplete)
 }
 
 fn start_global_search(state: &mut AppState, query: &str) -> Vec<Action> {
@@ -2186,7 +2187,7 @@ fn start_global_search(state: &mut AppState, query: &str) -> Vec<Action> {
         .collect();
     if missing.is_empty() {
         state.last_global_search = Some(query.to_owned());
-        return open_global_search(state, query);
+        return open_global_search(state, query, false);
     }
     state
         .search_preloaded_histories
@@ -2208,9 +2209,9 @@ fn start_global_search(state: &mut AppState, query: &str) -> Vec<Action> {
     actions
 }
 
-fn open_global_search(state: &AppState, query: &str) -> Vec<Action> {
+fn open_global_search(state: &AppState, query: &str, allow_empty: bool) -> Vec<Action> {
     let items = global_search_results(state, query);
-    if items.is_empty() {
+    if items.is_empty() && !allow_empty {
         return vec![notice(
             NoticeLevel::Info,
             format!("No chats match {query:?}."),
@@ -5261,6 +5262,47 @@ mod tests {
             }),
         );
         assert!(render(&state).contains("Chats matching"));
+    }
+
+    #[test]
+    fn search_all_keeps_empty_results_open_for_late_history() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        let title = state
+            .model
+            .session(target)
+            .expect("target session")
+            .title
+            .clone();
+        state.model.transcripts.remove(&target);
+
+        type_text(&mut state, "/search-all zxqneedle");
+        press(&mut state, "enter");
+        let expired = state.model.now + Duration::seconds(3);
+        update(&mut state, Action::Tick(expired));
+        assert!(render(&state).contains("Chats matching"));
+        assert!(render(&state).contains("No options"));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: target,
+                events: vec![AgentEvent::UserMessage(
+                    "zxqneedle arrived after the deadline".into(),
+                )],
+            }),
+        );
+        update(
+            &mut state,
+            Action::Tick(expired + Duration::milliseconds(200)),
+        );
+        let screen = render(&state);
+        assert!(screen.contains(&title), "{screen}");
+        assert!(
+            screen.contains("zxqneedle arrived after the deadline"),
+            "{screen}"
+        );
     }
 
     #[test]
