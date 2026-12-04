@@ -137,6 +137,7 @@ pub fn run(
     install: bool,
 ) -> io::Result<()> {
     let mut report = collect(&paths, adopt);
+    let mut install_error = None;
     if install {
         let missing: Vec<&'static str> = report
             .tools
@@ -152,13 +153,32 @@ pub fn run(
             }
         }
         report = collect(&paths, adopt);
+        let missing: Vec<&str> = report
+            .tools
+            .iter()
+            .filter(|tool| !tool.found)
+            .map(|tool| tool.name)
+            .collect();
+        if !missing.is_empty() {
+            install_error = Some(format!(
+                "could not install missing agent CLIs: {}",
+                missing.join(", ")
+            ));
+        }
     }
     if json {
         let text = serde_json::to_string_pretty(&report).map_err(io::Error::other)?;
         println!("{text}");
-        return Ok(());
+        return if let Some(error) = install_error {
+            Err(io::Error::other(error))
+        } else {
+            Ok(())
+        };
     }
     print!("{}", render(&report));
+    if let Some(error) = install_error {
+        return Err(io::Error::other(error));
+    }
     if check_only || !stdin().is_terminal() || !stdout().is_terminal() {
         return Ok(());
     }
