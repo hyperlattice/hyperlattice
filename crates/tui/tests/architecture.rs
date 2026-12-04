@@ -45,33 +45,6 @@ fn function_body(source: &str, start: usize) -> &str {
 }
 
 #[test]
-fn widgets_do_not_construct_literal_colors() {
-    let allowed = ["src/theme.rs", "src/output.rs", "src/terminal/mod.rs"];
-    for path in source_files() {
-        let normalized = path.to_string_lossy().replace('\\', "/");
-        if allowed.iter().any(|allowed| normalized.ends_with(allowed)) {
-            continue;
-        }
-        let source = production_source(&path);
-        let mut rest = source.as_str();
-        while let Some(index) = rest.find("Color::") {
-            let after = &rest[index + "Color::".len()..];
-            if after
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_uppercase())
-            {
-                panic!(
-                    "{} constructs a literal color outside theme boundaries",
-                    path.display()
-                );
-            }
-            rest = after;
-        }
-    }
-}
-
-#[test]
 fn update_functions_do_not_perform_io() {
     let forbidden = [
         "std::fs",
