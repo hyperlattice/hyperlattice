@@ -157,13 +157,17 @@ pub fn run(
         for name in &missing {
             eprintln!("Installing {name}...");
         }
-        let results: Vec<_> = std::thread::scope(|scope| {
-            let jobs: Vec<_> = missing
-                .iter()
-                .map(|name| scope.spawn(|| install_agent(name)))
-                .collect();
-            jobs.into_iter().map(|job| job.join().unwrap()).collect()
-        });
+        let results: Vec<_> = if cfg!(windows) {
+            missing.iter().map(|name| install_agent(name)).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = missing
+                    .iter()
+                    .map(|name| scope.spawn(|| install_agent(name)))
+                    .collect();
+                jobs.into_iter().map(|job| job.join().unwrap()).collect()
+            })
+        };
         for (name, result) in missing.into_iter().zip(results) {
             match result {
                 Ok(()) => eprintln!("{name} installed."),
