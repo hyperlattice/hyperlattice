@@ -450,6 +450,10 @@ async fn main() -> Result<()> {
                                 pending.insert(next.id);
                             }
                         }
+                        Ok(Some(EngineEvent::HistoryError { session, error })) => {
+                            let _ = engine.commands.send(EngineCommand::Shutdown);
+                            bail!("failed to load history for {session}: {error}");
+                        }
                         Ok(Some(_)) => {}
                         Ok(None) => bail!("engine stopped while searching sessions"),
                         Err(_) => bail!("searching sessions timed out"),

@@ -352,7 +352,9 @@ impl Model {
                 }
                 self.refresh_attention(session);
             }
-            EngineEvent::Launch(_) | EngineEvent::LoginLink { .. } => {}
+            EngineEvent::Launch(_)
+            | EngineEvent::LoginLink { .. }
+            | EngineEvent::HistoryError { .. } => {}
             EngineEvent::Agent { session, event } => {
                 let needs_input = matches!(
                     &event,
