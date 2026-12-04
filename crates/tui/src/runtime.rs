@@ -1303,7 +1303,6 @@ fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
                 }
                 if !entry.is_empty()
                     && let Ok(path) = std::str::from_utf8(&entry)
-                    && cwd.join(path).is_file()
                 {
                     paths.push(path.to_owned());
                 }
@@ -1320,6 +1319,15 @@ fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
     }
     let status = child.wait().ok()?;
     (stopped_at_limit || status.success()).then_some(paths)
+}
+
+fn scans_project_dir(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    !name.starts_with('.')
+        && !matches!(
+            name.as_ref(),
+            "target" | "node_modules" | "vendor" | "dist" | "build" | "out"
+        )
 }
 
 fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
@@ -1342,7 +1350,7 @@ fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
                     continue;
                 };
                 let path = entry.path();
-                if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+                if kind.is_dir() && scans_project_dir(&entry.file_name()) {
                     dirs.push_back(path);
                 } else if kind.is_file()
                     && let Some(path) = path.strip_prefix(cwd).ok().and_then(Path::to_str)
@@ -2813,6 +2821,22 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|path| root.join(path).is_file()));
         assert!(project_files(&root).unwrap().contains(&"a.txt".to_owned()));
+    }
+
+    #[test]
+    fn fallback_project_file_scan_skips_generated_dependency_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("node_modules/package")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("node_modules/package/index.js"), "dependency").unwrap();
+        std::fs::write(root.join("target/debug/app"), "build output").unwrap();
+        std::fs::write(root.join("src/main.rs"), "source").unwrap();
+        let files = project_files(root).unwrap();
+        assert!(files.contains(&"src/main.rs".to_owned()));
+        assert!(!files.iter().any(|path| path.starts_with("node_modules")));
+        assert!(!files.iter().any(|path| path.starts_with("target")));
     }
 
     #[test]
