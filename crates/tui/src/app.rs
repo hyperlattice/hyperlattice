@@ -1822,6 +1822,7 @@ fn compare_created(state: &mut AppState, session: SessionId, account: AccountId)
         compare.accounts.remove(index);
     }
     let mut actions = Vec::new();
+    state.model.transcripts.entry(session).or_default();
     if !compare.selected {
         compare.selected = true;
         actions.push(Action::SelectSession(session));
@@ -5180,6 +5181,58 @@ mod tests {
                 .iter()
                 .any(|command| matches!(command, EngineCommand::Prompt { .. })),
             "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn compare_fills_an_existing_grid_and_keeps_every_prompt_in_its_transcript() {
+        let mut state = booted(220, 50);
+        let project = state.model.active_session().unwrap().project;
+        update(
+            &mut state,
+            Action::Command(Command::with_arg("terminal.grid", "2")),
+        );
+        let target = state.target_pane().expect("grid focuses a pane");
+        assert_eq!(target.kind, terminal::PaneKind::Chat);
+        assert!(target.session.is_none());
+        type_text(&mut state, "/compare explain the retry loop");
+        press(&mut state, "enter");
+        press(&mut state, "down");
+        let creates = compare_creates(&press(&mut state, "enter"));
+        assert_eq!(creates.len(), 4);
+        let created: Vec<SessionId> = (0..4).map(|i| SessionId::from_u128(0xE0 + i)).collect();
+        for (index, (account, project)) in creates.iter().enumerate() {
+            let effects = update(
+                &mut state,
+                Action::Engine(EngineEvent::SessionUpserted(compare_session(
+                    0xE0 + index as u128,
+                    *account,
+                    *project,
+                ))),
+            );
+            assert!(
+                !engine_commands(&effects)
+                    .iter()
+                    .any(|command| matches!(command, EngineCommand::LoadHistory { .. })),
+                "{effects:?}"
+            );
+        }
+        assert!(creates.iter().all(|(_, created)| *created == project));
+        let shown: Vec<SessionId> = terminal::panes(&state.terminal, &state.layout)
+            .into_iter()
+            .filter_map(|pane| pane.session)
+            .chain(state.model.active)
+            .collect();
+        for session in &created {
+            assert!(
+                shown.contains(session),
+                "{session:?} not shown in {shown:?}"
+            );
+        }
+        assert!(
+            render(&state).contains("explain the retry loop"),
+            "{}",
+            render(&state)
         );
     }
 
