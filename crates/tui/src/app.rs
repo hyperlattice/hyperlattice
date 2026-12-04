@@ -1761,6 +1761,9 @@ fn compare_command(state: &mut AppState, prompt: Option<&str>) -> Vec<Action> {
 }
 
 fn start_compare(state: &mut AppState) -> Vec<Action> {
+    let target_free = state
+        .target_pane()
+        .is_some_and(|pane| pane.kind == terminal::PaneKind::Chat && pane.session.is_none());
     let Some(compare) = state.compare.as_mut() else {
         return Vec::new();
     };
@@ -1788,8 +1791,8 @@ fn start_compare(state: &mut AppState) -> Vec<Action> {
         .iter()
         .filter(|pane| pane.kind != terminal::PaneKind::Chat || pane.session.is_some())
         .count();
-    let side =
-        compare.accounts.len().saturating_sub(1) + usize::from(!terminal::is_open(&state.terminal));
+    let side = compare.accounts.len().saturating_sub(1)
+        + usize::from(!terminal::is_open(&state.terminal) || target_free);
     actions.push(Action::Command(Command::with_arg(
         "terminal.grid",
         (occupied + side).to_string(),
