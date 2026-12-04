@@ -20,7 +20,7 @@ pub struct ToolCheck {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AccountCheck {
     pub provider: ProviderId,
-    pub label: &'static str,
+    pub label: String,
     pub signed_in: bool,
     pub official_cli_sign_in: bool,
     pub detail: String,
@@ -40,11 +40,7 @@ pub struct SetupReport {
 
 pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
     let profiles = Profiles::load(paths.data.clone(), adopt);
-    let slots = [
-        AccountSlot::CodexMain,
-        AccountSlot::ClaudeMain,
-        AccountSlot::DevinMain,
-    ];
+    let records = profiles.accounts().to_vec();
     let mut checked = check_tools(&[
         "codex",
         "claude",
@@ -57,12 +53,12 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
     let support = checked.split_off(3);
     let tools = checked;
     let sign_ins: Vec<bool> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = slots
+        let jobs: Vec<_> = records
             .iter()
-            .map(|slot| {
-                let id = slot.id();
+            .map(|record| {
+                let id = record.id;
                 let official_cli_sign_in = profiles.adopted(id);
-                let provider = slot.provider();
+                let provider = record.provider;
                 let path = tools
                     .iter()
                     .find(|tool| tool.name == provider.slug())
@@ -75,12 +71,19 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
             .collect();
         jobs.into_iter().map(|job| job.join().unwrap()).collect()
     });
-    let accounts = slots
+    let main = [
+        AccountSlot::CodexMain.id(),
+        AccountSlot::ClaudeMain.id(),
+        AccountSlot::DevinMain.id(),
+    ];
+    let accounts = records
         .into_iter()
         .zip(sign_ins)
-        .map(|(slot, signed_in)| {
-            let id = slot.id();
-            let official_cli_sign_in = profiles.adopted(id);
+        .filter(|(record, signed_in)| {
+            *signed_in || record.custom || record.home.is_some() || main.contains(&record.id)
+        })
+        .map(|(record, signed_in)| {
+            let official_cli_sign_in = profiles.adopted(record.id);
             let detail = if signed_in {
                 if official_cli_sign_in {
                     "using the existing CLI login"
@@ -91,8 +94,8 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
                 "not signed in"
             };
             AccountCheck {
-                provider: slot.provider(),
-                label: slot.label(),
+                provider: record.provider,
+                label: record.label,
                 signed_in,
                 official_cli_sign_in,
                 detail: detail.into(),
@@ -629,7 +632,7 @@ mod tests {
             support: Vec::new(),
             accounts: vec![AccountCheck {
                 provider: ProviderId::Codex,
-                label: "Main",
+                label: "Main".into(),
                 signed_in: false,
                 official_cli_sign_in: true,
                 detail: "not signed in".into(),
@@ -695,7 +698,7 @@ test "$1 $2 $3" = 'auth status --json' && printf '{"loggedIn":true}'
             support: Vec::new(),
             accounts: vec![AccountCheck {
                 provider: ProviderId::Codex,
-                label: "Main",
+                label: "Main".into(),
                 signed_in: true,
                 official_cli_sign_in: true,
                 detail: "signed in".into(),
@@ -708,7 +711,7 @@ test "$1 $2 $3" = 'auth status --json' && printf '{"loggedIn":true}'
     fn strict_needs_a_claude_launcher() {
         let account = AccountCheck {
             provider: ProviderId::Claude,
-            label: "Main",
+            label: "Main".into(),
             signed_in: true,
             official_cli_sign_in: true,
             detail: "signed in".into(),
