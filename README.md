@@ -149,6 +149,8 @@ original Markdown table.
 | `?` on an empty prompt | Show every shortcut |
 | Mouse | Click a pane to focus it, click a chat to open it, click the usage meter, or scroll. Drag across the conversation to select text and copy it. A selected equation or diagram copies as its LaTeX or Mermaid source |
 
+The searchable slash-command reference lives in [docs/commands](docs/commands/README.md).
+
 The pill at the bottom left names the focused pane, and the hints next to it list that pane's keys. The focused pane also has a highlighted edge.
 
 Use `--config-dir` and `--data-dir` to keep a demo run separate from your usual settings. For a repeatable setup across machines, pass `--home` with one absolute folder that holds both config and data, or set `HYPERLATTICE_HOME`; `HYPERLATTICE_CONFIG_DIR` and `HYPERLATTICE_DATA_DIR` can override the two folders individually. Command-line flags take precedence over environment variables. To set your own keyboard shortcuts, edit `keybindings.toml` in the config directory.
