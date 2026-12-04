@@ -6,6 +6,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
+use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
@@ -75,6 +76,19 @@ enum CliCommand {
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
     },
+    #[command(about = "Export machine-independent settings without credentials")]
+    ExportSettings {
+        output: Option<PathBuf>,
+        #[arg(long, help = "Replace an existing export file")]
+        force: bool,
+    },
+    #[command(about = "Import settings exported on another machine")]
+    ImportSettings {
+        input: PathBuf,
+        #[arg(long, help = "Replace existing settings")]
+        force: bool,
+    },
+
     #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
         target: String,
@@ -156,6 +170,19 @@ async fn main() -> Result<()> {
                     &mut stdout(),
                 )?;
             }
+            return Ok(());
+        }
+        Some(CliCommand::ExportSettings { output, force }) => {
+            let output = output.unwrap_or_else(|| PathBuf::from("hyperlattice-settings.json"));
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let count = settings_transfer::export(&paths, &output, force)?;
+            println!("Exported {count} settings files to {}", output.display());
+            return Ok(());
+        }
+        Some(CliCommand::ImportSettings { input, force }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let count = settings_transfer::import(&paths, &input, force)?;
+            println!("Imported {count} settings files. Restart Hyperlattice to use them.");
             return Ok(());
         }
         Some(CliCommand::Login {
@@ -399,6 +426,9 @@ async fn main() -> Result<()> {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
     }
     let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+    if let Err(error) = settings_transfer::recover_incomplete_import(&paths) {
+        eprintln!("Could not recover the interrupted settings import: {error}");
+    }
     if default_paths
         && live_engine
         && let Some(report) = guided_setup_report(&paths, adopt_defaults)
