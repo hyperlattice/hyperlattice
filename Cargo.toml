@@ -64,3 +64,4 @@ strip = "symbols"
 
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }
+ratatui-core = { path = "vendor/ratatui-core" }
