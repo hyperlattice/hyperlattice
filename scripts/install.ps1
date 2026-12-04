@@ -35,7 +35,7 @@ try {
     $assetPath = Join-Path $tmp $asset
     $checksumPath = Join-Path $tmp $checksum
     $downloaded = $false
-    if (Get-Command gh -ErrorAction SilentlyContinue) {
+    if (-not $ReleaseBase -and (Get-Command gh -ErrorAction SilentlyContinue)) {
         $ghArgs = @("release", "download")
         if ($tag) { $ghArgs += $tag }
         $ghArgs += @("--repo", $Repo, "--pattern", $asset, "--pattern", $checksum, "--dir", $tmp, "--clobber")

@@ -62,6 +62,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 download_with_gh() {
+    [ -z "$release_base" ] || return 1
     command -v gh >/dev/null 2>&1 || return 1
     if [ -n "$tag" ]; then
         gh release download "$tag" --repo "$repo" --pattern "$asset" --pattern "$checksum" --dir "$tmp" --clobber >/dev/null 2>&1
