@@ -171,13 +171,12 @@ async fn main() -> Result<()> {
                 && accounts
                     .iter()
                     .any(|account| account.provider != ProviderId::Devin);
-            let spend_deadline = Instant::now() + Duration::from_secs(2);
-            let mut spend_grace = None;
+            let spend_deadline = Instant::now() + Duration::from_secs(10);
+            let mut spend_complete = !collect_spend;
             let mut token_spend = std::collections::HashMap::new();
             loop {
                 let now = Instant::now();
-                let waiting_for_spend =
-                    collect_spend && now < spend_grace.unwrap_or(spend_deadline);
+                let waiting_for_spend = !spend_complete && now < spend_deadline;
                 if pending.is_empty() && !waiting_for_spend {
                     break;
                 }
@@ -196,10 +195,10 @@ async fn main() -> Result<()> {
                         usage.insert(account, state);
                     }
                     Ok(Some(EngineEvent::TokenSpend { account, spend })) => {
-                        if collect_spend && spend_grace.is_none() {
-                            spend_grace = Some(Instant::now() + Duration::from_millis(50));
-                        }
                         token_spend.insert(account, spend);
+                    }
+                    Ok(Some(EngineEvent::TokenSpendComplete)) => {
+                        spend_complete = true;
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => bail!("engine stopped while checking usage"),

@@ -88,6 +88,7 @@ impl Fixture {
                 .into_iter()
                 .map(|(account, spend)| EngineEvent::TokenSpend { account, spend }),
         );
+        events.push(EngineEvent::TokenSpendComplete);
         events.extend(
             self.mcp
                 .into_iter()

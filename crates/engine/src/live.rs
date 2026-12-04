@@ -2254,6 +2254,7 @@ impl Live {
                         self.emit(EngineEvent::TokenSpend { account, spend });
                     }
                 }
+                self.emit(EngineEvent::TokenSpendComplete);
             }
             Job::Rescan { mut found, after } => {
                 if let Some((session, started)) = after {

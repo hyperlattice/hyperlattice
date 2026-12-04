@@ -318,7 +318,7 @@ impl Model {
             EngineEvent::TokenSpend { account, spend } => {
                 self.spend.insert(account, spend);
             }
-            EngineEvent::Notice(_) => {}
+            EngineEvent::TokenSpendComplete | EngineEvent::Notice(_) => {}
         }
     }
 
