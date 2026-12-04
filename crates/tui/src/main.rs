@@ -1,13 +1,14 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use hl_core::{LoginMethod, ProviderId};
+use hl_core::{EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
-use hyperlattice::runtime;
+use hyperlattice::{export, runtime};
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
+use tokio::time::{Duration, timeout};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
 
@@ -75,31 +76,93 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(about = "Export an imported session transcript")]
+    Export { session: String, output: PathBuf },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
-    if let Some(CliCommand::Login {
-        target,
-        label,
-        method,
-        api_key,
-        folder,
-    }) = args.command
-    {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-        return run_cli_login(
-            paths.data,
-            adopt_defaults,
+    match args.command {
+        Some(CliCommand::Login {
             target,
             label,
             method,
             api_key,
             folder,
-        )
-        .await;
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return run_cli_login(
+                paths.data,
+                adopt_defaults,
+                target,
+                label,
+                method,
+                api_key,
+                folder,
+            )
+            .await;
+        }
+        Some(CliCommand::Export { session, output }) => {
+            let session = session
+                .parse::<SessionId>()
+                .map_err(|_| eyre!("invalid session id {session}"))?;
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let Some(meta) = snapshot.sessions.iter().find(|meta| meta.id == session) else {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                bail!("no session matches {session}");
+            };
+            let meta = meta.clone();
+            engine
+                .commands
+                .send(EngineCommand::LoadHistory { session })?;
+            let events = loop {
+                let next = timeout(Duration::from_secs(30), engine.events.recv()).await;
+                match next {
+                    Ok(Some(EngineEvent::History {
+                        session: id,
+                        events,
+                    })) if id == session => break events,
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while loading the session"),
+                    Err(_) => bail!("loading the session timed out"),
+                }
+            };
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let content = export::content(&events, &meta.title, Some(&meta.cwd), &output);
+            if output.as_os_str() == "-" {
+                print!("{content}");
+            } else {
+                if let Some(parent) = output.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&output, content)?;
+                println!("Exported {} to {}", meta.title, output.display());
+            }
+            return Ok(());
+        }
+        None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");

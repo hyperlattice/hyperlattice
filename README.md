@@ -38,6 +38,17 @@ Hyperlattice imports the 200 most recent chats from each store:
 
 `hyperlattice --engine fake` runs the demo engine with sample chats instead.
 
+Export a chat without opening the interface:
+
+```sh
+hyperlattice export <session-id> transcript.md
+hyperlattice export <session-id> transcript.html
+hyperlattice export <session-id> transcript.jsonl
+hyperlattice export <session-id> -  # Markdown on standard output
+```
+
+The output extension selects Markdown, HTML, or JSON Lines, matching the interactive `/export` command.
+
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,
 `$\alpha_i^2$` displays as αᵢ² and `$e^x$` as eˣ. The transcript draws Greek letters, operators, arrows,

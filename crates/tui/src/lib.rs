@@ -7,6 +7,7 @@ pub(crate) mod clipboard;
 pub(crate) mod commands;
 pub(crate) mod composer;
 pub(crate) mod dialog;
+pub mod export;
 pub(crate) mod header;
 pub(crate) mod help;
 pub(crate) mod inspector;
