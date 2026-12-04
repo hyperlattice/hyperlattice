@@ -32,7 +32,18 @@ pub(super) fn default_credentials() -> Result<PathBuf, Failure> {
         .ok_or(Failure::Unavailable("Devin profile location unavailable"))
 }
 
-pub(super) async fn read(path: PathBuf) -> Result<Reading, Failure> {
+pub(super) async fn read(path: PathBuf, environment_fallback: bool) -> Result<Reading, Failure> {
+    let environment_key = environment_fallback
+        .then(|| std::env::var("WINDSURF_API_KEY").ok())
+        .flatten()
+        .filter(|key| !key.trim().is_empty());
+    if let Some(key) = environment_key {
+        return request_status(&Credentials {
+            windsurf_api_key: key,
+            api_server_url: SERVER.into(),
+        })
+        .await;
+    }
     let data = tokio::fs::read_to_string(path).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Failure::SignedOut
