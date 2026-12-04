@@ -39,8 +39,12 @@ try {
         $ghArgs = @("release", "download")
         if ($tag) { $ghArgs += $tag }
         $ghArgs += @("--repo", $Repo, "--pattern", $asset, "--pattern", $checksum, "--dir", $tmp, "--clobber")
-        & gh @ghArgs 2>$null | Out-Null
-        $downloaded = ($LASTEXITCODE -eq 0) -and (Test-Path $assetPath) -and (Test-Path $checksumPath)
+        try {
+            & gh @ghArgs 2>$null | Out-Null
+            $downloaded = ($LASTEXITCODE -eq 0) -and (Test-Path $assetPath) -and (Test-Path $checksumPath)
+        } catch {
+            $downloaded = $false
+        }
     }
     if (-not $downloaded) {
         try {
