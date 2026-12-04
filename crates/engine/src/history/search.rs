@@ -256,7 +256,7 @@ fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
         Source::Devin { db, id } => {
             let mut doc = empty_doc(found, Revision::Activity(found.updated_at));
             if let Ok(builder) = devin::load(db, id) {
-                push_events(&mut doc.committed, &builder.finish());
+                push_events(&mut doc.committed, &builder.events);
             }
             doc
         }
