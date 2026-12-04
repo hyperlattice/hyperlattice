@@ -2814,7 +2814,7 @@ struct SlashEntry {
 
 fn slash_usage(name: &str) -> &'static str {
     match name {
-        "side" | "steer" | "queue" => " <prompt>",
+        "side" | "steer" | "queue" | "compare" => " <prompt>",
         "research" => " <topic>",
         "grid" => " <count>",
         "compact" => " [instructions]",
@@ -2844,6 +2844,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("fork", "session.fork"),
     ("clone", "session.clone"),
     ("side", "session.side"),
+    ("compare", "session.compare"),
     ("rewind", "session.rewind"),
     ("compact", "session.compact"),
     ("recap", "session.recap"),

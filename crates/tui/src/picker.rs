@@ -68,6 +68,8 @@ pub enum Purpose {
     },
     ResumeSession,
     UnarchiveSession,
+    ComparePrompt,
+    Compare,
     RenameSession(SessionId),
     DeleteSession(SessionId),
     FinishWorktree(SessionId),
