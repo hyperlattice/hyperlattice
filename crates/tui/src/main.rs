@@ -208,8 +208,19 @@ fn install_completion(
     {
         let mut backup_name = file_name.to_os_string();
         backup_name.push(".backup");
-        let backup = path.with_file_name(backup_name);
-        std::fs::write(&backup, existing)?;
+        let backup = (0..100)
+            .map(|index| {
+                if index == 0 {
+                    path.with_file_name(backup_name.clone())
+                } else {
+                    let mut numbered = backup_name.clone();
+                    numbered.push(format!(".{index}"));
+                    path.with_file_name(numbered)
+                }
+            })
+            .find(|path| !path.exists())
+            .ok_or_else(|| eyre!("too many completion backups"))?;
+        std::fs::copy(&path, &backup)?;
         eprintln!(
             "Existing completions were backed up to {}.",
             backup.display()
