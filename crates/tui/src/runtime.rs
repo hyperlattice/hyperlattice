@@ -28,6 +28,7 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
+use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Stdout, Write, stdout};
@@ -1287,6 +1288,7 @@ fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
     };
     let mut reader = io::BufReader::new(stdout);
     let mut paths = Vec::new();
+    let mut pending = Vec::new();
     let mut entry = Vec::new();
     let mut stopped_at_limit = false;
     loop {
@@ -1296,16 +1298,21 @@ fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
         }
         entry.clear();
         match reader.read_until(0, &mut entry) {
-            Ok(0) => break,
+            Ok(0) => {
+                append_existing_files(cwd, &mut pending, &mut paths, limit);
+                break;
+            }
             Ok(_) => {
                 if entry.last() == Some(&0) {
                     entry.pop();
                 }
                 if !entry.is_empty()
                     && let Ok(path) = std::str::from_utf8(&entry)
-                    && cwd.join(path).is_file()
                 {
-                    paths.push(path.to_owned());
+                    pending.push(path.to_owned());
+                }
+                if pending.len() == 256 {
+                    append_existing_files(cwd, &mut pending, &mut paths, limit);
                 }
             }
             Err(_) => {
@@ -1320,6 +1327,27 @@ fn git_project_files(cwd: &Path, limit: usize) -> Option<Vec<String>> {
     }
     let status = child.wait().ok()?;
     (stopped_at_limit || status.success()).then_some(paths)
+}
+
+fn append_existing_files(
+    cwd: &Path,
+    pending: &mut Vec<String>,
+    paths: &mut Vec<String>,
+    limit: usize,
+) {
+    let candidates = std::mem::take(pending);
+    let mut existing: Vec<String> = candidates
+        .par_iter()
+        .filter(|path| cwd.join(path).is_file())
+        .cloned()
+        .collect();
+    paths.append(&mut existing);
+    paths.truncate(limit);
+}
+
+fn scans_project_dir(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    !name.starts_with('.') && name != "node_modules"
 }
 
 fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
@@ -1342,7 +1370,12 @@ fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
                     continue;
                 };
                 let path = entry.path();
-                if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
+                let generated_root = dir == cwd
+                    && matches!(
+                        entry.file_name().to_string_lossy().as_ref(),
+                        "target" | "vendor" | "dist" | "build" | "out"
+                    );
+                if kind.is_dir() && scans_project_dir(&entry.file_name()) && !generated_root {
                     dirs.push_back(path);
                 } else if kind.is_file()
                     && let Some(path) = path.strip_prefix(cwd).ok().and_then(Path::to_str)
@@ -2817,6 +2850,37 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|path| root.join(path).is_file()));
         assert!(project_files(&root).unwrap().contains(&"a.txt".to_owned()));
+    }
+
+    #[test]
+    fn git_project_files_skip_unstaged_deletions() {
+        let (_dir, root) = repo();
+        std::fs::write(root.join("gone.txt"), "gone").unwrap();
+        git_ok(&root, &["add", "gone.txt"]);
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        assert!(
+            !git_project_files(&root, 10)
+                .unwrap()
+                .contains(&"gone.txt".to_owned())
+        );
+    }
+
+    #[test]
+    fn fallback_project_file_scan_skips_generated_dependency_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("node_modules/package")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("src/build")).unwrap();
+        std::fs::write(root.join("node_modules/package/index.js"), "dependency").unwrap();
+        std::fs::write(root.join("target/debug/app"), "build output").unwrap();
+        std::fs::write(root.join("src/main.rs"), "source").unwrap();
+        std::fs::write(root.join("src/build/util.rs"), "source").unwrap();
+        let files = project_files(root).unwrap();
+        assert!(files.contains(&"src/main.rs".to_owned()));
+        assert!(files.contains(&"src/build/util.rs".to_owned()));
+        assert!(!files.iter().any(|path| path.starts_with("node_modules")));
+        assert!(!files.iter().any(|path| path.starts_with("target")));
     }
 
     #[test]
