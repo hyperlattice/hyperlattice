@@ -166,6 +166,14 @@ struct Open {
     selected: usize,
     input: String,
     filtered: Vec<usize>,
+    filtered_query: Option<String>,
+}
+
+fn source_items(kind: &Kind) -> &[Item] {
+    match kind {
+        Kind::List(items) | Kind::Search { items, .. } => items,
+        Kind::Input { .. } => &[],
+    }
 }
 
 impl Open {
@@ -179,27 +187,48 @@ impl Open {
             selected: 0,
             input,
             filtered: Vec::new(),
+            filtered_query: None,
         };
         open.refilter();
         open
     }
 
     fn source_items(&self) -> &[Item] {
-        match &self.spec.kind {
-            Kind::List(items) | Kind::Search { items, .. } => items,
-            Kind::Input { .. } => &[],
-        }
+        source_items(&self.spec.kind)
     }
 
+    /// Matches are `lower_label.contains(query)` on the lowercased query, so
+    /// when the new lowercased query contains the previous one, every match is
+    /// already among the previous matches. The check is done on lowercased
+    /// text, not raw input, because Unicode case mapping is context-sensitive
+    /// (an appended letter can turn a final `ς` into `σ`).
     fn refilter(&mut self) {
         let query = self.input.to_lowercase();
-        self.filtered = self
-            .source_items()
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| query.is_empty() || item.lower_label.contains(&query))
-            .map(|(index, _)| index)
-            .collect();
+        if self.filtered_query.as_deref() == Some(query.as_str()) {
+            return;
+        }
+        let items = source_items(&self.spec.kind);
+        if query.is_empty() {
+            self.filtered.clear();
+            self.filtered.extend(0..items.len());
+        } else if self
+            .filtered_query
+            .as_deref()
+            .is_some_and(|previous| query.contains(previous))
+        {
+            self.filtered
+                .retain(|&index| items[index].lower_label.contains(&query));
+        } else {
+            self.filtered.clear();
+            self.filtered.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.lower_label.contains(&query))
+                    .map(|(index, _)| index),
+            );
+        }
+        self.filtered_query = Some(query);
     }
 
     fn len(&self) -> usize {
@@ -448,8 +477,9 @@ pub fn view_overlay(state: &State, cx: &ViewCx, area: Rect, buf: &mut Buffer) {
 #[cfg(test)]
 mod tests {
     use super::{Item, Kind, Purpose, Spec};
+    use crate::app::AppState;
     use crate::app::{Action, Effect, update};
-    use crate::testing::{empty, press, render};
+    use crate::testing::{empty, press, render, type_text};
     use hl_core::EngineCommand;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -488,5 +518,111 @@ mod tests {
                 root: "path-19".into()
             })]
         );
+    }
+
+    fn open_search(labels: &[&str]) -> AppState {
+        let mut state = empty(80, 24);
+        let items = labels
+            .iter()
+            .map(|label| Item::new(*label, *label))
+            .collect();
+        update(
+            &mut state,
+            Action::OpenPicker(Spec {
+                title: "Choose a path".into(),
+                kind: Kind::Search {
+                    items,
+                    initial: String::new(),
+                },
+                purpose: Purpose::AddProject,
+            }),
+        );
+        state
+    }
+
+    fn shown(state: &AppState, labels: &[&str]) -> Vec<String> {
+        let screen = render(state);
+        labels
+            .iter()
+            .filter(|label| {
+                screen
+                    .lines()
+                    .any(|line| line.split_whitespace().any(|word| word == **label))
+            })
+            .map(|label| (*label).to_owned())
+            .collect()
+    }
+
+    const LABELS: &[&str] = &["alpha", "alphabet", "Alpine", "beta", "ALPHA-2"];
+
+    #[test]
+    fn typing_narrows_and_backspace_and_clear_widen_the_search() {
+        let mut state = open_search(LABELS);
+        assert_eq!(shown(&state, LABELS), LABELS);
+        type_text(&mut state, "al");
+        assert_eq!(
+            shown(&state, LABELS),
+            ["alpha", "alphabet", "Alpine", "ALPHA-2"]
+        );
+        type_text(&mut state, "ph");
+        assert_eq!(shown(&state, LABELS), ["alpha", "alphabet", "ALPHA-2"]);
+        type_text(&mut state, "ab");
+        assert_eq!(shown(&state, LABELS), ["alphabet"]);
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        assert_eq!(shown(&state, LABELS), ["alpha", "alphabet", "ALPHA-2"]);
+        press(&mut state, "backspace");
+        assert_eq!(
+            shown(&state, LABELS),
+            ["alpha", "alphabet", "Alpine", "ALPHA-2"]
+        );
+        type_text(&mut state, "zz");
+        assert!(shown(&state, LABELS).is_empty());
+        assert!(render(&state).contains("No options"));
+        press(&mut state, "backspace");
+        press(&mut state, "backspace");
+        assert_eq!(
+            shown(&state, LABELS),
+            ["alpha", "alphabet", "Alpine", "ALPHA-2"]
+        );
+        press(&mut state, "ctrl+u");
+        assert_eq!(shown(&state, LABELS), LABELS);
+        type_text(&mut state, "et");
+        assert_eq!(shown(&state, LABELS), ["alphabet", "beta"]);
+    }
+
+    #[test]
+    fn a_query_that_does_not_extend_the_previous_one_rescans_every_item() {
+        let mut state = open_search(LABELS);
+        type_text(&mut state, "beta");
+        assert_eq!(shown(&state, LABELS), ["beta"]);
+        for _ in 0..4 {
+            press(&mut state, "backspace");
+        }
+        update(&mut state, Action::Paste("PHA".into()));
+        assert_eq!(shown(&state, LABELS), ["alpha", "alphabet", "ALPHA-2"]);
+        update(&mut state, Action::Paste("-".into()));
+        assert_eq!(shown(&state, LABELS), ["ALPHA-2"]);
+    }
+
+    #[test]
+    fn unicode_case_mapping_changes_never_hide_matches() {
+        let labels = ["ΟΣΑ", "ΟΔΟΣ", "Straße"];
+        let mut state = open_search(&labels);
+        // Lowercases to the final-sigma query "ος", which "οσα" does not contain.
+        type_text(&mut state, "ΟΣ");
+        assert_eq!(shown(&state, &labels), ["ΟΔΟΣ"]);
+        // Now lowercases to "οσα": the sigma is no longer final, so earlier
+        // non-matches must be reconsidered.
+        type_text(&mut state, "Α");
+        assert_eq!(shown(&state, &labels), ["ΟΣΑ"]);
+        press(&mut state, "backspace");
+        assert_eq!(shown(&state, &labels), ["ΟΔΟΣ"]);
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "STRASSE");
+        assert!(shown(&state, &labels).is_empty());
+        press(&mut state, "ctrl+u");
+        type_text(&mut state, "STRAß");
+        assert_eq!(shown(&state, &labels), ["Straße"]);
     }
 }
