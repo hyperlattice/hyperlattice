@@ -38,6 +38,14 @@ Hyperlattice imports the 200 most recent chats from each store:
 
 `hyperlattice --engine fake` runs the demo engine with sample chats instead.
 
+Run one prompt without opening the interface, for scripts or CI-like automation:
+
+```sh
+hyperlattice exec --timeout 300 "summarize this repository"
+```
+
+The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run.
+
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,
 `$\alpha_i^2$` displays as αᵢ² and `$e^x$` as eˣ. The transcript draws Greek letters, operators, arrows,

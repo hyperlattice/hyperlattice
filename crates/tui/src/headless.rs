@@ -1,0 +1,219 @@
+use eyre::{Result, bail};
+use hl_core::{
+    Account, AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, NoticeLevel,
+    PermissionKind, ProjectId, SessionId, SessionSetting,
+};
+use hl_engine::{EngineHandle, history};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::time::{Instant, timeout};
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum Permission {
+    Auto,
+    ReadOnly,
+    FullAccess,
+}
+
+pub struct ExecOptions {
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission: Permission,
+    pub timeout_seconds: Option<u64>,
+}
+
+pub async fn run(mut engine: EngineHandle, options: ExecOptions) -> Result<i32> {
+    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+        Ok(None) => bail!("engine stopped before startup completed"),
+        Err(_) => bail!("engine startup timed out"),
+    };
+    let account = select_account(&snapshot.accounts, options.account.as_deref())?;
+    let project = history::project_id(&options.cwd);
+    engine.commands.send(EngineCommand::AddProject {
+        root: options.cwd.clone(),
+    })?;
+    engine
+        .commands
+        .send(EngineCommand::CreateSession { account, project })?;
+    let existing: std::collections::HashSet<SessionId> =
+        snapshot.sessions.iter().map(|session| session.id).collect();
+    let session = wait_for_session(&mut engine, account, project, &existing).await?;
+    if let Some(permission) = permission_mode(
+        snapshot
+            .capabilities
+            .iter()
+            .find_map(|(id, capabilities)| (*id == account).then_some(capabilities)),
+        options.permission,
+    ) {
+        engine.commands.send(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::Permission(permission),
+        })?;
+    }
+    if let Some(model) = options.model {
+        engine.commands.send(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::Model(model),
+        })?;
+    }
+    if let Some(effort) = options.effort {
+        engine.commands.send(EngineCommand::SetSessionConfig {
+            session,
+            setting: SessionSetting::Effort(effort),
+        })?;
+    }
+    engine.commands.send(EngineCommand::Prompt {
+        session,
+        text: options.prompt,
+        attachments: Vec::new(),
+    })?;
+
+    let deadline = options
+        .timeout_seconds
+        .map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    let mut failed = None;
+    let mut ends_with_newline = true;
+    loop {
+        let next = if let Some(deadline) = deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = engine.commands.send(EngineCommand::CancelTurn { session });
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                bail!("headless run timed out");
+            }
+            match timeout(deadline - now, engine.events.recv()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    let _ = engine.commands.send(EngineCommand::CancelTurn { session });
+                    let _ = engine.commands.send(EngineCommand::Shutdown);
+                    bail!("headless run timed out");
+                }
+            }
+        } else {
+            engine.events.recv().await
+        };
+        let Some(event) = next else {
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            bail!("engine stopped during the run");
+        };
+        match event {
+            EngineEvent::Agent { session: id, event } if id == session => match event {
+                AgentEvent::TextDelta(text) => {
+                    print!("{text}");
+                    io::stdout().flush()?;
+                    ends_with_newline = text.ends_with('\n');
+                }
+                AgentEvent::Error(error) => {
+                    eprintln!("{}", error.message);
+                    failed = Some(error.message);
+                }
+                AgentEvent::PermissionRequest { id, options, .. } => {
+                    if let Some(reject) = options.iter().find_map(|option| {
+                        matches!(
+                            option.kind,
+                            PermissionKind::RejectOnce | PermissionKind::RejectAlways
+                        )
+                        .then(|| option.id.clone())
+                    }) {
+                        engine.commands.send(EngineCommand::RespondPermission {
+                            session,
+                            request: id,
+                            option: reject,
+                        })?;
+                    } else {
+                        let _ = engine.commands.send(EngineCommand::CancelTurn { session });
+                        failed = Some("headless run cannot answer a permission prompt".into());
+                    }
+                }
+                AgentEvent::QuestionRequest { .. } | AgentEvent::PlanProposal(_) => {
+                    let _ = engine.commands.send(EngineCommand::CancelTurn { session });
+                    failed = Some("headless run cannot answer an interactive prompt".into());
+                }
+                AgentEvent::TurnEnded(_) => break,
+                _ => {}
+            },
+            EngineEvent::Notice(notice) if notice.level == NoticeLevel::Error => {
+                eprintln!("{}", notice.text);
+                if failed.is_none() {
+                    failed = Some(notice.text);
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+    if !ends_with_newline {
+        println!();
+    }
+    Ok(if failed.is_some() { 1 } else { 0 })
+}
+
+async fn wait_for_session(
+    engine: &mut EngineHandle,
+    account: AccountId,
+    project: ProjectId,
+    existing: &std::collections::HashSet<SessionId>,
+) -> Result<SessionId> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        match timeout(Duration::from_secs(1), engine.events.recv()).await {
+            Ok(Some(EngineEvent::SessionUpserted(meta)))
+                if meta.account == account
+                    && meta.project == project
+                    && !existing.contains(&meta.id) =>
+            {
+                return Ok(meta.id);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while creating the session"),
+            Err(_) => {}
+        }
+    }
+    bail!("session creation timed out")
+}
+
+fn select_account(accounts: &[Account], requested: Option<&str>) -> Result<AccountId> {
+    if let Some(requested) = requested {
+        let wanted = requested.trim().to_ascii_lowercase();
+        return accounts
+            .iter()
+            .find(|account| {
+                account.slug() == wanted
+                    || account.display_name().eq_ignore_ascii_case(&wanted)
+                    || account.provider.slug() == wanted
+            })
+            .map(|account| account.id)
+            .ok_or_else(|| eyre::eyre!("no account matches {requested}"));
+    }
+    accounts
+        .first()
+        .map(|account| account.id)
+        .ok_or_else(|| eyre::eyre!("no accounts are configured; run hyperlattice login first"))
+}
+
+fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -> Option<String> {
+    let has = |id: &str| {
+        capabilities
+            .map(|capabilities| {
+                capabilities
+                    .permission_modes
+                    .iter()
+                    .any(|mode| mode.id == id)
+            })
+            .unwrap_or(true)
+    };
+    match requested {
+        Permission::Auto if has("auto") => Some("auto".into()),
+        Permission::Auto if has("accept-edits") => Some("accept-edits".into()),
+        Permission::ReadOnly if has("read-only") => Some("read-only".into()),
+        Permission::FullAccess if has("full-access") => Some("full-access".into()),
+        Permission::FullAccess if has("bypass") => Some("bypass".into()),
+        _ => None,
+    }
+}

@@ -4,6 +4,7 @@ use hl_core::{LoginMethod, ProviderId};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
+use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
 use std::io::{IsTerminal, stdin, stdout};
@@ -75,31 +76,89 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(about = "Run one prompt without the interactive UI")]
+    Exec {
+        prompt: String,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, value_enum, default_value_t = ExecPermission::Auto)]
+        permission: ExecPermission,
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
-    if let Some(CliCommand::Login {
-        target,
-        label,
-        method,
-        api_key,
-        folder,
-    }) = args.command
-    {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-        return run_cli_login(
-            paths.data,
-            adopt_defaults,
+    match args.command {
+        Some(CliCommand::Login {
             target,
             label,
             method,
             api_key,
             folder,
-        )
-        .await;
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return run_cli_login(
+                paths.data,
+                adopt_defaults,
+                target,
+                label,
+                method,
+                api_key,
+                folder,
+            )
+            .await;
+        }
+        Some(CliCommand::Exec {
+            prompt,
+            account,
+            cwd,
+            model,
+            effort,
+            permission,
+            timeout,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let cwd = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
+            if !cwd.is_dir() {
+                bail!("{} is not a folder", cwd.display());
+            }
+            let engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace: Some(cwd.clone()),
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: Some(cwd.clone()),
+                    ..FakeOptions::default()
+                }),
+            };
+            let code = headless::run(
+                engine,
+                headless::ExecOptions {
+                    cwd,
+                    prompt,
+                    account,
+                    model,
+                    effort,
+                    permission,
+                    timeout_seconds: timeout,
+                },
+            )
+            .await?;
+            std::process::exit(code);
+        }
+        None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
