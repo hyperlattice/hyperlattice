@@ -262,7 +262,7 @@ impl Model {
             }
             EngineEvent::History { session, events } => {
                 let mut transcript = Transcript::default();
-                for event in &events {
+                for event in events {
                     transcript.apply(event);
                 }
                 self.transcripts.insert(session, transcript);
@@ -283,8 +283,9 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let failed = matches!(&event, AgentEvent::Error(_));
+                self.transcripts.entry(session).or_default().apply(event);
+                if failed {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
@@ -605,6 +606,7 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> K) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Item;
     use hl_core::Snapshot;
     use std::path::PathBuf;
 
@@ -629,6 +631,65 @@ mod tests {
             worktree: false,
             parent: None,
         }
+    }
+
+    #[test]
+    fn history_and_agent_events_move_payloads_into_transcripts() {
+        let session = SessionId::from_u128(9);
+        let history_text = "history ".repeat(4096);
+        let history_ptr = history_text.as_ptr();
+        let live_output = "live ".repeat(4096);
+        let live_ptr = live_output.as_ptr();
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::History {
+            session,
+            events: vec![
+                AgentEvent::UserMessage("hi".into()),
+                AgentEvent::TextDelta(history_text.clone()),
+                AgentEvent::TextDelta(" tail".into()),
+                AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            ],
+        });
+        let mut expected = Transcript::default();
+        expected.apply_ref(&AgentEvent::UserMessage("hi".into()));
+        expected.apply_ref(&AgentEvent::TextDelta(format!("{history_text} tail")));
+        expected.apply_ref(&AgentEvent::TurnEnded(hl_core::StopReason::EndTurn));
+        assert_eq!(model.transcripts[&session], expected);
+
+        let mut moved = Model::new(Utc::now());
+        moved.apply(EngineEvent::History {
+            session,
+            events: vec![AgentEvent::TextDelta(history_text)],
+        });
+        moved.apply(EngineEvent::Agent {
+            session,
+            event: AgentEvent::ShellOutput {
+                command: "tail -f".into(),
+                output: live_output,
+                exit_code: None,
+                local_only: true,
+                verification: false,
+            },
+        });
+        let items = &moved.transcripts[&session].items;
+        assert!(matches!(&items[0], Item::Assistant(text) if text.as_ptr() == history_ptr));
+        assert!(matches!(&items[1], Item::Shell { output, .. } if output.as_ptr() == live_ptr));
+        assert!(moved.unread.contains(&session));
+    }
+
+    #[test]
+    fn agent_errors_still_clear_acknowledged_failures() {
+        let session = SessionId::from_u128(10);
+        let mut model = Model::new(Utc::now());
+        model.acknowledged_failures.insert(session);
+        model.apply(EngineEvent::Agent {
+            session,
+            event: AgentEvent::Error(hl_core::ProviderError {
+                message: "boom".into(),
+                retryable: false,
+            }),
+        });
+        assert!(!model.acknowledged_failures.contains(&session));
     }
 
     #[test]
