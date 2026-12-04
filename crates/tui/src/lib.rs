@@ -11,6 +11,7 @@ pub(crate) mod composer;
 pub(crate) mod dialog;
 pub mod export;
 pub(crate) mod header;
+pub mod headless;
 pub(crate) mod help;
 pub(crate) mod inspector;
 pub(crate) mod keymap;

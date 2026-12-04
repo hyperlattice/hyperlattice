@@ -5,6 +5,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentEvent {
     UserMessage(String),
+    TextItemStarted,
     TextDelta(String),
     ThoughtDelta(String),
     ToolCall(ToolCall),

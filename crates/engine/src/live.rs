@@ -77,6 +77,7 @@ pub struct LiveOptions {
     pub data: PathBuf,
     pub adopt: bool,
     pub workspace: Option<PathBuf>,
+    pub scan_history: bool,
 }
 
 pub fn spawn(options: LiveOptions) -> EngineHandle {
@@ -468,11 +469,15 @@ async fn run(
     if options.adopt {
         live.recover_devin_swap();
     }
-    let stores = live.stores(None);
-    let cache = options.data.join("history-scan");
-    let found = tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
-        .await
-        .unwrap_or_default();
+    let found = if options.scan_history {
+        let stores = live.stores(None);
+        let cache = options.data.join("history-scan");
+        tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let workspace = options
         .workspace
         .as_deref()
@@ -3161,6 +3166,7 @@ mod tests {
                 data: data.path().to_owned(),
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
             },
             connector,
         );
@@ -3464,6 +3470,7 @@ mod tests {
                 data: data.path().to_owned(),
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
             },
             connector,
         );
@@ -3514,6 +3521,7 @@ mod tests {
                 data: data.path().to_owned(),
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
             },
             connector,
         );
@@ -3643,6 +3651,7 @@ mod tests {
                 data: data.path().to_owned(),
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
             },
             connector,
         );
@@ -3796,6 +3805,7 @@ mod tests {
                 data: data.path().to_owned(),
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
             },
             connector,
         );
@@ -3911,6 +3921,7 @@ mod tests {
                 data: data.path().to_owned(),
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
             },
             connector,
         );
@@ -3984,6 +3995,7 @@ mod tests {
                 data: data.path().to_owned(),
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
+                scan_history: true,
             },
             connector,
         );

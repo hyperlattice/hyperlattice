@@ -8,9 +8,8 @@ use crate::EngineHandle;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, McpServerStatus, McpState,
-    Notice, NoticeLevel, PlanDecision, Project, ProjectId, SessionConfig, SessionGoal, SessionId,
-    SessionMeta, SessionSetting, SessionStatus, StopReason, SubagentInfo, TokenUsage, ToolStatus,
-    UsageState,
+    Notice, NoticeLevel, PlanDecision, Project, SessionConfig, SessionGoal, SessionId, SessionMeta,
+    SessionSetting, SessionStatus, StopReason, SubagentInfo, TokenUsage, ToolStatus, UsageState,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -231,7 +230,7 @@ impl World {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| root.to_string_lossy().into_owned());
                 let project = Project {
-                    id: ProjectId::random(),
+                    id: crate::history::project_id(&root),
                     root,
                     name,
                 };

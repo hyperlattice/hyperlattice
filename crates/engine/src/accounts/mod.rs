@@ -431,11 +431,14 @@ pub(crate) async fn read(profiles: &Profiles, id: AccountId) -> Result<Reading, 
         match provider {
             ProviderId::Codex => codex::read((!adopted).then_some(directory).flatten()).await,
             ProviderId::Devin => {
-                devin::read(if adopted {
-                    devin::default_credentials()?
-                } else {
-                    login_file.ok_or(Failure::Unavailable("Devin profile unavailable"))?
-                })
+                devin::read(
+                    if adopted {
+                        devin::default_credentials()?
+                    } else {
+                        login_file.ok_or(Failure::Unavailable("Devin profile unavailable"))?
+                    },
+                    adopted,
+                )
                 .await
             }
             ProviderId::Claude => {

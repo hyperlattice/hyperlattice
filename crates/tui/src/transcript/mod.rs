@@ -149,6 +149,7 @@ impl Transcript {
         self.revision += 1;
         match event {
             AgentEvent::UserMessage(text) => self.push_user(text),
+            AgentEvent::TextItemStarted => {}
             AgentEvent::TextDelta(text) => match self.items.last_mut() {
                 Some(Item::Assistant(existing)) => existing.push_str(text),
                 _ => self.items.push(Item::Assistant(text.clone())),
