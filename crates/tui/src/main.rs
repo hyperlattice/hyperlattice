@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use hl_core::{LoginMethod, ProviderId};
+use hl_core::{AccountId, EngineCommand, EngineEvent, LoginMethod, ProviderId, UsageState};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
@@ -8,6 +8,7 @@ use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
+use tokio::time::{Duration, Instant, timeout};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
 
@@ -75,31 +76,193 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(about = "Print account quota usage without the UI")]
+    Usage {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Only print usage for an account or provider")]
+        account: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
-    if let Some(CliCommand::Login {
-        target,
-        label,
-        method,
-        api_key,
-        folder,
-    }) = args.command
-    {
-        let paths = Paths::resolve(args.config_dir, args.data_dir)?;
-        return run_cli_login(
-            paths.data,
-            adopt_defaults,
+    match args.command {
+        Some(CliCommand::Login {
             target,
             label,
             method,
             api_key,
             folder,
-        )
-        .await;
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return run_cli_login(
+                paths.data,
+                adopt_defaults,
+                target,
+                label,
+                method,
+                api_key,
+                folder,
+            )
+            .await;
+        }
+        Some(CliCommand::Usage { json, account }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_ascii_lowercase);
+            let account_matches = |account: &hl_core::Account| {
+                wanted.as_ref().is_none_or(|wanted| {
+                    account.slug() == *wanted
+                        || account.display_name().eq_ignore_ascii_case(wanted)
+                        || account.provider.slug() == *wanted
+                })
+            };
+            if wanted.is_some() && !snapshot.accounts.iter().any(&account_matches) {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let accounts: Vec<_> = snapshot
+                .accounts
+                .iter()
+                .filter(|account| account_matches(account))
+                .collect();
+            let mut usage: std::collections::HashMap<AccountId, UsageState> =
+                snapshot.usage.iter().cloned().collect();
+            let mut pending: std::collections::HashSet<AccountId> = accounts
+                .iter()
+                .filter_map(|account| {
+                    usage
+                        .get(&account.id)
+                        .is_none_or(checking)
+                        .then_some(account.id)
+                })
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !pending.is_empty() {
+                let now = Instant::now();
+                if now >= deadline {
+                    for account in pending.drain() {
+                        usage.insert(
+                            account,
+                            UsageState::Unavailable("Usage check timed out".into()),
+                        );
+                    }
+                    break;
+                }
+                match timeout(deadline - now, engine.events.recv()).await {
+                    Ok(Some(EngineEvent::Usage { account, state })) => {
+                        pending.remove(&account);
+                        usage.insert(account, state);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while checking usage"),
+                    Err(_) => {
+                        for account in pending.drain() {
+                            usage.insert(
+                                account,
+                                UsageState::Unavailable("Usage check timed out".into()),
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let mut out = std::io::stdout().lock();
+            use std::io::Write;
+            for account in accounts {
+                let state = usage
+                    .get(&account.id)
+                    .cloned()
+                    .unwrap_or_else(|| UsageState::Unavailable("Usage unavailable".into()));
+                if json {
+                    let (state_name, as_of, error) = match &state {
+                        UsageState::Fresh(_) => ("fresh", None, None),
+                        UsageState::Stale { as_of, .. } => ("stale", Some(as_of), None),
+                        UsageState::Unavailable(error) => ("unavailable", None, Some(error)),
+                        UsageState::SignedOut => ("signed_out", None, None),
+                    };
+                    let windows: Vec<_> = state
+                        .windows()
+                        .iter()
+                        .map(|window| {
+                            serde_json::json!({
+                                "label": window.label,
+                                "used_pct": window.used_pct,
+                                "resets_at": window.resets_at,
+                            })
+                        })
+                        .collect();
+                    let row = serde_json::json!({
+                        "account": account.slug(),
+                        "provider": account.provider.slug(),
+                        "display_name": account.display_name(),
+                        "state": state_name,
+                        "windows": windows,
+                        "as_of": as_of,
+                        "error": error,
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    let state_name = match &state {
+                        UsageState::Fresh(_) => "fresh",
+                        UsageState::Stale { .. } => "stale",
+                        UsageState::Unavailable(_) => "unavailable",
+                        UsageState::SignedOut => "signed_out",
+                    };
+                    let windows = state
+                        .windows()
+                        .iter()
+                        .map(|window| {
+                            let reset = window
+                                .resets_at
+                                .map(|time| format!(" resets={time}"))
+                                .unwrap_or_default();
+                            format!("{}={:.1}%{}", window.label, window.used_pct, reset)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    let detail = match &state {
+                        UsageState::Unavailable(error) => error.clone(),
+                        _ => windows,
+                    };
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}",
+                        account.slug(),
+                        account.provider.slug(),
+                        state_name,
+                        detail
+                    )?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
@@ -133,6 +296,10 @@ async fn main() -> Result<()> {
         ),
     };
     runtime::run(engine, paths, live, launch).await
+}
+
+fn checking(state: &UsageState) -> bool {
+    matches!(state, UsageState::Unavailable(reason) if reason == "Checking usage…")
 }
 
 fn env_api_key() -> Option<String> {
