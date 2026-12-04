@@ -776,6 +776,7 @@ dependencies = [
  "dirs",
  "eyre",
  "futures-util",
+ "hashbrown",
  "hl-core",
  "hl-engine",
  "image",

@@ -15,6 +15,7 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+hashbrown = "0.17"
 hl-core = { path = "crates/core" }
 hl-engine = { path = "crates/engine" }
 
