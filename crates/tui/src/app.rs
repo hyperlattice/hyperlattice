@@ -306,6 +306,8 @@ pub struct AppState {
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
     pending_global_search: Option<PendingGlobalSearch>,
+    last_global_search: Option<String>,
+    search_preloaded_histories: HashSet<SessionId>,
 }
 
 macro_rules! cx {
@@ -381,6 +383,8 @@ impl AppState {
             context_alerts: HashMap::new(),
             auto_verify: options.prefs.auto_verify,
             pending_global_search: None,
+            last_global_search: None,
+            search_preloaded_histories: HashSet::new(),
         };
         state.relayout();
         state
@@ -1491,6 +1495,14 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     state.model.apply(event);
     if history_session.is_some() {
         follow_ups.extend(pump_pending_global_search(state, history_session));
+        if let Some(query) = state.last_global_search.clone()
+            && picker::has_open_purpose(&state.picker, &Purpose::GlobalSearchResult)
+        {
+            follow_ups.push(Action::Picker(picker::Msg::ReplaceSearch {
+                purpose: Purpose::GlobalSearchResult,
+                items: global_search_results(state, &query),
+            }));
+        }
     }
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
@@ -1578,7 +1590,8 @@ fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
         Action::Sidebar(sidebar::Msg::Reveal(session)),
         Action::Effect(Effect::SavePrefs),
     ];
-    if !state.model.transcripts.contains_key(&session) {
+    let search_preloaded = state.search_preloaded_histories.remove(&session);
+    if !state.model.transcripts.contains_key(&session) || search_preloaded {
         actions.push(Action::Effect(Effect::Engine(EngineCommand::LoadHistory {
             session,
         })));
@@ -1829,6 +1842,7 @@ fn pump_pending_global_search(state: &mut AppState, loaded: Option<SessionId>) -
         .pending_global_search
         .take()
         .expect("pending global search");
+    state.last_global_search = Some(pending.query.clone());
     open_global_search(state, &pending.query)
 }
 
@@ -1840,8 +1854,12 @@ fn start_global_search(state: &mut AppState, query: &str) -> Vec<Action> {
         .map(|session| session.id)
         .collect();
     if missing.is_empty() {
+        state.last_global_search = Some(query.to_owned());
         return open_global_search(state, query);
     }
+    state
+        .search_preloaded_histories
+        .extend(missing.iter().copied());
     state.pending_global_search = Some(PendingGlobalSearch {
         query: query.to_owned(),
         waiting: missing.iter().copied().collect(),
@@ -4585,6 +4603,55 @@ mod tests {
             }),
         );
         assert!(render(&state).contains("Chats matching"));
+    }
+
+    #[test]
+    fn search_all_updates_late_history_and_reloads_cached_chat_on_open() {
+        let mut state = booted(120, 30);
+        mark_histories_loaded(&mut state);
+        let first = state.model.sessions().nth(1).expect("first session").id;
+        let late = state.model.sessions().nth(2).expect("late session").id;
+        let late_title = state
+            .model
+            .session(late)
+            .expect("late session")
+            .title
+            .clone();
+        state.model.transcripts.remove(&first);
+        state.model.transcripts.remove(&late);
+
+        type_text(&mut state, "/search-all zxqneedle");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: first,
+                events: vec![AgentEvent::UserMessage("zxqneedle arrived first".into())],
+            }),
+        );
+        let expired = state.model.now + Duration::seconds(3);
+        update(&mut state, Action::Tick(expired));
+        assert!(render(&state).contains("Chats matching"));
+        assert!(!render(&state).contains(&late_title));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: late,
+                events: vec![AgentEvent::UserMessage("zxqneedle arrived late".into())],
+            }),
+        );
+        assert!(render(&state).contains(&late_title));
+
+        press(&mut state, "down");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::LoadHistory { session }) if *session == late
+            )),
+            "{effects:?}"
+        );
     }
 
     #[test]

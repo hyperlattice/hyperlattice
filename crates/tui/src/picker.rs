@@ -249,10 +249,18 @@ pub enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    ReplaceSearch { purpose: Purpose, items: Vec<Item> },
 }
 
 pub fn captures_input(state: &State) -> bool {
     state.open.is_some()
+}
+
+pub(crate) fn has_open_purpose(state: &State, purpose: &Purpose) -> bool {
+    state
+        .open
+        .as_ref()
+        .is_some_and(|open| open.spec.purpose == *purpose)
 }
 
 fn bounds(open: &Open, area: Rect) -> Rect {
@@ -292,6 +300,16 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             state.open = Some(Open::new(spec));
         }
         Msg::Close => state.open = None,
+        Msg::ReplaceSearch { purpose, items } => {
+            if let Some(open) = &mut state.open
+                && open.spec.purpose == purpose
+                && let Kind::Search { items: old, .. } = &mut open.spec.kind
+            {
+                *old = items;
+                open.refilter(false);
+                open.selected = open.selected.min(open.len().saturating_sub(1));
+            }
+        }
         Msg::Paste(text) => {
             if let Some(open) = &mut state.open
                 && open.input_row()
