@@ -387,6 +387,14 @@ impl Transcript {
         }
     }
 
+    pub(crate) fn extend_items(&mut self, items: impl IntoIterator<Item = Item>) {
+        let before = self.items.len();
+        self.items.extend(items);
+        if self.items.len() != before {
+            self.revision += 1;
+        }
+    }
+
     pub fn push_user(&mut self, text: &str) {
         self.revision += 1;
         self.items.push(Item::User(text.to_owned()));
