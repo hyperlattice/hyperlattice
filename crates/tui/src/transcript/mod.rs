@@ -2807,6 +2807,42 @@ mod tests {
     }
 
     #[test]
+    fn slash_copy_last_copies_exactly_while_slash_copy_opens_the_picker() {
+        let mut state = booted(120, 40);
+        press(&mut state, "alt+4");
+        let expected = state
+            .model
+            .active_transcript()
+            .and_then(Transcript::last_assistant_message)
+            .unwrap()
+            .to_owned();
+
+        crate::testing::type_text(&mut state, "/copy-last");
+        let effects = press(&mut state, "enter");
+        let copies: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copies, vec![&expected]);
+        assert!(!crate::picker::captures_input(&state.picker));
+
+        crate::testing::type_text(&mut state, "/copy");
+        let effects = press(&mut state, "enter");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CopyText(_)))
+        );
+        assert!(crate::picker::captures_input(&state.picker));
+        let screen = render(&state);
+        assert!(screen.contains("Copy from transcript"));
+        assert!(screen.contains("Code block 1 (rust)"));
+    }
+
+    #[test]
     fn raw_mode_clear_view_prompt_jumps_and_jsonl_html_export_work() {
         let mut state = booted(120, 30);
         press(&mut state, "alt+4");
