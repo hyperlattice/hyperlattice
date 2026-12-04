@@ -609,7 +609,7 @@ fn tail_values<T: DeserializeOwned>(
     let mut fragments: Vec<Vec<u8>> = Vec::new();
     let mut records = Vec::new();
     let mut scanned = 0u64;
-    let mut buffer = vec![0; TAIL_CHUNK.min(length as usize)];
+    let mut buffer = vec![0; length.min(TAIL_CHUNK as u64) as usize];
     'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records.len() < LOAD_TAIL_RECORDS {
         let size = position.min(TAIL_CHUNK as u64) as usize;
         position -= size as u64;
