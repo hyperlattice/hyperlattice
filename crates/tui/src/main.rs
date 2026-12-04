@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
@@ -126,6 +127,13 @@ enum CliCommand {
             help = "Number of transcripts to search at once (1-32)"
         )]
         jobs: usize,
+        #[arg(
+            long,
+            help = "Only list sessions updated since an RFC3339 time or relative age like 30m, 24h, or 7d"
+        )]
+        since: Option<String>,
+        #[arg(long, help = "Maximum number of sessions to print")]
+        limit: Option<usize>,
     },
     #[command(about = "Check this machine, install steps, and connect a first account")]
     Setup {
@@ -323,6 +331,8 @@ async fn run_cli() -> Result<()> {
             project,
             search,
             jobs,
+            since,
+            limit,
         }) => {
             for (flag, value) in [("--account", &account), ("--project", &project)] {
                 if value
@@ -331,6 +341,14 @@ async fn run_cli() -> Result<()> {
                 {
                     bail!("{flag} cannot be empty");
                 }
+            }
+            let since = since
+                .as_deref()
+                .map(parse_since)
+                .transpose()
+                .map_err(|error| eyre!("invalid --since: {error}"))?;
+            if limit == Some(0) {
+                bail!("--limit must be at least 1");
             }
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let workspace = std::env::current_dir().ok();
@@ -420,6 +438,9 @@ async fn run_cli() -> Result<()> {
                 })
                 .collect();
             sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            if let Some(since) = since {
+                sessions.retain(|session| session.updated_at >= since);
+            }
             let search_arg_empty = search
                 .as_deref()
                 .is_some_and(|query| query.trim().is_empty());
@@ -475,6 +496,9 @@ async fn run_cli() -> Result<()> {
                     }
                 }
                 sessions.retain(|session| match_counts.contains_key(&session.id));
+            }
+            if let Some(limit) = limit {
+                sessions.truncate(limit);
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
             for session in sessions {
@@ -1318,6 +1342,31 @@ fn content_search_text(out: &mut String, content: &[ToolContent]) {
             }
         }
     }
+}
+
+fn parse_since(value: &str) -> std::result::Result<DateTime<Utc>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("value cannot be empty".into());
+    }
+    if let Ok(time) = DateTime::parse_from_rfc3339(value) {
+        return Ok(time.with_timezone(&Utc));
+    }
+    let (number, unit) = value.split_at(value.len().saturating_sub(1));
+    let amount: i64 = number
+        .parse()
+        .map_err(|_| "use an RFC3339 time or a relative age like 30m, 24h, or 7d".to_owned())?;
+    if amount < 0 {
+        return Err("relative age cannot be negative".into());
+    }
+    let duration = match unit {
+        "s" => chrono::Duration::seconds(amount),
+        "m" => chrono::Duration::minutes(amount),
+        "h" => chrono::Duration::hours(amount),
+        "d" => chrono::Duration::days(amount),
+        _ => return Err("relative age must end in s, m, h, or d".into()),
+    };
+    Ok(Utc::now() - duration)
 }
 
 fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
