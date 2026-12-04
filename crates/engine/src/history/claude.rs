@@ -109,7 +109,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     Ok(build(lines(path, markers)?))
 }
 
-fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
+pub(super) fn build(entries: impl IntoIterator<Item = Value>) -> Builder {
     let mut builder = Builder::default();
     for entry in entries {
         if entry["isSidechain"] == true || entry["isMeta"] == true {
