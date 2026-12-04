@@ -1,5 +1,8 @@
 use chrono::Utc;
-use hl_core::{AccountId, ProjectId, SessionId, SessionMeta};
+use hl_core::{
+    AccountId, AgentEvent, PermissionKind, PermissionOption, ProjectId, RequestId, SessionId,
+    SessionMeta, SessionStatus,
+};
 use hyperlattice::testing::booted;
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -34,6 +37,36 @@ fn main() {
         capabilities: Vec::new(),
         workspace: None,
     }));
+    let session_ids: Vec<_> = model.sessions().map(|session| session.id).collect();
+    for (index, session) in session_ids.iter().copied().enumerate() {
+        let status = match index % 20 {
+            0 => SessionStatus::WaitingPermission,
+            1 => SessionStatus::Failed,
+            2..=4 => SessionStatus::Running,
+            _ => SessionStatus::Idle,
+        };
+        model.apply(hl_core::EngineEvent::SessionStatus { session, status });
+        if index % 20 == 0 {
+            model.apply(hl_core::EngineEvent::Agent {
+                session,
+                event: AgentEvent::PermissionRequest {
+                    id: RequestId::new(format!("request-{index}")),
+                    tool_call: None,
+                    title: "benchmark permission".into(),
+                    options: vec![PermissionOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        kind: PermissionKind::AllowOnce,
+                    }],
+                },
+            });
+        } else if index % 5 == 0 {
+            model.apply(hl_core::EngineEvent::Agent {
+                session,
+                event: AgentEvent::UserMessage("benchmark unread message".into()),
+            });
+        }
+    }
     let mut old_total = 0.0;
     let mut new_total = 0.0;
     for _ in 0..iterations {
