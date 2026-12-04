@@ -87,7 +87,7 @@ enum CliCommand {
         )]
         format: Option<export::ExportFormat>,
     },
-    #[command(about = "Export every imported session transcript to a folder")]
+    #[command(about = "Export imported session transcripts to a folder")]
     ExportAll {
         output_dir: PathBuf,
         #[arg(help = "Only export these session ids")]
