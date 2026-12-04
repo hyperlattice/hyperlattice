@@ -1,7 +1,7 @@
 use crate::paths::{Paths, display};
 use hl_core::{AccountSlot, ProviderId};
 use hl_engine::accounts::Profiles;
-use std::io::{self, IsTerminal, Write, stdin, stdout};
+use std::io::{self, IsTerminal, Read, Write, stdin, stdout};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -495,17 +495,27 @@ fn is_executable(path: &std::path::Path) -> bool {
 }
 
 fn command_output(path: &std::path::Path, args: &[&str]) -> Option<std::process::Output> {
+    let capture = tempfile::NamedTempFile::new().ok()?;
+    let stdout = capture.reopen().ok()?;
     let mut child = Command::new(path)
         .args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(stdout))
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
     let deadline = Instant::now() + VERSION_TIMEOUT;
     loop {
         match child.try_wait().ok()? {
-            Some(_) => return child.wait_with_output().ok(),
+            Some(status) => {
+                let mut stdout = Vec::new();
+                capture.reopen().ok()?.read_to_end(&mut stdout).ok()?;
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
             None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             None => {
                 let _ = child.kill();
@@ -660,6 +670,29 @@ test "$1 $2 $3" = 'auth status --json' && printf '{"loggedIn":true}'
         .unwrap();
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(cli_signed_in(ProviderId::Claude, &claude));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_output_does_not_wait_for_inherited_stdout_descendants() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("wrapped-cli");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+printf 'wrapped version\n'
+sh -c 'sleep 6' &
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let output = command_output(&cli, &[]).unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "wrapped version\n");
+        assert!(started.elapsed() < VERSION_TIMEOUT);
     }
 
     fn check(name: &'static str, found: bool) -> ToolCheck {
