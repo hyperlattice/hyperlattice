@@ -2065,14 +2065,17 @@ fn set_line(buf: &mut Buffer, x: u16, y: u16, line: &ratatui::text::Line<'_>, ma
                 .iter()
                 .all(|&byte| (b' '..=b'~').contains(&byte))
         {
-            for &byte in &content.as_bytes()[..count] {
-                let cell = &mut buf[(x, y)];
+            let start = buf.index_of(x, y);
+            for (cell, &byte) in buf.content[start..start + count]
+                .iter_mut()
+                .zip(&content.as_bytes()[..count])
+            {
                 if cell.symbol().as_bytes() != [byte] {
                     cell.set_char(char::from(byte));
                 }
                 cell.set_style(style);
-                x += 1;
             }
+            x += count as u16;
             remaining_width = remaining_width.saturating_sub(count as u16);
         } else {
             let pos = buf.set_stringn(x, y, content, usize::from(remaining_width), style);
@@ -2228,6 +2231,24 @@ mod tests {
         let mut actual = Buffer::empty(area);
         expected.set_line(0, 0, &line, area.width);
         set_line(&mut actual, 0, 0, &line, area.width);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn optimized_line_drawing_matches_ratatui_at_an_offset() {
+        let theme = Theme::dark();
+        let line = ratatui::text::Line::from(vec![
+            ratatui::text::Span::styled("ab", theme.fg(Role::Text)),
+            ratatui::text::Span::raw(" │ "),
+            ratatui::text::Span::styled("clipped at the edge", theme.fg(Role::Accent)),
+        ]);
+        let area = Rect::new(2, 1, 12, 3);
+        let mut expected = Buffer::empty(area);
+        let mut actual = Buffer::empty(area);
+        expected.set_string(2, 2, "old content!", theme.fg(Role::TextMuted));
+        actual.set_string(2, 2, "old content!", theme.fg(Role::TextMuted));
+        expected.set_line(5, 2, &line, 20);
+        set_line(&mut actual, 5, 2, &line, 20);
         assert_eq!(actual, expected);
     }
 
