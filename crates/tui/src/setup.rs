@@ -42,7 +42,9 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
         AccountSlot::ClaudeMain,
         AccountSlot::DevinMain,
     ];
-    let tools: Vec<_> = ["codex", "claude", "devin"].into_iter().map(tool).collect();
+    let mut checked = check_tools(&["codex", "claude", "devin", "git", "gh", "npx"]);
+    let support = checked.split_off(3);
+    let tools = checked;
     let accounts = slots
         .into_iter()
         .map(|slot| {
@@ -76,7 +78,7 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
         config: paths.config.clone(),
         data: paths.data.clone(),
         tools,
-        support: ["git", "gh", "npx"].into_iter().map(tool).collect(),
+        support,
         accounts,
     }
 }
@@ -208,6 +210,16 @@ pub fn run(paths: Paths, adopt: bool, check_only: bool, json: bool) -> io::Resul
 fn line(out: &mut String, ok: bool, name: &str, detail: &str) {
     let state = if ok { "ok" } else { "missing" };
     out.push_str(&format!("  {state:7} {name:12} {detail}\n"));
+}
+
+fn check_tools(names: &[&'static str]) -> Vec<ToolCheck> {
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = names
+            .iter()
+            .map(|name| scope.spawn(|| tool(name)))
+            .collect();
+        jobs.into_iter().map(|job| job.join().unwrap()).collect()
+    })
 }
 
 fn tool(name: &'static str) -> ToolCheck {
