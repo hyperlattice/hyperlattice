@@ -247,6 +247,9 @@ async fn select_account(
     let preferred = requested
         .or(default_account)
         .filter(|account| accounts.iter().any(|candidate| candidate.id == *account));
+    if preferred.is_none() && accounts.len() == 1 {
+        return Ok(accounts[0].id);
+    }
     let started = Instant::now();
     loop {
         if let Some(account) = preferred {
