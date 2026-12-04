@@ -1307,6 +1307,10 @@ fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
         .contains(&query.to_lowercase())
 }
 
+fn checking(state: &UsageState) -> bool {
+    matches!(state, UsageState::Unavailable(reason) if reason == "Checking usage…")
+}
+
 fn event_search_text(event: &AgentEvent) -> String {
     let mut out = String::new();
     match event {
