@@ -65,6 +65,22 @@ fn export_rejects_unknown_sessions() {
 }
 
 #[test]
+fn export_at_last_selects_the_newest_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_path = dir.path().join("latest.md");
+    let output = export(dir.path(), &["@last", output_path.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Workspace"), "{stdout}");
+    assert!(output_path.exists());
+}
+
+#[test]
 fn export_all_writes_every_session_as_json_lines() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().join("backup");

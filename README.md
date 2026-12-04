@@ -47,7 +47,7 @@ hyperlattice export <session-id> transcript.jsonl
 hyperlattice export <session-id> -  # Markdown on standard output
 ```
 
-The output extension selects Markdown, HTML, or JSON Lines, matching the interactive `/export` command. Add `--format markdown`, `--format html`, or `--format jsonl` to override the extension, especially when writing to standard output.
+The output extension selects Markdown, HTML, or JSON Lines, matching the interactive `/export` command. Use `@last` instead of a session id to export the most recently updated chat. Add `--format markdown`, `--format html`, or `--format jsonl` to override the extension, especially when writing to standard output.
 
 Export every non-archived chat into a folder with `hyperlattice export-all <folder>`, or list session ids after the folder to export only those chats (including archived chats selected explicitly). It loads up to eight transcripts at a time by default (`--jobs` adjusts the limit), names files from the title and session id, and prints tab-separated `session id`/`path` rows; add `--json` for machine-readable rows, `--format html` or `--format jsonl` for another format, and `--archived` to include archived chats.
 

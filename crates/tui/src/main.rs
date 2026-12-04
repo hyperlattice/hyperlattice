@@ -78,6 +78,7 @@ enum CliCommand {
     },
     #[command(about = "Export an imported session transcript")]
     Export {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
         session: String,
         output: PathBuf,
         #[arg(
@@ -250,9 +251,14 @@ async fn main() -> Result<()> {
             output,
             format,
         }) => {
-            let session = session
-                .parse::<SessionId>()
-                .map_err(|_| eyre!("invalid session id {session}"))?;
+            let last = session == "@last";
+            let session = (!last)
+                .then(|| {
+                    session
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {session}"))
+                })
+                .transpose()?;
             let paths = Paths::resolve(args.config_dir, args.data_dir)?;
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {
@@ -272,21 +278,32 @@ async fn main() -> Result<()> {
                 Ok(None) => bail!("engine stopped before startup completed"),
                 Err(_) => bail!("engine startup timed out"),
             };
-            let Some(meta) = snapshot.sessions.iter().find(|meta| meta.id == session) else {
+            let meta = if last {
+                snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
+            } else {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|meta| Some(meta.id) == session)
+            };
+            let Some(meta) = meta else {
                 let _ = engine.commands.send(EngineCommand::Shutdown);
-                bail!("no session matches {session}");
+                if last {
+                    bail!("no sessions are available to export");
+                }
+                bail!("no session matches {}", session.unwrap());
             };
             let meta = meta.clone();
             engine
                 .commands
-                .send(EngineCommand::LoadHistory { session })?;
+                .send(EngineCommand::LoadHistory { session: meta.id })?;
             let events = loop {
                 let next = timeout(Duration::from_secs(30), engine.events.recv()).await;
                 match next {
                     Ok(Some(EngineEvent::History {
                         session: id,
                         events,
-                    })) if id == session => break events,
+                    })) if id == meta.id => break events,
                     Ok(Some(_)) => {}
                     Ok(None) => bail!("engine stopped while loading the session"),
                     Err(_) => bail!("loading the session timed out"),
