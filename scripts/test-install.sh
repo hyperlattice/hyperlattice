@@ -47,6 +47,14 @@ HOME="$home" SHELL=/bin/bash sh "$root/scripts/install.sh" \
 [ ! -e "$home/$profile" ]
 [ "$("$home/bin/hyperlattice")" = hyperlattice-test ]
 
+env_home="$tmp/env-home"
+mkdir -p "$env_home"
+HOME="$env_home" SHELL=/bin/bash HYPERLATTICE_NO_PATH=1 sh "$root/scripts/install.sh" \
+    --release-base "file://$tmp" \
+    --install-dir "$env_home/bin" >"$tmp/env-no-path.log"
+[ -x "$env_home/bin/hyperlattice" ]
+[ ! -e "$env_home/$profile" ]
+
 HOME="$home" SHELL=/bin/bash sh "$root/scripts/install.sh" \
     --release-base "file://$tmp" \
     --install-dir "$home/bin" >"$tmp/path.log"
