@@ -275,13 +275,10 @@ impl Profiles {
         if record.custom || record.home.is_some() {
             return false;
         }
-        if id == AccountSlot::ClaudeMain.id() {
-            return !self.has_isolated_login(id);
-        }
         self.adopt
             && matches!(
                 AccountSlot::for_id(id),
-                Some(AccountSlot::CodexMain | AccountSlot::DevinMain)
+                Some(AccountSlot::CodexMain | AccountSlot::DevinMain | AccountSlot::ClaudeMain)
             )
             && !self.has_isolated_login(id)
     }
@@ -306,11 +303,9 @@ impl Profiles {
             return None;
         }
         if self.adopted(id) {
-            self.adopt.then(|| {
-                std::env::var_os("CLAUDE_CONFIG_DIR")
-                    .map(PathBuf::from)
-                    .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
-            })?
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
         } else {
             self.directory(id)
         }
@@ -330,6 +325,26 @@ impl Profiles {
             return None;
         }
         devin::stored_key(&self.login_file(id)?)
+    }
+
+    pub fn credentials_present(&self, id: AccountId) -> bool {
+        let Some(record) = self.get(id) else {
+            return false;
+        };
+        if !self.adopted(id) {
+            return self.has_isolated_login(id);
+        }
+        match record.provider {
+            ProviderId::Codex => self
+                .codex_store(id)
+                .is_some_and(|dir| dir.join("auth.json").is_file()),
+            ProviderId::Devin => devin::default_credentials()
+                .ok()
+                .is_some_and(|path| path.is_file()),
+            ProviderId::Claude => self
+                .claude_store(id)
+                .is_some_and(|dir| claude::has_login(&dir)),
+        }
     }
 
     pub fn account(&self, id: AccountId, identity: Option<Identity>) -> Option<Account> {
@@ -624,13 +639,32 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_data_dir_does_not_adopt_the_claude_cli_profile() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        assert!(!profiles.adopted(AccountSlot::ClaudeMain.id()));
+    }
+
+    #[test]
+    fn credentials_present_tracks_isolated_profile_files() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let codex = AccountSlot::CodexAlt.id();
+        assert!(!profiles.credentials_present(codex));
+        let dir = profiles.directory(codex).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        assert!(profiles.credentials_present(codex));
+    }
+
+    #[test]
     fn all_providers_expose_their_proper_login_methods() {
         let data = tempfile::tempdir().unwrap();
         let profiles = Profiles::load(data.path().to_owned(), false);
         let claude = profiles
             .account(AccountSlot::ClaudeMain.id(), None)
             .unwrap();
-        assert_eq!(claude.profile, Profile::Adopted);
+        assert!(matches!(claude.profile, Profile::Isolated(_)));
         assert!(claude.login.contains(&LoginMethod::Browser));
         assert!(claude.login.contains(&LoginMethod::Token));
         let codex = profiles.account(AccountSlot::CodexAlt.id(), None).unwrap();

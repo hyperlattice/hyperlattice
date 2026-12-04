@@ -25,6 +25,7 @@ pub(crate) mod prompt_history;
 pub(crate) mod review;
 pub mod runtime;
 pub(crate) mod settings;
+pub mod setup;
 pub(crate) mod sidebar;
 pub mod terminal;
 pub mod testing;

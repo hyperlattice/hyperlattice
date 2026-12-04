@@ -2931,7 +2931,7 @@ mod tests {
         let claude =
             native_session(&profiles, AccountSlot::ClaudeMain.id(), Some("5f0c"), None).unwrap();
         assert_eq!(claude.args, ["--resume", "5f0c"]);
-        assert!(claude.env.is_empty());
+        assert_eq!(claude.env[0].0, "CLAUDE_CONFIG_DIR");
         let devin = native_session(
             &profiles,
             AccountSlot::DevinMain.id(),

@@ -6,6 +6,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::runtime;
+use hyperlattice::setup;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
 use tokio::time::{Duration, timeout};
@@ -95,12 +96,28 @@ enum CliCommand {
         )]
         jobs: usize,
     },
+    #[command(about = "Check this machine, install steps, and connect a first account")]
+    Setup {
+        #[arg(long, help = "Print diagnostics without prompting")]
+        check: bool,
+        #[arg(long, help = "Print machine-readable diagnostics without prompting")]
+        json: bool,
+        #[arg(long, help = "Install missing agent CLIs before connecting accounts")]
+        install: bool,
+        #[arg(
+            long,
+            help = "Fail unless an agent CLI and signed-in account are ready"
+        )]
+        strict: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     let adopt_defaults = args.data_dir.is_none();
+    let default_paths = args.config_dir.is_none() && args.data_dir.is_none();
+    let live_engine = matches!(args.engine, EngineKind::Live);
     match args.command {
         Some(CliCommand::Login {
             target,
@@ -318,12 +335,49 @@ async fn main() -> Result<()> {
             out.flush()?;
             return Ok(());
         }
+        Some(CliCommand::Setup {
+            check,
+            json,
+            install,
+            strict,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+            return Ok(setup::run(
+                paths,
+                adopt_defaults,
+                setup::RunOptions {
+                    check_only: check,
+                    json,
+                    install,
+                    strict,
+                    pause_before_launch: false,
+                },
+            )?);
+        }
         None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
     }
     let paths = Paths::resolve(args.config_dir, args.data_dir)?;
+    if default_paths
+        && live_engine
+        && let Some(report) = guided_setup_report(&paths, adopt_defaults)
+    {
+        eprintln!("No signed-in agent accounts were found. Starting guided setup first.");
+        setup::run_with_report(
+            paths.clone(),
+            adopt_defaults,
+            setup::RunOptions {
+                check_only: false,
+                json: false,
+                install: false,
+                strict: false,
+                pause_before_launch: true,
+            },
+            report,
+        )?;
+    }
     runtime::install_panic_hook();
 
     let launch = launch_dir(std::env::current_dir().ok());
@@ -465,6 +519,19 @@ fn event_search_text(event: &AgentEvent) -> String {
         AgentEvent::TurnEnded(_) => {}
     }
     out
+}
+
+fn guided_setup_report(paths: &Paths, adopt: bool) -> Option<setup::SetupReport> {
+    let profiles = accounts::Profiles::load(paths.data.clone(), adopt);
+    if profiles
+        .accounts()
+        .iter()
+        .any(|record| profiles.credentials_present(record.id))
+    {
+        return None;
+    }
+    let report = setup::collect(paths, adopt);
+    (!report.accounts.iter().any(|account| account.signed_in)).then_some(report)
 }
 
 fn env_api_key() -> Option<String> {
