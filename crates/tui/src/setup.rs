@@ -1,7 +1,7 @@
 use crate::paths::{Paths, display};
 use hl_core::{AccountSlot, ProviderId};
 use hl_engine::accounts::Profiles;
-use std::io::{self, IsTerminal, stdin, stdout};
+use std::io::{self, IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -145,10 +145,10 @@ pub fn run(
             .map(|tool| tool.name)
             .collect();
         for name in missing {
-            println!("Installing {name}...");
+            eprintln!("Installing {name}...");
             match install_agent(name) {
-                Ok(()) => println!("{name} installed."),
-                Err(error) => println!("Could not install {name}: {error}"),
+                Ok(()) => eprintln!("{name} installed."),
+                Err(error) => eprintln!("Could not install {name}: {error}"),
             }
         }
         report = collect(&paths, adopt);
@@ -230,7 +230,7 @@ pub fn run(
 }
 
 fn install_agent(name: &str) -> Result<(), String> {
-    let status = match name {
+    let output = match name {
         "codex" => install_script(
             "https://chatgpt.com/codex/install.sh",
             "https://chatgpt.com/codex/install.ps1",
@@ -249,8 +249,10 @@ fn install_agent(name: &str) -> Result<(), String> {
         _ => return Err("unknown agent CLI".into()),
     }
     .map_err(|error| error.to_string())?;
-    if !status.success() {
-        return Err(format!("the installer exited with {status}"));
+    std::io::stderr().write_all(&output.stdout).ok();
+    std::io::stderr().write_all(&output.stderr).ok();
+    if !output.status.success() {
+        return Err(format!("the installer exited with {}", output.status));
     }
     if find_executable(name).is_some() {
         Ok(())
@@ -264,11 +266,11 @@ fn install_script(
     unix: &'static str,
     _windows: &'static str,
     shell: &'static str,
-) -> io::Result<std::process::ExitStatus> {
+) -> io::Result<std::process::Output> {
     Command::new("sh")
         .arg("-c")
         .arg(format!("curl -fsSL {unix} | {shell}"))
-        .status()
+        .output()
 }
 
 #[cfg(windows)]
@@ -276,11 +278,11 @@ fn install_script(
     _unix: &'static str,
     windows: &'static str,
     _shell: &'static str,
-) -> io::Result<std::process::ExitStatus> {
+) -> io::Result<std::process::Output> {
     Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(format!("irm {windows} | iex"))
-        .status()
+        .output()
 }
 
 fn line(out: &mut String, ok: bool, name: &str, detail: &str) {
