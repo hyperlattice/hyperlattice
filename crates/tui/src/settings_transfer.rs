@@ -4,6 +4,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -87,7 +88,8 @@ pub fn export(paths: &Paths, output: &Path, force: bool) -> io::Result<usize> {
 }
 
 pub fn import(paths: &Paths, input: &Path, force: bool) -> io::Result<usize> {
-    recover_incomplete_import(paths)?;
+    let _lock = lock_import(paths)?;
+    recover_incomplete_import_unlocked(paths)?;
     let bytes = read_limited(input, MAX_BUNDLE_BYTES)?;
     let bundle: Bundle = serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -314,8 +316,9 @@ fn write_with_rollback(paths: &Paths, files: &[(PathBuf, Vec<u8>)]) -> io::Resul
         }
     }
     if result.is_err() {
-        rollback_prepared(&mut prepared);
-        let _ = fs::remove_file(journal_path(paths));
+        if rollback_prepared(&mut prepared) {
+            let _ = fs::remove_file(journal_path(paths));
+        }
         return result;
     }
     #[cfg(unix)]
@@ -323,14 +326,16 @@ fn write_with_rollback(paths: &Paths, files: &[(PathBuf, Vec<u8>)]) -> io::Resul
         if let Some(parent) = item.target.parent()
             && let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all())
         {
-            rollback_prepared(&mut prepared);
-            let _ = fs::remove_file(journal_path(paths));
+            if rollback_prepared(&mut prepared) {
+                let _ = fs::remove_file(journal_path(paths));
+            }
             return Err(error);
         }
     }
     if let Err(error) = write_journal(paths, "completing", &prepared) {
-        rollback_prepared(&mut prepared);
-        let _ = fs::remove_file(journal_path(paths));
+        if rollback_prepared(&mut prepared) {
+            let _ = fs::remove_file(journal_path(paths));
+        }
         return Err(error);
     }
     for item in &prepared {
@@ -342,26 +347,60 @@ fn write_with_rollback(paths: &Paths, files: &[(PathBuf, Vec<u8>)]) -> io::Resul
     Ok(())
 }
 
-fn rollback_prepared(prepared: &mut [PreparedFile]) {
+fn rollback_prepared(prepared: &mut [PreparedFile]) -> bool {
+    let mut clean = true;
     for item in prepared.iter_mut().rev() {
-        if item.written {
-            let _ = fs::remove_file(&item.target);
+        if item.written && remove_file_if_present(&item.target).is_err() {
+            clean = false;
         }
         if item.moved
             && let Some(backup) = &item.backup
+            && fs::rename(backup, &item.target).is_err()
         {
-            let _ = fs::rename(backup, &item.target);
+            clean = false;
         }
+    }
+    clean
+}
+
+fn remove_file_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
+fn remember_error(slot: &mut Option<io::Error>, error: io::Error) {
+    if slot.is_none() {
+        *slot = Some(error);
+    }
+}
+
+fn lock_import(paths: &Paths) -> io::Result<fs::File> {
+    fs::create_dir_all(&paths.data)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.data.join("settings-import.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 pub fn recover_incomplete_import(paths: &Paths) -> io::Result<()> {
+    let _lock = lock_import(paths)?;
+    recover_incomplete_import_unlocked(paths)
+}
+
+fn recover_incomplete_import_unlocked(paths: &Paths) -> io::Result<()> {
     let path = journal_path(paths);
     let Ok(bytes) = fs::read(&path) else {
         return Ok(());
     };
     let journal: RecoveryJournal = serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut recovery_error = None;
     match journal.state.as_str() {
         "applying" => {
             for entry in journal.entries.iter().rev() {
@@ -372,25 +411,33 @@ pub fn recover_incomplete_import(paths: &Paths) -> io::Result<()> {
                                 metadata.file_type().is_file() || metadata.file_type().is_symlink()
                             })
                             .unwrap_or(false)
+                            && let Err(error) = fs::remove_file(&entry.target)
                         {
-                            let _ = fs::remove_file(&entry.target);
+                            remember_error(&mut recovery_error, error);
+                            continue;
                         }
-                        let _ = fs::rename(backup, &entry.target);
+                        if let Err(error) = fs::rename(backup, &entry.target) {
+                            remember_error(&mut recovery_error, error);
+                        }
                     }
                 } else if fs::symlink_metadata(&entry.target)
                     .map(|metadata| {
                         metadata.file_type().is_file() || metadata.file_type().is_symlink()
                     })
                     .unwrap_or(false)
+                    && let Err(error) = fs::remove_file(&entry.target)
                 {
-                    let _ = fs::remove_file(&entry.target);
+                    remember_error(&mut recovery_error, error);
                 }
             }
         }
         "completing" => {
             for entry in &journal.entries {
-                if let Some(backup) = &entry.backup {
-                    let _ = fs::remove_file(backup);
+                if let Some(backup) = &entry.backup
+                    && let Err(error) = fs::remove_file(backup)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    remember_error(&mut recovery_error, error);
                 }
             }
         }
@@ -400,6 +447,9 @@ pub fn recover_incomplete_import(paths: &Paths) -> io::Result<()> {
                 "unknown settings import recovery state",
             ));
         }
+    }
+    if let Some(error) = recovery_error {
+        return Err(error);
     }
     fs::remove_file(path)?;
     Ok(())
@@ -485,6 +535,56 @@ mod tests {
         assert!(prefs.pinned_sessions.is_empty());
         assert!(prefs.last_session.is_none());
         assert!(prefs.auto_verify.is_empty());
+    }
+
+    #[test]
+    fn failed_recovery_keeps_the_journal_for_a_later_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let target = paths.data.join("prefs.toml");
+        let backup = paths.data.join(".hyperlattice-backup-test");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(&backup, "old").unwrap();
+        let journal = RecoveryJournal {
+            state: "applying".into(),
+            entries: vec![RecoveryEntry {
+                target: target.clone(),
+                backup: Some(backup),
+            }],
+        };
+        fs::write(
+            journal_path(&paths),
+            serde_json::to_string(&journal).unwrap(),
+        )
+        .unwrap();
+        assert!(recover_incomplete_import(&paths).is_err());
+        assert!(journal_path(&paths).exists());
+
+        fs::remove_dir(&target).unwrap();
+        recover_incomplete_import(&paths).unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "old");
+        assert!(!journal_path(&paths).exists());
+    }
+
+    #[test]
+    fn import_recovery_locks_across_processes() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        let lock = lock_import(&paths).unwrap();
+        let thread_paths = Paths {
+            config: paths.config.clone(),
+            data: paths.data.clone(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            recover_incomplete_import(&thread_paths).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(lock);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread.join().unwrap();
     }
 
     #[test]
