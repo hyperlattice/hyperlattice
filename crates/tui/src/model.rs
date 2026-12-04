@@ -262,8 +262,8 @@ impl Model {
             }
             EngineEvent::History { session, events } => {
                 let mut transcript = Transcript::default();
-                for event in &events {
-                    transcript.apply(event);
+                for event in events {
+                    transcript.apply_owned(event);
                 }
                 self.transcripts.insert(session, transcript);
                 self.refresh_attention(session);
@@ -283,8 +283,12 @@ impl Model {
                         | AgentEvent::Error(_)
                         | AgentEvent::UserMessage(_)
                 );
-                self.transcripts.entry(session).or_default().apply(&event);
-                if matches!(&event, AgentEvent::Error(_)) {
+                let error = matches!(&event, AgentEvent::Error(_));
+                self.transcripts
+                    .entry(session)
+                    .or_default()
+                    .apply_owned(event);
+                if error {
                     self.acknowledged_failures.remove(&session);
                 }
                 if needs_input {
