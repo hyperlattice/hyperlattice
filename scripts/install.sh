@@ -6,6 +6,83 @@ version=${HYPERLATTICE_VERSION:-latest}
 install_dir=${HYPERLATTICE_INSTALL_DIR:-"$HOME/.local/bin"}
 release_base=${HYPERLATTICE_RELEASE_BASE:-}
 
+usage() {
+    cat <<'EOF'
+Usage: install.sh [OPTIONS]
+
+Options:
+  --version VERSION       Install a release tag or version (default: latest)
+  --install-dir DIR       Install into DIR (default: ~/.local/bin)
+  --repo OWNER/REPO       Download releases from another repository
+  --release-base URL      Download release assets directly from URL
+  -h, --help              Show this help
+
+Environment variables with the same names as in README.md are also supported.
+EOF
+}
+
+need_value() {
+    if [ "$#" -lt 2 ]; then
+        echo "$1 requires a value" >&2
+        exit 2
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version)
+            need_value "$@"
+            version=$2
+            shift 2
+            ;;
+        --version=*)
+            version=${1#*=}
+            shift
+            ;;
+        --install-dir)
+            need_value "$@"
+            install_dir=$2
+            shift 2
+            ;;
+        --install-dir=*)
+            install_dir=${1#*=}
+            shift
+            ;;
+        --repo)
+            need_value "$@"
+            repo=$2
+            shift 2
+            ;;
+        --repo=*)
+            repo=${1#*=}
+            shift
+            ;;
+        --release-base)
+            need_value "$@"
+            release_base=$2
+            shift 2
+            ;;
+        --release-base=*)
+            release_base=${1#*=}
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$version" ] || [ -z "$install_dir" ] || [ -z "$repo" ]; then
+    echo "Version, install directory, and repository must not be empty." >&2
+    exit 2
+fi
+
 system=$(uname -s)
 machine=$(uname -m)
 
