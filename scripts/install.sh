@@ -57,6 +57,77 @@ else
     download() { return 1; }
 fi
 
+
+pick_profile() {
+    case "$system:${SHELL:-}" in
+        Darwin:*/zsh) printf '%s\n' "$HOME/.zprofile" ;;
+        Darwin:*/bash) printf '%s\n' "$HOME/.bash_profile" ;;
+        Linux:*/zsh) printf '%s\n' "$HOME/.zshrc" ;;
+        Linux:*/bash) printf '%s\n' "$HOME/.bashrc" ;;
+        *) printf '%s\n' "$HOME/.profile" ;;
+    esac
+}
+
+append_path_block() {
+    {
+        printf '\n%s\n' "$1"
+        printf '%s\n' "$3"
+        printf '%s\n' "$2"
+    } >>"$4"
+}
+
+rewrite_path_block() {
+    tmp_profile="$tmp/profile.$$.tmp"
+    HYPERLATTICE_PATH_LINE="$3" awk -v begin="$1" -v end="$2" '
+        BEGIN { in_block = 0; replaced = 0 }
+        $0 == begin {
+            if (!replaced) {
+                print begin
+                print ENVIRON["HYPERLATTICE_PATH_LINE"]
+                print end
+                replaced = 1
+            }
+            in_block = 1
+            next
+        }
+        in_block {
+            if ($0 == end) in_block = 0
+            next
+        }
+        { print }
+        END { if (in_block != 0) exit 1 }
+    ' "$4" >"$tmp_profile"
+    mv "$tmp_profile" "$4"
+}
+
+configure_path() {
+    path_action=already
+    path_profile=
+    case ":$PATH:" in
+        *":$install_dir:"*) return ;;
+    esac
+
+    path_profile=$(pick_profile)
+    begin_marker="# >>> Hyperlattice installer >>>"
+    end_marker="# <<< Hyperlattice installer <<<"
+    escaped=$(printf '%s:\n' "$install_dir" | LC_ALL=C sed 's/[\\"$`]/\\&/g; s/!/"\\!"/g')
+    path_line="export PATH=\"$escaped\$PATH\""
+
+    if [ -f "$path_profile" ] && grep -F "$begin_marker" "$path_profile" >/dev/null 2>&1; then
+        if grep -F "$path_line" "$path_profile" >/dev/null 2>&1; then
+            path_action=configured
+            return
+        fi
+        if grep -F "$end_marker" "$path_profile" >/dev/null 2>&1; then
+            rewrite_path_block "$begin_marker" "$end_marker" "$path_line" "$path_profile"
+            path_action=updated
+            return
+        fi
+    fi
+    append_path_block "$begin_marker" "$end_marker" "$path_line" "$path_profile"
+    path_action=added
+}
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
@@ -111,13 +182,11 @@ if ! "$install_dir/hyperlattice" --version >/dev/null 2>&1; then
     exit 1
 fi
 
+configure_path
+
 echo "Hyperlattice is installed at $install_dir/hyperlattice"
-case ":$PATH:" in
-    *":$install_dir:"*) ;;
-    *)
-        echo "Add Hyperlattice to PATH with:"
-        echo "  export PATH=\"$install_dir:\$PATH\""
-        echo "To keep it for new terminals, add that line to your shell profile."
-        ;;
+case "$path_action" in
+    added) echo "Added Hyperlattice to PATH in $path_profile. Open a new terminal or source that file." ;;
+    updated) echo "Updated the Hyperlattice PATH entry in $path_profile. Open a new terminal or source that file." ;;
 esac
 echo "Run: hyperlattice"
