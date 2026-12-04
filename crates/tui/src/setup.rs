@@ -290,6 +290,8 @@ fn install_script(
     Command::new("sh")
         .arg("-c")
         .arg(format!("curl -fsSL {unix} | {shell}"))
+        .env("CI", "1")
+        .env("CODEX_NON_INTERACTIVE", "1")
         .output()
 }
 
@@ -302,6 +304,8 @@ fn install_script(
     Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(format!("irm {windows} | iex"))
+        .env("CI", "1")
+        .env("CODEX_NON_INTERACTIVE", "1")
         .output()
 }
 
