@@ -5,7 +5,7 @@ pub struct Grid {
     size: Size,
     pos: Pos,
     saved_pos: Pos,
-    rows: Vec<crate::row::Row>,
+    rows: std::collections::VecDeque<crate::row::Row>,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool,
@@ -22,7 +22,7 @@ impl Grid {
             size,
             pos: Pos::default(),
             saved_pos: Pos::default(),
-            rows: vec![],
+            rows: std::collections::VecDeque::new(),
             scroll_top: 0,
             scroll_bottom: size.rows - 1,
             origin_mode: false,
@@ -616,7 +616,7 @@ impl Grid {
             return;
         }
         let keep_scrollback = self.scrollback_len > 0 && !self.scroll_region_active();
-        self.rows[top..=bottom].rotate_left(count);
+        rotate_rows_left(&mut self.rows, top, bottom, count);
         let first_removed = bottom + 1 - count;
         if keep_scrollback {
             for index in first_removed..=bottom {
@@ -704,7 +704,7 @@ impl Grid {
         if count == 0 {
             return;
         }
-        self.rows[top..=bottom].rotate_right(count);
+        rotate_rows_right(&mut self.rows, top, bottom, count);
         for index in top..top + count {
             self.rows[index].clear(crate::attrs::Attrs::default());
         }
@@ -865,6 +865,55 @@ impl Grid {
         if self.pos.col > self.size.cols - 1 {
             self.pos.col = self.size.cols - 1;
         }
+    }
+}
+
+fn reverse_rows(
+    rows: &mut std::collections::VecDeque<crate::row::Row>,
+    mut first: usize,
+    mut last: usize,
+) {
+    while first < last {
+        rows.swap(first, last);
+        first += 1;
+        last -= 1;
+    }
+}
+
+fn rotate_rows_left(
+    rows: &mut std::collections::VecDeque<crate::row::Row>,
+    first: usize,
+    last: usize,
+    count: usize,
+) {
+    if first == 0 && last + 1 == rows.len() {
+        rows.rotate_left(count);
+        return;
+    }
+    let len = last + 1 - first;
+    let count = count % len;
+    if count == 0 {
+        return;
+    }
+    reverse_rows(rows, first, first + count - 1);
+    reverse_rows(rows, first + count, last);
+    reverse_rows(rows, first, last);
+}
+
+fn rotate_rows_right(
+    rows: &mut std::collections::VecDeque<crate::row::Row>,
+    first: usize,
+    last: usize,
+    count: usize,
+) {
+    if first == 0 && last + 1 == rows.len() {
+        rows.rotate_right(count);
+        return;
+    }
+    let len = last + 1 - first;
+    let count = count % len;
+    if count != 0 {
+        rotate_rows_left(rows, first, last, len - count);
     }
 }
 
