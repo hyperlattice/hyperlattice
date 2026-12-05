@@ -173,6 +173,20 @@ impl Screen {
         })
     }
 
+    /// Returns text contents and soft-wrap markers for retained scrollback rows,
+    /// oldest first, without applying the screen's interactive scrollback offset.
+    pub fn scrollback_rows_detailed(
+        &self,
+        start: u16,
+        width: u16,
+    ) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.grid().scrollback_row_iter().map(move |row| {
+            let mut contents = String::new();
+            row.write_contents(&mut contents, start, width, false);
+            (contents, row.wrapped())
+        })
+    }
+
     /// Returns the maximum number of scrollback rows retained by this screen.
     #[must_use]
     pub fn scrollback_capacity(&self) -> usize {
@@ -742,8 +756,15 @@ impl Screen {
             let pos = self.grid().pos();
             let size = self.grid().size();
             if pos.col >= size.cols {
-                self.text(bytes[index] as char);
-                index += 1;
+                let last_cell = self
+                    .grid()
+                    .drawing_cell(crate::grid::Pos {
+                        row: pos.row,
+                        col: size.cols - 1,
+                    })
+                    .unwrap();
+                let wrap = last_cell.has_contents() || last_cell.is_wide_continuation();
+                self.grid_mut().col_wrap(1, wrap);
                 continue;
             }
             let attrs = self.attrs;

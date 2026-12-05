@@ -227,8 +227,15 @@ impl Layout {
                 first,
                 second,
             } => {
-                if first.contains(target) || second.contains(target) {
-                    *node_ratio = ratio.clamp(1, 99);
+                let target_in_first = matches!(first.as_ref(), Self::Pane(id) if id == target);
+                let target_in_second = matches!(second.as_ref(), Self::Pane(id) if id == target);
+                if target_in_first || target_in_second {
+                    let ratio = ratio.clamp(1, 99);
+                    *node_ratio = if target_in_first {
+                        ratio
+                    } else {
+                        100_u8.saturating_sub(ratio)
+                    };
                     true
                 } else {
                     first.resize_ratio(target, ratio) || second.resize_ratio(target, ratio)
@@ -497,6 +504,34 @@ mod tests {
         assert_eq!(layout.pane_ids().len(), 2);
         assert!(layout.contains(&a));
         assert!(layout.contains(&c));
+    }
+
+    #[test]
+    fn resize_ratio_changes_the_innermost_parent_split() {
+        let a = PaneId::new();
+        let b = PaneId::new();
+        let c = PaneId::new();
+        let mut layout = Layout::Pane(a.clone());
+        assert!(layout.split(&a, b.clone(), SplitDirection::Right, 50));
+        assert!(layout.split(&b, c.clone(), SplitDirection::Below, 40));
+        assert!(layout.resize_ratio(&c, 80));
+
+        let Layout::Split {
+            ratio: outer_ratio,
+            second,
+            ..
+        } = &layout
+        else {
+            panic!("outer split missing")
+        };
+        assert_eq!(*outer_ratio, 50);
+        let Layout::Split {
+            ratio: inner_ratio, ..
+        } = second.as_ref()
+        else {
+            panic!("inner split missing")
+        };
+        assert_eq!(*inner_ratio, 20);
     }
 
     #[test]

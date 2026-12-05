@@ -167,14 +167,7 @@ pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
     let (rows, cols) = screen.size();
     let scrollback = screen.scrollback_rows();
     let mut all = Vec::with_capacity(scrollback + usize::from(rows));
-    let mut remaining = scrollback;
-    while remaining > 0 {
-        let mut view = screen.clone();
-        view.set_scrollback(remaining);
-        let take = remaining.min(usize::from(rows));
-        all.extend(view.rows_detailed(0, cols).take(take));
-        remaining -= take;
-    }
+    all.extend(screen.scrollback_rows_detailed(0, cols));
     all.extend(screen.rows_detailed(0, cols));
     let mut text = rows_to_text(&all, unwrap);
     if trim {
@@ -259,5 +252,6 @@ mod tests {
         let text = capture_text(parser.screen(), false, false);
         assert!(text.contains("one"));
         assert!(text.contains("five"));
+        assert!(text.find("one").unwrap() < text.find("five").unwrap());
     }
 }

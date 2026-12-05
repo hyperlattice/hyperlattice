@@ -191,6 +191,10 @@ impl Grid {
         self.scrollback.len()
     }
 
+    pub fn scrollback_row_iter(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.scrollback.iter()
+    }
+
     pub fn scrollback(&self) -> usize {
         self.scrollback_offset
     }

@@ -143,7 +143,7 @@ pub enum MuxCommand {
         rows: Option<u16>,
         #[arg(long)]
         cols: Option<u16>,
-        #[arg(long)]
+        #[arg(long, help = "Target pane size as a percentage of its split")]
         ratio: Option<u8>,
     },
     #[command(about = "Manage multiplexor windows")]

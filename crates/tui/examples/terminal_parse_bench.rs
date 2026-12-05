@@ -35,12 +35,16 @@ fn main() {
     for index in 0..20_000 {
         control.extend_from_slice(format!("\x1b[2K\rprogress {index}\x1b[1A\x1b[1B").as_bytes());
     }
+    let filter = std::env::args().nth(1);
     for (label, bytes) in [
         ("plain", plain),
         ("stream", stream),
         ("colored", colored),
         ("control", control),
     ] {
+        if filter.as_deref().is_some_and(|filter| filter != label) {
+            continue;
+        }
         for scrollback in [2000, 200, 50, 0] {
             measure(label, &bytes, scrollback);
         }
