@@ -4,7 +4,7 @@
 The throughput workload writes an exact number of bytes into panes and waits until
 the server reports those bytes parsed. Peak RSS samples the server process tree.
 """
-import argparse, fcntl, json, os, pty, select, statistics, struct, subprocess, tempfile, termios, threading, time
+import argparse, fcntl, json, os, pty, select, socket, statistics, struct, subprocess, tempfile, termios, threading, time
 from pathlib import Path
 
 def run(cmd, **kw):
@@ -121,6 +121,72 @@ int main(int argc, char **argv) {
             raise RuntimeError('could not compile benchmark writer')
     return str(path)
 
+
+class PaneProbe:
+    def __init__(self, root):
+        meta = json.loads((Path(root) / 'server.json').read_text())
+        endpoint = meta['endpoint'].removeprefix('tcp://')
+        host, port = endpoint.rsplit(':', 1)
+        self.sock = socket.create_connection((host, int(port)), timeout=5)
+        self.sock.settimeout(5)
+        self.next_id = 0
+        self._send(1, {'token': meta['token'], 'protocol': 1, 'client': 'mux-bench-probe'})
+        kind, _ = self._recv()
+        if kind != 2:
+            raise RuntimeError('mux server rejected benchmark probe hello')
+
+    def _send(self, kind, value):
+        payload = json.dumps(value, separators=(',', ':')).encode()
+        self.sock.sendall(struct.pack('<I', len(payload) + 1) + bytes([kind]) + payload)
+
+    def _recv(self):
+        def exact(count):
+            data = b''
+            while len(data) < count:
+                part = self.sock.recv(count - len(data))
+                if not part:
+                    raise EOFError('mux server closed benchmark probe')
+                data += part
+            return data
+        length = struct.unpack('<I', exact(4))[0]
+        data = exact(length)
+        return data[0], data[1:]
+
+    def request(self, op):
+        self.next_id += 1
+        request_id = self.next_id
+        self._send(3, {'request_id': request_id, 'op': op})
+        while True:
+            kind, payload = self._recv()
+            if kind != 4:
+                continue
+            envelope = json.loads(payload)
+            if envelope.get('request_id') != request_id:
+                continue
+            if envelope.get('error'):
+                raise RuntimeError(envelope['error'])
+            return envelope.get('response')
+
+    def panes(self, session):
+        return self.request({'ListPanes': {'session': session}}).get('Panes', [])
+
+    def close(self):
+        self.sock.close()
+
+def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols):
+    text = cli(binary, home, 'capture', '--session', session, '--block', pane, '--format', 'text')
+    lines = [line for line in text.splitlines() if line]
+    if not lines:
+        return 'capture had no output rows'
+    if any(set(line) != {'x'} for line in lines):
+        return 'capture contained rows other than x-only terminal output'
+    expected_last = bytes_per_pane % cols or cols
+    if any(len(line) != cols for line in lines[:-1]):
+        return f"capture contained a non-final row with a width other than {cols}"
+    if len(lines[-1]) != expected_last:
+        return f'final row width {len(lines[-1])} != {expected_last}'
+    return None
+
 def throughput(binary, home, session, panes, bytes_per_pane, sampler):
     chunk = 8192
     writes = bytes_per_pane // chunk
@@ -134,6 +200,7 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler):
         targets.append(out.strip().splitlines()[-1])
     # All writers are blocked before this point, so the measurement starts with
     # byte production rather than CLI/process startup.
+    probe = PaneProbe(os.path.join(home, 'mux'))
     started = time.perf_counter()
     Path(release).touch()
     expected = bytes_per_pane
@@ -142,15 +209,16 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler):
     while remaining and time.time() < deadline:
         # Poll all panes in one CLI request. Spawning one inspect command per
         # pane would make the measurement itself a significant server load.
-        rows = json.loads(cli(binary, home, 'pane', 'ls', '--session', session, '--json'))
+        rows = probe.panes(session)
         by_id = {row['id']: row for row in rows}
         for pane in list(remaining):
             info = by_id.get(pane) or next((row for row in rows if row['id'].startswith(pane) or pane.startswith(row['id'])), {})
             if info.get('output_bytes', 0) >= expected:
                 remaining.remove(pane)
         if remaining:
-            time.sleep(.02)
+            time.sleep(.002)
     elapsed = time.perf_counter() - started
+    probe.close()
     if remaining:
         raise RuntimeError(f'throughput timed out waiting for {len(remaining)} panes')
     errors = 0
@@ -160,6 +228,9 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler):
         info = inspect_pane(binary, home, pane)
         completed += info.get('output_bytes', 0)
         exact += info.get('output_bytes') == expected
+        shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, int(info.get("cols", 80)))
+        if shape_error:
+            errors += 1
     for pane in targets:
         run([binary, '--home', home, 'mux', 'pane', 'close', pane, '--session', session], timeout=5)
     return {
