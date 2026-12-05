@@ -1,4 +1,4 @@
-use super::{FileFingerprint, Source, emit_event_search_text, event_search_text, load};
+use super::{FileFingerprint, Source, emit_event_search_text, emit_source_search_text, load};
 use chrono::{DateTime, Utc};
 use hl_core::{AgentEvent, SessionId};
 use rayon::prelude::*;
@@ -334,24 +334,20 @@ impl BloomWriter {
 
 fn build_entry(source: &Source, updated_at: DateTime<Utc>, len: Option<u64>) -> Entry {
     let revision = Revision::current(source, updated_at, len);
-    let bloom = load(source).ok().map(|events| {
-        let mut bloom = BloomWriter::new();
-        for event in &events {
-            bloom.reset_event();
-            let mut non_ascii = false;
-            emit_event_search_text(event, &mut |part| {
-                non_ascii |= !part.is_ascii();
-                bloom.push_text(part);
-            });
-            if non_ascii {
-                let text = event_search_text(event).to_lowercase();
-                for gram in text.as_bytes().windows(3) {
-                    bloom_insert(&mut bloom.bits, gram);
-                }
+    let mut bloom = BloomWriter::new();
+    let bloom = emit_source_search_text(source, &mut |text| {
+        bloom.reset_event();
+        if text.is_ascii() {
+            bloom.push_text(text);
+        } else {
+            let folded = text.to_lowercase();
+            for gram in folded.as_bytes().windows(3) {
+                bloom_insert(&mut bloom.bits, gram);
             }
         }
-        bloom.finish()
-    });
+    })
+    .ok()
+    .map(|()| bloom.finish());
     Entry {
         source: source.clone(),
         revision,

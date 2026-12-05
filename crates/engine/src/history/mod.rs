@@ -512,6 +512,18 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     Ok(builder.finish())
 }
 
+pub fn emit_source_search_text(source: &Source, emit: &mut impl FnMut(&str)) -> Result<(), String> {
+    match source {
+        Source::Codex(path) => codex::emit_search_text(path, emit),
+        _ => {
+            for event in load(source)? {
+                emit_event_search_text(&event, emit);
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
     match source {
         Source::Codex(path) => codex::turn_ids(path),
@@ -552,6 +564,27 @@ fn capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result
             return Ok((consumed, true));
         }
     }
+}
+
+fn for_each_line<T: DeserializeOwned>(
+    path: &Path,
+    markers: &'static [&'static str],
+    mut emit: impl FnMut(T),
+) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
+    while let Ok((_, complete)) = capped_line(&mut reader, &mut bytes) {
+        if !complete && bytes.is_empty() {
+            break;
+        }
+        if bytes.len() <= MAX_HISTORY_LINE_BYTES
+            && let Some(entry) = tail_record(&bytes, markers)
+        {
+            emit(entry);
+        }
+    }
+    Ok(())
 }
 
 fn lines<T: DeserializeOwned>(
@@ -597,10 +630,11 @@ fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static st
     }
 }
 
-fn tail_values<T: DeserializeOwned>(
+fn scan_tail_lines(
     path: &Path,
     markers: &'static [&'static str],
-) -> Result<Option<Vec<T>>, String> {
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> Result<Option<usize>, String> {
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let length = file
@@ -612,10 +646,10 @@ fn tail_values<T: DeserializeOwned>(
     }
     let mut position = length;
     let mut fragments: Vec<Vec<u8>> = Vec::new();
-    let mut records = Vec::new();
+    let mut records = 0usize;
     let mut scanned = 0u64;
     let mut buffer = vec![0; length.min(TAIL_CHUNK as u64) as usize];
-    'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records.len() < LOAD_TAIL_RECORDS {
+    'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records < LOAD_TAIL_RECORDS {
         let size = position.min(TAIL_CHUNK as u64) as usize;
         position -= size as u64;
         scanned += size as u64;
@@ -627,9 +661,14 @@ fn tail_values<T: DeserializeOwned>(
         while let Some(newline) = memchr::memrchr(b'\n', &chunk[..cursor]) {
             let suffix = &chunk[newline + 1..cursor];
             if !suffix.is_empty() || !fragments.is_empty() {
-                let line;
-                let bytes = if fragments.is_empty() {
-                    suffix
+                if fragments.is_empty() {
+                    if markers
+                        .iter()
+                        .any(|marker| memchr::memmem::find(suffix, marker.as_bytes()).is_some())
+                        && visit(suffix)
+                    {
+                        records += 1;
+                    }
                 } else {
                     let mut assembled = Vec::with_capacity(
                         suffix.len() + fragments.iter().map(Vec::len).sum::<usize>(),
@@ -638,14 +677,16 @@ fn tail_values<T: DeserializeOwned>(
                     for fragment in &fragments {
                         assembled.extend_from_slice(fragment);
                     }
-                    line = assembled;
-                    &line
-                };
-                if let Some(value) = tail_record(bytes, markers) {
-                    records.push(value);
+                    if markers
+                        .iter()
+                        .any(|marker| memchr::memmem::find(&assembled, marker.as_bytes()).is_some())
+                        && visit(&assembled)
+                    {
+                        records += 1;
+                    }
                 }
                 fragments.clear();
-                if records.len() >= LOAD_TAIL_RECORDS {
+                if records >= LOAD_TAIL_RECORDS {
                     break 'chunks;
                 }
             }
@@ -663,10 +704,33 @@ fn tail_values<T: DeserializeOwned>(
                 line
             },
         );
-        if let Some(value) = tail_record(&line, markers) {
-            records.push(value);
+        if markers
+            .iter()
+            .any(|marker| memchr::memmem::find(&line, marker.as_bytes()).is_some())
+            && visit(&line)
+        {
+            records += 1;
         }
     }
+    Ok(Some(records))
+}
+
+fn tail_values<T: DeserializeOwned>(
+    path: &Path,
+    markers: &'static [&'static str],
+) -> Result<Option<Vec<T>>, String> {
+    let mut records = Vec::new();
+    let Some(_) = scan_tail_lines(path, markers, |bytes| {
+        if let Some(value) = tail_record(bytes, markers) {
+            records.push(value);
+            true
+        } else {
+            false
+        }
+    })?
+    else {
+        return Ok(None);
+    };
     if records.is_empty() {
         return Ok(Some(Vec::new()));
     }

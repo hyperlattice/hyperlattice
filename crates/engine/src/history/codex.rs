@@ -1,6 +1,7 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, MAX_OUTPUT, Source, clip, lines,
-    parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, MAX_EVENTS, MAX_OUTPUT, Source,
+    clip, lines, parallel_filter_map, scan_header, tail_values, text_of, title_from, tool_title,
+    user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -168,6 +169,105 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
         }
     }
     Ok(build(lines(path, markers)?))
+}
+
+fn emit_record_search_text(
+    record: Record,
+    text: &mut String,
+    emit: &mut impl FnMut(&str),
+) -> (bool, bool) {
+    let Some(item) = record.payload else {
+        return (false, false);
+    };
+    if record.kind.as_deref() != Some("response_item") {
+        return (false, false);
+    }
+    text.clear();
+    let mut user = false;
+    let mut relevant = true;
+    match item.kind.as_deref().unwrap_or_default() {
+        "message" => match item.role.as_deref() {
+            Some("user") => {
+                user = user_text(&item.content.text).is_some() || item.content.attachment;
+                relevant = user;
+                if item.content.attachment && user_text(&item.content.text).is_none() {
+                    text.push_str("[attachment]");
+                } else {
+                    text.push_str(&item.content.text);
+                }
+                text.push('\n');
+            }
+            Some("assistant") => {
+                relevant = !item.content.text.trim().is_empty();
+                text.push_str("\n\n");
+                text.push_str(&item.content.text);
+                text.push('\n');
+            }
+            _ => relevant = false,
+        },
+        "reasoning" => {
+            let summary = item.summary.text.replace("**", "");
+            relevant = !summary.trim().is_empty();
+            text.push_str(&summary);
+            text.push('\n');
+        }
+        "function_call" => {
+            text.push_str(&tool_title(
+                item.name.as_deref().unwrap_or("tool"),
+                &item.arguments,
+            ));
+            text.push('\n');
+        }
+        "custom_tool_call" => {
+            text.push_str(&tool_title(
+                item.name.as_deref().unwrap_or("tool"),
+                &item.input,
+            ));
+            text.push('\n');
+        }
+        "local_shell_call" => {
+            text.push_str(&tool_title("shell", &item.action));
+            text.push('\n');
+        }
+        "web_search_call" => {
+            text.push_str(&tool_title("web search", &item.action));
+            text.push('\n');
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            relevant = !item.output.text.trim().is_empty();
+            text.push_str(&item.output.text);
+            text.push('\n');
+        }
+        _ => relevant = false,
+    }
+    if !text.is_empty() {
+        emit(text);
+    }
+    (user, relevant)
+}
+
+pub(super) fn emit_search_text(path: &Path, emit: &mut impl FnMut(&str)) -> Result<(), String> {
+    let markers = &["\"response_item\""];
+    let mut text = String::new();
+    let mut saw_user = false;
+    let mut relevant = 0usize;
+    let tail = super::scan_tail_lines(path, markers, |bytes| {
+        if let Some(record) = super::tail_record::<Record>(bytes, markers) {
+            let (user, counted) = emit_record_search_text(record, &mut text, emit);
+            saw_user |= user;
+            relevant += usize::from(counted);
+            true
+        } else {
+            false
+        }
+    })?;
+    if tail.is_some() && saw_user && relevant > MAX_EVENTS {
+        return Ok(());
+    }
+    super::for_each_line(path, markers, |record: Record| {
+        emit_record_search_text(record, &mut text, emit);
+    })?;
+    Ok(())
 }
 
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
