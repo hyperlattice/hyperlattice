@@ -501,6 +501,21 @@ fn scan_with_cache(stores: &Stores, cache: Option<&HeaderScanCache>) -> Vec<Foun
     found
 }
 
+pub fn source_stamp(source: &Source) -> Option<String> {
+    let (kind, path, detail) = match source {
+        Source::Codex(path) => ("codex-file", path, String::new()),
+        Source::Claude(path) => ("claude-file", path, String::new()),
+        Source::Devin { db, id } => ("sqlite", db, id.clone()),
+    };
+    let fingerprint = FileFingerprint::at(path)?;
+    let digest = sha2::Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let path_key = u128::from_le_bytes(digest[..16].try_into().unwrap_or_default());
+    Some(format!(
+        "{kind}:{path_key:032x}:{detail}:{}:{}:{}",
+        fingerprint.len, fingerprint.modified_secs, fingerprint.modified_nanos
+    ))
+}
+
 pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     let builder = match source {
         Source::Codex(path) => codex::load(path)?,
@@ -583,14 +598,15 @@ fn lines<T: DeserializeOwned>(
 }
 
 fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static str]) -> Option<T> {
-    if markers
+    if !markers
         .iter()
         .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
     {
-        serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()
-    } else {
-        None
+        return None;
     }
+    serde_json::from_slice(bytes)
+        .ok()
+        .or_else(|| serde_json::from_str(&String::from_utf8_lossy(bytes)).ok())
 }
 
 fn tail_values<T: DeserializeOwned>(

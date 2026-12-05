@@ -15,6 +15,7 @@ dirs.workspace = true
 form_urlencoded.workspace = true
 hl-core.workspace = true
 memchr.workspace = true
+lz4_flex.workspace = true
 open.workspace = true
 rayon.workspace = true
 rusqlite.workspace = true

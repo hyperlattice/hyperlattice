@@ -158,6 +158,14 @@ pub enum EngineCommand {
         query: String,
         limit: usize,
     },
+    CountHistoryMatches {
+        query: String,
+        sessions: Vec<SessionId>,
+        jobs: usize,
+    },
+    HistoryStamps {
+        sessions: Vec<SessionId>,
+    },
     OpenInCli {
         session: SessionId,
     },
@@ -267,6 +275,14 @@ pub enum EngineEvent {
     HistorySearch {
         query: String,
         hits: Vec<HistorySearchHit>,
+    },
+    HistoryMatchCounts {
+        query: String,
+        counts: Vec<(SessionId, usize)>,
+        error: Option<String>,
+    },
+    HistoryStamps {
+        stamps: Vec<(SessionId, Option<String>)>,
     },
     Agent {
         session: SessionId,

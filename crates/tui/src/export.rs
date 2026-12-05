@@ -1,5 +1,7 @@
 use crate::transcript::Transcript;
 use hl_core::{AgentEvent, SessionId};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -38,6 +40,27 @@ impl ExportFormat {
             _ => Self::Markdown,
         }
     }
+}
+
+const CACHE_VERSION: u32 = 1;
+
+pub fn cache_key(stamp: &str, title: &str, cwd: &Path, format: ExportFormat) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(CACHE_VERSION.to_le_bytes());
+    hasher.update([0]);
+    hasher.update(stamp.as_bytes());
+    hasher.update([0]);
+    hasher.update(title.as_bytes());
+    hasher.update([0]);
+    hasher.update(cwd.as_os_str().as_encoded_bytes());
+    hasher.update([0]);
+    hasher.update(format.name().as_bytes());
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
 }
 
 pub fn filename(title: &str, session: SessionId, format: ExportFormat) -> String {

@@ -1,11 +1,12 @@
-use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, devin};
+use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, devin, load};
 use chrono::{DateTime, Utc};
 use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const CHECK_WINDOW: u64 = 4096;
 const PARALLEL_SEARCH_BYTES: usize = 1024 * 1024;
@@ -200,6 +201,620 @@ pub fn search_uncached(found: &[Found], query: &str, limit: usize) -> Vec<Search
     let mut index = SearchIndex::new();
     index.refresh(found);
     index.search(query, limit)
+}
+
+const MATCH_CACHE_FILE: &str = "match-signatures-v1.bin";
+const MATCH_CACHE_MAGIC: &[u8; 8] = b"HLSIG001";
+const MATCH_CACHE_ENTRY_LIMIT: usize = 2048;
+const COUNT_CACHE_FILE: &str = "match-counts-v1.bin";
+const COUNT_CACHE_MAGIC: &[u8; 8] = b"HLCNT001";
+const COUNT_CACHE_ENTRY_LIMIT: usize = 4096;
+const TEXT_CACHE_DIR: &str = "text-v1";
+const TEXT_CACHE_MAGIC: &[u8; 8] = b"HLTEXT01";
+const TEXT_CACHE_ENTRY_LIMIT: usize = 2048;
+const TEXT_CACHE_BYTES_LIMIT: u64 = 256 * 1024 * 1024;
+const TEXT_CACHE_ENTRY_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+const BIGRAM_WORDS: usize = 1024;
+const BYTE_WORDS: usize = 4;
+
+#[derive(Clone)]
+struct Signature {
+    bigrams: [u64; BIGRAM_WORDS],
+    bytes: [u64; BYTE_WORDS],
+}
+
+impl Default for Signature {
+    fn default() -> Self {
+        Self {
+            bigrams: [0; BIGRAM_WORDS],
+            bytes: [0; BYTE_WORDS],
+        }
+    }
+}
+
+impl Signature {
+    fn add(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        for byte in bytes {
+            self.bytes[usize::from(byte / 64)] |= 1_u64 << (byte % 64);
+        }
+        for pair in bytes.windows(2) {
+            let bigram = (usize::from(pair[0]) << 8) | usize::from(pair[1]);
+            self.bigrams[bigram / 64] |= 1_u64 << (bigram % 64);
+        }
+    }
+
+    fn may_contain(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        bytes
+            .iter()
+            .all(|byte| self.bytes[usize::from(byte / 64)] & (1_u64 << (byte % 64)) != 0)
+            && bytes.windows(2).all(|pair| {
+                let bigram = (usize::from(pair[0]) << 8) | usize::from(pair[1]);
+                self.bigrams[bigram / 64] & (1_u64 << (bigram % 64)) != 0
+            })
+    }
+}
+
+type CachedParse = (PathBuf, CachedSignature);
+
+#[derive(Clone)]
+struct CachedSignature {
+    fingerprint: FileFingerprint,
+    signature: Signature,
+}
+
+#[derive(Default)]
+struct MatchSignatureCache {
+    entries: HashMap<u128, CachedSignature>,
+}
+
+impl MatchSignatureCache {
+    fn load(cache_dir: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(cache_dir.join(MATCH_CACHE_FILE)) else {
+            return Self::default();
+        };
+        Self::decode(&bytes).unwrap_or_default()
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut cursor = Cursor::new(bytes);
+        if cursor.take(8)? != MATCH_CACHE_MAGIC {
+            return None;
+        }
+        let count = cursor.u32()? as usize;
+        let mut entries = HashMap::with_capacity(count);
+        for _ in 0..count {
+            let path_key = cursor.u128()?;
+            let fingerprint = FileFingerprint {
+                len: cursor.u64()?,
+                modified_secs: cursor.i64()?,
+                modified_nanos: cursor.u32()?,
+            };
+            let mut signature = Signature::default();
+            for word in &mut signature.bigrams {
+                *word = cursor.u64()?;
+            }
+            for word in &mut signature.bytes {
+                *word = cursor.u64()?;
+            }
+            entries.insert(
+                path_key,
+                CachedSignature {
+                    fingerprint,
+                    signature,
+                },
+            );
+        }
+        Some(Self { entries })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.entries.len() * 8500);
+        out.extend_from_slice(MATCH_CACHE_MAGIC);
+        push_u32(&mut out, self.entries.len() as u32);
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort_by_key(|(path_key, _)| *path_key);
+        for (path_key, cached) in entries {
+            push_u128(&mut out, *path_key);
+            push_u64(&mut out, cached.fingerprint.len);
+            push_i64(&mut out, cached.fingerprint.modified_secs);
+            push_u32(&mut out, cached.fingerprint.modified_nanos);
+            for word in cached.signature.bigrams {
+                push_u64(&mut out, word);
+            }
+            for word in cached.signature.bytes {
+                push_u64(&mut out, word);
+            }
+        }
+        out
+    }
+
+    fn save(&self, cache_dir: &Path) {
+        if std::fs::create_dir_all(cache_dir).is_err() {
+            return;
+        }
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir) else {
+            return;
+        };
+        use std::io::Write as _;
+        if temporary.write_all(&self.encode()).is_ok() {
+            let _ = temporary.persist(cache_dir.join(MATCH_CACHE_FILE));
+        }
+    }
+
+    fn prune(&mut self) {
+        if self.entries.len() <= MATCH_CACHE_ENTRY_LIMIT {
+            return;
+        }
+        let mut keys: Vec<_> = self.entries.keys().cloned().collect();
+        keys.sort();
+        for key in keys
+            .into_iter()
+            .take(self.entries.len() - MATCH_CACHE_ENTRY_LIMIT)
+        {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(count)?;
+        let bytes = self.bytes.get(self.at..end)?;
+        self.at = end;
+        Some(bytes)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn u128(&mut self) -> Option<u128> {
+        Some(u128::from_le_bytes(self.take(16)?.try_into().ok()?))
+    }
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_i64(out: &mut Vec<u8>, value: i64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u128(out: &mut Vec<u8>, value: u128) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn path_key(path: &Path) -> u128 {
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    u128::from_le_bytes(digest[..16].try_into().unwrap_or_default())
+}
+
+struct CachedCount {
+    fingerprint: FileFingerprint,
+    count: usize,
+}
+
+#[derive(Default)]
+struct MatchCountCache {
+    entries: HashMap<(u128, u128), CachedCount>,
+}
+
+impl MatchCountCache {
+    fn load(dir: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(dir.join(COUNT_CACHE_FILE)) else {
+            return Self::default();
+        };
+        let mut cursor = Cursor::new(&bytes);
+        if cursor.take(COUNT_CACHE_MAGIC.len()) != Some(COUNT_CACHE_MAGIC.as_slice()) {
+            return Self::default();
+        }
+        let Some(count) = cursor.u32() else {
+            return Self::default();
+        };
+        let mut entries = HashMap::with_capacity(count as usize);
+        for _ in 0..count {
+            let Some(path_key) = cursor.u128() else {
+                return Self::default();
+            };
+            let Some(query_key) = cursor.u128() else {
+                return Self::default();
+            };
+            let Some(len) = cursor.u64() else {
+                return Self::default();
+            };
+            let Some(modified_secs) = cursor.i64() else {
+                return Self::default();
+            };
+            let Some(modified_nanos) = cursor.u32() else {
+                return Self::default();
+            };
+            let Some(count) = cursor.u64() else {
+                return Self::default();
+            };
+            entries.insert(
+                (path_key, query_key),
+                CachedCount {
+                    fingerprint: FileFingerprint {
+                        len,
+                        modified_secs,
+                        modified_nanos,
+                    },
+                    count: count as usize,
+                },
+            );
+        }
+        if cursor.at == cursor.bytes.len() {
+            Self { entries }
+        } else {
+            Self::default()
+        }
+    }
+
+    fn save(&self, dir: &Path) {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(COUNT_CACHE_MAGIC);
+        push_u32(&mut out, self.entries.len() as u32);
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort_by_key(|(key, _)| *key);
+        for ((path_key, query_key), cached) in entries {
+            push_u128(&mut out, *path_key);
+            push_u128(&mut out, *query_key);
+            push_u64(&mut out, cached.fingerprint.len);
+            push_i64(&mut out, cached.fingerprint.modified_secs);
+            push_u32(&mut out, cached.fingerprint.modified_nanos);
+            push_u64(&mut out, cached.count as u64);
+        }
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(dir) else {
+            return;
+        };
+        use std::io::Write;
+        if temporary.write_all(&out).is_ok() {
+            let _ = temporary.persist(dir.join(COUNT_CACHE_FILE));
+        }
+    }
+
+    fn prune(&mut self) {
+        while self.entries.len() > COUNT_CACHE_ENTRY_LIMIT {
+            let Some(oldest) = self.entries.keys().next().copied() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+fn query_key(query: &str) -> u128 {
+    let digest = Sha256::digest(query.as_bytes());
+    u128::from_le_bytes(digest[..16].try_into().unwrap_or_default())
+}
+
+#[derive(Default)]
+struct SearchDocument {
+    lengths: Vec<u64>,
+    text: Vec<u8>,
+}
+
+impl SearchDocument {
+    fn add(&mut self, text: &str) {
+        self.lengths.push(text.len() as u64);
+        self.text.extend_from_slice(text.as_bytes());
+    }
+
+    fn count(&self, query: &str) -> usize {
+        if query.is_empty() {
+            return self.lengths.len();
+        }
+        let finder = memchr::memmem::Finder::new(query.as_bytes());
+        let mut offset = 0;
+        let mut count = 0;
+        for length in &self.lengths {
+            let end = offset + *length as usize;
+            count += usize::from(finder.find(&self.text[offset..end]).is_some());
+            offset = end;
+        }
+        count
+    }
+}
+
+fn text_cache_path(dir: &Path, key: u128) -> PathBuf {
+    dir.join(TEXT_CACHE_DIR).join(format!("{key:032x}"))
+}
+
+fn read_document_cache(
+    dir: &Path,
+    key: u128,
+    fingerprint: FileFingerprint,
+) -> Option<SearchDocument> {
+    let bytes = std::fs::read(text_cache_path(dir, key)).ok()?;
+    let mut cursor = Cursor::new(&bytes);
+    if cursor.take(TEXT_CACHE_MAGIC.len())? != TEXT_CACHE_MAGIC {
+        return None;
+    }
+    let cached = FileFingerprint {
+        len: cursor.u64()?,
+        modified_secs: cursor.i64()?,
+        modified_nanos: cursor.u32()?,
+    };
+    if cached != fingerprint {
+        return None;
+    }
+    let events = cursor.u32()? as usize;
+    let uncompressed_len = usize::try_from(cursor.u64()?).ok()?;
+    if uncompressed_len as u64 > TEXT_CACHE_ENTRY_BYTES_LIMIT {
+        return None;
+    }
+    let mut lengths = Vec::with_capacity(events);
+    let mut total = 0usize;
+    for _ in 0..events {
+        let length = usize::try_from(cursor.u64()?).ok()?;
+        total = total.checked_add(length)?;
+        lengths.push(length as u64);
+    }
+    if total != uncompressed_len {
+        return None;
+    }
+    let compressed = cursor.take(cursor.bytes.len().checked_sub(cursor.at)?)?;
+    let text = lz4_flex::block::decompress(compressed, uncompressed_len).ok()?;
+    (text.len() == uncompressed_len).then_some(SearchDocument { lengths, text })
+}
+
+fn write_document_cache(
+    dir: &Path,
+    key: u128,
+    fingerprint: FileFingerprint,
+    document: &SearchDocument,
+) {
+    if document.text.len() as u64 > TEXT_CACHE_ENTRY_BYTES_LIMIT
+        || std::fs::create_dir_all(dir.join(TEXT_CACHE_DIR)).is_err()
+    {
+        return;
+    }
+    let compressed = lz4_flex::block::compress(&document.text);
+    let mut out = Vec::with_capacity(32 + document.lengths.len() * 8 + compressed.len());
+    out.extend_from_slice(TEXT_CACHE_MAGIC);
+    push_u64(&mut out, fingerprint.len);
+    push_i64(&mut out, fingerprint.modified_secs);
+    push_u32(&mut out, fingerprint.modified_nanos);
+    push_u32(&mut out, document.lengths.len() as u32);
+    push_u64(&mut out, document.text.len() as u64);
+    for length in &document.lengths {
+        push_u64(&mut out, *length);
+    }
+    out.extend_from_slice(&compressed);
+    let cache_dir = dir.join(TEXT_CACHE_DIR);
+    let Ok(mut temporary) = tempfile::NamedTempFile::new_in(&cache_dir) else {
+        return;
+    };
+    use std::io::Write as _;
+    if temporary.write_all(&out).is_ok() {
+        let _ = temporary.persist(text_cache_path(dir, key));
+    }
+}
+
+fn prune_text_cache(dir: &Path) {
+    let cache_dir = dir.join(TEXT_CACHE_DIR);
+    let Ok(entries) = std::fs::read_dir(&cache_dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            metadata.is_file().then(|| {
+                (
+                    entry.path(),
+                    metadata
+                        .modified()
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                    metadata.len(),
+                )
+            })
+        })
+        .collect();
+    let mut remaining = entries.len();
+    let mut total: u64 = entries.iter().map(|(_, _, len)| *len).sum();
+    if remaining <= TEXT_CACHE_ENTRY_LIMIT && total <= TEXT_CACHE_BYTES_LIMIT {
+        return;
+    }
+    entries.sort_by_key(|(_, modified, _)| *modified);
+    for (path, _, len) in entries {
+        if remaining <= TEXT_CACHE_ENTRY_LIMIT && total <= TEXT_CACHE_BYTES_LIMIT {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn count_source(
+    source: &Source,
+    folded_query: &str,
+    cache_dir: &Path,
+) -> Result<(usize, Option<CachedParse>), String> {
+    let path = match source {
+        Source::Codex(path) | Source::Claude(path) => Some(path.clone()),
+        Source::Devin { .. } => None,
+    };
+    let before = path.as_deref().and_then(FileFingerprint::at);
+    let events = load(source)?;
+    let mut count = 0;
+    let mut signature = Signature::default();
+    let mut document = SearchDocument::default();
+    for event in &events {
+        let text = event.search_text().to_lowercase();
+        if text.contains(folded_query) {
+            count += 1;
+        }
+        signature.add(&text);
+        document.add(&text);
+    }
+    let cached = path.zip(before).and_then(|(path, before)| {
+        let after = FileFingerprint::at(&path)?;
+        if after == before {
+            write_document_cache(cache_dir, path_key(&path), before, &document);
+            Some((
+                path,
+                CachedSignature {
+                    fingerprint: before,
+                    signature,
+                },
+            ))
+        } else {
+            None
+        }
+    });
+    Ok((count, cached))
+}
+
+pub fn count_matches(
+    requests: &[(SessionId, Source)],
+    query: &str,
+    jobs: usize,
+    cache_dir: &Path,
+) -> Result<Vec<(SessionId, usize)>, String> {
+    let folded_query = query.to_lowercase();
+    let query_key = query_key(&folded_query);
+    let signature_cache = std::sync::OnceLock::new();
+    let mut count_cache = MatchCountCache::load(cache_dir);
+    let mut counts = vec![None; requests.len()];
+    let mut pending = Vec::with_capacity(requests.len());
+    for (index, (session, source)) in requests.iter().enumerate() {
+        let file = match source {
+            Source::Codex(path) | Source::Claude(path) => Some(path),
+            Source::Devin { .. } => None,
+        };
+        let identity = file.and_then(|path| {
+            let fingerprint = FileFingerprint::at(path)?;
+            Some((path_key(path), fingerprint))
+        });
+        let exact = identity.and_then(|(path_key, fingerprint)| {
+            let cached = count_cache.entries.get(&(path_key, query_key))?;
+            (cached.fingerprint == fingerprint).then_some(cached.count)
+        });
+        if let Some(count) = exact {
+            counts[index] = Some(count);
+        } else {
+            pending.push((index, *session, source, identity));
+        }
+    }
+    let mut changed = false;
+    let mut results = Vec::new();
+    if !pending.is_empty() {
+        let jobs = jobs.clamp(1, 32).min(pending.len());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(jobs)
+            .build()
+            .map_err(|error| error.to_string())?;
+        results = pool.install(|| {
+            pending
+                .par_iter()
+                .map(|(index, session, source, identity)| {
+                    let cached = identity.and_then(|(path_key, fingerprint)| {
+                        let cache =
+                            signature_cache.get_or_init(|| MatchSignatureCache::load(cache_dir));
+                        let cached = cache.entries.get(&path_key)?;
+                        (cached.fingerprint == fingerprint).then_some(cached)
+                    });
+                    if let Some(cached) = cached
+                        && !cached.signature.may_contain(&folded_query)
+                    {
+                        return Ok((*index, *session, 0, None, *identity));
+                    }
+                    if let Some((path_key, fingerprint)) = identity
+                        && let Some(document) =
+                            read_document_cache(cache_dir, *path_key, *fingerprint)
+                    {
+                        return Ok((
+                            *index,
+                            *session,
+                            document.count(&folded_query),
+                            None,
+                            *identity,
+                        ));
+                    }
+                    count_source(source, &folded_query, cache_dir)
+                        .map(|(count, signature)| (*index, *session, count, signature, None))
+                })
+                .collect()
+        });
+    }
+    let has_new_signatures = results.iter().any(|result| {
+        result
+            .as_ref()
+            .is_ok_and(|(_, _, _, cached, _)| cached.is_some())
+    });
+    let mut cache = match signature_cache.into_inner() {
+        Some(cache) => cache,
+        None if has_new_signatures => MatchSignatureCache::load(cache_dir),
+        None => MatchSignatureCache::default(),
+    };
+    let mut count_changed = false;
+    for result in results {
+        let (index, _, count, signature, count_identity) = result?;
+        counts[index] = Some(count);
+        if let Some((path_key, fingerprint)) = count_identity {
+            count_cache
+                .entries
+                .insert((path_key, query_key), CachedCount { fingerprint, count });
+            count_changed = true;
+        }
+        if let Some((path, signature)) = signature {
+            let path_key = path_key(&path);
+            count_cache.entries.insert(
+                (path_key, query_key),
+                CachedCount {
+                    fingerprint: signature.fingerprint,
+                    count,
+                },
+            );
+            cache.entries.insert(path_key, signature);
+            changed = true;
+            count_changed = true;
+        }
+    }
+    if changed {
+        cache.prune();
+        cache.save(cache_dir);
+        prune_text_cache(cache_dir);
+    }
+    if count_changed {
+        count_cache.prune();
+        count_cache.save(cache_dir);
+    }
+    Ok(requests
+        .iter()
+        .enumerate()
+        .map(|(index, (session, _))| (*session, counts[index].unwrap_or(0)))
+        .collect())
 }
 
 fn retitle(mut doc: Doc, found: &Found) -> Doc {
@@ -418,7 +1033,7 @@ fn index_line(source: &Source, line: &[u8], out: &mut Text) {
             codex::build(std::iter::once(entry))
         }
         Source::Claude(_) => {
-            let Ok(entry): Result<serde_json::Value, _> = serde_json::from_str(line) else {
+            let Ok(entry): Result<claude::Record, _> = serde_json::from_str(line) else {
                 return;
             };
             claude::build(std::iter::once(entry))
@@ -659,6 +1274,120 @@ mod tests {
     fn append_to(path: &Path, text: &str) {
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn compressed_search_documents_roundtrip_and_count_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.jsonl");
+        std::fs::write(&source, "x").unwrap();
+        let fingerprint = FileFingerprint::at(&source).unwrap();
+        let key = path_key(&source);
+        let mut document = SearchDocument::default();
+        document.add(
+            "ASCII retry backoff
+",
+        );
+        document.add(
+            "unicode école ÉCOLE
+",
+        );
+        document.add(
+            "no match here
+",
+        );
+        write_document_cache(dir.path(), key, fingerprint, &document);
+        let loaded = read_document_cache(dir.path(), key, fingerprint).unwrap();
+        for query in [
+            "retry", "ÉCOLE", "missing", "", "backoff
+",
+        ] {
+            let folded = query.to_lowercase();
+            let expected = [
+                "ASCII retry backoff
+",
+                "unicode école ÉCOLE
+",
+                "no match here
+",
+            ]
+            .iter()
+            .filter(|text| text.to_lowercase().contains(&folded))
+            .count();
+            assert_eq!(loaded.count(&folded), expected, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn persistent_match_counts_are_exact_across_repeated_queries() {
+        let fixture = fixture(2);
+        let cache = fixture._dir.path().join("count-cache");
+        let requests: Vec<_> = fixture
+            .found
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(index, item)| (SessionId::from_u128(index as u128 + 1), item.source.clone()))
+            .collect();
+        for query in ["retry loop 0", "nothing like this", "BASH  cargo build"] {
+            for _ in 0..2 {
+                let counts = count_matches(&requests, query, 4, &cache).unwrap();
+                assert_eq!(counts.len(), requests.len());
+                for (session, count) in counts {
+                    let source = &requests[usize::try_from(session.0.as_u128()).unwrap() - 1].1;
+                    let expected = load(source)
+                        .unwrap()
+                        .iter()
+                        .filter(|event| event.matches_search(query))
+                        .count();
+                    assert_eq!(count, expected, "query {query:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_match_counts_invalidate_appended_files() {
+        let fixture = fixture(1);
+        let cache = fixture._dir.path().join("count-cache");
+        let requests = vec![
+            (SessionId::from_u128(1), fixture.found[0].source.clone()),
+            (SessionId::from_u128(2), fixture.found[1].source.clone()),
+        ];
+        let counts = count_matches(&requests, "brand new needle", 2, &cache).unwrap();
+        assert_eq!(
+            counts,
+            vec![(SessionId::from_u128(1), 0), (SessionId::from_u128(2), 0)]
+        );
+        append_to(&fixture.paths[0], &codex_line("user", "brand new needle"));
+        append_to(&fixture.paths[1], &claude_line("Another brand new needle"));
+        let counts = count_matches(&requests, "brand new needle", 2, &cache).unwrap();
+        assert_eq!(
+            counts,
+            vec![(SessionId::from_u128(1), 1), (SessionId::from_u128(2), 1)]
+        );
+    }
+
+    #[test]
+    fn negative_signatures_never_exclude_exact_matches() {
+        let samples = [
+            "plain ASCII retry loop",
+            "unicode école ÉCOLE ",
+            "symbols no-such-text-in-any-transcript",
+            "newlines\nand\ttabs",
+        ];
+        let queries = ["retry", "missing", "ÉCOLE", "", "no-such", "\n"];
+        for sample in samples {
+            let folded = sample.to_lowercase();
+            let mut signature = Signature::default();
+            signature.add(&folded);
+            for query in queries {
+                let query = query.to_lowercase();
+                if !signature.may_contain(&query) {
+                    assert!(!folded.contains(&query), "{sample:?} vs {query:?}");
+                }
+            }
+        }
     }
 
     #[test]

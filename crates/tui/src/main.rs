@@ -2,8 +2,7 @@ use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    AccountId, AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId,
-    ToolContent, UsageState,
+    AccountId, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -13,6 +12,7 @@ use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
+use rayon::prelude::*;
 use std::io::{IsTerminal, Read, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 use tokio::time::{Duration, Instant, timeout};
@@ -251,7 +251,7 @@ enum CliCommand {
     },
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     match run_cli().await {
         Err(error) if is_broken_pipe(&error) => std::process::exit(0),
@@ -464,38 +464,25 @@ async fn run_cli() -> Result<()> {
                 if !(1..=32).contains(&jobs) {
                     bail!("--jobs must be between 1 and 32");
                 }
-                let mut queue: std::collections::VecDeque<_> = sessions.iter().copied().collect();
-                let mut pending = std::collections::HashSet::new();
-                for _ in 0..jobs {
-                    let Some(session) = queue.pop_front() else {
-                        break;
-                    };
-                    engine.commands.send(EngineCommand::LoadHistory {
-                        session: session.id,
-                    })?;
-                    pending.insert(session.id);
-                }
-                while !pending.is_empty() {
+                engine.commands.send(EngineCommand::CountHistoryMatches {
+                    query: query.clone(),
+                    sessions: sessions.iter().map(|session| session.id).collect(),
+                    jobs,
+                })?;
+                loop {
                     match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                        Ok(Some(EngineEvent::History { session, events })) => {
-                            pending.remove(&session);
-                            let matches = events
-                                .iter()
-                                .filter(|event| event_matches_search(event, &query))
-                                .count();
-                            if matches > 0 {
-                                match_counts.insert(session, matches);
+                        Ok(Some(EngineEvent::HistoryMatchCounts {
+                            query: finished,
+                            counts,
+                            error,
+                        })) if finished == query => {
+                            if let Some(error) = error {
+                                let _ = engine.commands.send(EngineCommand::Shutdown);
+                                bail!("failed to search session history: {error}");
                             }
-                            if let Some(next) = queue.pop_front() {
-                                engine
-                                    .commands
-                                    .send(EngineCommand::LoadHistory { session: next.id })?;
-                                pending.insert(next.id);
-                            }
-                        }
-                        Ok(Some(EngineEvent::HistoryError { session, error })) => {
-                            let _ = engine.commands.send(EngineCommand::Shutdown);
-                            bail!("failed to load history for {session}: {error}");
+                            match_counts =
+                                counts.into_iter().filter(|(_, count)| *count > 0).collect();
+                            break;
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => bail!("engine stopped while searching sessions"),
@@ -508,6 +495,7 @@ async fn run_cli() -> Result<()> {
                 sessions.truncate(limit);
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
+            let mut rendered = Vec::new();
             for session in sessions {
                 let account = snapshot
                     .accounts
@@ -534,11 +522,11 @@ async fn run_cli() -> Result<()> {
                         "parent": session.parent,
                         "matches": match_counts.get(&session.id),
                     });
-                    serde_json::to_writer(&mut out, &row)?;
-                    out.write_all(b"\n")?;
+                    serde_json::to_writer(&mut rendered, &row)?;
+                    rendered.write_all(b"\n")?;
                 } else {
                     writeln!(
-                        out,
+                        rendered,
                         "{}\t{}\t{}",
                         session.id,
                         account.map_or_else(|| "unknown".into(), |account| account.slug()),
@@ -546,6 +534,7 @@ async fn run_cli() -> Result<()> {
                     )?;
                 }
             }
+            out.write_all(&rendered)?;
             out.flush()?;
             return Ok(());
         }
@@ -1044,35 +1033,90 @@ async fn run_cli() -> Result<()> {
             if let Some(limit) = limit {
                 selected.truncate(limit);
             }
-            let mut queue: std::collections::VecDeque<_> = selected.iter().cloned().collect();
+            std::fs::create_dir_all(&output_dir)?;
+            let format = format.unwrap_or(export::ExportFormat::Markdown);
+            engine.commands.send(EngineCommand::HistoryStamps {
+                sessions: selected.iter().map(|session| session.id).collect(),
+            })?;
+            let stamps: std::collections::HashMap<_, _> = loop {
+                match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                    Ok(Some(EngineEvent::HistoryStamps { stamps })) => {
+                        break stamps.into_iter().collect();
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while inspecting sessions"),
+                    Err(_) => bail!("inspecting sessions timed out"),
+                }
+            };
+            let cache_dir = paths.data.join("export-cache-v1");
+            let mut cached_tasks = Vec::new();
+            let mut queue: std::collections::VecDeque<_> = std::collections::VecDeque::new();
+            for meta in &selected {
+                let path = output_dir.join(export::filename(&meta.title, meta.id, format));
+                let key = stamps
+                    .get(&meta.id)
+                    .and_then(Option::as_deref)
+                    .map(|stamp| export::cache_key(stamp, &meta.title, &meta.cwd, format));
+                if let Some(key) = &key
+                    && export_cache::has_cached_content(&cache_dir, key)
+                {
+                    cached_tasks.push((meta.id, cache_dir.join(key), path));
+                } else {
+                    queue.push_back((meta.clone(), key));
+                }
+            }
+            let mut results = std::collections::HashMap::new();
+            let cached_results: Vec<std::result::Result<(SessionId, PathBuf, usize), String>> =
+                cached_tasks
+                    .par_iter()
+                    .map(|(session, cache_path, output_path)| {
+                        let content =
+                            std::fs::read(cache_path).map_err(|error| error.to_string())?;
+                        export_cache::write_if_changed(output_path, &content)
+                            .map_err(|error| error.to_string())?;
+                        Ok((*session, output_path.clone(), content.len()))
+                    })
+                    .collect();
+            for result in cached_results {
+                let (session, path, bytes) =
+                    result.map_err(|error| eyre!("failed to reuse a cached export: {error}"))?;
+                results.insert(session, (path, bytes));
+            }
             let mut pending = std::collections::HashMap::new();
             for _ in 0..jobs {
-                let Some(meta) = queue.pop_front() else { break };
+                let Some((meta, key)) = queue.pop_front() else {
+                    break;
+                };
                 engine
                     .commands
                     .send(EngineCommand::LoadHistory { session: meta.id })?;
-                pending.insert(meta.id, meta);
+                pending.insert(meta.id, (meta, key));
             }
-            std::fs::create_dir_all(&output_dir)?;
-            let format = format.unwrap_or(export::ExportFormat::Markdown);
-            let mut results = std::collections::HashMap::new();
+            let mut wrote_cache = false;
             while !pending.is_empty() {
                 match timeout(Duration::from_secs(30), engine.events.recv()).await {
                     Ok(Some(EngineEvent::History { session, events })) => {
-                        let Some(meta) = pending.remove(&session) else {
+                        let Some((meta, key)) = pending.remove(&session) else {
                             continue;
                         };
                         let content =
                             export::content_as(&events, &meta.title, Some(&meta.cwd), format);
                         let bytes = content.len();
                         let path = output_dir.join(export::filename(&meta.title, session, format));
-                        std::fs::write(&path, content)?;
+                        std::fs::write(&path, &content)?;
+                        if let Some(key) = key {
+                            wrote_cache |= export_cache::write_cached_content(
+                                &cache_dir,
+                                &key,
+                                content.as_bytes(),
+                            );
+                        }
                         results.insert(session, (path, bytes));
-                        if let Some(next) = queue.pop_front() {
+                        if let Some((next, next_key)) = queue.pop_front() {
                             engine
                                 .commands
                                 .send(EngineCommand::LoadHistory { session: next.id })?;
-                            pending.insert(next.id, next);
+                            pending.insert(next.id, (next, next_key));
                         }
                     }
                     Ok(Some(_)) => {}
@@ -1080,7 +1124,11 @@ async fn run_cli() -> Result<()> {
                     Err(_) => bail!("exporting sessions timed out"),
                 }
             }
+            if wrote_cache {
+                export_cache::prune_cache(&cache_dir);
+            }
             let _ = engine.commands.send(EngineCommand::Shutdown);
+            let mut rendered = Vec::new();
             let mut out = std::io::stdout().lock();
             use std::io::Write;
             for meta in &selected {
@@ -1095,12 +1143,13 @@ async fn run_cli() -> Result<()> {
                         "format": format.name(),
                         "bytes": bytes,
                     });
-                    serde_json::to_writer(&mut out, &row)?;
-                    out.write_all(b"\n")?;
+                    serde_json::to_writer(&mut rendered, &row)?;
+                    rendered.write_all(b"\n")?;
                 } else {
-                    writeln!(out, "{}\t{}", meta.id, path.display())?;
+                    writeln!(rendered, "{}\t{}", meta.id, path.display())?;
                 }
             }
+            out.write_all(&rendered)?;
             out.flush()?;
             return Ok(());
         }
@@ -1341,27 +1390,87 @@ async fn run_cli() -> Result<()> {
     runtime::run(engine, paths, live, launch).await
 }
 
-fn push_search_text(out: &mut String, text: &str) {
-    out.push_str(text);
-    out.push('\n');
-}
+mod export_cache {
+    use std::io::{Read as _, Write as _};
+    use std::path::{Path, PathBuf};
 
-fn diff_search_text(out: &mut String, diff: &hl_core::FileDiff) {
-    push_search_text(out, &diff.path.display().to_string());
-    if let Some(old) = &diff.old_text {
-        push_search_text(out, old);
+    const ENTRY_LIMIT: usize = 2048;
+    const BYTES_LIMIT: u64 = 256 * 1024 * 1024;
+    const ENTRY_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+
+    pub fn has_cached_content(cache_dir: &Path, key: &str) -> bool {
+        std::fs::metadata(cache_dir.join(key)).is_ok_and(|metadata| metadata.is_file())
     }
-    push_search_text(out, &diff.new_text);
-}
 
-fn content_search_text(out: &mut String, content: &[ToolContent]) {
-    for content in content {
-        match content {
-            ToolContent::Text(text) => push_search_text(out, text),
-            ToolContent::Diff(diff) => diff_search_text(out, diff),
-            ToolContent::Terminal(output) => {
-                push_search_text(out, &output.command);
-                push_search_text(out, &output.output);
+    pub fn write_if_changed(path: &Path, content: &[u8]) -> std::io::Result<()> {
+        let unchanged = (|| {
+            let mut file = std::fs::File::open(path).ok()?;
+            let mut offset = 0;
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                let read = file.read(&mut buffer).ok()?;
+                if read == 0 {
+                    return Some(offset == content.len());
+                }
+                let end = offset.checked_add(read)?;
+                if end > content.len() || buffer[..read] != content[offset..end] {
+                    return Some(false);
+                }
+                offset = end;
+            }
+        })()
+        .unwrap_or(false);
+        if !unchanged {
+            std::fs::write(path, content)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_cached_content(cache_dir: &Path, key: &str, content: &[u8]) -> bool {
+        if content.len() as u64 > ENTRY_BYTES_LIMIT || std::fs::create_dir_all(cache_dir).is_err() {
+            return false;
+        }
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir) else {
+            return false;
+        };
+        if temporary.write_all(content).is_err() {
+            return false;
+        }
+        temporary.persist(cache_dir.join(key)).is_ok()
+    }
+
+    pub fn prune_cache(cache_dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(cache_dir) else {
+            return;
+        };
+        let mut entries: Vec<(PathBuf, std::time::SystemTime, u64)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                metadata.is_file().then(|| {
+                    (
+                        entry.path(),
+                        metadata
+                            .modified()
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                        metadata.len(),
+                    )
+                })
+            })
+            .collect();
+        let mut remaining = entries.len();
+        let mut total: u64 = entries.iter().map(|(_, _, len)| *len).sum();
+        if remaining <= ENTRY_LIMIT && total <= BYTES_LIMIT {
+            return;
+        }
+        entries.sort_by_key(|(_, modified, _)| *modified);
+        for (path, _, len) in entries {
+            if remaining <= ENTRY_LIMIT && total <= BYTES_LIMIT {
+                break;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                remaining = remaining.saturating_sub(1);
+                total = total.saturating_sub(len);
             }
         }
     }
@@ -1392,95 +1501,8 @@ fn parse_since(value: &str) -> std::result::Result<DateTime<Utc>, String> {
     Ok(Utc::now() - duration)
 }
 
-fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
-    event_search_text(event)
-        .to_lowercase()
-        .contains(&query.to_lowercase())
-}
-
 fn checking(state: &UsageState) -> bool {
     matches!(state, UsageState::Unavailable(reason) if reason == "Checking usage…")
-}
-
-fn event_search_text(event: &AgentEvent) -> String {
-    let mut out = String::new();
-    match event {
-        AgentEvent::UserMessage(text)
-        | AgentEvent::TextDelta(text)
-        | AgentEvent::ThoughtDelta(text)
-        | AgentEvent::StatusNote(text) => push_search_text(&mut out, text),
-        AgentEvent::ToolCall(call) => {
-            push_search_text(&mut out, &call.title);
-            content_search_text(&mut out, &call.content);
-        }
-        AgentEvent::ToolUpdate(update) => {
-            if let Some(title) = &update.title {
-                push_search_text(&mut out, title);
-            }
-            if let Some(content) = &update.content {
-                content_search_text(&mut out, content);
-            }
-        }
-        AgentEvent::Diff(diff) => diff_search_text(&mut out, diff),
-        AgentEvent::Plan(items) => {
-            for item in items {
-                push_search_text(&mut out, &item.content);
-            }
-        }
-        AgentEvent::PlanProposal(proposal) => {
-            push_search_text(&mut out, &proposal.title);
-            push_search_text(&mut out, &proposal.summary);
-            for step in &proposal.steps {
-                push_search_text(&mut out, &step.content);
-            }
-        }
-        AgentEvent::PermissionRequest { title, options, .. } => {
-            push_search_text(&mut out, title);
-            for option in options {
-                push_search_text(&mut out, &option.id);
-                push_search_text(&mut out, &option.label);
-            }
-        }
-        AgentEvent::PermissionResolved { option, .. } => push_search_text(&mut out, option),
-        AgentEvent::QuestionRequest {
-            title, questions, ..
-        } => {
-            push_search_text(&mut out, title);
-            for question in questions {
-                push_search_text(&mut out, &question.header);
-                push_search_text(&mut out, &question.question);
-                for option in &question.options {
-                    push_search_text(&mut out, &option.label);
-                    push_search_text(&mut out, &option.description);
-                }
-            }
-        }
-        AgentEvent::SubagentUpdate(info) => {
-            push_search_text(&mut out, &info.id);
-            push_search_text(&mut out, &info.title);
-            push_search_text(&mut out, &info.kind);
-            push_search_text(&mut out, &info.summary);
-        }
-        AgentEvent::ReviewResult(result) => {
-            push_search_text(&mut out, &result.overall_correctness);
-            push_search_text(&mut out, &result.overall_explanation);
-            for finding in &result.findings {
-                push_search_text(&mut out, &finding.title);
-                push_search_text(&mut out, &finding.body);
-                push_search_text(&mut out, &finding.path.display().to_string());
-            }
-        }
-        AgentEvent::Compacted { summary, .. } => push_search_text(&mut out, summary),
-        AgentEvent::ShellOutput {
-            command, output, ..
-        } => {
-            push_search_text(&mut out, command);
-            push_search_text(&mut out, output);
-        }
-        AgentEvent::Error(error) => push_search_text(&mut out, &error.message),
-        AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {}
-    }
-    out
 }
 
 fn guided_setup_report(paths: &Paths, adopt: bool) -> Option<setup::SetupReport> {
@@ -1899,8 +1921,8 @@ mod tests {
 
     #[test]
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
-        let event = AgentEvent::UserMessage("une école publique".into());
-        assert!(event_matches_search(&event, "ÉCOLE"));
+        let event = hl_core::AgentEvent::UserMessage("une école publique".into());
+        assert!(event.matches_search("ÉCOLE"));
     }
 
     #[test]
