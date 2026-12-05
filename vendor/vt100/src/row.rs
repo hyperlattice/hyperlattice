@@ -341,6 +341,12 @@ impl Row {
                 RowStorage::RepeatedPlain(left_byte, _),
                 RowStorage::RepeatedPlain(right_byte, _),
             ) => left_byte == right_byte,
+            // Exact comparison of non-plain rows costs more than the dedupe it
+            // usually finds; wide/unicode output otherwise loses a large share
+            // of parser throughput. Plain rows remain eligible because their
+            // comparison is cheaper and they only reach this representation
+            // when uniform-row compression did not apply.
+            (RowStorage::Cells(_), RowStorage::Cells(_)) if !self.plain || !other.plain => false,
             _ => self
                 .cells()
                 .zip(other.cells())
