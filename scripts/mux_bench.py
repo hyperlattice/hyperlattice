@@ -88,11 +88,11 @@ def inspect_pane(binary, home, pane):
 
 
 def writer_mode(workload):
-    return '1' if workload == 'mixed' else '0'
+    return {'uniform': '0', 'mixed': '1', 'styled': '2'}[workload]
 
 
 def ensure_writer():
-    path = Path(f'/tmp/hlmux-bench-writer-v2-{os.getuid()}')
+    path = Path(f'/tmp/hlmux-bench-writer-v3-{os.getuid()}')
     source_path = Path(str(path) + '.c')
     source = r"""
 #include <stdio.h>
@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
     if (argc != 4) return 2;
     long long total = atoll(argv[1]);
     const char *release = argv[2];
-    int mixed = atoi(argv[3]);
+    int mode = atoi(argv[3]);
     const char alphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     while (access(release, F_OK) != 0) usleep(1000);
     char chunk[8192];
@@ -111,7 +111,15 @@ int main(int argc, char **argv) {
     while (written < total) {
         size_t amount = sizeof(chunk);
         if (total - written < (long long)amount) amount = (size_t)(total - written);
-        if (mixed) {
+        if (mode == 2) {
+            size_t pos = 0;
+            if (written == 0) {
+                const char escape[] = "\033[32m";
+                for (size_t i = 0; i < 5 && pos < amount; i++) chunk[pos++] = escape[i];
+            }
+            long long visible = written > 0 ? written - 5 : 0;
+            for (; pos < amount; pos++) chunk[pos] = alphabet[(visible + (long long)pos - (written == 0 ? 5 : 0)) % 62];
+        } else if (mode == 1) {
             for (size_t i = 0; i < amount; i++) chunk[i] = alphabet[(written + (long long)i) % 62];
         } else {
             memset(chunk, 'x', amount);
@@ -192,19 +200,20 @@ def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, wor
     lines = [line for line in text.splitlines() if line]
     if not lines:
         return 'capture had no output rows'
-    if workload == 'mixed':
+    if workload in ('mixed', 'styled'):
         if any(not line.isalnum() for line in lines):
             return 'capture contained rows other than mixed printable terminal output'
     elif any(set(line) != {'x'} for line in lines):
         return 'capture contained rows other than x-only terminal output'
-    expected_last = bytes_per_pane % cols or cols
+    visible_bytes = bytes_per_pane - (5 if workload == 'styled' else 0)
+    expected_last = visible_bytes % cols or cols
     if any(len(line) != cols for line in lines[:-1]):
         return f"capture contained a non-final row with a width other than {cols}"
     if len(lines[-1]) != expected_last:
         return f'final row width {len(lines[-1])} != {expected_last}'
-    if workload == 'mixed':
+    if workload in ('mixed', 'styled'):
+        end = visible_bytes
         alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-        end = bytes_per_pane
         for line in reversed(lines):
             start = end - len(line)
             expected = ''.join(alphabet[(start + index) % len(alphabet)] for index in range(len(line)))
@@ -372,7 +381,7 @@ def main():
     parser.add_argument('--panes', type=int, default=4)
     parser.add_argument('--bytes-per-pane', type=int, default=8 * 1024 * 1024)
     parser.add_argument('--scrollback', type=int, default=2000)
-    parser.add_argument('--workload', choices=['uniform', 'mixed'], default='uniform')
+    parser.add_argument('--workload', choices=['uniform', 'mixed', 'styled'], default='uniform')
     parser.add_argument('--json-out')
     args = parser.parse_args()
     if args.binary:
