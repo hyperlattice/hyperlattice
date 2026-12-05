@@ -914,7 +914,7 @@ fn parse_history_line<T: DeserializeOwned>(bytes: &[u8], markers: &[&str]) -> Op
     }
     let line = std::str::from_utf8(bytes).ok()?;
     if markers.iter().any(|marker| line.contains(marker)) {
-        serde_json::from_str(line).ok()
+        sonic_rs::from_str(line).ok()
     } else {
         None
     }
