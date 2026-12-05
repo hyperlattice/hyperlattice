@@ -219,6 +219,14 @@ const TEXT_CACHE_MAGIC: &[u8; 8] = b"HLTEXT03";
 const TEXT_CACHE_ENTRY_LIMIT: usize = 2048;
 const TEXT_CACHE_BYTES_LIMIT: u64 = 256 * 1024 * 1024;
 const TEXT_CACHE_ENTRY_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+// Small files are cheaper to reparse than to compress, write, and re-read as
+// per-file cache entries, so the compressed document cache is only written
+// once a transcript is large enough to amortize that cost. Tests keep the
+// cache unconditional so small fixtures still exercise the format.
+#[cfg(test)]
+const TEXT_CACHE_MIN_SOURCE_BYTES: u64 = 0;
+#[cfg(not(test))]
+const TEXT_CACHE_MIN_SOURCE_BYTES: u64 = 64 * 1024;
 const BIGRAM_WORDS: usize = 1024;
 const BYTE_WORDS: usize = 4;
 
@@ -835,6 +843,7 @@ fn append_document(
     Some((document, full_hash))
 }
 
+#[allow(clippy::absurd_extreme_comparisons)]
 fn count_source(
     source: &Source,
     folded_query: &str,
@@ -864,7 +873,9 @@ fn count_source(
         let after = FileFingerprint::at(&path)?;
         if after == before {
             let content_hash = hash_file(&path, before.len)?;
-            write_document_cache(cache_dir, path_key(&path), before, content_hash, &document);
+            if before.len >= TEXT_CACHE_MIN_SOURCE_BYTES {
+                write_document_cache(cache_dir, path_key(&path), before, content_hash, &document);
+            }
             Some((
                 path,
                 CachedSignature {
