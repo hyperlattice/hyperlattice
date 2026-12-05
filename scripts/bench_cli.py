@@ -2,7 +2,7 @@
 import argparse, json, os, shutil, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
-def run_once(binary, corpus, workload):
+def run_once(binary, corpus, workload, expected_rows=300):
     corpus = Path(corpus)
     cfg = corpus / 'config'
     data = corpus / 'data'
@@ -11,10 +11,10 @@ def run_once(binary, corpus, workload):
     if workload == 'sessions-cold':
         shutil.rmtree(data / 'history-scan', ignore_errors=True)
         args = base + ['sessions', '--json']
-        expected = ('rows', 300)
+        expected = ('rows', expected_rows)
     elif workload == 'sessions-warm':
         args = base + ['sessions', '--json']
-        expected = ('rows', 300)
+        expected = ('rows', expected_rows)
     elif workload == 'search-cold':
         shutil.rmtree(data / 'history-search', ignore_errors=True)
         args = base + ['sessions', '--json', '--search', 'unique needle session 00037', '--jobs', '8']
@@ -32,14 +32,14 @@ def run_once(binary, corpus, workload):
         shutil.rmtree(data / 'export-cache-v1', ignore_errors=True)
         shutil.rmtree(outdir, ignore_errors=True)
         args = base + ['export-all', str(outdir), '--format', 'markdown', '--jobs', '8']
-        expected = ('rows', 300)
+        expected = ('rows', expected_rows)
     elif workload == 'export-all-md':
         shutil.rmtree(outdir, ignore_errors=True)
         args = base + ['export-all', str(outdir), '--format', 'markdown', '--jobs', '8']
-        expected = ('rows', 300)
+        expected = ('rows', expected_rows)
     elif workload == 'export-all-md-warm':
         args = base + ['export-all', str(outdir), '--format', 'markdown', '--jobs', '8']
-        expected = ('rows', 300)
+        expected = ('rows', expected_rows)
     elif workload == 'export-last-md':
         args = base + ['export', '@last', '-', '--format', 'markdown']
         expected = ('none', None)
@@ -66,13 +66,13 @@ def run_once(binary, corpus, workload):
     elif kind == 'rows_min': ok = ok and rows >= want
     files = len(list(outdir.glob('*'))) if outdir.exists() else 0
     if workload.startswith('export-all'):
-        ok = ok and files == 300
+        ok = ok and files == expected_rows
     return {'ok': ok, 'wall': timed_wall, 'python_wall': wall, 'rss_kb': rss_kb, 'rows': rows, 'files': files, 'code': proc.returncode}
 
-def prepare(binary, corpus):
+def prepare(binary, corpus, expected_rows=300):
     # Build scan cache and export outputs outside measurement.
-    run_once(binary, corpus, 'sessions-cold')
-    run_once(binary, corpus, 'export-all-md')
+    run_once(binary, corpus, 'sessions-cold', expected_rows)
+    run_once(binary, corpus, 'export-all-md', expected_rows)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -80,15 +80,16 @@ def main():
     parser.add_argument('corpus')
     parser.add_argument('workloads', nargs='+')
     parser.add_argument('--reps', type=int, default=5)
+    parser.add_argument('--rows', type=int, default=300)
     parser.add_argument('--label', default='run')
     parser.add_argument('--output')
     args = parser.parse_args()
-    prepare(args.binary, args.corpus)
+    prepare(args.binary, args.corpus, args.rows)
     results = {}
     for workload in args.workloads:
         samples = []
         for _ in range(args.reps):
-            sample = run_once(args.binary, args.corpus, workload)
+            sample = run_once(args.binary, args.corpus, workload, args.rows)
             samples.append(sample)
         walls = [x['python_wall'] for x in samples]
         process_walls = [x['wall'] for x in samples]
