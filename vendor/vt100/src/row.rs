@@ -2,6 +2,9 @@ use crate::term::BufWrite as _;
 
 #[derive(Clone, Debug)]
 enum RowStorage {
+    // A row containing only empty cells. The width is stored here so blank rows
+    // do not allocate at all; they become Plain or Cells only when written.
+    Fresh(u16),
     Cells(Vec<crate::Cell>),
     // One byte per terminal column for rows containing only empty cells or
     // printable ASCII cells with default attributes. Zero means an empty cell;
@@ -45,6 +48,7 @@ enum CellIter<'a> {
         index: usize,
     },
     Plain(std::slice::Iter<'a, u8>),
+    Empty { remaining: usize },
 }
 
 impl<'a> Iterator for CellIter<'a> {
@@ -64,6 +68,14 @@ impl<'a> Iterator for CellIter<'a> {
                 if virtual_empty { Some(&EMPTY_CELL) } else { Some(cell) }
             }
             Self::Plain(iter) => iter.next().map(|byte| plain_cell(*byte)),
+            Self::Empty { remaining } => {
+                if *remaining == 0 {
+                    None
+                } else {
+                    *remaining -= 1;
+                    Some(&EMPTY_CELL)
+                }
+            }
         }
     }
 }
@@ -71,7 +83,7 @@ impl<'a> Iterator for CellIter<'a> {
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
-            storage: RowStorage::Plain(vec![0; usize::from(cols)]),
+            storage: RowStorage::Fresh(cols),
             wrapped: false,
             dirty: false,
             fresh_len: cols,
@@ -81,34 +93,44 @@ impl Row {
 
     fn cols(&self) -> u16 {
         match &self.storage {
-            RowStorage::Cells(cells) => cells.len(),
-            RowStorage::Plain(bytes) => bytes.len(),
+            RowStorage::Fresh(cols) => *cols,
+            RowStorage::Cells(cells) => cells.len().try_into().unwrap(),
+            RowStorage::Plain(bytes) => bytes.len().try_into().unwrap(),
         }
-        .try_into()
-        // we limit the number of cols to a u16 (see Size)
-        .unwrap()
     }
 
     fn cells_vec(&self) -> &Vec<crate::Cell> {
         match &self.storage {
             RowStorage::Cells(cells) => cells,
-            RowStorage::Plain(_) => unreachable!("compressed row was not materialized"),
+            RowStorage::Fresh(_) | RowStorage::Plain(_) => {
+                unreachable!("compressed row was not materialized")
+            }
         }
     }
 
     fn cells_vec_mut(&mut self) -> &mut Vec<crate::Cell> {
         match &mut self.storage {
             RowStorage::Cells(cells) => cells,
-            RowStorage::Plain(_) => unreachable!("compressed row was not materialized"),
+            RowStorage::Fresh(_) | RowStorage::Plain(_) => {
+                unreachable!("compressed row was not materialized")
+            }
         }
     }
 
     fn materialize(&mut self) {
         if !matches!(self.storage, RowStorage::Cells(_)) {
-            let cells = self.cells().cloned().collect();
+            let cols = self.cols();
+            let mut cells = vec![crate::Cell::empty(); usize::from(cols)];
+            if let RowStorage::Plain(bytes) = &self.storage {
+                for (cell, byte) in cells.iter_mut().zip(bytes) {
+                    if *byte != 0 {
+                        cell.set_ascii(*byte, crate::attrs::Attrs::default());
+                    }
+                }
+            }
             self.storage = RowStorage::Cells(cells);
             self.dirty = false;
-            self.fresh_len = self.cols();
+            self.fresh_len = cols;
             self.plain = true;
         }
         if self.dirty {
@@ -118,6 +140,12 @@ impl Row {
             }
             self.dirty = false;
             self.fresh_len = cols;
+        }
+    }
+
+    fn materialize_plain(&mut self) {
+        if let RowStorage::Fresh(cols) = self.storage {
+            self.storage = RowStorage::Plain(vec![0; usize::from(cols)]);
         }
     }
 
@@ -143,7 +171,13 @@ impl Row {
     }
 
     pub(crate) fn compress(&mut self) {
-        if matches!(self.storage, RowStorage::Plain(_)) {
+        if matches!(self.storage, RowStorage::Fresh(_)) {
+            return;
+        }
+        if let RowStorage::Plain(bytes) = &self.storage {
+            if bytes.iter().all(|byte| *byte == 0) {
+                self.storage = RowStorage::Fresh(self.cols());
+            }
             return;
         }
         let RowStorage::Cells(cells) = &self.storage else {
@@ -174,6 +208,9 @@ impl Row {
 
     pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
         match &self.storage {
+            RowStorage::Fresh(cols) => CellIter::Empty {
+                remaining: usize::from(*cols),
+            },
             RowStorage::Cells(cells) => CellIter::Cells {
                 iter: cells.iter(),
                 dirty: self.dirty,
@@ -186,6 +223,7 @@ impl Row {
 
     pub fn get(&self, col: u16) -> Option<&crate::Cell> {
         match &self.storage {
+            RowStorage::Fresh(cols) => return (col < *cols).then_some(&EMPTY_CELL),
             RowStorage::Plain(bytes) => bytes
                 .get(usize::from(col))
                 .map(|byte| plain_cell(*byte)),
@@ -217,7 +255,65 @@ impl Row {
         if col >= self.cols() {
             return 0;
         }
+        // Keep the general cell representation on the same direct write path it
+        // had before compressed rows were introduced. Matching and re-matching
+        // RowStorage inside the hot loop measurably slows styled output.
+        if let RowStorage::Cells(cells) = &mut self.storage {
+            let start = usize::from(col);
+            let available = bytes.len().min(cells.len() - start);
+            let mut written = 0usize;
+            if self.dirty && start > self.fresh_len.into() {
+                for index in usize::from(self.fresh_len)..start {
+                    if self.plain {
+                        cells[index].clear_plain(crate::attrs::Attrs::default());
+                    } else {
+                        cells[index].clear(crate::attrs::Attrs::default());
+                    }
+                }
+                self.fresh_len = col;
+            }
+            if self.plain {
+                for (cell, &byte) in cells[start..start + available]
+                    .iter_mut()
+                    .zip(&bytes[..available])
+                {
+                    cell.set_plain_ascii(byte, attrs);
+                }
+                written = available;
+            } else {
+                let valid = if self.dirty {
+                    usize::from(self.fresh_len).saturating_sub(start).min(available)
+                } else {
+                    available
+                };
+                while written < valid {
+                    let index = start + written;
+                    let cell = &cells[index];
+                    if cell.is_wide() || cell.is_wide_continuation() {
+                        break;
+                    }
+                    let byte = bytes[written];
+                    cells[index].set_ascii(byte, attrs);
+                    written += 1;
+                }
+                if written == valid {
+                    while written < available {
+                        let index = start + written;
+                        cells[index].set_ascii(bytes[written], attrs);
+                        written += 1;
+                    }
+                }
+            }
+            if self.dirty && written > 0 {
+                self.fresh_len = self.fresh_len.max((start + written) as u16);
+                if self.fresh_len == self.cols() {
+                    self.dirty = false;
+                }
+            }
+            return written;
+        }
         if attrs == crate::attrs::Attrs::default() {
+            self.materialize_plain();
             if let RowStorage::Plain(row) = &mut self.storage {
                 let start = usize::from(col);
                 let available = bytes.len().min(row.len() - start);
@@ -318,6 +414,10 @@ impl Row {
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
+        if len == self.cols() {
+            self.wrapped = false;
+            return;
+        }
         if let RowStorage::Plain(bytes) = &mut self.storage {
             if cell.compressible_ascii() == Some(0) {
                 bytes.resize(usize::from(len), 0);
