@@ -40,8 +40,15 @@ fn main() {
     let _temporary = temporary;
     fs::create_dir_all(&root).unwrap();
     let fixture = root.join("fixture");
-    let manifest = format!("{count}x{turns}\n");
-    if fs::read_to_string(fixture.join("manifest")).ok().as_deref() != Some(manifest.as_str()) {
+    let fixture_len = || walkdir_len(&fixture.join("codex")) + walkdir_len(&fixture.join("claude"));
+    let manifest_valid = fs::read_to_string(fixture.join("manifest"))
+        .ok()
+        .is_some_and(|manifest| {
+            let mut lines = manifest.lines();
+            lines.next() == Some(format!("{count}x{turns}").as_str())
+                && lines.next().and_then(|len| len.parse::<u64>().ok()) == Some(fixture_len())
+        });
+    if !manifest_valid {
         if fixture.exists() {
             fs::remove_dir_all(&fixture).unwrap();
         }
@@ -53,7 +60,11 @@ fn main() {
             write_codex(&codex_day, index, turns);
             write_claude(&claude_project, index, turns);
         }
-        fs::write(fixture.join("manifest"), manifest).unwrap();
+        fs::write(
+            fixture.join("manifest"),
+            format!("{count}x{turns}\n{}\n", fixture_len()),
+        )
+        .unwrap();
     }
     let codex = fixture.join("codex");
     let claude = fixture.join("claude");
@@ -143,6 +154,10 @@ fn main() {
         }
     });
 
+    report("after common_query_limit_10", 10, || {
+        std::hint::black_box(index.search("session", 10));
+    });
+
     let typed = "session 0042 handled";
     report("after progressive_typing_22_keys", 10, || {
         for len in 1..=typed.len() {
@@ -204,6 +219,24 @@ fn main() {
         &format!("after append_{targets}_sessions_refresh_plus_queries"),
         &mut samples,
     );
+}
+
+fn walkdir_len(root: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(metadata) = entry.metadata() {
+                    total += metadata.len();
+                }
+            }
+        }
+    }
+    total
 }
 
 fn naive(found: &[Found], query: &str) -> usize {

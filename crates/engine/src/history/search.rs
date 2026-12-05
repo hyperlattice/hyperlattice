@@ -220,6 +220,15 @@ impl CompressedText {
     }
 
     fn materialize(&self) -> String {
+        if self.blocks.len() == 1
+            && let Ok(bytes) = lz4_flex::decompress_size_prepended(&self.blocks[0].bytes)
+            && bytes.len() == self.blocks[0].len
+        {
+            return match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            };
+        }
         let mut out = String::with_capacity(self.len);
         for block in &self.blocks {
             if let Ok(bytes) = lz4_flex::decompress_size_prepended(&block.bytes)
@@ -291,10 +300,16 @@ enum Plan<'a> {
 
 const SEARCH_INDEX_CACHE_VERSION: u32 = 1;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct SearchIndexSnapshot {
     version: u32,
     docs: Vec<Doc>,
+}
+
+#[derive(Serialize)]
+struct SearchIndexSnapshotRef<'a> {
+    version: u32,
+    docs: Vec<&'a Doc>,
 }
 
 impl SearchIndex {
@@ -342,9 +357,9 @@ impl SearchIndex {
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
-        let snapshot = SearchIndexSnapshot {
+        let snapshot = SearchIndexSnapshotRef {
             version: SEARCH_INDEX_CACHE_VERSION,
-            docs: self.docs.values().cloned().collect(),
+            docs: self.docs.values().collect(),
         };
         let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
             return;

@@ -16,6 +16,7 @@ include = ["src/**/*", "LICENSE", "README.md", "CHANGELOG.md"]
 
 [dependencies]
 itoa = "1.0.15"
+lz4_flex = "0.14"
 unicode-width = "0.2.1"
 vte = { path = "../vte", version = "0.15.0" }
 
