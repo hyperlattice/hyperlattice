@@ -364,24 +364,34 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let workspace = std::env::current_dir().ok();
-            let mut engine = match args.engine {
-                EngineKind::Live => live::spawn(LiveOptions {
-                    data: paths.data.clone(),
-                    adopt: adopt_defaults,
-                    workspace,
-                    scan_history: true,
-                    maintenance: false,
-                }),
-                EngineKind::Fake => fake::spawn(FakeOptions {
-                    fixture_root: workspace,
-                    ..FakeOptions::default()
-                }),
-            };
-            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
-                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
-                Ok(None) => bail!("engine stopped before startup completed"),
-                Err(_) => bail!("engine startup timed out"),
+            let mut engine = None;
+            let (snapshot, recent) = match args.engine {
+                EngineKind::Live => {
+                    let headless = live::load_headless(LiveOptions {
+                        data: paths.data.clone(),
+                        adopt: adopt_defaults,
+                        workspace,
+                        scan_history: true,
+                        maintenance: false,
+                    });
+                    let (snapshot, recent) = headless.into_parts();
+                    (snapshot, Some(recent))
+                }
+                EngineKind::Fake => {
+                    let mut fake_engine = fake::spawn(FakeOptions {
+                        fixture_root: workspace,
+                        ..FakeOptions::default()
+                    });
+                    let snapshot =
+                        match timeout(Duration::from_secs(30), fake_engine.events.recv()).await {
+                            Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                            Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                            Ok(None) => bail!("engine stopped before startup completed"),
+                            Err(_) => bail!("engine startup timed out"),
+                        };
+                    engine = Some(fake_engine);
+                    (snapshot, None)
+                }
             };
             let mut out = std::io::stdout().lock();
             use std::io::Write;
@@ -471,27 +481,34 @@ async fn run_cli(args: Args) -> Result<()> {
                     bail!("--jobs must be between 1 and 32");
                 }
                 if !sessions.is_empty() {
-                    engine.commands.send(EngineCommand::SearchRecentHistory {
-                        query: query.clone(),
-                        jobs,
-                    })?;
-                    loop {
-                        match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                            Ok(Some(EngineEvent::RecentHistorySearch {
-                                query: finished,
-                                matches,
-                                error,
-                            })) if finished == query => {
-                                if let Some(error) = error {
-                                    let _ = engine.commands.send(EngineCommand::Shutdown);
-                                    bail!("failed to load history for {error}");
+                    if let Some(recent) = &recent {
+                        match recent.search(&query, jobs) {
+                            Ok(matches) => match_counts.extend(matches),
+                            Err(error) => bail!("failed to load history for {error}"),
+                        }
+                    } else if let Some(engine) = engine.as_mut() {
+                        engine.commands.send(EngineCommand::SearchRecentHistory {
+                            query: query.clone(),
+                            jobs,
+                        })?;
+                        loop {
+                            match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                                Ok(Some(EngineEvent::RecentHistorySearch {
+                                    query: finished,
+                                    matches,
+                                    error,
+                                })) if finished == query => {
+                                    if let Some(error) = error {
+                                        let _ = engine.commands.send(EngineCommand::Shutdown);
+                                        bail!("failed to load history for {error}");
+                                    }
+                                    match_counts.extend(matches);
+                                    break;
                                 }
-                                match_counts.extend(matches);
-                                break;
+                                Ok(Some(_)) => {}
+                                Ok(None) => bail!("engine stopped while searching sessions"),
+                                Err(_) => bail!("searching sessions timed out"),
                             }
-                            Ok(Some(_)) => {}
-                            Ok(None) => bail!("engine stopped while searching sessions"),
-                            Err(_) => bail!("searching sessions timed out"),
                         }
                     }
                 }
@@ -500,7 +517,9 @@ async fn run_cli(args: Args) -> Result<()> {
             if let Some(limit) = limit {
                 sessions.truncate(limit);
             }
-            let _ = engine.commands.send(EngineCommand::Shutdown);
+            if let Some(engine) = &engine {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+            }
             for session in sessions {
                 let account = snapshot
                     .accounts
