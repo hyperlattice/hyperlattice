@@ -1089,7 +1089,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 let Some(meta) = queue.pop_front() else { break };
                 engine.commands.send(EngineCommand::LoadHistoryUncached {
                     session: meta.id,
-                    tool_content: !matches!(format, export::ExportFormat::Markdown),
+                    tool_content: matches!(format, export::ExportFormat::Jsonl),
                 })?;
                 pending.insert(meta.id, meta);
             }
@@ -1110,7 +1110,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         if let Some(next) = queue.pop_front() {
                             engine.commands.send(EngineCommand::LoadHistoryUncached {
                                 session: next.id,
-                                tool_content: !matches!(format, export::ExportFormat::Markdown),
+                                tool_content: matches!(format, export::ExportFormat::Jsonl),
                             })?;
                             pending.insert(next.id, next);
                         }
