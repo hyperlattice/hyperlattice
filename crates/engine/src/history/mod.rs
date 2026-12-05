@@ -1606,11 +1606,18 @@ impl Builder {
         if output.is_empty() {
             return;
         }
+        self.output_clipped(id, clip(output, MAX_OUTPUT));
+    }
+
+    fn output_clipped(&mut self, id: &str, output: String) {
+        if output.is_empty() {
+            return;
+        }
         self.events.push(AgentEvent::ToolUpdate(ToolUpdate {
             id: ToolCallId::new(id),
             status: None,
             title: None,
-            content: Some(vec![ToolContent::Text(clip(output, MAX_OUTPUT))]),
+            content: Some(vec![ToolContent::Text(output)]),
         }));
     }
 

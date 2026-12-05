@@ -135,27 +135,30 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
 
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
     let mut builder = Builder::default();
-    for entry in entries {
+    for mut entry in entries {
         if entry.sidechain || entry.meta {
             continue;
         }
         match entry.kind.as_deref() {
             Some("user") => {
                 if let Content::Blocks(blocks) = &entry.content {
-                    for block in blocks {
-                        if block.kind.as_deref() == Some("tool_result") {
-                            builder.output(
-                                block.tool_use_id.as_deref().unwrap_or_default(),
-                                &block.output.0,
-                            );
-                        }
-                    }
                     let text = blocks
                         .iter()
                         .filter(|block| block.kind.as_deref() == Some("text"))
                         .filter_map(|block| block.text.as_deref())
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let blocks = std::mem::take(&mut entry.content);
+                    if let Content::Blocks(blocks) = blocks {
+                        for block in blocks {
+                            if block.kind.as_deref() == Some("tool_result") {
+                                builder.output_clipped(
+                                    block.tool_use_id.as_deref().unwrap_or_default(),
+                                    block.output.0,
+                                );
+                            }
+                        }
+                    }
                     builder.user(&text);
                 } else if let Content::Scalar(text) = &entry.content {
                     builder.user(text);

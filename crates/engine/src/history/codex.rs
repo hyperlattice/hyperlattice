@@ -227,7 +227,7 @@ pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
             "local_shell_call" => builder.tool(call, "shell", &item.action),
             "web_search_call" => builder.tool(call, "web search", &item.action),
             "function_call_output" | "custom_tool_call_output" => {
-                builder.output(call, &item.output.0);
+                builder.output_clipped(call, item.output.0);
             }
             _ => {}
         }
