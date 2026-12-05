@@ -174,231 +174,13 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     Ok(build(lines(path, markers)?))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum StripContext {
-    Root,
-    Payload,
-    Other,
-}
-
-struct OutputStripScanner<'a> {
-    bytes: &'a [u8],
-    position: usize,
-    ranges: Vec<(usize, usize)>,
-    output_record: bool,
-}
-
-impl<'a> OutputStripScanner<'a> {
-    fn skip_whitespace(&mut self) {
-        while matches!(
-            self.bytes.get(self.position),
-            Some(b' ' | b'\t' | b'\r' | b'\n')
-        ) {
-            self.position += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_whitespace();
-        self.bytes.get(self.position).copied()
-    }
-
-    fn scan_string(&mut self) -> Option<(usize, usize)> {
-        if self.bytes.get(self.position) != Some(&b'"') {
-            return None;
-        }
-        let start = self.position + 1;
-        let mut cursor = start;
-        loop {
-            let quote = memchr::memchr(b'"', &self.bytes[cursor..]).map(|index| cursor + index)?;
-            let mut slashes = 0;
-            let mut before = quote;
-            while before > 0 && self.bytes[before - 1] == b'\\' {
-                slashes += 1;
-                before -= 1;
-            }
-            if slashes % 2 == 0 {
-                self.position = quote + 1;
-                return Some((start, quote));
-            }
-            cursor = quote + 1;
-        }
-    }
-
-    fn consume_literal(&mut self, literal: &[u8]) -> bool {
-        if self.bytes[self.position..].starts_with(literal) {
-            self.position += literal.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn parse_number(&mut self) -> bool {
-        if self.bytes.get(self.position) == Some(&b'-') {
-            self.position += 1;
-        }
-        let digit = matches!(self.bytes.get(self.position), Some(b'0'..=b'9'));
-        while matches!(self.bytes.get(self.position), Some(b'0'..=b'9')) {
-            self.position += 1;
-        }
-        if matches!(self.bytes.get(self.position), Some(b'.')) {
-            self.position += 1;
-            while matches!(self.bytes.get(self.position), Some(b'0'..=b'9')) {
-                self.position += 1;
-            }
-        }
-        if matches!(self.bytes.get(self.position), Some(b'e' | b'E')) {
-            self.position += 1;
-            if matches!(self.bytes.get(self.position), Some(b'+' | b'-')) {
-                self.position += 1;
-            }
-            while matches!(self.bytes.get(self.position), Some(b'0'..=b'9')) {
-                self.position += 1;
-            }
-        }
-        digit
-    }
-
-    fn parse_value(&mut self, depth: usize) -> bool {
-        if depth > 64 {
-            return false;
-        }
-        match self.peek() {
-            Some(b'"') => self.scan_string().is_some(),
-            Some(b'{') => self.parse_object(depth + 1, StripContext::Other),
-            Some(b'[') => self.parse_array(depth + 1),
-            Some(b't') => self.consume_literal(b"true"),
-            Some(b'f') => self.consume_literal(b"false"),
-            Some(b'n') => self.consume_literal(b"null"),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => false,
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize, context: StripContext) -> bool {
-        if depth > 64 || self.bytes.get(self.position) != Some(&b'{') {
-            return false;
-        }
-        self.position += 1;
-        if self.peek() == Some(b'}') {
-            self.position += 1;
-            return true;
-        }
-        loop {
-            if self.peek() != Some(b'"') {
-                return false;
-            }
-            let Some(key) = self.scan_string() else {
-                return false;
-            };
-            if self.peek() != Some(b':') {
-                return false;
-            }
-            self.position += 1;
-            let value = self.peek();
-            let key = &self.bytes[key.0..key.1];
-            let parsed = match (context, key, value) {
-                (StripContext::Root, b"payload", Some(b'{')) => {
-                    self.parse_object(depth + 1, StripContext::Payload)
-                }
-                (StripContext::Payload, b"type", Some(b'"')) => {
-                    if let Some((start, end)) = self.scan_string() {
-                        let value = &self.bytes[start..end];
-                        self.output_record =
-                            matches!(value, b"function_call_output" | b"custom_tool_call_output");
-                        true
-                    } else {
-                        false
-                    }
-                }
-                (StripContext::Payload, b"output", Some(b'"')) => {
-                    if let Some((start, end)) = self.scan_string() {
-                        self.ranges.push((start, end));
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => self.parse_value(depth + 1),
-            };
-            if !parsed {
-                return false;
-            }
-            match self.peek() {
-                Some(b',') => self.position += 1,
-                Some(b'}') => {
-                    self.position += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> bool {
-        if depth > 64 || self.bytes.get(self.position) != Some(&b'[') {
-            return false;
-        }
-        self.position += 1;
-        if self.peek() == Some(b']') {
-            self.position += 1;
-            return true;
-        }
-        loop {
-            if !self.parse_value(depth + 1) {
-                return false;
-            }
-            match self.peek() {
-                Some(b',') => self.position += 1,
-                Some(b']') => {
-                    self.position += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-    }
-}
-
-// Light exports never render output payloads. Once the payload type is known to
-// be output-only, even malformed contents cannot affect the rendered events;
-// the transformed line is still parsed normally so all other fields are validated.
-fn strip_light_outputs(line: &[u8]) -> Option<Vec<u8>> {
-    let mut scanner = OutputStripScanner {
-        bytes: line,
-        position: 0,
-        ranges: Vec::new(),
-        output_record: false,
-    };
-    if scanner.peek() != Some(b'{')
-        || !scanner.parse_object(0, StripContext::Root)
-        || scanner.peek().is_some()
-        || !scanner.output_record
-        || scanner.ranges.is_empty()
-    {
-        return None;
-    }
-    let mut stripped = Vec::with_capacity(line.len().min(4096));
-    let mut copied = 0;
-    for (start, end) in scanner.ranges {
-        if start < copied {
-            return None;
-        }
-        stripped.extend_from_slice(&line[copied..start]);
-        copied = end;
-    }
-    stripped.extend_from_slice(&line[copied..]);
-    Some(stripped)
-}
-
 pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     let markers = &["\"response_item\""];
     let len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
     if len > super::LOAD_TAIL_BYTES
-        && let Some(values) = tail_values(path, markers, Some(strip_light_outputs))?
+        && let Some(values) = tail_values(path, markers, Some(super::strip_light_outputs))?
     {
         let builder = build(values.into_iter().map(|record: LightRecord| record.0));
         if builder.enough() {
@@ -406,7 +188,7 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
         }
     }
     Ok(build(
-        super::lines_transformed::<LightRecord>(path, markers, strip_light_outputs)?
+        super::lines_transformed::<LightRecord>(path, markers, super::strip_light_outputs)?
             .map(|record| record.0),
     ))
 }
@@ -830,7 +612,7 @@ mod tests {
     #[test]
     fn light_output_stripping_leaves_valid_json() {
         let line = br#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"  ok\n"}}"#;
-        let stripped = strip_light_outputs(line).unwrap();
+        let stripped = super::super::strip_light_outputs(line).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
         assert_eq!(parsed["payload"]["output"], "");
     }
