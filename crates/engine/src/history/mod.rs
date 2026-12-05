@@ -569,7 +569,8 @@ pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>,
     };
     let cache = cache_dir.join(event_cache_key(kind, path));
     if let Ok(file) = std::fs::File::open(&cache)
-        && let Ok(cached) = bincode::deserialize_from::<_, CachedEvents>(file)
+        && let Ok(cached) =
+            bincode::deserialize_from::<_, CachedEvents>(std::io::BufReader::new(file))
         && cached.len == fingerprint.len
         && cached.modified_secs == fingerprint.modified_secs
         && cached.modified_nanos == fingerprint.modified_nanos
@@ -588,18 +589,21 @@ pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>,
         && let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir)
     {
         use std::io::Write;
-        if bincode::serialize_into(
-            &mut temporary,
-            &CachedEventsRef {
-                len: fingerprint.len,
-                modified_secs: fingerprint.modified_secs,
-                modified_nanos: fingerprint.modified_nanos,
-                events: &events,
-            },
-        )
-        .is_ok()
-            && temporary.flush().is_ok()
-        {
+        let written = {
+            let mut writer = std::io::BufWriter::new(&mut temporary);
+            bincode::serialize_into(
+                &mut writer,
+                &CachedEventsRef {
+                    len: fingerprint.len,
+                    modified_secs: fingerprint.modified_secs,
+                    modified_nanos: fingerprint.modified_nanos,
+                    events: &events,
+                },
+            )
+            .is_ok()
+                && writer.flush().is_ok()
+        };
+        if written {
             let _ = temporary.persist(cache);
         }
     }
@@ -708,20 +712,24 @@ fn write_search_cache(path: &Path, dir: &Path, fingerprint: FileFingerprint, tex
         search_filter_add(&mut filter, text.as_bytes());
     }
     use std::io::Write;
-    let ok = file
-        .write_all(SEARCH_CACHE_MAGIC)
-        .and_then(|()| file.write_all(&fingerprint.len.to_le_bytes()))
-        .and_then(|()| file.write_all(&fingerprint.modified_secs.to_le_bytes()))
-        .and_then(|()| file.write_all(&fingerprint.modified_nanos.to_le_bytes()))
-        .and_then(|()| file.write_all(&(texts.len() as u64).to_le_bytes()))
-        .and_then(|()| file.write_all(&filter))
-        .is_ok()
-        && texts.iter().all(|text| {
-            file.write_all(&(text.len() as u32).to_le_bytes())
-                .and_then(|()| file.write_all(text.as_bytes()))
-                .is_ok()
-        })
-        && file.flush().is_ok();
+    let ok = {
+        let mut writer = std::io::BufWriter::new(&mut file);
+        writer
+            .write_all(SEARCH_CACHE_MAGIC)
+            .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
+            .and_then(|()| writer.write_all(&fingerprint.modified_secs.to_le_bytes()))
+            .and_then(|()| writer.write_all(&fingerprint.modified_nanos.to_le_bytes()))
+            .and_then(|()| writer.write_all(&(texts.len() as u64).to_le_bytes()))
+            .and_then(|()| writer.write_all(&filter))
+            .is_ok()
+            && texts.iter().all(|text| {
+                writer
+                    .write_all(&(text.len() as u32).to_le_bytes())
+                    .and_then(|()| writer.write_all(text.as_bytes()))
+                    .is_ok()
+            })
+            && writer.flush().is_ok()
+    };
     if ok {
         let _ = file.persist(path);
     }
