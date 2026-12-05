@@ -695,14 +695,44 @@ fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
     };
-    let mut reader = BufReader::new(file.take(HEADER_BYTES));
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(HEADER_BYTES));
+    let mut bytes = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) if inspect(&line) => {}
-            Ok(_) => break,
+        if bytes.is_empty() {
+            let fast = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(buffer) => memchr::memchr(b'\n', buffer).map(|newline| {
+                    let end = newline + 1;
+                    let line = &buffer[..end];
+                    let next = match std::str::from_utf8(line) {
+                        Ok(line) => inspect(line),
+                        Err(_) => false,
+                    };
+                    (end, next)
+                }),
+                Err(_) => break,
+            };
+            if let Some((consumed, next)) = fast {
+                reader.consume(consumed);
+                if !next {
+                    break;
+                }
+                continue;
+            }
+        }
+        let Ok((_, complete)) = capped_line(&mut reader, &mut bytes) else {
+            break;
+        };
+        if !complete && bytes.is_empty() {
+            break;
+        }
+        let next = match std::str::from_utf8(&bytes) {
+            Ok(line) => inspect(line),
+            Err(_) => false,
+        };
+        bytes.clear();
+        if !next {
+            break;
         }
     }
 }
