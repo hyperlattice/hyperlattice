@@ -794,4 +794,20 @@ mod tests {
         assert_eq!(events[3], AgentEvent::TextDelta("Done.".into()));
         assert_eq!(events[5], AgentEvent::UserMessage("[attachment]".into()));
     }
+    #[test]
+    fn typed_records_clip_long_output_like_json_values() {
+        let output = format!("  {} trailing  ", "x".repeat(4300));
+        let line = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": output,
+            }
+        })
+        .to_string();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let record: Record = serde_json::from_str(&line).unwrap();
+        assert_eq!(build([record]).finish(), value_build([value]).finish());
+    }
 }

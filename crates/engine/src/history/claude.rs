@@ -783,4 +783,22 @@ mod tests {
         assert!(matches!(events[3], AgentEvent::ToolUpdate(_)));
         assert_eq!(events.len(), 5);
     }
+    #[test]
+    fn typed_records_clip_long_output_like_json_values() {
+        let output = format!("  {} trailing  ", "x".repeat(4300));
+        let line = serde_json::json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": output,
+                }]
+            }
+        })
+        .to_string();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let record: Record = serde_json::from_str(&line).unwrap();
+        assert_eq!(build([record]).finish(), value_build([value]).finish());
+    }
 }
