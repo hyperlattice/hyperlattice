@@ -485,8 +485,9 @@ async fn run_cli(args: Args) -> Result<()> {
                         let Some(session) = queue.pop_front() else {
                             break;
                         };
-                        engine.commands.send(EngineCommand::LoadHistory {
+                        engine.commands.send(EngineCommand::LoadHistoryPrefilter {
                             session: session.id,
+                            query: query.clone(),
                         })?;
                         pending.insert(session.id);
                     }
@@ -502,9 +503,10 @@ async fn run_cli(args: Args) -> Result<()> {
                                     match_counts.insert(session, matches);
                                 }
                                 if let Some(next) = queue.pop_front() {
-                                    engine
-                                        .commands
-                                        .send(EngineCommand::LoadHistory { session: next.id })?;
+                                    engine.commands.send(EngineCommand::LoadHistoryPrefilter {
+                                        session: next.id,
+                                        query: query.clone(),
+                                    })?;
                                     pending.insert(next.id);
                                 }
                             }

@@ -154,6 +154,10 @@ pub enum EngineCommand {
     LoadHistory {
         session: SessionId,
     },
+    LoadHistoryPrefilter {
+        session: SessionId,
+        query: String,
+    },
     SearchHistory {
         query: String,
         limit: usize,

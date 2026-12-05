@@ -1191,6 +1191,9 @@ impl Live {
             }
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
+            EngineCommand::LoadHistoryPrefilter { session, query } => {
+                self.load_history_prefilter(session, query);
+            }
             EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
@@ -1530,6 +1533,19 @@ impl Live {
     }
 
     fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
+        self.load_history_inner(session, truncate_turn, None);
+    }
+
+    fn load_history_prefilter(&mut self, session: SessionId, query: String) {
+        self.load_history_inner(session, None, Some(query));
+    }
+
+    fn load_history_inner(
+        &mut self,
+        session: SessionId,
+        truncate_turn: Option<usize>,
+        query: Option<String>,
+    ) {
         self.emit_prompt_commands(session);
         let generation = self.history_generation.entry(session).or_insert(0);
         *generation += 1;
@@ -1542,14 +1558,28 @@ impl Live {
             Some((Some(source), cutoff)) => {
                 let cutoff = truncate_turn.or(cutoff);
                 self.tasks.spawn(async move {
-                    let result = tokio::task::spawn_blocking(move || history::load(&source))
-                        .await
-                        .unwrap_or_else(|_| Err("Could not read the session".into()))
-                        .map(|events| {
-                            cutoff
-                                .map(|turn| history::truncate(&events, turn))
-                                .unwrap_or(events)
+                    let result = tokio::task::spawn_blocking(move || {
+                        let skip = query.as_deref().is_some_and(|query| {
+                            let path = match &source {
+                                Source::Codex(path) | Source::Claude(path) => Some(path),
+                                Source::Devin { .. } => None,
+                            };
+                            path.and_then(|path| history::ascii_file_may_contain(path, query))
+                                == Some(false)
                         });
+                        if skip {
+                            Ok(Vec::new())
+                        } else {
+                            history::load(&source)
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Could not read the session".into()))
+                    .map(|events| {
+                        cutoff
+                            .map(|turn| history::truncate(&events, turn))
+                            .unwrap_or(events)
+                    });
                     Job::History(session, generation, result)
                 });
             }

@@ -582,6 +582,63 @@ fn lines<T: DeserializeOwned>(
     }))
 }
 
+pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
+    if query.len() > 1024
+        || !query.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b' ' | b'_'
+                        | b'-'
+                        | b'.'
+                        | b','
+                        | b':'
+                        | b';'
+                        | b'@'
+                        | b'#'
+                        | b'%'
+                        | b'('
+                        | b')'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b'='
+                        | b'+'
+                        | b'*'
+                        | b'?'
+                        | b'!'
+                        | b'<'
+                        | b'>'
+                )
+        })
+    {
+        return None;
+    }
+    let needle = query.to_ascii_lowercase().into_bytes();
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut tail = Vec::new();
+    let mut chunk = [0; 128 * 1024];
+    loop {
+        let read = file.read(&mut chunk).ok()?;
+        if read == 0 {
+            return Some(false);
+        }
+        let mut scan = tail.clone();
+        scan.extend_from_slice(&chunk[..read]);
+        if scan.iter().any(|byte| !byte.is_ascii()) || memchr::memmem::find(&scan, b"\\u").is_some()
+        {
+            return None;
+        }
+        scan.make_ascii_lowercase();
+        if memchr::memmem::find(&scan, &needle).is_some() {
+            return Some(true);
+        }
+        let keep = (needle.len().max(2) - 1).min(scan.len());
+        tail = scan[scan.len() - keep..].to_vec();
+    }
+}
+
 fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static str]) -> Option<T> {
     if markers
         .iter()
@@ -1194,6 +1251,34 @@ mod tests {
         let before = scan_key(&stores);
         std::fs::write(dir.path().join("sessions.db-wal"), "committed chat").unwrap();
         assert_ne!(scan_key(&stores), before);
+    }
+
+    #[test]
+    fn ascii_prefilter_matches_case_insensitively_and_rejects_absent_terms() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            br#"{"text":"Retry Backoff works"}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ascii_file_may_contain(file.path(), "retry backoff"),
+            Some(true)
+        );
+        assert_eq!(
+            ascii_file_may_contain(file.path(), "missing token"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn ascii_prefilter_falls_back_for_unicode_content_or_escapes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "{\"text\":\"é\"}\n").unwrap();
+        assert_eq!(ascii_file_may_contain(file.path(), "e"), None);
+        std::fs::write(file.path(), "{\"text\":\"\\u0041\"}\n").unwrap();
+        assert_eq!(ascii_file_may_contain(file.path(), "a"), None);
     }
 
     #[test]

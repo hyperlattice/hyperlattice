@@ -980,6 +980,12 @@ impl World {
                     self.emit(EngineEvent::History { session, events });
                 }
             }
+            EngineCommand::LoadHistoryPrefilter { session, .. } => {
+                if self.sessions.iter().any(|meta| meta.id == session) {
+                    let events = self.histories.get(&session).cloned().unwrap_or_default();
+                    self.emit(EngineEvent::History { session, events });
+                }
+            }
             EngineCommand::RefreshPromptCommands { .. }
             | EngineCommand::OpenInCli { .. }
             | EngineCommand::LaunchEnded { .. }
