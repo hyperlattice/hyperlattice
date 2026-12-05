@@ -11,10 +11,11 @@ use hl_core::{
 };
 use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{DeserializeOwned, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -816,6 +817,81 @@ pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
         }
     }
     events[..end].to_vec()
+}
+
+fn clipped_output(text: &str) -> String {
+    clip(text.trim(), MAX_OUTPUT)
+}
+
+#[derive(Default)]
+pub(super) struct OutputText(pub String);
+
+struct OutputTextVisitor;
+
+impl<'de> Visitor<'de> for OutputTextVisitor {
+    type Value = OutputText;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("tool output")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<OutputText, E> {
+        Ok(OutputText(String::new()))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<OutputText, E> {
+        Ok(OutputText(String::new()))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<OutputText, E> {
+        Ok(OutputText(String::new()))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<OutputText, E> {
+        Ok(OutputText(String::new()))
+    }
+
+    fn visit_unit<E>(self) -> Result<OutputText, E> {
+        Ok(OutputText(String::new()))
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<OutputText, E> {
+        Ok(OutputText(clipped_output(text)))
+    }
+
+    fn visit_string<E>(self, text: String) -> Result<OutputText, E> {
+        Ok(OutputText(clipped_output(&text)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<OutputText, A::Error> {
+        let mut text = String::new();
+        let mut first = true;
+        while let Some(part) = seq.next_element::<Value>()? {
+            let part = match part {
+                Value::String(text) => Some(text),
+                other => other["text"].as_str().map(str::to_owned),
+            };
+            if let Some(part) = part {
+                if !first {
+                    text.push('\n');
+                }
+                first = false;
+                text.push_str(&part);
+            }
+        }
+        Ok(OutputText(clipped_output(&text)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OutputText, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(OutputText(String::new()))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OutputText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(OutputTextVisitor)
+    }
 }
 
 fn append_capped(line: &mut Vec<u8>, bytes: &[u8]) {

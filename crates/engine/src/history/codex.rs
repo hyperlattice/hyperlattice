@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, lines,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, lines,
     parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -209,7 +209,7 @@ pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
             "local_shell_call" => builder.tool(call, "shell", &item.action),
             "web_search_call" => builder.tool(call, "web search", &item.action),
             "function_call_output" | "custom_tool_call_output" => {
-                builder.output(call, &item.output.text);
+                builder.output(call, &item.output.0);
             }
             _ => {}
         }
@@ -231,7 +231,7 @@ struct Payload {
     name: Option<String>,
     content: Content,
     summary: Content,
-    output: Content,
+    output: OutputText,
     arguments: Value,
     input: Value,
     action: Value,
