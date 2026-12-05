@@ -3,7 +3,7 @@ use crate::model::{
     SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
@@ -1376,7 +1376,7 @@ fn capture(
     let core = pane.core.lock().unwrap();
     let bytes = match format {
         CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
-        CaptureFormat::Vt => core.parser.screen().state_formatted(),
+        CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
         CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
     };
     Ok(wire::CaptureResult {

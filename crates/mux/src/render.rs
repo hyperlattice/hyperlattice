@@ -175,9 +175,7 @@ pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
             text.pop();
         }
     }
-    if !text.is_empty() {
-        text.push('\n');
-    }
+    text.push('\n');
     text
 }
 
@@ -329,6 +327,133 @@ fn render_html_row<'a>(
     }
 }
 
+fn push_sgr_color(out: &mut Vec<u8>, color: vt100::Color, background: bool) {
+    match color {
+        vt100::Color::Default => {}
+        vt100::Color::Rgb(red, green, blue) => {
+            out.extend_from_slice(if background { b"48;2;" } else { b"38;2;" });
+            out.extend_from_slice(format!("{red};{green};{blue}").as_bytes());
+        }
+        vt100::Color::Idx(index) if background && index < 8 => {
+            out.extend_from_slice(format!("4{index}").as_bytes());
+        }
+        vt100::Color::Idx(index) if !background && index < 8 => {
+            out.extend_from_slice(format!("3{index}").as_bytes());
+        }
+        vt100::Color::Idx(index) if background && index < 16 => {
+            out.extend_from_slice(format!("{}", 100 + index - 8).as_bytes());
+        }
+        vt100::Color::Idx(index) if !background && index < 16 => {
+            out.extend_from_slice(format!("{}", 90 + index - 8).as_bytes());
+        }
+        vt100::Color::Idx(index) => {
+            out.extend_from_slice(if background { b"48;5;" } else { b"38;5;" });
+            out.extend_from_slice(index.to_string().as_bytes());
+        }
+    }
+}
+
+fn style_sgr(style: HtmlCellStyle) -> Vec<u8> {
+    let mut codes = Vec::new();
+    if style.bold {
+        codes.push(b"1".to_vec());
+    }
+    if style.dim {
+        codes.push(b"2".to_vec());
+    }
+    if style.italic {
+        codes.push(b"3".to_vec());
+    }
+    if style.underline {
+        codes.push(b"4".to_vec());
+    }
+    if style.inverse {
+        codes.push(b"7".to_vec());
+    }
+    let mut color = Vec::new();
+    push_sgr_color(&mut color, style.fg, false);
+    if !color.is_empty() {
+        codes.push(color);
+    }
+    let mut color = Vec::new();
+    push_sgr_color(&mut color, style.bg, true);
+    if !color.is_empty() {
+        codes.push(color);
+    }
+    codes.join(b";".as_slice())
+}
+
+fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) {
+    let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
+    let mut end = cells.len();
+    while end > 0 {
+        let cell = cells[end - 1];
+        if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
+            break;
+        }
+        end -= 1;
+    }
+    let mut active = HtmlCellStyle::default();
+    for cell in &cells[..end] {
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let style = HtmlCellStyle::from_cell(cell);
+        if style != active {
+            out.extend_from_slice(b"\x1b[0m");
+            if !style.is_default() {
+                out.extend_from_slice(b"\x1b[");
+                out.extend_from_slice(&style_sgr(style));
+                out.push(b'm');
+            }
+            active = style;
+        }
+        if cell.has_contents() {
+            out.extend_from_slice(cell.contents().as_bytes());
+        } else {
+            out.push(b' ');
+        }
+    }
+    if !active.is_default() {
+        out.extend_from_slice(b"\x1b[0m");
+    }
+}
+
+pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
+    let (rows, cols) = screen.size();
+    let mut rendered = Vec::new();
+    for row in 0..screen.scrollback_rows() {
+        let mut bytes = Vec::new();
+        if let Some(cells) = screen.scrollback_row_cells(row) {
+            render_vt_row(&mut bytes, cells, cols);
+        }
+        rendered.push((bytes, screen.scrollback_row_wrapped(row)));
+    }
+    for row in 0..rows {
+        let mut bytes = Vec::new();
+        if let Some(cells) = screen.row_cells(row) {
+            render_vt_row(&mut bytes, cells, cols);
+        }
+        rendered.push((bytes, screen.row_wrapped(row)));
+    }
+    if trim {
+        while rendered.last().is_some_and(|(row, _)| row.is_empty()) {
+            rendered.pop();
+        }
+    }
+    let mut out = Vec::new();
+    for (row, wrapped) in rendered {
+        out.extend_from_slice(&row);
+        if !(unwrap && wrapped) {
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    if !out.ends_with(b"\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
     let (rows, cols) = screen.size();
     let mut body = String::new();
@@ -432,5 +557,9 @@ mod tests {
         assert!(html.contains("#4e9a06"));
         assert!(html.contains("&lt;&amp;&gt;"));
         assert!(html.contains("plain <span"));
+        let vt = capture_vt(parser.screen(), false, false);
+        assert!(vt.windows(4).any(|bytes| bytes == b"\x1b[0m"));
+        assert!(vt.windows(4).any(|bytes| bytes == b"1;32"));
+        assert!(vt.ends_with(b"\r\n"));
     }
 }
