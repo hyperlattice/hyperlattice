@@ -712,6 +712,11 @@ pub fn count_matches_cached(
     {
         return Ok(matches);
     }
+    if ascii_file_may_contain(path, query) == Some(false)
+        && !cached_events_fresh(source, &cache_root.join("history-events"))
+    {
+        return Ok(0);
+    }
     let event_cache_dir = cache_root.join("history-events");
     let events = if cached_events_fresh(source, &event_cache_dir) {
         load_cached(source, &event_cache_dir)?
