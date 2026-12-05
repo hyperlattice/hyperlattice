@@ -582,16 +582,30 @@ impl Grid {
         let first_removed = bottom + 1 - count;
         if keep_scrollback {
             for index in first_removed..=bottom {
-                let mut blank = if self.scrollback.len() == self.scrollback_len {
-                    self.scrollback.pop_front().unwrap_or_else(|| self.new_row())
+                let placeholder = self.new_row();
+                let mut removed = std::mem::replace(&mut self.rows[index], placeholder);
+                removed.compress();
+                let mut reused = None;
+                if let Some(previous) = self.scrollback.back_mut() {
+                    let (archived, reusable) =
+                        crate::row::Row::archive_compressed(previous, removed);
+                    removed = archived;
+                    reused = reusable;
+                }
+                self.scrollback.push_back(removed);
+                let evicted = if self.scrollback.len() > self.scrollback_len {
+                    self.scrollback.pop_front()
                 } else {
-                    self.new_row()
+                    None
+                };
+                let mut blank = if let Some(reusable) = reused {
+                    reusable
+                } else {
+                    evicted.unwrap_or_else(|| self.new_row())
                 };
                 blank.resize(self.size.cols, crate::Cell::new());
                 blank.clear(crate::attrs::Attrs::default());
-                let mut removed = std::mem::replace(&mut self.rows[index], blank);
-                removed.compress();
-                self.scrollback.push_back(removed);
+                self.rows[index] = blank;
             }
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
