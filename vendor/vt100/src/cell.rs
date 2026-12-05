@@ -103,18 +103,23 @@ impl Cell {
         self.overflow.is_none() && self.len & (IS_WIDE | IS_WIDE_CONTINUATION) == 0
     }
 
-    pub(crate) fn compressible_ascii(&self) -> Option<u8> {
-        if self.attrs != crate::attrs::Attrs::default() || !self.is_plain() {
+    pub(crate) fn ascii_with_attrs(&self) -> Option<(u8, crate::attrs::Attrs)> {
+        if !self.is_plain() {
             return None;
         }
         if self.len() == 0 {
-            return Some(0);
+            return Some((0, self.attrs));
         }
         if self.len() == 1 && (0x20..0x7f).contains(&self.contents[0]) {
-            Some(self.contents[0])
+            Some((self.contents[0], self.attrs))
         } else {
             None
         }
+    }
+
+    pub(crate) fn compressible_ascii(&self) -> Option<u8> {
+        let (byte, attrs) = self.ascii_with_attrs()?;
+        (attrs == crate::attrs::Attrs::default()).then_some(byte)
     }
 
     pub(crate) fn append(&mut self, c: char) {

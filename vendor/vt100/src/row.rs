@@ -11,6 +11,12 @@ enum RowStorage {
     // printable ASCII bytes are stored directly. This avoids the per-cell
     // memory and write amplification of the general representation.
     Plain(Vec<u8>),
+    // Printable ASCII cells sharing one non-default style. The immutable cell
+    // table is interned so public accessors can return shared cell references.
+    StyledPlain {
+        bytes: Box<[u8]>,
+        cells: &'static [crate::Cell; 128],
+    },
     // A scrollback row consisting of one repeated printable ASCII byte. This
     // representation has no backing allocation or refcount traffic.
     RepeatedPlain(u8, u16),
@@ -45,6 +51,54 @@ fn plain_cell(byte: u8) -> &'static crate::Cell {
     &cells[usize::from(byte)]
 }
 
+fn styled_cells(attrs: crate::attrs::Attrs) -> Option<&'static [crate::Cell; 128]> {
+    // Interned tables are immutable and intentionally live for process exit;
+    // the cache is bounded so attribute-heavy or adversarial output cannot grow
+    // it without limit. Parser threads also keep a local
+    // lookup cache: taking one global mutex for every scrolled row measurably
+    // serializes concurrent panes.
+    const MAX_INTERNED_STYLES: usize = 32;
+    type Table = &'static [crate::Cell; 128];
+    static INTERNER: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<crate::attrs::Attrs, Table>>,
+    > = std::sync::OnceLock::new();
+    thread_local! {
+        static LOCAL_CACHE: std::cell::RefCell<
+            std::collections::HashMap<crate::attrs::Attrs, Option<Table>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    LOCAL_CACHE.with(|local| {
+        if let Some(cached) = local.borrow().get(&attrs) {
+            return *cached;
+        }
+        let interner = INTERNER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut interner = interner.lock().unwrap();
+        let cells = if let Some(cells) = interner.get(&attrs) {
+            Some(*cells)
+        } else if interner.len() >= MAX_INTERNED_STYLES {
+            None
+        } else {
+            let cells: Table = Box::leak(Box::new(std::array::from_fn(|byte| {
+                let mut cell = crate::Cell::new();
+                if byte == 0 {
+                    cell.clear(attrs);
+                } else {
+                    cell.set_ascii(u8::try_from(byte).unwrap(), attrs);
+                }
+                cell
+            })));
+            interner.insert(attrs, cells);
+            Some(cells)
+        };
+        local.borrow_mut().insert(attrs, cells);
+        cells
+    })
+}
+
+fn styled_attrs(cells: &[crate::Cell; 128]) -> crate::attrs::Attrs {
+    *cells[0].attrs()
+}
+
 enum CellIter<'a> {
     Cells {
         iter: std::slice::Iter<'a, crate::Cell>,
@@ -53,6 +107,13 @@ enum CellIter<'a> {
         index: usize,
     },
     Plain(std::slice::Iter<'a, u8>),
+    Styled {
+        iter: std::slice::Iter<'a, u8>,
+        cells: &'static [crate::Cell; 128],
+        dirty: bool,
+        fresh_len: usize,
+        index: usize,
+    },
     Repeated {
         cell: &'static crate::Cell,
         remaining: usize,
@@ -77,6 +138,22 @@ impl<'a> Iterator for CellIter<'a> {
                 if virtual_empty { Some(&EMPTY_CELL) } else { Some(cell) }
             }
             Self::Plain(iter) => iter.next().map(|byte| plain_cell(*byte)),
+            Self::Styled {
+                iter,
+                cells,
+                dirty,
+                fresh_len,
+                index,
+            } => {
+                let byte = iter.next()?;
+                let virtual_empty = *dirty && *index >= *fresh_len;
+                *index += 1;
+                if virtual_empty {
+                    Some(&EMPTY_CELL)
+                } else {
+                    Some(&cells[usize::from(*byte)])
+                }
+            }
             Self::Repeated { cell, remaining } => {
                 if *remaining == 0 {
                     None
@@ -114,6 +191,7 @@ impl Row {
             RowStorage::Fresh(cols) => *cols,
             RowStorage::Cells(cells) => cells.len().try_into().unwrap(),
             RowStorage::Plain(bytes) => bytes.len().try_into().unwrap(),
+            RowStorage::StyledPlain { bytes, .. } => bytes.len().try_into().unwrap(),
             RowStorage::RepeatedPlain(_, cols) => *cols,
         }
     }
@@ -121,7 +199,10 @@ impl Row {
     fn cells_vec(&self) -> &Vec<crate::Cell> {
         match &self.storage {
             RowStorage::Cells(cells) => cells,
-            RowStorage::Fresh(_) | RowStorage::Plain(_) | RowStorage::RepeatedPlain(..) => {
+            RowStorage::Fresh(_)
+            | RowStorage::Plain(_)
+            | RowStorage::StyledPlain { .. }
+            | RowStorage::RepeatedPlain(..) => {
                 unreachable!("compressed row was not materialized")
             }
         }
@@ -130,7 +211,10 @@ impl Row {
     fn cells_vec_mut(&mut self) -> &mut Vec<crate::Cell> {
         match &mut self.storage {
             RowStorage::Cells(cells) => cells,
-            RowStorage::Fresh(_) | RowStorage::Plain(_) | RowStorage::RepeatedPlain(..) => {
+            RowStorage::Fresh(_)
+            | RowStorage::Plain(_)
+            | RowStorage::StyledPlain { .. }
+            | RowStorage::RepeatedPlain(..) => {
                 unreachable!("compressed row was not materialized")
             }
         }
@@ -145,6 +229,18 @@ impl Row {
                     for (cell, byte) in cells.iter_mut().zip(bytes) {
                         if *byte != 0 {
                             cell.set_ascii(*byte, crate::attrs::Attrs::default());
+                        }
+                    }
+                }
+                RowStorage::StyledPlain { bytes, cells: styled } => {
+                    let fresh_len = if self.dirty {
+                        usize::from(self.fresh_len)
+                    } else {
+                        bytes.len()
+                    };
+                    for (index, (cell, byte)) in cells.iter_mut().zip(bytes).enumerate() {
+                        if index < fresh_len {
+                            cell.clone_from(&styled[usize::from(*byte)]);
                         }
                     }
                 }
@@ -180,7 +276,7 @@ impl Row {
             RowStorage::RepeatedPlain(byte, cols) => {
                 self.storage = RowStorage::Plain(vec![*byte; usize::from(*cols)]);
             }
-            RowStorage::Plain(_) | RowStorage::Cells(_) => {}
+            RowStorage::Plain(_) | RowStorage::StyledPlain { .. } | RowStorage::Cells(_) => {}
         }
     }
 
@@ -227,6 +323,21 @@ impl Row {
         match (&self.storage, &other.storage) {
             (RowStorage::Plain(left), RowStorage::Plain(right)) => left == right,
             (
+                RowStorage::StyledPlain {
+                    bytes: left_bytes,
+                    cells: left_cells,
+                },
+                RowStorage::StyledPlain {
+                    bytes: right_bytes,
+                    cells: right_cells,
+                },
+            ) => {
+                !self.dirty
+                    && !other.dirty
+                    && left_bytes == right_bytes
+                    && styled_attrs(left_cells) == styled_attrs(right_cells)
+            }
+            (
                 RowStorage::RepeatedPlain(left_byte, _),
                 RowStorage::RepeatedPlain(right_byte, _),
             ) => left_byte == right_byte,
@@ -239,6 +350,12 @@ impl Row {
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
         if attrs == crate::attrs::Attrs::default() {
+            if matches!(self.storage, RowStorage::StyledPlain { .. }) {
+                self.dirty = true;
+                self.fresh_len = 0;
+                self.wrapped = false;
+                return;
+            }
             match &mut self.storage {
                 RowStorage::Plain(bytes) => {
                     bytes.fill(0);
@@ -252,6 +369,7 @@ impl Row {
                     return;
                 }
                 RowStorage::Fresh(_) | RowStorage::Cells(_) => {}
+                RowStorage::StyledPlain { .. } => unreachable!(),
             }
             self.dirty = true;
             self.fresh_len = 0;
@@ -268,7 +386,10 @@ impl Row {
     }
 
     pub(crate) fn compress(&mut self) {
-        if matches!(self.storage, RowStorage::Fresh(_) | RowStorage::RepeatedPlain(..)) {
+        if matches!(
+            self.storage,
+            RowStorage::Fresh(_) | RowStorage::StyledPlain { .. } | RowStorage::RepeatedPlain(..)
+        ) {
             return;
         }
         if let RowStorage::Plain(bytes) = &self.storage {
@@ -280,26 +401,52 @@ impl Row {
         let RowStorage::Cells(cells) = &self.storage else {
             return;
         };
-        // Cells at or after fresh_len are logically empty without being
-        // materialized. Scan before allocating so non-ASCII or styled rows
-        // (which cannot use this representation) cost almost nothing.
         let fresh_len = if self.dirty {
             usize::from(self.fresh_len)
         } else {
             cells.len()
         };
-        for cell in cells.iter().take(fresh_len) {
-            if cell.compressible_ascii().is_none() {
+        let mut bytes = vec![0; cells.len()];
+        let mut attrs = None;
+        for (index, cell) in cells.iter().enumerate().take(fresh_len) {
+            let Some((byte, cell_attrs)) = cell.ascii_with_attrs() else {
+                return;
+            };
+            if let Some(attrs) = attrs {
+                if attrs != cell_attrs {
+                    return;
+                }
+            } else {
+                attrs = Some(cell_attrs);
+            }
+            bytes[index] = byte;
+        }
+        let attrs = attrs.unwrap_or_default();
+        let cols = self.cols();
+        let old_storage = std::mem::replace(&mut self.storage, RowStorage::Fresh(cols));
+        let RowStorage::Cells(cell_storage) = old_storage else {
+            unreachable!()
+        };
+        if attrs == crate::attrs::Attrs::default() {
+            self.storage = RowStorage::Plain(bytes);
+        } else {
+            // Dirty cells beyond fresh_len are virtual default cells. A uniform
+            // non-default representation cannot describe that mixed state.
+            if self.dirty && fresh_len < cell_storage.len() {
+                self.storage = RowStorage::Cells(cell_storage);
                 return;
             }
+            let Some(cells) = styled_cells(attrs) else {
+                self.storage = RowStorage::Cells(cell_storage);
+                return;
+            };
+            self.storage = RowStorage::StyledPlain {
+                bytes: bytes.into_boxed_slice(),
+                cells,
+            };
         }
-        let mut bytes = vec![0; cells.len()];
-        for (index, cell) in cells.iter().enumerate().take(fresh_len) {
-            bytes[index] = cell.compressible_ascii().unwrap();
-        }
-        self.storage = RowStorage::Plain(bytes);
         self.dirty = false;
-        self.fresh_len = self.cols();
+        self.fresh_len = cols;
         self.plain = true;
     }
 
@@ -315,6 +462,13 @@ impl Row {
                 index: 0,
             },
             RowStorage::Plain(bytes) => CellIter::Plain(bytes.iter()),
+            RowStorage::StyledPlain { bytes, cells } => CellIter::Styled {
+                iter: bytes.iter(),
+                cells,
+                dirty: self.dirty,
+                fresh_len: usize::from(self.fresh_len),
+                index: 0,
+            },
             RowStorage::RepeatedPlain(byte, cols) => CellIter::Repeated {
                 cell: plain_cell(*byte),
                 remaining: usize::from(*cols),
@@ -328,6 +482,13 @@ impl Row {
             RowStorage::Plain(bytes) => bytes
                 .get(usize::from(col))
                 .map(|byte| plain_cell(*byte)),
+            RowStorage::StyledPlain { bytes, cells } => {
+                if self.dirty && col >= self.fresh_len {
+                    return (col < self.cols()).then_some(&EMPTY_CELL);
+                }
+                bytes.get(usize::from(col))
+                    .map(|byte| &cells[usize::from(*byte)])
+            }
             RowStorage::RepeatedPlain(byte, cols) => {
                 (col < *cols).then_some(plain_cell(*byte))
             }
@@ -415,6 +576,53 @@ impl Row {
                 }
             }
             return written;
+        }
+        if attrs != crate::attrs::Attrs::default() {
+            if matches!(self.storage, RowStorage::Fresh(_)) && col == 0 {
+                if let Some(cells) = styled_cells(attrs) {
+                    let cols = self.cols();
+                    self.storage = RowStorage::StyledPlain {
+                        bytes: vec![0; usize::from(cols)].into_boxed_slice(),
+                        cells,
+                    };
+                    self.dirty = true;
+                    self.fresh_len = 0;
+                    self.plain = true;
+                }
+            }
+            let convert_plain = matches!(&self.storage, RowStorage::Plain(row) if col == 0 && row.iter().all(|byte| *byte == 0));
+            if convert_plain {
+                if let Some(cells) = styled_cells(attrs) {
+                    let cols = self.cols();
+                    let old_storage = std::mem::replace(&mut self.storage, RowStorage::Fresh(cols));
+                    let RowStorage::Plain(bytes) = old_storage else {
+                        unreachable!()
+                    };
+                    self.storage = RowStorage::StyledPlain {
+                        bytes: bytes.into_boxed_slice(),
+                        cells,
+                    };
+                    self.dirty = true;
+                    self.fresh_len = 0;
+                    self.plain = true;
+                }
+            }
+            if let RowStorage::StyledPlain { bytes: row, cells } = &mut self.storage {
+                if styled_attrs(cells) == attrs {
+                    let start = usize::from(col);
+                    let available = bytes.len().min(row.len() - start);
+                    if !self.dirty || start <= usize::from(self.fresh_len) {
+                        row[start..start + available].copy_from_slice(&bytes[..available]);
+                        if self.dirty && available > 0 {
+                            self.fresh_len = self.fresh_len.max((start + available) as u16);
+                            if self.fresh_len == self.cols() {
+                                self.dirty = false;
+                            }
+                        }
+                        return available;
+                    }
+                }
+            }
         }
         if attrs == crate::attrs::Attrs::default() {
             self.materialize_plain();
@@ -519,6 +727,12 @@ impl Row {
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
         if len == self.cols() {
+            self.wrapped = false;
+            return;
+        }
+        if matches!(self.storage, RowStorage::Fresh(_)) && cell.compressible_ascii() == Some(0) {
+            self.storage = RowStorage::Fresh(len);
+            self.fresh_len = len;
             self.wrapped = false;
             return;
         }

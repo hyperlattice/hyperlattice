@@ -628,8 +628,8 @@ impl Grid {
                 if let Some(archived) = fast_archived {
                     self.push_compressed_scrollback(archived);
                     let row = &mut self.rows[index];
-                    row.resize(self.size.cols, crate::Cell::new());
                     row.clear(crate::attrs::Attrs::default());
+                    row.resize(self.size.cols, crate::Cell::new());
                     continue;
                 }
                 let placeholder = self.new_row();
@@ -675,8 +675,8 @@ impl Grid {
                 } else {
                     evicted.unwrap_or_else(|| self.new_row())
                 };
-                blank.resize(self.size.cols, crate::Cell::new());
                 blank.clear(crate::attrs::Attrs::default());
+                blank.resize(self.size.cols, crate::Cell::new());
                 self.rows[index] = blank;
             }
             if self.scrollback_offset > 0 {
