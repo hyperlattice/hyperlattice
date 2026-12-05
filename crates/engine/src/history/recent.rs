@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::thread;
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const QUERY_CACHE_LIMIT: usize = 8;
 const BLOOM_BYTES: usize = 8 * 1024;
 const BLOOM_BITS: usize = BLOOM_BYTES * 8;
@@ -40,7 +40,7 @@ pub struct RecentIndex {
 struct Entry {
     source: Source,
     revision: Revision,
-    bloom: Option<Vec<u16>>,
+    bloom: Option<Vec<u64>>,
     queries: Vec<(String, usize)>,
 }
 
@@ -75,11 +75,7 @@ impl RecentIndex {
         if stored.version != VERSION {
             return Self::default();
         }
-        let entries = stored
-            .entries
-            .into_iter()
-            .filter(|(_, entry)| entry.bloom.as_ref().is_none_or(|bits| !bits.is_empty()))
-            .collect();
+        let entries = stored.entries.into_iter().collect();
         Self { entries }
     }
 
@@ -311,16 +307,8 @@ impl BloomWriter {
         }
     }
 
-    fn finish(self) -> Vec<u16> {
-        let mut positions = Vec::new();
-        for (word_index, word) in self.bits.iter().enumerate() {
-            for bit in 0..64 {
-                if word & (1u64 << bit) != 0 {
-                    positions.push((word_index * 64 + bit) as u16);
-                }
-            }
-        }
-        positions
+    fn finish(self) -> Vec<u64> {
+        self.bits
     }
 }
 
@@ -364,10 +352,10 @@ fn insert_positions(bits: &mut [u64], mut position: usize, step: usize) {
     }
 }
 
-fn bloom_contains(bits: &[u16], gram: &[u8]) -> bool {
+fn bloom_contains(bits: &[u64], gram: &[u8]) -> bool {
     let (mut position, step) = gram_positions(gram);
     for _ in 0..BLOOM_HASHES {
-        if bits.binary_search(&(position as u16)).is_err() {
+        if bits[position / 64] & (1u64 << (position % 64)) == 0 {
             return false;
         }
         position = position.wrapping_add(step) & (BLOOM_BITS - 1);
@@ -416,17 +404,7 @@ mod tests {
         for gram in text.to_ascii_lowercase().as_bytes().windows(3) {
             bloom_insert(&mut direct, gram);
         }
-        assert_eq!(rolling.finish(), {
-            let mut positions = Vec::new();
-            for (word_index, word) in direct.iter().enumerate() {
-                for bit in 0..64 {
-                    if word & (1u64 << bit) != 0 {
-                        positions.push((word_index * 64 + bit) as u16);
-                    }
-                }
-            }
-            positions
-        });
+        assert_eq!(rolling.finish(), direct);
     }
 
     #[test]
