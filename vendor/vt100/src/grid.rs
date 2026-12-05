@@ -11,6 +11,7 @@ pub struct Grid {
     origin_mode: bool,
     saved_origin_mode: bool,
     scrollback: std::collections::VecDeque<crate::row::Row>,
+    scrollback_row_count: usize,
     scrollback_len: usize,
     scrollback_offset: usize,
 }
@@ -27,6 +28,7 @@ impl Grid {
             origin_mode: false,
             saved_origin_mode: false,
             scrollback: std::collections::VecDeque::new(),
+            scrollback_row_count: 0,
             scrollback_len,
             scrollback_offset: 0,
         }
@@ -124,10 +126,9 @@ impl Grid {
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
-        let scrollback_len = self.scrollback.len();
+        let scrollback_len = self.scrollback_row_count;
         let rows_len = self.rows.len();
-        self.scrollback
-            .iter()
+        self.scrollback_row_iter()
             .skip(scrollback_len - self.scrollback_offset)
             // when scrollback_offset > rows_len (e.g. rows = 3,
             // scrollback_len = 10, offset = 9) the skip(10 - 9)
@@ -188,15 +189,25 @@ impl Grid {
     }
 
     pub fn scrollback_rows(&self) -> usize {
-        self.scrollback.len()
+        self.scrollback_row_count
     }
 
     pub fn scrollback_row_iter(&self) -> impl Iterator<Item = &crate::row::Row> {
-        self.scrollback.iter()
+        self.scrollback.iter().flat_map(|row| {
+            std::iter::repeat(row).take(row.scrollback_run_len())
+        })
     }
 
     pub fn scrollback_row(&self, index: usize) -> Option<&crate::row::Row> {
-        self.scrollback.get(index)
+        let mut remaining = index;
+        for row in &self.scrollback {
+            let count = row.scrollback_run_len();
+            if remaining < count {
+                return Some(row);
+            }
+            remaining -= count;
+        }
+        None
     }
 
     pub fn scrollback(&self) -> usize {
@@ -204,7 +215,7 @@ impl Grid {
     }
 
     pub fn set_scrollback(&mut self, rows: usize) {
-        self.scrollback_offset = rows.min(self.scrollback.len());
+        self.scrollback_offset = rows.min(self.scrollback_row_count);
     }
 
     pub fn write_contents(&self, contents: &mut String) {
@@ -585,16 +596,38 @@ impl Grid {
                 let placeholder = self.new_row();
                 let mut removed = std::mem::replace(&mut self.rows[index], placeholder);
                 removed.compress();
-                let mut reused = None;
+                let (archived, mut reused) = crate::row::Row::archive_uniform(removed);
+                let mut push_entry = None;
                 if let Some(previous) = self.scrollback.back_mut() {
-                    let (archived, reusable) =
-                        crate::row::Row::archive_compressed(previous, removed);
-                    removed = archived;
-                    reused = reusable;
+                    if previous.scrollback_run_len() < usize::from(u16::MAX)
+                        && previous.same_contents(&archived)
+                    {
+                        previous.extend_scrollback_run();
+                        if reused.is_none() {
+                            reused = Some(archived);
+                        }
+                    } else {
+                        push_entry = Some(archived);
+                    }
+                } else {
+                    push_entry = Some(archived);
                 }
-                self.scrollback.push_back(removed);
-                let evicted = if self.scrollback.len() > self.scrollback_len {
-                    self.scrollback.pop_front()
+                if let Some(entry) = push_entry {
+                    self.scrollback.push_back(entry);
+                }
+                self.scrollback_row_count += 1;
+                let evicted = if self.scrollback_row_count > self.scrollback_len {
+                    self.scrollback_row_count -= 1;
+                    let evict_entry = {
+                        let front = self.scrollback.front_mut().unwrap();
+                        front.shrink_scrollback_run();
+                        front.scrollback_run_len() == 0
+                    };
+                    if evict_entry {
+                        self.scrollback.pop_front()
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -609,8 +642,7 @@ impl Grid {
             }
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
-                    .scrollback
-                    .len()
+                    .scrollback_row_count
                     .min(self.scrollback_offset + count);
             }
         } else {

@@ -11,10 +11,6 @@ enum RowStorage {
     // printable ASCII bytes are stored directly. This avoids the per-cell
     // memory and write amplification of the general representation.
     Plain(Vec<u8>),
-    // Immutable plain-row contents shared by identical scrollback rows. Only
-    // scrollback archiving creates this representation; mutating a row first
-    // copies or discards it as appropriate.
-    SharedPlain(std::sync::Arc<Vec<u8>>),
     // A scrollback row consisting of one repeated printable ASCII byte. This
     // representation has no backing allocation or refcount traffic.
     RepeatedPlain(u8, u16),
@@ -27,6 +23,8 @@ pub struct Row {
     dirty: bool,
     fresh_len: u16,
     plain: bool,
+    // Used only when this row is the representative of a scrollback run.
+    scrollback_run_len: u16,
 }
 
 static EMPTY_CELL: crate::Cell = crate::Cell::empty();
@@ -107,6 +105,7 @@ impl Row {
             dirty: false,
             fresh_len: cols,
             plain: true,
+            scrollback_run_len: 1,
         }
     }
 
@@ -115,7 +114,6 @@ impl Row {
             RowStorage::Fresh(cols) => *cols,
             RowStorage::Cells(cells) => cells.len().try_into().unwrap(),
             RowStorage::Plain(bytes) => bytes.len().try_into().unwrap(),
-            RowStorage::SharedPlain(bytes) => bytes.len().try_into().unwrap(),
             RowStorage::RepeatedPlain(_, cols) => *cols,
         }
     }
@@ -123,7 +121,7 @@ impl Row {
     fn cells_vec(&self) -> &Vec<crate::Cell> {
         match &self.storage {
             RowStorage::Cells(cells) => cells,
-            RowStorage::Fresh(_) | RowStorage::Plain(_) | RowStorage::SharedPlain(_) | RowStorage::RepeatedPlain(..) => {
+            RowStorage::Fresh(_) | RowStorage::Plain(_) | RowStorage::RepeatedPlain(..) => {
                 unreachable!("compressed row was not materialized")
             }
         }
@@ -132,7 +130,7 @@ impl Row {
     fn cells_vec_mut(&mut self) -> &mut Vec<crate::Cell> {
         match &mut self.storage {
             RowStorage::Cells(cells) => cells,
-            RowStorage::Fresh(_) | RowStorage::Plain(_) | RowStorage::SharedPlain(_) | RowStorage::RepeatedPlain(..) => {
+            RowStorage::Fresh(_) | RowStorage::Plain(_) | RowStorage::RepeatedPlain(..) => {
                 unreachable!("compressed row was not materialized")
             }
         }
@@ -145,13 +143,6 @@ impl Row {
             match &self.storage {
                 RowStorage::Plain(bytes) => {
                     for (cell, byte) in cells.iter_mut().zip(bytes) {
-                        if *byte != 0 {
-                            cell.set_ascii(*byte, crate::attrs::Attrs::default());
-                        }
-                    }
-                }
-                RowStorage::SharedPlain(bytes) => {
-                    for (cell, byte) in cells.iter_mut().zip(bytes.iter()) {
                         if *byte != 0 {
                             cell.set_ascii(*byte, crate::attrs::Attrs::default());
                         }
@@ -186,9 +177,6 @@ impl Row {
             RowStorage::Fresh(cols) => {
                 self.storage = RowStorage::Plain(vec![0; usize::from(*cols)]);
             }
-            RowStorage::SharedPlain(bytes) => {
-                self.storage = RowStorage::Plain(bytes.as_ref().clone());
-            }
             RowStorage::RepeatedPlain(byte, cols) => {
                 self.storage = RowStorage::Plain(vec![*byte; usize::from(*cols)]);
             }
@@ -196,32 +184,11 @@ impl Row {
         }
     }
 
-    fn plain_bytes(&self) -> Option<&[u8]> {
-        match &self.storage {
-            RowStorage::Plain(bytes) => Some(bytes),
-            RowStorage::SharedPlain(bytes) => Some(bytes),
-            RowStorage::Fresh(_) | RowStorage::Cells(_) | RowStorage::RepeatedPlain(..) => None,
-        }
-    }
-
-    fn shared_plain_arc(&mut self) -> Option<std::sync::Arc<Vec<u8>>> {
-        match &mut self.storage {
-            RowStorage::SharedPlain(bytes) => Some(std::sync::Arc::clone(bytes)),
-            RowStorage::Plain(bytes) => {
-                let shared = std::sync::Arc::new(std::mem::take(bytes));
-                self.storage = RowStorage::SharedPlain(std::sync::Arc::clone(&shared));
-                Some(shared)
-            }
-            RowStorage::Fresh(_) | RowStorage::Cells(_) | RowStorage::RepeatedPlain(..) => None,
-        }
-    }
-
     // Archive a plain row in compressed form when possible. Uniform rows do
-    // not need a backing allocation, and other identical adjacent rows share
-    // one immutable allocation. The caller can reuse the returned row
+    // not need a backing allocation. The caller can reuse the returned row
     // allocation immediately, so steady-state scrolling does not introduce
     // allocation churn; it is responsible for clearing that row before drawing.
-    pub(crate) fn archive_compressed(previous: &mut Self, row: Self) -> (Self, Option<Self>) {
+    pub(crate) fn archive_uniform(row: Self) -> (Self, Option<Self>) {
         let repeated = match &row.storage {
             RowStorage::Plain(bytes) if !bytes.is_empty() && bytes[0] != 0 => {
                 (bytes.len() == 1 || bytes[1..] == bytes[..bytes.len() - 1])
@@ -229,42 +196,53 @@ impl Row {
             }
             _ => None,
         };
-        if let Some(byte) = repeated {
-            let cols = row.cols();
-            let wrapped = row.wrapped;
-            return (
-                Self {
-                    storage: RowStorage::RepeatedPlain(byte, cols),
-                    wrapped,
-                    dirty: false,
-                    fresh_len: cols,
-                    plain: true,
-                },
-                Some(row),
-            );
-        }
-        let matches_previous = row
-            .plain_bytes()
-            .is_some_and(|bytes| previous.plain_bytes() == Some(bytes));
-        if !matches_previous {
-            return (row, None);
-        }
-        let Some(shared) = previous.shared_plain_arc() else {
+        let Some(byte) = repeated else {
+            let mut row = row;
+            row.scrollback_run_len = 1;
             return (row, None);
         };
         let cols = row.cols();
         let wrapped = row.wrapped;
-        let reusable = row;
         (
             Self {
-                storage: RowStorage::SharedPlain(shared),
+                storage: RowStorage::RepeatedPlain(byte, cols),
                 wrapped,
                 dirty: false,
                 fresh_len: cols,
                 plain: true,
+                scrollback_run_len: 1,
             },
-            Some(reusable),
+            Some(row),
         )
+    }
+
+    pub(crate) fn scrollback_run_len(&self) -> usize {
+        usize::from(self.scrollback_run_len)
+    }
+
+    pub(crate) fn extend_scrollback_run(&mut self) {
+        self.scrollback_run_len += 1;
+    }
+
+    pub(crate) fn shrink_scrollback_run(&mut self) {
+        self.scrollback_run_len -= 1;
+    }
+
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        if self.cols() != other.cols() || self.wrapped != other.wrapped {
+            return false;
+        }
+        match (&self.storage, &other.storage) {
+            (RowStorage::Plain(left), RowStorage::Plain(right)) => left == right,
+            (
+                RowStorage::RepeatedPlain(left_byte, _),
+                RowStorage::RepeatedPlain(right_byte, _),
+            ) => left_byte == right_byte,
+            _ => self
+                .cells()
+                .zip(other.cells())
+                .all(|(left, right)| left == right),
+        }
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
@@ -275,7 +253,7 @@ impl Row {
                     self.wrapped = false;
                     return;
                 }
-                RowStorage::SharedPlain(_) | RowStorage::RepeatedPlain(..) => {
+                RowStorage::RepeatedPlain(..) => {
                     let cols = self.cols();
                     self.storage = RowStorage::Fresh(cols);
                     self.wrapped = false;
@@ -298,7 +276,7 @@ impl Row {
     }
 
     pub(crate) fn compress(&mut self) {
-        if matches!(self.storage, RowStorage::Fresh(_) | RowStorage::SharedPlain(_) | RowStorage::RepeatedPlain(..)) {
+        if matches!(self.storage, RowStorage::Fresh(_) | RowStorage::RepeatedPlain(..)) {
             return;
         }
         if let RowStorage::Plain(bytes) = &self.storage {
@@ -345,7 +323,6 @@ impl Row {
                 index: 0,
             },
             RowStorage::Plain(bytes) => CellIter::Plain(bytes.iter()),
-            RowStorage::SharedPlain(bytes) => CellIter::Plain(bytes.iter()),
             RowStorage::RepeatedPlain(byte, cols) => CellIter::Repeated {
                 cell: plain_cell(*byte),
                 remaining: usize::from(*cols),
@@ -357,9 +334,6 @@ impl Row {
         match &self.storage {
             RowStorage::Fresh(cols) => return (col < *cols).then_some(&EMPTY_CELL),
             RowStorage::Plain(bytes) => bytes
-                .get(usize::from(col))
-                .map(|byte| plain_cell(*byte)),
-            RowStorage::SharedPlain(bytes) => bytes
                 .get(usize::from(col))
                 .map(|byte| plain_cell(*byte)),
             RowStorage::RepeatedPlain(byte, cols) => {
@@ -575,22 +549,6 @@ impl Row {
                 bytes.resize(usize::from(len), 0);
                 self.storage = RowStorage::Plain(bytes);
             }
-            self.wrapped = false;
-            return;
-        }
-        let shared_len = match &self.storage {
-            RowStorage::SharedPlain(bytes) if cell.compressible_ascii() == Some(0) => {
-                Some(bytes.len())
-            }
-            _ => None,
-        };
-        if let Some(shared_len) = shared_len {
-            let mut resized = vec![0; usize::from(len)];
-            if let RowStorage::SharedPlain(bytes) = &self.storage {
-                let copy = resized.len().min(shared_len);
-                resized[..copy].copy_from_slice(&bytes[..copy]);
-            }
-            self.storage = RowStorage::Plain(resized);
             self.wrapped = false;
             return;
         }
