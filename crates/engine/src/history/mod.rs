@@ -736,6 +736,15 @@ fn write_search_cache(path: &Path, dir: &Path, fingerprint: FileFingerprint, tex
     }
 }
 
+fn lowercase_search_text(mut text: String) -> String {
+    if text.is_ascii() {
+        text.make_ascii_lowercase();
+        text
+    } else {
+        text.to_lowercase()
+    }
+}
+
 pub fn count_matches_cached(
     source: &Source,
     cache_root: &Path,
@@ -787,7 +796,7 @@ pub fn count_matches_cached(
     };
     let texts: Vec<String> = events
         .iter()
-        .map(|event| event_search_text(event).to_lowercase())
+        .map(|event| lowercase_search_text(event_search_text(event)))
         .collect();
     let matches = texts
         .iter()
