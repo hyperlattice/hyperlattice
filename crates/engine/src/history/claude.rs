@@ -115,6 +115,24 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     Ok(build(lines::<Record>(path, markers)?))
 }
 
+pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
+    let markers = &["\"user\"", "\"assistant\""];
+    let len = std::fs::metadata(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .len();
+    if len > super::LOAD_TAIL_BYTES
+        && let Some(values) = tail_values(path, markers)?
+    {
+        let builder = build(values.into_iter().map(|record: LightRecord| record.0));
+        if builder.enough() {
+            return Ok(builder);
+        }
+    }
+    Ok(build(
+        lines::<LightRecord>(path, markers)?.map(|record| record.0),
+    ))
+}
+
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
     let mut builder = Builder::default();
     for entry in entries {
@@ -357,7 +375,9 @@ const KEYS: [&str; 11] = [
     "tool_use_id",
 ];
 
-struct ContentVisitor;
+struct ContentVisitor {
+    ignore_output: bool,
+}
 
 impl<'de> Visitor<'de> for ContentVisitor {
     type Value = Content;
@@ -378,7 +398,9 @@ impl<'de> Visitor<'de> for ContentVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Content, A::Error> {
         let mut blocks = Vec::new();
-        while let Some(block) = seq.next_element::<Block>()? {
+        while let Some(block) = seq.next_element_seed(BlockSeed {
+            ignore_output: self.ignore_output,
+        })? {
             blocks.push(block);
         }
         Ok(Content::Blocks(blocks))
@@ -391,11 +413,29 @@ impl<'de> Visitor<'de> for ContentVisitor {
 
 impl<'de> Deserialize<'de> for Content {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(ContentVisitor)
+        deserializer.deserialize_any(ContentVisitor {
+            ignore_output: false,
+        })
     }
 }
 
-struct BlockVisitor;
+struct ContentSeed {
+    ignore_output: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ContentSeed {
+    type Value = Content;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(ContentVisitor {
+            ignore_output: self.ignore_output,
+        })
+    }
+}
+
+struct BlockVisitor {
+    ignore_output: bool,
+}
 
 impl<'de> Visitor<'de> for BlockVisitor {
     type Value = Block;
@@ -425,7 +465,13 @@ impl<'de> Visitor<'de> for BlockVisitor {
                 Some("name") => block.name = map.next_value::<Text>()?.0,
                 Some("tool_use_id") => block.tool_use_id = map.next_value::<Text>()?.0,
                 Some("input") => block.input = map.next_value()?,
-                Some("content") => block.output = map.next_value()?,
+                Some("content") => {
+                    if self.ignore_output {
+                        map.next_value::<IgnoredAny>()?;
+                    } else {
+                        block.output = map.next_value()?;
+                    }
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -437,7 +483,23 @@ impl<'de> Visitor<'de> for BlockVisitor {
 
 impl<'de> Deserialize<'de> for Block {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(BlockVisitor)
+        deserializer.deserialize_any(BlockVisitor {
+            ignore_output: false,
+        })
+    }
+}
+
+struct BlockSeed {
+    ignore_output: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BlockSeed {
+    type Value = Block;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(BlockVisitor {
+            ignore_output: self.ignore_output,
+        })
     }
 }
 
@@ -449,7 +511,9 @@ impl Default for Message {
     }
 }
 
-struct MessageVisitor;
+struct MessageVisitor {
+    ignore_output: bool,
+}
 
 impl<'de> Visitor<'de> for MessageVisitor {
     type Value = Message;
@@ -472,7 +536,11 @@ impl<'de> Visitor<'de> for MessageVisitor {
         let mut content = Content::Other;
         while let Some(Key(key)) = map.next_key()? {
             match key.map(|index| KEYS[index]) {
-                Some("content") => content = map.next_value()?,
+                Some("content") => {
+                    content = map.next_value_seed(ContentSeed {
+                        ignore_output: self.ignore_output,
+                    })?
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -484,49 +552,87 @@ impl<'de> Visitor<'de> for MessageVisitor {
 
 impl<'de> Deserialize<'de> for Message {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(MessageVisitor)
+        deserializer.deserialize_any(MessageVisitor {
+            ignore_output: false,
+        })
+    }
+}
+
+struct MessageSeed {
+    ignore_output: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for MessageSeed {
+    type Value = Message;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(MessageVisitor {
+            ignore_output: self.ignore_output,
+        })
+    }
+}
+
+struct RecordVisitor {
+    ignore_output: bool,
+}
+
+impl<'de> Visitor<'de> for RecordVisitor {
+    type Value = Record;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("history record")
+    }
+
+    lenient!(Record);
+
+    fn visit_str<E>(self, _: &str) -> Result<Record, E> {
+        Ok(Record::default())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Record, A::Error> {
+        drain_seq(seq).map(|()| Record::default())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Record, A::Error> {
+        let mut record = Record::default();
+        while let Some(Key(key)) = map.next_key()? {
+            match key.map(|index| KEYS[index]) {
+                Some("type") => record.kind = map.next_value::<Text>()?.0,
+                Some("isSidechain") => record.sidechain = map.next_value::<Bool>()?.0,
+                Some("isMeta") => record.meta = map.next_value::<Bool>()?.0,
+                Some("message") => {
+                    record.content = map
+                        .next_value_seed(MessageSeed {
+                            ignore_output: self.ignore_output,
+                        })?
+                        .0
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(record)
     }
 }
 
 impl<'de> Deserialize<'de> for Record {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RecordVisitor;
+        deserializer.deserialize_any(RecordVisitor {
+            ignore_output: false,
+        })
+    }
+}
 
-        impl<'de> Visitor<'de> for RecordVisitor {
-            type Value = Record;
+pub(super) struct LightRecord(pub Record);
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("history record")
-            }
-
-            lenient!(Record);
-
-            fn visit_str<E>(self, _: &str) -> Result<Record, E> {
-                Ok(Record::default())
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Record, A::Error> {
-                drain_seq(seq).map(|()| Record::default())
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Record, A::Error> {
-                let mut record = Record::default();
-                while let Some(Key(key)) = map.next_key()? {
-                    match key.map(|index| KEYS[index]) {
-                        Some("type") => record.kind = map.next_value::<Text>()?.0,
-                        Some("isSidechain") => record.sidechain = map.next_value::<Bool>()?.0,
-                        Some("isMeta") => record.meta = map.next_value::<Bool>()?.0,
-                        Some("message") => record.content = map.next_value::<Message>()?.0,
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(record)
-            }
-        }
-
-        deserializer.deserialize_any(RecordVisitor)
+impl<'de> Deserialize<'de> for LightRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(RecordVisitor {
+                ignore_output: true,
+            })
+            .map(LightRecord)
     }
 }
 

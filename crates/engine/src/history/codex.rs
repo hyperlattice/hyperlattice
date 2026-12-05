@@ -174,6 +174,24 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
     Ok(build(lines(path, markers)?))
 }
 
+pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
+    let markers = &["\"response_item\""];
+    let len = std::fs::metadata(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .len();
+    if len > super::LOAD_TAIL_BYTES
+        && let Some(values) = tail_values(path, markers)?
+    {
+        let builder = build(values.into_iter().map(|record: LightRecord| record.0));
+        if builder.enough() {
+            return Ok(builder);
+        }
+    }
+    Ok(build(
+        lines::<LightRecord>(path, markers)?.map(|record| record.0),
+    ))
+}
+
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
     let mut builder = Builder::default();
     for entry in entries {
@@ -464,7 +482,9 @@ impl<'de> Deserialize<'de> for Content {
     }
 }
 
-struct PayloadVisitor;
+struct PayloadVisitor {
+    ignore_output: bool,
+}
 
 impl<'de> Visitor<'de> for PayloadVisitor {
     type Value = Option<Payload>;
@@ -493,7 +513,13 @@ impl<'de> Visitor<'de> for PayloadVisitor {
                 Some("name") => payload.name = map.next_value::<Text>()?.0,
                 Some("content") => payload.content = map.next_value()?,
                 Some("summary") => payload.summary = map.next_value()?,
-                Some("output") => payload.output = map.next_value()?,
+                Some("output") => {
+                    if self.ignore_output {
+                        map.next_value::<IgnoredAny>()?;
+                    } else {
+                        payload.output = map.next_value()?;
+                    }
+                }
                 Some("arguments") => payload.arguments = map.next_value()?,
                 Some("input") => payload.input = map.next_value()?,
                 Some("action") => payload.action = map.next_value()?,
@@ -506,53 +532,77 @@ impl<'de> Visitor<'de> for PayloadVisitor {
     }
 }
 
-struct PayloadSeed;
+struct PayloadSeed {
+    ignore_output: bool,
+}
 
 impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed {
     type Value = Option<Payload>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(PayloadVisitor)
+        deserializer.deserialize_any(PayloadVisitor {
+            ignore_output: self.ignore_output,
+        })
+    }
+}
+
+struct RecordVisitor {
+    ignore_output: bool,
+}
+
+impl<'de> Visitor<'de> for RecordVisitor {
+    type Value = Record;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    lenient!(Record);
+
+    fn visit_str<E>(self, _: &str) -> Result<Record, E> {
+        Ok(Record::default())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Record, A::Error> {
+        drain_seq(seq).map(|()| Record::default())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Record, A::Error> {
+        let mut record = Record::default();
+        while let Some(Key(key)) = map.next_key()? {
+            match key.map(|index| KEYS[index]) {
+                Some("type") => record.kind = map.next_value::<Text>()?.0,
+                Some("payload") => {
+                    record.payload = map.next_value_seed(PayloadSeed {
+                        ignore_output: self.ignore_output,
+                    })?
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(record)
     }
 }
 
 impl<'de> Deserialize<'de> for Record {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RecordVisitor;
+        deserializer.deserialize_any(RecordVisitor {
+            ignore_output: false,
+        })
+    }
+}
 
-        impl<'de> Visitor<'de> for RecordVisitor {
-            type Value = Record;
+pub(super) struct LightRecord(pub Record);
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any JSON value")
-            }
-
-            lenient!(Record);
-
-            fn visit_str<E>(self, _: &str) -> Result<Record, E> {
-                Ok(Record::default())
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Record, A::Error> {
-                drain_seq(seq).map(|()| Record::default())
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Record, A::Error> {
-                let mut record = Record::default();
-                while let Some(Key(key)) = map.next_key()? {
-                    match key.map(|index| KEYS[index]) {
-                        Some("type") => record.kind = map.next_value::<Text>()?.0,
-                        Some("payload") => record.payload = map.next_value_seed(PayloadSeed)?,
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(record)
-            }
-        }
-
-        deserializer.deserialize_any(RecordVisitor)
+impl<'de> Deserialize<'de> for LightRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(RecordVisitor {
+                ignore_output: true,
+            })
+            .map(LightRecord)
     }
 }
 

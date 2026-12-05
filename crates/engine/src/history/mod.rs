@@ -512,6 +512,15 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     Ok(builder.finish())
 }
 
+pub fn load_without_tool_outputs(source: &Source) -> Result<Vec<AgentEvent>, String> {
+    let builder = match source {
+        Source::Codex(path) => codex::load_light(path)?,
+        Source::Claude(path) => claude::load_light(path)?,
+        Source::Devin { db, id } => devin::load(db, id)?,
+    };
+    Ok(builder.finish())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedEvents {
     len: u64,

@@ -156,6 +156,7 @@ pub enum EngineCommand {
     },
     LoadHistoryUncached {
         session: SessionId,
+        tool_content: bool,
     },
     LoadHistoryPrefilter {
         session: SessionId,

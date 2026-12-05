@@ -1087,9 +1087,10 @@ async fn run_cli(args: Args) -> Result<()> {
             let mut pending = std::collections::HashMap::new();
             for _ in 0..jobs {
                 let Some(meta) = queue.pop_front() else { break };
-                engine
-                    .commands
-                    .send(EngineCommand::LoadHistoryUncached { session: meta.id })?;
+                engine.commands.send(EngineCommand::LoadHistoryUncached {
+                    session: meta.id,
+                    tool_content: !matches!(format, export::ExportFormat::Markdown),
+                })?;
                 pending.insert(meta.id, meta);
             }
             while !pending.is_empty() {
@@ -1107,9 +1108,10 @@ async fn run_cli(args: Args) -> Result<()> {
                         std::fs::write(&path, content)?;
                         results.insert(session, (path, bytes));
                         if let Some(next) = queue.pop_front() {
-                            engine
-                                .commands
-                                .send(EngineCommand::LoadHistoryUncached { session: next.id })?;
+                            engine.commands.send(EngineCommand::LoadHistoryUncached {
+                                session: next.id,
+                                tool_content: !matches!(format, export::ExportFormat::Markdown),
+                            })?;
                             pending.insert(next.id, next);
                         }
                     }
