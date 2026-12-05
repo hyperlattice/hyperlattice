@@ -251,9 +251,17 @@ enum CliCommand {
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    match run_cli().await {
+fn main() -> Result<()> {
+    clap_complete::CompleteEnv::with_factory(Args::command).complete();
+    let args = Args::parse();
+    let interactive = args.command.is_none();
+    let mut runtime = if interactive {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let result = runtime.enable_all().build()?.block_on(run_cli(args));
+    match result {
         Err(error) if is_broken_pipe(&error) => std::process::exit(0),
         result => result,
     }
@@ -267,9 +275,7 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
     })
 }
 
-async fn run_cli() -> Result<()> {
-    clap_complete::CompleteEnv::with_factory(Args::command).complete();
-    let args = Args::parse();
+async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
