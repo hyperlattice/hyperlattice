@@ -583,6 +583,25 @@ impl Screen {
         self.grid().visible_row(row).map(crate::row::Row::cells)
     }
 
+    /// Returns the cells in a retained scrollback row, oldest first.
+    #[must_use]
+    pub fn scrollback_row_cells(
+        &self,
+        row: usize,
+    ) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
+        self.grid()
+            .scrollback_row(row)
+            .map(crate::row::Row::cells)
+    }
+
+    /// Returns whether a retained scrollback row soft-wraps to the next row.
+    #[must_use]
+    pub fn scrollback_row_wrapped(&self, row: usize) -> bool {
+        self.grid()
+            .scrollback_row(row)
+            .is_some_and(crate::row::Row::wrapped)
+    }
+
     /// Returns whether the text in row `row` should wrap to the next line.
     #[must_use]
     pub fn row_wrapped(&self, row: u16) -> bool {

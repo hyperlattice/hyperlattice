@@ -181,20 +181,188 @@ pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
     text
 }
 
-pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
-    let text = capture_text(screen, trim, unwrap);
-    let mut html = String::from("<pre class=\"terminal\">");
-    for byte in text.bytes() {
-        match byte {
-            b'&' => html.push_str("&amp;"),
-            b'<' => html.push_str("&lt;"),
-            b'>' => html.push_str("&gt;"),
-            b'\"' => html.push_str("&quot;"),
-            0x20..=0x7e => html.push(byte as char),
-            b'\n' => html.push('\n'),
-            _ => {}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct HtmlCellStyle {
+    fg: vt100::Color,
+    bg: vt100::Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    inverse: bool,
+}
+
+impl HtmlCellStyle {
+    fn from_cell(cell: &vt100::Cell) -> Self {
+        Self {
+            fg: cell.fgcolor(),
+            bg: cell.bgcolor(),
+            bold: cell.bold(),
+            dim: cell.dim(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
         }
     }
+
+    fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    fn css(self) -> String {
+        let mut css = String::new();
+        if let Some(color) = html_color(self.fg) {
+            css.push_str("color:");
+            css.push_str(&color);
+            css.push(';');
+        }
+        if let Some(color) = html_color(self.bg) {
+            css.push_str("background-color:");
+            css.push_str(&color);
+            css.push(';');
+        }
+        if self.bold {
+            css.push_str("font-weight:bold;");
+        }
+        if self.dim {
+            css.push_str("opacity:.65;");
+        }
+        if self.italic {
+            css.push_str("font-style:italic;");
+        }
+        if self.underline {
+            css.push_str("text-decoration:underline;");
+        }
+        if self.inverse {
+            css.push_str("filter:invert(1);");
+        }
+        css
+    }
+}
+
+fn html_color(color: vt100::Color) -> Option<String> {
+    match color {
+        vt100::Color::Default => None,
+        vt100::Color::Rgb(red, green, blue) => Some(format!("#{red:02x}{green:02x}{blue:02x}")),
+        vt100::Color::Idx(index) => {
+            const BASE: [u32; 16] = [
+                0x000000, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf,
+                0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
+            ];
+            let rgb = match index {
+                0..=15 => BASE[usize::from(index)],
+                16..=231 => {
+                    let index = u32::from(index - 16);
+                    let levels = [0_u32, 95, 135, 175, 215, 255];
+                    let red = levels[usize::try_from(index / 36 % 6).unwrap_or(0)];
+                    let green = levels[usize::try_from(index / 6 % 6).unwrap_or(0)];
+                    let blue = levels[usize::try_from(index % 6).unwrap_or(0)];
+                    red << 16 | green << 8 | blue
+                }
+                232..=255 => {
+                    let level = u32::from(index - 232) * 10 + 8;
+                    level << 16 | level << 8 | level
+                }
+            };
+            Some(format!("#{rgb:06x}"))
+        }
+    }
+}
+
+fn push_html_escaped(html: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '"' => html.push_str("&quot;"),
+            _ => html.push(ch),
+        }
+    }
+}
+
+fn render_html_row<'a>(
+    html: &mut String,
+    cells: impl Iterator<Item = &'a vt100::Cell>,
+    width: u16,
+) {
+    let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
+    let mut end = cells.len();
+    while end > 0 {
+        let cell = cells[end - 1];
+        if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
+            break;
+        }
+        end -= 1;
+    }
+
+    let mut active_style = None::<HtmlCellStyle>;
+    let mut text = String::new();
+    for cell in &cells[..end] {
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let style = HtmlCellStyle::from_cell(cell);
+        if active_style != Some(style) {
+            push_html_escaped(html, &text);
+            text.clear();
+            if active_style.is_some() {
+                html.push_str("</span>");
+            }
+            active_style = None;
+            if !style.is_default() {
+                html.push_str("<span style=\"");
+                html.push_str(&style.css());
+                html.push_str("\">");
+                active_style = Some(style);
+            }
+        }
+        if cell.has_contents() {
+            text.push_str(cell.contents());
+        } else {
+            text.push(' ');
+        }
+    }
+    push_html_escaped(html, &text);
+    if active_style.is_some() {
+        html.push_str("</span>");
+    }
+}
+
+pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
+    let (rows, cols) = screen.size();
+    let mut body = String::new();
+    for row in 0..screen.scrollback_rows() {
+        if let Some(cells) = screen.scrollback_row_cells(row) {
+            render_html_row(&mut body, cells, cols);
+        }
+        if !(unwrap && screen.scrollback_row_wrapped(row)) {
+            body.push('\n');
+        }
+    }
+    for row in 0..rows {
+        if let Some(cells) = screen.row_cells(row) {
+            render_html_row(&mut body, cells, cols);
+        }
+        if !(unwrap && screen.row_wrapped(row)) {
+            body.push('\n');
+        }
+    }
+    while body.ends_with('\n') {
+        body.pop();
+    }
+    if trim {
+        while body.ends_with(['\n', ' ']) {
+            body.pop();
+        }
+    }
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    let mut html = String::from(
+        "<pre class=\"terminal\" style=\"background:#111;color:#d3d7cf;line-height:1.15\">",
+    );
+    html.push_str(&body);
     html.push_str("</pre>\n");
     html
 }
@@ -253,5 +421,16 @@ mod tests {
         assert!(text.contains("one"));
         assert!(text.contains("five"));
         assert!(text.find("one").unwrap() < text.find("five").unwrap());
+    }
+
+    #[test]
+    fn capture_html_preserves_styling() {
+        let mut parser = vt100::Parser::new(3, 12, 10);
+        parser.process(b"plain \x1b[1;32mok\x1b[m <&>\r\n");
+        let html = capture_html(parser.screen(), false, false);
+        assert!(html.contains("font-weight:bold"));
+        assert!(html.contains("#4e9a06"));
+        assert!(html.contains("&lt;&amp;&gt;"));
+        assert!(html.contains("plain <span"));
     }
 }

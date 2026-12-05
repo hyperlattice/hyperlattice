@@ -195,6 +195,10 @@ impl Grid {
         self.scrollback.iter()
     }
 
+    pub fn scrollback_row(&self, index: usize) -> Option<&crate::row::Row> {
+        self.scrollback.get(index)
+    }
+
     pub fn scrollback(&self) -> usize {
         self.scrollback_offset
     }

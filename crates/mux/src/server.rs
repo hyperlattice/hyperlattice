@@ -388,6 +388,14 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
+    let client_id = uuid::Uuid::new_v4().to_string();
+    state.event_for(
+        "client_connected",
+        None,
+        None,
+        None,
+        serde_json::json!({"client": client_id}),
+    );
     let ok = Frame::json(
         wire::FRAME_HELLO_OK,
         &wire::HelloOk {
@@ -443,6 +451,13 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     }
     drop(outgoing);
     let _ = writer_task.await;
+    state.event_for(
+        "client_disconnected",
+        None,
+        None,
+        None,
+        serde_json::json!({"client": client_id}),
+    );
     Ok(())
 }
 
@@ -673,7 +688,7 @@ fn spawn_process(
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
         let dirty = read_dirty;
-        let mut bytes = vec![0_u8; 64 * 1024];
+        let mut bytes = vec![0_u8; 4 * 1024];
         loop {
             let count = match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,
@@ -1733,7 +1748,7 @@ fn target_state(
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
-    _all: bool,
+    all: bool,
     outgoing: mpsc::Sender<Frame>,
 ) {
     let session_filter = session.and_then(|target| resolve_session(&state, Some(&target)).ok());
@@ -1742,6 +1757,9 @@ fn subscribe_events(
         loop {
             match events.recv().await {
                 Ok(event) => {
+                    if !all && event.kind.starts_with("client_") {
+                        continue;
+                    }
                     if session_filter
                         .as_ref()
                         .is_some_and(|session| event.session.as_ref() != Some(session))

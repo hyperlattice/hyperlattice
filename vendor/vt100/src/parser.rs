@@ -46,7 +46,19 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
     /// Processes the contents of the given byte string, and updates the
     /// in-memory terminal state.
     pub fn process(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.screen, bytes);
+        let mut remaining = bytes;
+        if self.parser.can_fast_path_ground() {
+            let mut printable = 0;
+            while printable < bytes.len() && (0x20..0x7f).contains(&bytes[printable]) {
+                printable += 1;
+            }
+            if printable >= 256 {
+                self.screen.flush_printable();
+                self.screen.screen.text_ascii_batch(&bytes[..printable]);
+                remaining = &bytes[printable..];
+            }
+        }
+        self.parser.advance(&mut self.screen, remaining);
         self.screen.flush_printable();
     }
 
