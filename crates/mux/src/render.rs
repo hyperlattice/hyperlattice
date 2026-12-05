@@ -549,6 +549,29 @@ mod tests {
     }
 
     #[test]
+    fn printable_fast_path_is_chunking_invariant() {
+        let mut input = vec![b'x'; 2000];
+        input.extend_from_slice(b"\r\n\x1b[1;32mok\x1b[m rest");
+        input.extend_from_slice("ée\u{308}".as_bytes());
+        let mut expected = vt100::Parser::new(8, 20, 30);
+        expected.process(&input);
+        for chunk_size in [1, 17, 255, 256, 4096] {
+            let mut actual = vt100::Parser::new(8, 20, 30);
+            for chunk in input.chunks(chunk_size) {
+                actual.process(chunk);
+            }
+            assert_eq!(
+                actual.screen().state_formatted(),
+                expected.screen().state_formatted()
+            );
+            assert_eq!(
+                capture_text(actual.screen(), false, false),
+                capture_text(expected.screen(), false, false)
+            );
+        }
+    }
+
+    #[test]
     fn capture_html_preserves_styling() {
         let mut parser = vt100::Parser::new(3, 12, 10);
         parser.process(b"plain \x1b[1;32mok\x1b[m <&>\r\n");
