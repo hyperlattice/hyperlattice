@@ -1028,6 +1028,16 @@ fn ascii_scan_raw_line(bytes: &[u8], needle: &[u8]) -> RawLineScan {
     let Some((&first, _)) = needle.split_first() else {
         return RawLineScan::MayMatch;
     };
+    if memchr::memchr2(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        bytes,
+    )
+    .is_none()
+        && memchr::memmem::find(bytes, b"\\u").is_none()
+    {
+        return RawLineScan::NoMatch;
+    }
     let mut offset = 0;
     while let Some(found) = memchr::memchr3(
         b'\\',
