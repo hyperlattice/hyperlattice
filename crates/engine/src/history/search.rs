@@ -522,7 +522,7 @@ fn query_key(query: &str) -> u128 {
 
 struct SearchDocument {
     lengths: Vec<u64>,
-    text: Vec<u8>,
+    text: String,
     ends_text: bool,
     complete: bool,
 }
@@ -531,7 +531,7 @@ impl Default for SearchDocument {
     fn default() -> Self {
         Self {
             lengths: Vec::new(),
-            text: Vec::new(),
+            text: String::new(),
             ends_text: false,
             complete: true,
         }
@@ -541,14 +541,23 @@ impl Default for SearchDocument {
 impl SearchDocument {
     fn add(&mut self, text: &str) {
         self.lengths.push(text.len() as u64);
-        self.text.extend_from_slice(text.as_bytes());
+        self.text.push_str(text);
     }
 
-    fn add_event(&mut self, event: &AgentEvent) {
+    fn push_event(&mut self, event: &AgentEvent) -> std::ops::Range<usize> {
+        let start = self.text.len();
+        event.write_search_text_lowercase(&mut self.text);
+        let end = self.text.len();
+        self.lengths.push((end - start) as u64);
         if !matches!(event, AgentEvent::TurnEnded(_)) {
             self.ends_text = matches!(event, AgentEvent::TextDelta(_));
         }
-        self.add(&event.search_text().to_lowercase());
+        start..end
+    }
+
+    #[cfg(test)]
+    fn add_event(&mut self, event: &AgentEvent) {
+        self.push_event(event);
     }
 
     fn count(&self, query: &str) -> usize {
@@ -560,7 +569,7 @@ impl SearchDocument {
         let mut count = 0;
         for length in &self.lengths {
             let end = offset + *length as usize;
-            count += usize::from(finder.find(&self.text[offset..end]).is_some());
+            count += usize::from(finder.find(&self.text.as_bytes()[offset..end]).is_some());
             offset = end;
         }
         count
@@ -606,7 +615,8 @@ fn read_document_cache_any(dir: &Path, key: u128) -> Option<CachedDocument> {
         return None;
     }
     let compressed = cursor.take(cursor.bytes.len().checked_sub(cursor.at)?)?;
-    let text = lz4_flex::block::decompress(compressed, uncompressed_len).ok()?;
+    let text =
+        String::from_utf8(lz4_flex::block::decompress(compressed, uncompressed_len).ok()?).ok()?;
     (text.len() == uncompressed_len).then_some(CachedDocument {
         fingerprint,
         content_hash,
@@ -641,7 +651,7 @@ fn write_document_cache(
     {
         return;
     }
-    let compressed = lz4_flex::block::compress(&document.text);
+    let compressed = lz4_flex::block::compress(document.text.as_bytes());
     let mut out = Vec::with_capacity(32 + document.lengths.len() * 8 + compressed.len());
     out.extend_from_slice(TEXT_CACHE_MAGIC);
     push_u64(&mut out, fingerprint.len);
@@ -800,7 +810,7 @@ fn append_document(
     for event in events {
         event_slots += 1 + usize::from(matches!(event, AgentEvent::UserMessage(_)));
         let is_text = matches!(event, AgentEvent::TextDelta(_));
-        let mut text = event.search_text().to_lowercase();
+        let mut text = event.search_text_lowercase();
         if is_text && document.ends_text {
             text.insert_str(0, "\n\n");
         }
@@ -837,12 +847,12 @@ fn count_source(
         ..SearchDocument::default()
     };
     for event in &events {
-        let text = event.search_text().to_lowercase();
+        let range = document.push_event(event);
+        let text = &document.text[range];
         if text.contains(folded_query) {
             count += 1;
         }
-        signature.add(&text);
-        document.add_event(event);
+        signature.add(text);
     }
     let cached = path.zip(before).and_then(|(path, before)| {
         let after = FileFingerprint::at(&path)?;

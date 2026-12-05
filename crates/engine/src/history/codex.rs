@@ -160,9 +160,9 @@ pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let markers = &["\"response_item\""];
-    if let Some(values) = tail_values(path, markers)? {
+    if let Some((values, complete)) = tail_values(path, markers)? {
         let builder = build(values);
-        if builder.enough() {
+        if complete || builder.enough() {
             return Ok(builder);
         }
     }

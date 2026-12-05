@@ -102,9 +102,9 @@ fn user_blocks(content: &Value) -> String {
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let markers = &["\"user\"", "\"assistant\""];
-    if let Some(values) = tail_values(path, markers)? {
+    if let Some((values, complete)) = tail_values(path, markers)? {
         let builder = build(values);
-        if builder.enough() {
+        if complete || builder.enough() {
             return Ok(builder);
         }
     }

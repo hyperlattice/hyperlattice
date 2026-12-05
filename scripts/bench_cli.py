@@ -28,6 +28,11 @@ def run_once(binary, corpus, workload):
     elif workload == 'search-miss':
         args = base + ['sessions', '--json', '--search', 'no-such-text-in-any-transcript', '--jobs', '8']
         expected = ('rows', 0)
+    elif workload == 'export-all-md-cold':
+        shutil.rmtree(data / 'export-cache-v1', ignore_errors=True)
+        shutil.rmtree(outdir, ignore_errors=True)
+        args = base + ['export-all', str(outdir), '--format', 'markdown', '--jobs', '8']
+        expected = ('rows', 300)
     elif workload == 'export-all-md':
         shutil.rmtree(outdir, ignore_errors=True)
         args = base + ['export-all', str(outdir), '--format', 'markdown', '--jobs', '8']

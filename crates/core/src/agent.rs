@@ -51,114 +51,132 @@ pub enum AgentEvent {
 
 impl AgentEvent {
     pub fn search_text(&self) -> String {
+        self.search_text_with_case(false)
+    }
+
+    pub fn search_text_lowercase(&self) -> String {
+        self.search_text_with_case(true)
+    }
+
+    fn search_text_with_case(&self, lowercase: bool) -> String {
         let mut out = String::new();
+        self.write_search_text_with_case(&mut out, lowercase);
+        out
+    }
+
+    pub fn write_search_text_lowercase(&self, out: &mut String) {
+        self.write_search_text_with_case(out, true);
+    }
+
+    fn write_search_text_with_case(&self, out: &mut String, lowercase: bool) {
         match self {
             Self::UserMessage(text)
             | Self::TextDelta(text)
             | Self::ThoughtDelta(text)
-            | Self::StatusNote(text) => push_search_text(&mut out, text),
+            | Self::StatusNote(text) => push_search_text(out, lowercase, text),
             Self::ToolCall(call) => {
-                push_search_text(&mut out, &call.title);
-                content_search_text(&mut out, &call.content);
+                push_search_text(out, lowercase, &call.title);
+                content_search_text(out, &call.content, lowercase);
             }
             Self::ToolUpdate(update) => {
                 if let Some(title) = &update.title {
-                    push_search_text(&mut out, title);
+                    push_search_text(out, lowercase, title);
                 }
                 if let Some(content) = &update.content {
-                    content_search_text(&mut out, content);
+                    content_search_text(out, content, lowercase);
                 }
             }
-            Self::Diff(diff) => diff_search_text(&mut out, diff),
+            Self::Diff(diff) => diff_search_text(out, diff, lowercase),
             Self::Plan(items) => {
                 for item in items {
-                    push_search_text(&mut out, &item.content);
+                    push_search_text(out, lowercase, &item.content);
                 }
             }
             Self::PlanProposal(proposal) => {
-                push_search_text(&mut out, &proposal.title);
-                push_search_text(&mut out, &proposal.summary);
+                push_search_text(out, lowercase, &proposal.title);
+                push_search_text(out, lowercase, &proposal.summary);
                 for step in &proposal.steps {
-                    push_search_text(&mut out, &step.content);
+                    push_search_text(out, lowercase, &step.content);
                 }
             }
             Self::PermissionRequest { title, options, .. } => {
-                push_search_text(&mut out, title);
+                push_search_text(out, lowercase, title);
                 for option in options {
-                    push_search_text(&mut out, &option.id);
-                    push_search_text(&mut out, &option.label);
+                    push_search_text(out, lowercase, &option.id);
+                    push_search_text(out, lowercase, &option.label);
                 }
             }
-            Self::PermissionResolved { option, .. } => push_search_text(&mut out, option),
+            Self::PermissionResolved { option, .. } => push_search_text(out, lowercase, option),
             Self::QuestionRequest {
                 title, questions, ..
             } => {
-                push_search_text(&mut out, title);
+                push_search_text(out, lowercase, title);
                 for question in questions {
-                    push_search_text(&mut out, &question.header);
-                    push_search_text(&mut out, &question.question);
+                    push_search_text(out, lowercase, &question.header);
+                    push_search_text(out, lowercase, &question.question);
                     for option in &question.options {
-                        push_search_text(&mut out, &option.label);
-                        push_search_text(&mut out, &option.description);
+                        push_search_text(out, lowercase, &option.label);
+                        push_search_text(out, lowercase, &option.description);
                     }
                 }
             }
             Self::SubagentUpdate(info) => {
-                push_search_text(&mut out, &info.id);
-                push_search_text(&mut out, &info.title);
-                push_search_text(&mut out, &info.kind);
-                push_search_text(&mut out, &info.summary);
+                push_search_text(out, lowercase, &info.id);
+                push_search_text(out, lowercase, &info.title);
+                push_search_text(out, lowercase, &info.kind);
+                push_search_text(out, lowercase, &info.summary);
             }
             Self::ReviewResult(result) => {
-                push_search_text(&mut out, &result.overall_correctness);
-                push_search_text(&mut out, &result.overall_explanation);
+                push_search_text(out, lowercase, &result.overall_correctness);
+                push_search_text(out, lowercase, &result.overall_explanation);
                 for finding in &result.findings {
-                    push_search_text(&mut out, &finding.title);
-                    push_search_text(&mut out, &finding.body);
-                    push_search_text(&mut out, &finding.path.display().to_string());
+                    push_search_text(out, lowercase, &finding.title);
+                    push_search_text(out, lowercase, &finding.body);
+                    push_search_text(out, lowercase, &finding.path.display().to_string());
                 }
             }
-            Self::Compacted { summary, .. } => push_search_text(&mut out, summary),
+            Self::Compacted { summary, .. } => push_search_text(out, lowercase, summary),
             Self::ShellOutput {
                 command, output, ..
             } => {
-                push_search_text(&mut out, command);
-                push_search_text(&mut out, output);
+                push_search_text(out, lowercase, command);
+                push_search_text(out, lowercase, output);
             }
-            Self::Error(error) => push_search_text(&mut out, &error.message),
+            Self::Error(error) => push_search_text(out, lowercase, &error.message),
             Self::TextItemStarted | Self::TurnEnded(_) => {}
         }
-        out
     }
 
     pub fn matches_search(&self, query: &str) -> bool {
-        self.search_text()
-            .to_lowercase()
-            .contains(&query.to_lowercase())
+        self.search_text_lowercase().contains(&query.to_lowercase())
     }
 }
 
-fn push_search_text(out: &mut String, text: &str) {
-    out.push_str(text);
+fn push_search_text(out: &mut String, lowercase: bool, text: &str) {
+    if lowercase {
+        out.push_str(&text.to_lowercase());
+    } else {
+        out.push_str(text);
+    }
     out.push('\n');
 }
 
-fn diff_search_text(out: &mut String, diff: &FileDiff) {
-    push_search_text(out, &diff.path.display().to_string());
+fn diff_search_text(out: &mut String, diff: &FileDiff, lowercase: bool) {
+    push_search_text(out, lowercase, &diff.path.display().to_string());
     if let Some(old) = &diff.old_text {
-        push_search_text(out, old);
+        push_search_text(out, lowercase, old);
     }
-    push_search_text(out, &diff.new_text);
+    push_search_text(out, lowercase, &diff.new_text);
 }
 
-fn content_search_text(out: &mut String, content: &[ToolContent]) {
+fn content_search_text(out: &mut String, content: &[ToolContent], lowercase: bool) {
     for content in content {
         match content {
-            ToolContent::Text(text) => push_search_text(out, text),
-            ToolContent::Diff(diff) => diff_search_text(out, diff),
+            ToolContent::Text(text) => push_search_text(out, lowercase, text),
+            ToolContent::Diff(diff) => diff_search_text(out, diff, lowercase),
             ToolContent::Terminal(output) => {
-                push_search_text(out, &output.command);
-                push_search_text(out, &output.output);
+                push_search_text(out, lowercase, &output.command);
+                push_search_text(out, lowercase, &output.output);
             }
         }
     }
@@ -384,4 +402,29 @@ pub struct SessionGoal {
     pub objective: String,
     #[serde(default)]
     pub paused: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowercase_search_text_matches_folding_the_full_text() {
+        for event in [
+            AgentEvent::UserMessage("ΣΣ and İCASE".into()),
+            AgentEvent::TextDelta("ΟΣ ΣΤΟ ΕΥΡΏ".into()),
+            AgentEvent::ShellOutput {
+                command: "echo ΣΣ".into(),
+                output: "line one\nLINE TWO".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: false,
+            },
+        ] {
+            assert_eq!(
+                event.search_text_lowercase(),
+                event.search_text().to_lowercase()
+            );
+        }
+    }
 }
