@@ -1206,7 +1206,15 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
     }
 }
 
-fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static str]) -> Option<T> {
+type LineTransform = fn(&[u8]) -> Option<Vec<u8>>;
+
+fn tail_record<T: DeserializeOwned>(
+    bytes: &[u8],
+    markers: &'static [&'static str],
+    transform: Option<LineTransform>,
+) -> Option<T> {
+    let transformed = transform.and_then(|transform| transform(bytes));
+    let bytes = transformed.as_deref().unwrap_or(bytes);
     if let Some(record) = parse_history_line(bytes, markers) {
         return Some(record);
     }
@@ -1224,6 +1232,7 @@ fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static st
 fn tail_values<T: DeserializeOwned>(
     path: &Path,
     markers: &'static [&'static str],
+    transform: Option<LineTransform>,
 ) -> Result<Option<Vec<T>>, String> {
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -1265,7 +1274,7 @@ fn tail_values<T: DeserializeOwned>(
                     line = assembled;
                     &line
                 };
-                if let Some(value) = tail_record(bytes, markers) {
+                if let Some(value) = tail_record(bytes, markers, transform) {
                     records.push(value);
                 }
                 fragments.clear();
@@ -1287,7 +1296,7 @@ fn tail_values<T: DeserializeOwned>(
                 line
             },
         );
-        if let Some(value) = tail_record(&line, markers) {
+        if let Some(value) = tail_record(&line, markers, transform) {
             records.push(value);
         }
     }
@@ -2038,7 +2047,7 @@ mod tests {
             lines.push(format!("{{\"marker\":\"yes\",\"index\":{index}}}"));
         }
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
-        let values = tail_values::<Value>(&path, &["\"marker\""])
+        let values = tail_values::<Value>(&path, &["\"marker\""], None)
             .unwrap()
             .unwrap();
         let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
@@ -2054,7 +2063,7 @@ mod tests {
             "{{\"marker\":\"yes\",\"index\":1}}\n{long_record}\n{{\"marker\":\"yes\",\"index\":2}}\n"
         );
         std::fs::write(&path, text).unwrap();
-        let values = tail_values::<Value>(&path, &["\"marker\""])
+        let values = tail_values::<Value>(&path, &["\"marker\""], None)
             .unwrap()
             .unwrap();
         let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();

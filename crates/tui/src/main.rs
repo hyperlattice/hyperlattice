@@ -1121,20 +1121,27 @@ async fn run_cli(args: Args) -> Result<()> {
                         let data = paths.data.clone();
                         let output_dir = output_dir.clone();
                         rayon::spawn(move || {
-                            let content = export::content_as_owned(
-                                events,
-                                &meta.title,
-                                Some(&meta.cwd),
-                                format,
-                            );
-                            let key = export_cache_key(&meta, format.name());
-                            write_export_cache(&data, &key, &content);
-                            let bytes = content.len();
-                            let path =
-                                output_dir.join(export::filename(&meta.title, session, format));
-                            let result = std::fs::write(&path, content)
-                                .map(|()| (path, bytes))
-                                .map_err(|error| error.to_string());
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let content = export::content_as_owned(
+                                        events,
+                                        &meta.title,
+                                        Some(&meta.cwd),
+                                        format,
+                                    );
+                                    let key = export_cache_key(&meta, format.name());
+                                    write_export_cache(&data, &key, &content);
+                                    let bytes = content.len();
+                                    let path = output_dir.join(export::filename(
+                                        &meta.title,
+                                        session,
+                                        format,
+                                    ));
+                                    std::fs::write(&path, content)
+                                        .map(|()| (path, bytes))
+                                        .map_err(|error| error.to_string())
+                                }))
+                                .unwrap_or_else(|_| Err("export rendering panicked".into()));
                             let _ = rendered_tx.send((session, result));
                         });
                         rendered_pending += 1;

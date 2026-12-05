@@ -105,7 +105,7 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
     if len > super::LOAD_TAIL_BYTES
-        && let Some(values) = tail_values(path, markers)?
+        && let Some(values) = tail_values(path, markers, None)?
     {
         let builder = build(values);
         if builder.enough() {
@@ -121,7 +121,7 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
     if len > super::LOAD_TAIL_BYTES
-        && let Some(values) = tail_values(path, markers)?
+        && let Some(values) = tail_values(path, markers, None)?
     {
         let builder = build(values.into_iter().map(|record: LightRecord| record.0));
         if builder.enough() {
