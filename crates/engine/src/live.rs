@@ -79,6 +79,8 @@ pub struct LiveOptions {
     pub adopt: bool,
     pub workspace: Option<PathBuf>,
     pub scan_history: bool,
+    pub startup_usage: bool,
+    pub startup_spend: bool,
 }
 
 pub fn spawn(options: LiveOptions) -> EngineHandle {
@@ -516,10 +518,14 @@ async fn run(
             .collect(),
         workspace,
     }));
-    for id in account_ids {
-        live.refresh(id);
+    if options.startup_usage {
+        for id in account_ids {
+            live.refresh(id);
+        }
     }
-    live.tally();
+    if options.startup_spend {
+        live.tally();
+    }
     let mut interval = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
     loop {
         tokio::select! {
@@ -3202,6 +3208,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3255,6 +3263,8 @@ mod tests {
                 adopt: false,
                 workspace: None,
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             pending_connector(),
         );
@@ -3507,6 +3517,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3558,6 +3570,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3688,6 +3702,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3842,6 +3858,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3958,6 +3976,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -4032,6 +4052,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );

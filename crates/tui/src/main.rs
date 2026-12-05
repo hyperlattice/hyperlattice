@@ -3,7 +3,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
     AccountId, AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId,
-    ToolContent, UsageState,
+    SessionMeta, ToolContent, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -13,6 +13,7 @@ use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
+use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 use tokio::time::{Duration, Instant, timeout};
@@ -251,9 +252,18 @@ enum CliCommand {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    match run_cli().await {
+fn main() -> Result<()> {
+    clap_complete::CompleteEnv::with_factory(Args::command).complete();
+    let args = Args::parse();
+    let batch = args.command.is_some();
+    let runtime = if batch {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    }
+    .enable_all()
+    .build()?;
+    match runtime.block_on(run_cli(args)) {
         Err(error) if is_broken_pipe(&error) => std::process::exit(0),
         result => result,
     }
@@ -267,9 +277,7 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
     })
 }
 
-async fn run_cli() -> Result<()> {
-    clap_complete::CompleteEnv::with_factory(Args::command).complete();
-    let args = Args::parse();
+async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
@@ -365,6 +373,8 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -464,43 +474,50 @@ async fn run_cli() -> Result<()> {
                 if !(1..=32).contains(&jobs) {
                     bail!("--jobs must be between 1 and 32");
                 }
-                let mut queue: std::collections::VecDeque<_> = sessions.iter().copied().collect();
-                let mut pending = std::collections::HashSet::new();
-                for _ in 0..jobs {
-                    let Some(session) = queue.pop_front() else {
-                        break;
-                    };
-                    engine.commands.send(EngineCommand::LoadHistory {
-                        session: session.id,
-                    })?;
-                    pending.insert(session.id);
-                }
-                while !pending.is_empty() {
-                    match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                        Ok(Some(EngineEvent::History { session, events })) => {
-                            pending.remove(&session);
-                            let matches = events
-                                .iter()
-                                .filter(|event| event_matches_search(event, &query))
-                                .count();
-                            if matches > 0 {
-                                match_counts.insert(session, matches);
-                            }
-                            if let Some(next) = queue.pop_front() {
-                                engine
-                                    .commands
-                                    .send(EngineCommand::LoadHistory { session: next.id })?;
-                                pending.insert(next.id);
-                            }
-                        }
-                        Ok(Some(EngineEvent::HistoryError { session, error })) => {
-                            let _ = engine.commands.send(EngineCommand::Shutdown);
-                            bail!("failed to load history for {session}: {error}");
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => bail!("engine stopped while searching sessions"),
-                        Err(_) => bail!("searching sessions timed out"),
+                let cache_key = session_search_cache_key(&query, &sessions, args.engine);
+                if let Some(cached) = read_session_search_cache(&paths.data, &cache_key) {
+                    match_counts = cached;
+                } else {
+                    let mut queue: std::collections::VecDeque<_> =
+                        sessions.iter().copied().collect();
+                    let mut pending = std::collections::HashSet::new();
+                    for _ in 0..jobs {
+                        let Some(session) = queue.pop_front() else {
+                            break;
+                        };
+                        engine.commands.send(EngineCommand::LoadHistory {
+                            session: session.id,
+                        })?;
+                        pending.insert(session.id);
                     }
+                    while !pending.is_empty() {
+                        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                            Ok(Some(EngineEvent::History { session, events })) => {
+                                pending.remove(&session);
+                                let matches = events
+                                    .iter()
+                                    .filter(|event| event_matches_search(event, &query))
+                                    .count();
+                                if matches > 0 {
+                                    match_counts.insert(session, matches);
+                                }
+                                if let Some(next) = queue.pop_front() {
+                                    engine
+                                        .commands
+                                        .send(EngineCommand::LoadHistory { session: next.id })?;
+                                    pending.insert(next.id);
+                                }
+                            }
+                            Ok(Some(EngineEvent::HistoryError { session, error })) => {
+                                let _ = engine.commands.send(EngineCommand::Shutdown);
+                                bail!("failed to load history for {session}: {error}");
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => bail!("engine stopped while searching sessions"),
+                            Err(_) => bail!("searching sessions timed out"),
+                        }
+                    }
+                    write_session_search_cache(&paths.data, &cache_key, &match_counts);
                 }
                 sessions.retain(|session| match_counts.contains_key(&session.id));
             }
@@ -577,6 +594,8 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -642,6 +661,8 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -734,6 +755,8 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    startup_usage: true,
+                    startup_spend: include_spend,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -952,6 +975,8 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -1044,7 +1069,21 @@ async fn run_cli() -> Result<()> {
             if let Some(limit) = limit {
                 selected.truncate(limit);
             }
-            let mut queue: std::collections::VecDeque<_> = selected.iter().cloned().collect();
+            std::fs::create_dir_all(&output_dir)?;
+            let format = format.unwrap_or(export::ExportFormat::Markdown);
+            let mut results = std::collections::HashMap::new();
+            let mut queue = std::collections::VecDeque::new();
+            for meta in selected.iter().cloned() {
+                let key = export_cache_key(&meta, format.name());
+                if let Some(content) = read_export_cache(&paths.data, &key) {
+                    let bytes = content.len();
+                    let path = output_dir.join(export::filename(&meta.title, meta.id, format));
+                    std::fs::write(&path, content)?;
+                    results.insert(meta.id, (path, bytes));
+                } else {
+                    queue.push_back(meta);
+                }
+            }
             let mut pending = std::collections::HashMap::new();
             for _ in 0..jobs {
                 let Some(meta) = queue.pop_front() else { break };
@@ -1053,9 +1092,6 @@ async fn run_cli() -> Result<()> {
                     .send(EngineCommand::LoadHistory { session: meta.id })?;
                 pending.insert(meta.id, meta);
             }
-            std::fs::create_dir_all(&output_dir)?;
-            let format = format.unwrap_or(export::ExportFormat::Markdown);
-            let mut results = std::collections::HashMap::new();
             while !pending.is_empty() {
                 match timeout(Duration::from_secs(30), engine.events.recv()).await {
                     Ok(Some(EngineEvent::History { session, events })) => {
@@ -1063,7 +1099,9 @@ async fn run_cli() -> Result<()> {
                             continue;
                         };
                         let content =
-                            export::content_as(&events, &meta.title, Some(&meta.cwd), format);
+                            export::content_as_owned(events, &meta.title, Some(&meta.cwd), format);
+                        let key = export_cache_key(&meta, format.name());
+                        write_export_cache(&paths.data, &key, &content);
                         let bytes = content.len();
                         let path = output_dir.join(export::filename(&meta.title, session, format));
                         std::fs::write(&path, content)?;
@@ -1081,6 +1119,7 @@ async fn run_cli() -> Result<()> {
                 }
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
+            prune_cache_files(&paths.data.join("export-cache"), 256);
             let mut out = std::io::stdout().lock();
             use std::io::Write;
             for meta in &selected {
@@ -1125,6 +1164,8 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -1153,24 +1194,33 @@ async fn run_cli() -> Result<()> {
                 bail!("no session matches {}", session.unwrap());
             };
             let meta = meta.clone();
-            engine
-                .commands
-                .send(EngineCommand::LoadHistory { session: meta.id })?;
-            let events = loop {
-                let next = timeout(Duration::from_secs(30), engine.events.recv()).await;
-                match next {
-                    Ok(Some(EngineEvent::History {
-                        session: id,
-                        events,
-                    })) if id == meta.id => break events,
-                    Ok(Some(_)) => {}
-                    Ok(None) => bail!("engine stopped while loading the session"),
-                    Err(_) => bail!("loading the session timed out"),
-                }
+            let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
+            let key = export_cache_key(&meta, format.name());
+            let content = if let Some(content) = read_export_cache(&paths.data, &key) {
+                content
+            } else {
+                engine
+                    .commands
+                    .send(EngineCommand::LoadHistory { session: meta.id })?;
+                let events = loop {
+                    let next = timeout(Duration::from_secs(30), engine.events.recv()).await;
+                    match next {
+                        Ok(Some(EngineEvent::History {
+                            session: id,
+                            events,
+                        })) if id == meta.id => break events,
+                        Ok(Some(_)) => {}
+                        Ok(None) => bail!("engine stopped while loading the session"),
+                        Err(_) => bail!("loading the session timed out"),
+                    }
+                };
+                let content =
+                    export::content_as_owned(events, &meta.title, Some(&meta.cwd), format);
+                write_export_cache(&paths.data, &key, &content);
+                prune_cache_files(&paths.data.join("export-cache"), 256);
+                content
             };
             let _ = engine.commands.send(EngineCommand::Shutdown);
-            let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
-            let content = export::content_as(&events, &meta.title, Some(&meta.cwd), format);
             if output.as_os_str() == "-" {
                 print!("{content}");
             } else {
@@ -1253,6 +1303,8 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
                     scan_history: session.is_some() || last || fork.is_some(),
+                    startup_usage: false,
+                    startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: Some(cwd.clone()),
@@ -1327,6 +1379,8 @@ async fn run_cli() -> Result<()> {
                 adopt: adopt_defaults,
                 workspace,
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             }),
             true,
         ),
@@ -1364,6 +1418,154 @@ fn content_search_text(out: &mut String, content: &[ToolContent]) {
                 push_search_text(out, &output.output);
             }
         }
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SessionSearchCache {
+    version: u32,
+    matches: std::collections::BTreeMap<String, usize>,
+}
+
+fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"hyperlattice-session-search-v1\0");
+    hash.update(match engine {
+        EngineKind::Live => b"live\0".as_slice(),
+        EngineKind::Fake => b"fake\0".as_slice(),
+    });
+    hash.update(query.as_bytes());
+    hash.update([0]);
+    let mut sessions = sessions.to_vec();
+    sessions.sort_unstable_by_key(|session| session.id);
+    for session in sessions {
+        hash.update(session.id.to_string().as_bytes());
+        hash.update([0]);
+        hash.update(session.updated_at.timestamp().to_le_bytes());
+        hash.update(session.updated_at.timestamp_subsec_nanos().to_le_bytes());
+        hash.update(session.title.as_bytes());
+        hash.update([0]);
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn session_search_cache_path(data: &Path, key: &str) -> PathBuf {
+    data.join("session-search").join(format!("{key}.json"))
+}
+
+fn read_session_search_cache(
+    data: &Path,
+    key: &str,
+) -> Option<std::collections::HashMap<SessionId, usize>> {
+    let text = std::fs::read_to_string(session_search_cache_path(data, key)).ok()?;
+    let cache: SessionSearchCache = serde_json::from_str(&text).ok()?;
+    if cache.version != 1 {
+        return None;
+    }
+    cache
+        .matches
+        .into_iter()
+        .map(|(id, matches)| id.parse::<SessionId>().ok().map(|id| (id, matches)))
+        .collect()
+}
+
+fn write_session_search_cache(
+    data: &Path,
+    key: &str,
+    matches: &std::collections::HashMap<SessionId, usize>,
+) {
+    let dir = data.join("session-search");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let cache = SessionSearchCache {
+        version: 1,
+        matches: matches
+            .iter()
+            .map(|(id, matches)| (id.to_string(), *matches))
+            .collect(),
+    };
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) else {
+        return;
+    };
+    if serde_json::to_writer(&mut file, &cache).is_err()
+        || file.persist(session_search_cache_path(data, key)).is_err()
+    {
+        return;
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    entries.sort_unstable();
+    for (_, path) in entries.iter().take(entries.len().saturating_sub(32)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn export_cache_key(meta: &SessionMeta, format: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"hyperlattice-export-v1\0");
+    hash.update(meta.id.to_string().as_bytes());
+    hash.update([0]);
+    hash.update(meta.updated_at.timestamp().to_le_bytes());
+    hash.update(meta.updated_at.timestamp_subsec_nanos().to_le_bytes());
+    hash.update(meta.title.as_bytes());
+    hash.update([0]);
+    hash.update(meta.cwd.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(format.as_bytes());
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn export_cache_path(data: &Path, key: &str) -> PathBuf {
+    data.join("export-cache").join(key)
+}
+
+fn read_export_cache(data: &Path, key: &str) -> Option<String> {
+    let bytes = std::fs::read(export_cache_path(data, key)).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn write_export_cache(data: &Path, key: &str, content: &str) {
+    let dir = data.join("export-cache");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) else {
+        return;
+    };
+    if file.write_all(content.as_bytes()).is_ok() {
+        let _ = file.persist(export_cache_path(data, key));
+    }
+}
+
+fn prune_cache_files(dir: &Path, keep: usize) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    entries.sort_unstable();
+    for (_, path) in entries.iter().take(entries.len().saturating_sub(keep)) {
+        let _ = std::fs::remove_file(path);
     }
 }
 

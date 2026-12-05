@@ -160,7 +160,12 @@ pub(super) fn turn_ids(path: &Path) -> Result<(Vec<String>, usize), String> {
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let markers = &["\"response_item\""];
-    if let Some(values) = tail_values(path, markers)? {
+    let len = std::fs::metadata(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .len();
+    if len > super::LOAD_TAIL_BYTES
+        && let Some(values) = tail_values(path, markers)?
+    {
         let builder = build(values);
         if builder.enough() {
             return Ok(builder);

@@ -100,7 +100,12 @@ fn user_blocks(content: &Value) -> String {
 
 pub(super) fn load(path: &Path) -> Result<Builder, String> {
     let markers = &["\"user\"", "\"assistant\""];
-    if let Some(values) = tail_values(path, markers)? {
+    let len = std::fs::metadata(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .len();
+    if len > super::LOAD_TAIL_BYTES
+        && let Some(values) = tail_values(path, markers)?
+    {
         let builder = build(values);
         if builder.enough() {
             return Ok(builder);
