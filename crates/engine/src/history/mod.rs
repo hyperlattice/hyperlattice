@@ -1,12 +1,13 @@
 mod claude;
 mod codex;
 mod devin;
+pub(crate) mod recent;
 pub mod search;
 
 use chrono::{DateTime, Utc};
 use hl_core::{
-    AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
-    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    AccountId, AccountSlot, AgentEvent, FileDiff, ProjectId, ProviderId, SessionId, StopReason,
+    ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
 };
 use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
@@ -146,10 +147,10 @@ where
 
 pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
     let key = scan_key(stores);
-    let cache = cache_dir.join(format!("{key}.json"));
-    if let Some(found) = std::fs::read_to_string(&cache)
+    let cache = cache_dir.join(format!("{key}.bin"));
+    if let Some(found) = std::fs::read(&cache)
         .ok()
-        .and_then(|text| serde_json::from_str::<Vec<Found>>(&text).ok())
+        .and_then(|bytes| bincode::deserialize::<Vec<Found>>(&bytes).ok())
     {
         return found;
     }
@@ -162,7 +163,7 @@ pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
             && let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir)
         {
             let mut writer = BufWriter::new(&mut temporary);
-            if serde_json::to_writer(&mut writer, &found).is_ok()
+            if bincode::serialize_into(&mut writer, &found).is_ok()
                 && std::io::Write::flush(&mut writer).is_ok()
             {
                 drop(writer);
@@ -372,8 +373,8 @@ fn prune_scan_cache(cache_dir: &Path) {
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
-                    name.len() == 69
-                        && name.ends_with(".json")
+                    ((name.len() == 68 && name.ends_with(".bin"))
+                        || (name.len() == 69 && name.ends_with(".json")))
                         && name[..64].bytes().all(|byte| byte.is_ascii_hexdigit())
                 })
         })
@@ -587,7 +588,9 @@ fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static st
         .iter()
         .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
     {
-        serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()
+        serde_json::from_slice(bytes)
+            .or_else(|_| serde_json::from_str(&String::from_utf8_lossy(bytes)))
+            .ok()
     } else {
         None
     }
@@ -684,6 +687,119 @@ fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
             Ok(_) => break,
         }
     }
+}
+
+fn emit_search_part(emit: &mut impl FnMut(&str), text: &str) {
+    emit(text);
+    emit("\n");
+}
+
+fn emit_diff_search_text(emit: &mut impl FnMut(&str), diff: &FileDiff) {
+    let path = diff.path.display().to_string();
+    emit_search_part(emit, &path);
+    if let Some(old) = &diff.old_text {
+        emit_search_part(emit, old);
+    }
+    emit_search_part(emit, &diff.new_text);
+}
+
+fn emit_content_search_text(emit: &mut impl FnMut(&str), content: &[ToolContent]) {
+    for content in content {
+        match content {
+            ToolContent::Text(text) => emit_search_part(emit, text),
+            ToolContent::Diff(diff) => emit_diff_search_text(emit, diff),
+            ToolContent::Terminal(output) => {
+                emit_search_part(emit, &output.command);
+                emit_search_part(emit, &output.output);
+            }
+        }
+    }
+}
+
+pub fn emit_event_search_text(event: &AgentEvent, emit: &mut impl FnMut(&str)) {
+    match event {
+        AgentEvent::UserMessage(text)
+        | AgentEvent::TextDelta(text)
+        | AgentEvent::ThoughtDelta(text)
+        | AgentEvent::StatusNote(text) => emit_search_part(emit, text),
+        AgentEvent::ToolCall(call) => {
+            emit_search_part(emit, &call.title);
+            emit_content_search_text(emit, &call.content);
+        }
+        AgentEvent::ToolUpdate(update) => {
+            if let Some(title) = &update.title {
+                emit_search_part(emit, title);
+            }
+            if let Some(content) = &update.content {
+                emit_content_search_text(emit, content);
+            }
+        }
+        AgentEvent::Diff(diff) => emit_diff_search_text(emit, diff),
+        AgentEvent::Plan(items) => {
+            for item in items {
+                emit_search_part(emit, &item.content);
+            }
+        }
+        AgentEvent::PlanProposal(proposal) => {
+            emit_search_part(emit, &proposal.title);
+            emit_search_part(emit, &proposal.summary);
+            for step in &proposal.steps {
+                emit_search_part(emit, &step.content);
+            }
+        }
+        AgentEvent::PermissionRequest { title, options, .. } => {
+            emit_search_part(emit, title);
+            for option in options {
+                emit_search_part(emit, &option.id);
+                emit_search_part(emit, &option.label);
+            }
+        }
+        AgentEvent::PermissionResolved { option, .. } => emit_search_part(emit, option),
+        AgentEvent::QuestionRequest {
+            title, questions, ..
+        } => {
+            emit_search_part(emit, title);
+            for question in questions {
+                emit_search_part(emit, &question.header);
+                emit_search_part(emit, &question.question);
+                for option in &question.options {
+                    emit_search_part(emit, &option.label);
+                    emit_search_part(emit, &option.description);
+                }
+            }
+        }
+        AgentEvent::SubagentUpdate(info) => {
+            emit_search_part(emit, &info.id);
+            emit_search_part(emit, &info.title);
+            emit_search_part(emit, &info.kind);
+            emit_search_part(emit, &info.summary);
+        }
+        AgentEvent::ReviewResult(result) => {
+            emit_search_part(emit, &result.overall_correctness);
+            emit_search_part(emit, &result.overall_explanation);
+            for finding in &result.findings {
+                emit_search_part(emit, &finding.title);
+                emit_search_part(emit, &finding.body);
+                let path = finding.path.display().to_string();
+                emit_search_part(emit, &path);
+            }
+        }
+        AgentEvent::Compacted { summary, .. } => emit_search_part(emit, summary),
+        AgentEvent::ShellOutput {
+            command, output, ..
+        } => {
+            emit_search_part(emit, command);
+            emit_search_part(emit, output);
+        }
+        AgentEvent::Error(error) => emit_search_part(emit, &error.message),
+        AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {}
+    }
+}
+
+pub fn event_search_text(event: &AgentEvent) -> String {
+    let mut out = String::new();
+    emit_event_search_text(event, &mut |part| out.push_str(part));
+    out
 }
 
 fn title_from(text: &str) -> Option<String> {

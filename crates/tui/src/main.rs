@@ -2,8 +2,7 @@ use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    AccountId, AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId,
-    ToolContent, UsageState,
+    AccountId, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -251,9 +250,17 @@ enum CliCommand {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    match run_cli().await {
+fn main() -> Result<()> {
+    clap_complete::CompleteEnv::with_factory(Args::command).complete();
+    let args = Args::parse();
+    let interactive = args.command.is_none();
+    let mut runtime = if interactive {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = runtime.enable_all().build()?;
+    match runtime.block_on(run_cli(args)) {
         Err(error) if is_broken_pipe(&error) => std::process::exit(0),
         result => result,
     }
@@ -267,9 +274,7 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
     })
 }
 
-async fn run_cli() -> Result<()> {
-    clap_complete::CompleteEnv::with_factory(Args::command).complete();
-    let args = Args::parse();
+async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
@@ -365,6 +370,7 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    maintenance: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -464,42 +470,29 @@ async fn run_cli() -> Result<()> {
                 if !(1..=32).contains(&jobs) {
                     bail!("--jobs must be between 1 and 32");
                 }
-                let mut queue: std::collections::VecDeque<_> = sessions.iter().copied().collect();
-                let mut pending = std::collections::HashSet::new();
-                for _ in 0..jobs {
-                    let Some(session) = queue.pop_front() else {
-                        break;
-                    };
-                    engine.commands.send(EngineCommand::LoadHistory {
-                        session: session.id,
+                if !sessions.is_empty() {
+                    engine.commands.send(EngineCommand::SearchRecentHistory {
+                        query: query.clone(),
+                        jobs,
                     })?;
-                    pending.insert(session.id);
-                }
-                while !pending.is_empty() {
-                    match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                        Ok(Some(EngineEvent::History { session, events })) => {
-                            pending.remove(&session);
-                            let matches = events
-                                .iter()
-                                .filter(|event| event_matches_search(event, &query))
-                                .count();
-                            if matches > 0 {
-                                match_counts.insert(session, matches);
+                    loop {
+                        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                            Ok(Some(EngineEvent::RecentHistorySearch {
+                                query: finished,
+                                matches,
+                                error,
+                            })) if finished == query => {
+                                if let Some(error) = error {
+                                    let _ = engine.commands.send(EngineCommand::Shutdown);
+                                    bail!("failed to load history for {error}");
+                                }
+                                match_counts.extend(matches);
+                                break;
                             }
-                            if let Some(next) = queue.pop_front() {
-                                engine
-                                    .commands
-                                    .send(EngineCommand::LoadHistory { session: next.id })?;
-                                pending.insert(next.id);
-                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => bail!("engine stopped while searching sessions"),
+                            Err(_) => bail!("searching sessions timed out"),
                         }
-                        Ok(Some(EngineEvent::HistoryError { session, error })) => {
-                            let _ = engine.commands.send(EngineCommand::Shutdown);
-                            bail!("failed to load history for {session}: {error}");
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => bail!("engine stopped while searching sessions"),
-                        Err(_) => bail!("searching sessions timed out"),
                     }
                 }
                 sessions.retain(|session| match_counts.contains_key(&session.id));
@@ -576,6 +569,7 @@ async fn run_cli() -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace,
+                    maintenance: false,
                     scan_history: true,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
@@ -642,6 +636,7 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    maintenance: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -734,6 +729,7 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    maintenance: true,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -948,6 +944,7 @@ async fn run_cli() -> Result<()> {
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {
                 EngineKind::Live => live::spawn(LiveOptions {
+                    maintenance: false,
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace,
@@ -1125,6 +1122,7 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace,
                     scan_history: true,
+                    maintenance: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -1253,6 +1251,7 @@ async fn run_cli() -> Result<()> {
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
                     scan_history: session.is_some() || last || fork.is_some(),
+                    maintenance: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: Some(cwd.clone()),
@@ -1327,6 +1326,7 @@ async fn run_cli() -> Result<()> {
                 adopt: adopt_defaults,
                 workspace,
                 scan_history: true,
+                maintenance: true,
             }),
             true,
         ),
@@ -1339,32 +1339,6 @@ async fn run_cli() -> Result<()> {
         ),
     };
     runtime::run(engine, paths, live, launch).await
-}
-
-fn push_search_text(out: &mut String, text: &str) {
-    out.push_str(text);
-    out.push('\n');
-}
-
-fn diff_search_text(out: &mut String, diff: &hl_core::FileDiff) {
-    push_search_text(out, &diff.path.display().to_string());
-    if let Some(old) = &diff.old_text {
-        push_search_text(out, old);
-    }
-    push_search_text(out, &diff.new_text);
-}
-
-fn content_search_text(out: &mut String, content: &[ToolContent]) {
-    for content in content {
-        match content {
-            ToolContent::Text(text) => push_search_text(out, text),
-            ToolContent::Diff(diff) => diff_search_text(out, diff),
-            ToolContent::Terminal(output) => {
-                push_search_text(out, &output.command);
-                push_search_text(out, &output.output);
-            }
-        }
-    }
 }
 
 fn parse_since(value: &str) -> std::result::Result<DateTime<Utc>, String> {
@@ -1392,95 +1366,15 @@ fn parse_since(value: &str) -> std::result::Result<DateTime<Utc>, String> {
     Ok(Utc::now() - duration)
 }
 
-fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
-    event_search_text(event)
+#[cfg(test)]
+fn event_matches_search(event: &hl_core::AgentEvent, query: &str) -> bool {
+    hl_engine::history::event_search_text(event)
         .to_lowercase()
         .contains(&query.to_lowercase())
 }
 
 fn checking(state: &UsageState) -> bool {
     matches!(state, UsageState::Unavailable(reason) if reason == "Checking usage…")
-}
-
-fn event_search_text(event: &AgentEvent) -> String {
-    let mut out = String::new();
-    match event {
-        AgentEvent::UserMessage(text)
-        | AgentEvent::TextDelta(text)
-        | AgentEvent::ThoughtDelta(text)
-        | AgentEvent::StatusNote(text) => push_search_text(&mut out, text),
-        AgentEvent::ToolCall(call) => {
-            push_search_text(&mut out, &call.title);
-            content_search_text(&mut out, &call.content);
-        }
-        AgentEvent::ToolUpdate(update) => {
-            if let Some(title) = &update.title {
-                push_search_text(&mut out, title);
-            }
-            if let Some(content) = &update.content {
-                content_search_text(&mut out, content);
-            }
-        }
-        AgentEvent::Diff(diff) => diff_search_text(&mut out, diff),
-        AgentEvent::Plan(items) => {
-            for item in items {
-                push_search_text(&mut out, &item.content);
-            }
-        }
-        AgentEvent::PlanProposal(proposal) => {
-            push_search_text(&mut out, &proposal.title);
-            push_search_text(&mut out, &proposal.summary);
-            for step in &proposal.steps {
-                push_search_text(&mut out, &step.content);
-            }
-        }
-        AgentEvent::PermissionRequest { title, options, .. } => {
-            push_search_text(&mut out, title);
-            for option in options {
-                push_search_text(&mut out, &option.id);
-                push_search_text(&mut out, &option.label);
-            }
-        }
-        AgentEvent::PermissionResolved { option, .. } => push_search_text(&mut out, option),
-        AgentEvent::QuestionRequest {
-            title, questions, ..
-        } => {
-            push_search_text(&mut out, title);
-            for question in questions {
-                push_search_text(&mut out, &question.header);
-                push_search_text(&mut out, &question.question);
-                for option in &question.options {
-                    push_search_text(&mut out, &option.label);
-                    push_search_text(&mut out, &option.description);
-                }
-            }
-        }
-        AgentEvent::SubagentUpdate(info) => {
-            push_search_text(&mut out, &info.id);
-            push_search_text(&mut out, &info.title);
-            push_search_text(&mut out, &info.kind);
-            push_search_text(&mut out, &info.summary);
-        }
-        AgentEvent::ReviewResult(result) => {
-            push_search_text(&mut out, &result.overall_correctness);
-            push_search_text(&mut out, &result.overall_explanation);
-            for finding in &result.findings {
-                push_search_text(&mut out, &finding.title);
-                push_search_text(&mut out, &finding.body);
-                push_search_text(&mut out, &finding.path.display().to_string());
-            }
-        }
-        AgentEvent::Compacted { summary, .. } => push_search_text(&mut out, summary),
-        AgentEvent::ShellOutput {
-            command, output, ..
-        } => {
-            push_search_text(&mut out, command);
-            push_search_text(&mut out, output);
-        }
-        AgentEvent::Error(error) => push_search_text(&mut out, &error.message),
-        AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {}
-    }
-    out
 }
 
 fn guided_setup_report(paths: &Paths, adopt: bool) -> Option<setup::SetupReport> {
@@ -1899,7 +1793,7 @@ mod tests {
 
     #[test]
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
-        let event = AgentEvent::UserMessage("une école publique".into());
+        let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(event_matches_search(&event, "ÉCOLE"));
     }
 

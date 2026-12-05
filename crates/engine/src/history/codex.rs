@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, lines,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, MAX_OUTPUT, Source, clip, lines,
     parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -407,6 +407,48 @@ impl<'de> Deserialize<'de> for Part {
     }
 }
 
+struct OutputContentVisitor;
+
+impl<'de> Visitor<'de> for OutputContentVisitor {
+    type Value = Content;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    lenient!(Content);
+
+    fn visit_str<E>(self, text: &str) -> Result<Content, E> {
+        Ok(Content {
+            text: clip(text.trim(), MAX_OUTPUT),
+            attachment: false,
+        })
+    }
+
+    fn visit_string<E>(self, text: String) -> Result<Content, E> {
+        Ok(Content {
+            text: clip(text.trim(), MAX_OUTPUT),
+            attachment: false,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Content, A::Error> {
+        ContentVisitor.visit_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Content, A::Error> {
+        ContentVisitor.visit_map(map)
+    }
+}
+
+impl<'de> Deserialize<'de> for OutputContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(OutputContentVisitor).map(Self)
+    }
+}
+
+struct OutputContent(Content);
+
 struct ContentVisitor;
 
 impl<'de> Visitor<'de> for ContentVisitor {
@@ -488,7 +530,7 @@ impl<'de> Visitor<'de> for PayloadVisitor {
                 Some("name") => payload.name = map.next_value::<Text>()?.0,
                 Some("content") => payload.content = map.next_value()?,
                 Some("summary") => payload.summary = map.next_value()?,
-                Some("output") => payload.output = map.next_value()?,
+                Some("output") => payload.output = map.next_value::<OutputContent>()?.0,
                 Some("arguments") => payload.arguments = map.next_value()?,
                 Some("input") => payload.input = map.next_value()?,
                 Some("action") => payload.action = map.next_value()?,
@@ -669,6 +711,32 @@ mod tests {
             expected
         );
         assert_eq!(load(&path).unwrap().finish(), expected);
+    }
+
+    #[test]
+    fn large_output_strings_match_the_json_value_interpretation() {
+        let output = format!("  {} tail  ", "x".repeat(MAX_OUTPUT + 128));
+        let line = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": output,
+            }
+        })
+        .to_string();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let record: Record = serde_json::from_str(&line).unwrap();
+        let expected = value_build([value]).finish();
+        assert_eq!(build([record]).finish(), expected);
+        let Some(AgentEvent::ToolUpdate(update)) = expected.first() else {
+            panic!("expected tool output");
+        };
+        let content = update.content.as_ref().unwrap();
+        match &content[0] {
+            hl_core::ToolContent::Text(text) => assert_eq!(text.chars().count(), MAX_OUTPUT + 1),
+            other => panic!("unexpected content: {other:?}"),
+        }
     }
 
     #[test]

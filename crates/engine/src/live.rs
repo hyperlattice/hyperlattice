@@ -79,6 +79,7 @@ pub struct LiveOptions {
     pub adopt: bool,
     pub workspace: Option<PathBuf>,
     pub scan_history: bool,
+    pub maintenance: bool,
 }
 
 pub fn spawn(options: LiveOptions) -> EngineHandle {
@@ -138,6 +139,11 @@ enum Job {
         query: String,
         index: history::search::SearchIndex,
         hits: Vec<HistorySearchHit>,
+    },
+    RecentSearch {
+        query: String,
+        matches: Vec<(SessionId, usize)>,
+        error: Option<String>,
     },
 }
 
@@ -464,9 +470,11 @@ async fn run(
         superseded: HashMap::new(),
         agent_notices,
         connector,
-        ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
-            &options.data.join("token-spend.json"),
-        ))),
+        ledger: std::sync::Arc::new(std::sync::Mutex::new(if options.maintenance {
+            spend::Ledger::load(&options.data.join("token-spend.json"))
+        } else {
+            spend::Ledger::default()
+        })),
         spend: HashMap::new(),
         search_index: history::search::SearchIndex::new(),
         tasks: JoinSet::new(),
@@ -516,10 +524,12 @@ async fn run(
             .collect(),
         workspace,
     }));
-    for id in account_ids {
-        live.refresh(id);
+    if options.maintenance {
+        for id in account_ids {
+            live.refresh(id);
+        }
+        live.tally();
     }
-    live.tally();
     let mut interval = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
     loop {
         tokio::select! {
@@ -540,7 +550,7 @@ async fn run(
                     live.complete(job);
                 }
             }
-            _ = interval.tick() => {
+            _ = interval.tick(), if options.maintenance => {
                 let ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
                 for id in ids {
                     live.refresh(id);
@@ -1186,6 +1196,9 @@ impl Live {
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
             EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
+            EngineCommand::SearchRecentHistory { query, jobs } => {
+                self.search_recent_history(query, jobs)
+            }
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
                 let ids: Vec<AccountId> = self
@@ -1963,6 +1976,82 @@ impl Live {
         self.tally();
     }
 
+    fn search_recent_history(&mut self, query: String, jobs: usize) {
+        let recent_cache = self.data.join("recent-search-v1.bin");
+        let allowed: HashSet<SessionId> = self.sessions.keys().copied().collect();
+        let found: Vec<(SessionId, Source, DateTime<Utc>)> = self
+            .sessions
+            .values()
+            .filter_map(|entry| Some((entry.meta.id, entry.source.clone()?, entry.meta.updated_at)))
+            .collect();
+        let cutoffs: HashMap<SessionId, usize> = self
+            .sessions
+            .values()
+            .filter_map(|entry| entry.history_cutoff.map(|cutoff| (entry.meta.id, cutoff)))
+            .collect();
+        let search_query = query.clone();
+        self.tasks.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let mut index = history::recent::RecentIndex::load(&recent_cache);
+                let stats = index.refresh(&found);
+                let mut candidates: HashSet<_> = index
+                    .candidates(&search_query)
+                    .into_iter()
+                    .filter(|session| allowed.contains(session))
+                    .collect();
+                let cutoff_candidates: Vec<_> = found
+                    .iter()
+                    .filter_map(|(session, source, _)| {
+                        cutoffs.get(session).and_then(|cutoff| {
+                            candidates.contains(session).then_some((
+                                *session,
+                                source.clone(),
+                                *cutoff,
+                            ))
+                        })
+                    })
+                    .collect();
+                for (session, _, _) in &cutoff_candidates {
+                    candidates.remove(session);
+                }
+                let counted = index
+                    .count_matches(&search_query, &candidates, jobs)
+                    .and_then(|(mut matches, updated)| {
+                        let folded = search_query.to_lowercase();
+                        for (session, source, cutoff) in cutoff_candidates {
+                            let events = history::load(&source)?;
+                            let events = history::truncate(&events, cutoff);
+                            let count = history::recent::count_events(&events, &folded);
+                            if count > 0 {
+                                matches.push((session, count));
+                            }
+                        }
+                        matches.sort_unstable();
+                        Ok((matches, updated))
+                    });
+                let updated = counted.as_ref().is_ok_and(|(_, updated)| *updated);
+                if stats.rebuilt > 0 || stats.removed > 0 || updated {
+                    let _ = index.save(&recent_cache);
+                }
+                counted.map(|(matches, _)| matches)
+            })
+            .await;
+            let (matches, error) = match result {
+                Ok(Ok(matches)) => (matches, None),
+                Ok(Err(error)) => (Vec::new(), Some(error)),
+                Err(_) => (
+                    Vec::new(),
+                    Some("recent history indexing failed".to_owned()),
+                ),
+            };
+            Job::RecentSearch {
+                query,
+                matches,
+                error,
+            }
+        });
+    }
+
     fn search_history(&mut self, query: String, limit: usize) {
         let stores = self.stores(None);
         let cache = self.data.join("history-scan");
@@ -2388,6 +2477,17 @@ impl Live {
             Job::Search { query, index, hits } => {
                 self.search_index = index;
                 self.emit(EngineEvent::HistorySearch { query, hits });
+            }
+            Job::RecentSearch {
+                query,
+                matches,
+                error,
+            } => {
+                self.emit(EngineEvent::RecentHistorySearch {
+                    query,
+                    matches,
+                    error,
+                });
             }
             Job::Spend(readings) => {
                 for (account, spend) in readings {
@@ -3202,6 +3302,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3255,6 +3356,7 @@ mod tests {
                 adopt: false,
                 workspace: None,
                 scan_history: true,
+                maintenance: true,
             },
             pending_connector(),
         );
@@ -3507,6 +3609,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3558,6 +3661,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3688,6 +3792,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3842,6 +3947,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3958,6 +4064,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -4032,6 +4139,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );

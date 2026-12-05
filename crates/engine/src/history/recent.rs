@@ -1,0 +1,514 @@
+use super::{FileFingerprint, Source, emit_event_search_text, event_search_text, load};
+use chrono::{DateTime, Utc};
+use hl_core::{AgentEvent, SessionId};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::thread;
+
+const VERSION: u32 = 5;
+const QUERY_CACHE_LIMIT: usize = 8;
+const BLOOM_BYTES: usize = 8 * 1024;
+const BLOOM_BITS: usize = BLOOM_BYTES * 8;
+const BLOOM_HASHES: u64 = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RefreshStats {
+    pub unchanged: usize,
+    pub rebuilt: usize,
+    pub removed: usize,
+}
+
+#[derive(Default)]
+pub struct RecentIndex {
+    entries: HashMap<SessionId, Entry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Entry {
+    source: Source,
+    revision: Revision,
+    bloom: Option<Vec<u16>>,
+    queries: Vec<(String, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Revision {
+    File {
+        len: u64,
+        modified_secs: i64,
+        modified_nanos: u32,
+    },
+    Activity {
+        secs: i64,
+        nanos: u32,
+    },
+    Missing,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    version: u32,
+    entries: Vec<(SessionId, Entry)>,
+}
+
+impl RecentIndex {
+    pub fn load(path: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        let Ok(stored) = bincode::deserialize::<Stored>(&bytes) else {
+            return Self::default();
+        };
+        if stored.version != VERSION {
+            return Self::default();
+        }
+        let entries = stored
+            .entries
+            .into_iter()
+            .filter(|(_, entry)| entry.bloom.as_ref().is_none_or(|bits| !bits.is_empty()))
+            .collect();
+        Self { entries }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(parent)?;
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect();
+        entries.sort_by_key(|(id, _)| *id);
+        let stored = Stored {
+            version: VERSION,
+            entries,
+        };
+        let bytes = bincode::serialize(&stored).map_err(std::io::Error::other)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        use std::io::Write as _;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(path)
+            .map_err(|error| error.error)
+            .map(|_| ())
+    }
+
+    pub fn refresh(&mut self, found: &[(SessionId, Source, DateTime<Utc>)]) -> RefreshStats {
+        let mut seen = HashSet::with_capacity(found.len());
+        let mut unique = Vec::new();
+        for (session, source, updated_at) in found {
+            if seen.insert(*session) {
+                unique.push((*session, source, *updated_at));
+            }
+        }
+        let before = self.entries.len();
+        self.entries.retain(|session, _| seen.contains(session));
+        let removed = before - self.entries.len();
+        let mut rebuild = Vec::new();
+        for item in unique {
+            let revision = Revision::current(item.1, item.2);
+            if self
+                .entries
+                .get(&item.0)
+                .is_none_or(|entry| entry.source != *item.1 || entry.revision != revision)
+            {
+                rebuild.push(item);
+            }
+        }
+        let rebuilt_count = rebuild.len();
+        let rebuilt: Vec<(SessionId, Entry)> = if rebuild.is_empty() {
+            Vec::new()
+        } else {
+            rebuild
+                .par_iter()
+                .with_min_len(4)
+                .map(|item| (item.0, build_entry(item.1, item.2)))
+                .collect()
+        };
+        for (session, entry) in rebuilt {
+            self.entries.insert(session, entry);
+        }
+        RefreshStats {
+            unchanged: self.entries.len() - rebuilt_count,
+            rebuilt: rebuilt_count,
+            removed,
+        }
+    }
+
+    pub fn candidates(&self, query: &str) -> HashSet<SessionId> {
+        let folded = query.to_lowercase();
+        if folded.len() < 3 {
+            return self.entries.keys().copied().collect();
+        }
+        let bytes = folded.as_bytes();
+        self.entries
+            .iter()
+            .filter_map(|(session, entry)| {
+                let matches = entry
+                    .bloom
+                    .as_ref()
+                    .is_none_or(|bits| bytes.windows(3).all(|gram| bloom_contains(bits, gram)));
+                matches.then_some(*session)
+            })
+            .collect()
+    }
+
+    pub fn count_matches(
+        &mut self,
+        query: &str,
+        candidates: &HashSet<SessionId>,
+        jobs: usize,
+    ) -> Result<(Vec<(SessionId, usize)>, bool), String> {
+        let folded = query.to_lowercase();
+        let mut counts = Vec::new();
+        let mut missing = Vec::new();
+        let mut ordered: Vec<_> = candidates.iter().copied().collect();
+        ordered.sort_unstable();
+        for session in ordered {
+            let Some(entry) = self.entries.get(&session) else {
+                continue;
+            };
+            if let Some((_, count)) = entry.queries.iter().find(|(cached, _)| cached == &folded) {
+                if *count > 0 {
+                    counts.push((session, *count));
+                }
+            } else {
+                missing.push((session, entry.source.clone()));
+            }
+        }
+        let jobs = jobs.clamp(1, 32);
+        let computed = parallel_map(&missing, jobs, |(session, source)| {
+            (*session, count_source_matches(source, &folded))
+        });
+        let mut updated = false;
+        for (session, result) in computed {
+            let count = result.map_err(|error| format!("{session}: {error}"))?;
+            if let Some(entry) = self.entries.get_mut(&session) {
+                if entry.queries.len() >= QUERY_CACHE_LIMIT {
+                    entry.queries.remove(0);
+                }
+                entry.queries.push((folded.clone(), count));
+                updated = true;
+            }
+            if count > 0 {
+                counts.push((session, count));
+            }
+        }
+        counts.sort_unstable();
+        Ok((counts, updated))
+    }
+}
+
+fn parallel_map<T, U>(items: &[T], jobs: usize, map: impl Fn(&T) -> U + Sync) -> Vec<U>
+where
+    T: Sync,
+    U: Send,
+{
+    if items.len() < 2 || jobs == 1 {
+        return items.iter().map(map).collect();
+    }
+    let threads = jobs.min(items.len());
+    let chunk_size = items.len().div_ceil(threads);
+    thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let map = &map;
+                scope.spawn(move || chunk.iter().map(map).collect::<Vec<_>>())
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    })
+}
+
+pub fn count_events(events: &[AgentEvent], query: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| event_search_text(event).to_lowercase().contains(query))
+        .count()
+}
+
+fn count_source_matches(source: &Source, query: &str) -> Result<usize, String> {
+    let events = load(source)?;
+    Ok(count_events(&events, query))
+}
+
+impl Revision {
+    fn current(source: &Source, updated_at: DateTime<Utc>) -> Self {
+        match source {
+            Source::Codex(path) | Source::Claude(path) => {
+                FileFingerprint::at(path).map_or(Self::Missing, |fingerprint| Self::File {
+                    len: fingerprint.len,
+                    modified_secs: fingerprint.modified_secs,
+                    modified_nanos: fingerprint.modified_nanos,
+                })
+            }
+            Source::Devin { .. } => Self::Activity {
+                secs: updated_at.timestamp(),
+                nanos: updated_at.timestamp_subsec_nanos(),
+            },
+        }
+    }
+}
+
+struct BloomWriter {
+    bits: Vec<u64>,
+    len: usize,
+    first: u64,
+}
+
+impl BloomWriter {
+    fn new() -> Self {
+        Self {
+            bits: vec![0u64; BLOOM_BYTES / 8],
+            len: 0,
+            first: 0,
+        }
+    }
+
+    fn reset_event(&mut self) {
+        self.len = 0;
+        self.first = 0;
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if text.is_ascii() {
+            for byte in text.bytes() {
+                self.push_byte(byte.to_ascii_lowercase());
+            }
+        }
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        if self.len < 3 {
+            self.first |= u64::from(byte) << (self.len * 8);
+            self.len += 1;
+        } else {
+            self.first = (self.first >> 8) | (u64::from(byte) << 16);
+        }
+        if self.len >= 3 {
+            let first = mix_trigram(self.first);
+            insert_positions(&mut self.bits, first, secondary_hash(first));
+        }
+    }
+
+    fn finish(self) -> Vec<u16> {
+        let mut positions = Vec::new();
+        for (word_index, word) in self.bits.iter().enumerate() {
+            for bit in 0..64 {
+                if word & (1u64 << bit) != 0 {
+                    positions.push((word_index * 64 + bit) as u16);
+                }
+            }
+        }
+        positions
+    }
+}
+
+fn build_entry(source: &Source, updated_at: DateTime<Utc>) -> Entry {
+    let revision = Revision::current(source, updated_at);
+    let bloom = load(source).ok().map(|events| {
+        let mut bloom = BloomWriter::new();
+        for event in &events {
+            bloom.reset_event();
+            let mut non_ascii = false;
+            emit_event_search_text(event, &mut |part| {
+                non_ascii |= !part.is_ascii();
+                bloom.push_text(part);
+            });
+            if non_ascii {
+                let text = event_search_text(event).to_lowercase();
+                for gram in text.as_bytes().windows(3) {
+                    bloom_insert(&mut bloom.bits, gram);
+                }
+            }
+        }
+        bloom.finish()
+    });
+    Entry {
+        source: source.clone(),
+        revision,
+        bloom,
+        queries: Vec::new(),
+    }
+}
+
+fn bloom_insert(bits: &mut [u64], gram: &[u8]) {
+    let (first, second) = gram_hashes(gram);
+    insert_positions(bits, first, second);
+}
+
+fn insert_positions(bits: &mut [u64], first: u64, second: u64) {
+    let mut position = mixed_position(first);
+    let step = mixed_position(second) | 1;
+    for _ in 0..BLOOM_HASHES {
+        bits[position / 64] |= 1u64 << (position % 64);
+        position = position.wrapping_add(step) & (BLOOM_BITS - 1);
+    }
+}
+
+fn bloom_contains(bits: &[u16], gram: &[u8]) -> bool {
+    let (first, second) = gram_hashes(gram);
+    let mut position = mixed_position(first);
+    let step = mixed_position(second) | 1;
+    for _ in 0..BLOOM_HASHES {
+        if bits.binary_search(&(position as u16)).is_err() {
+            return false;
+        }
+        position = position.wrapping_add(step) & (BLOOM_BITS - 1);
+    }
+    true
+}
+
+fn gram_hashes(gram: &[u8]) -> (u64, u64) {
+    let mut packed = 0;
+    for (index, byte) in gram.iter().enumerate() {
+        packed |= u64::from(*byte) << (index * 8);
+    }
+    let first = mix_trigram(packed);
+    (first, secondary_hash(first))
+}
+
+fn mix_trigram(packed: u64) -> u64 {
+    let mixed = packed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    mixed ^ (mixed >> 32)
+}
+
+fn secondary_hash(first: u64) -> u64 {
+    first.rotate_left(27) ^ (first >> 7)
+}
+
+fn mixed_position(hash: u64) -> usize {
+    ((hash ^ (hash >> 32)) as usize) & (BLOOM_BITS - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codex_message(text: &str) -> String {
+        format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{text}\"}}]}}}}\n"
+        )
+    }
+
+    #[test]
+    fn rolling_hashes_match_direct_trigram_hashes() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut text = String::new();
+        for _ in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            text.push((b' ' + (state % 95) as u8) as char);
+        }
+        let mut rolling = BloomWriter::new();
+        rolling.push_text(&text);
+        let mut direct = vec![0u64; BLOOM_BYTES / 8];
+        for gram in text.to_ascii_lowercase().as_bytes().windows(3) {
+            bloom_insert(&mut direct, gram);
+        }
+        assert_eq!(rolling.finish(), {
+            let mut positions = Vec::new();
+            for (word_index, word) in direct.iter().enumerate() {
+                for bit in 0..64 {
+                    if word & (1u64 << bit) != 0 {
+                        positions.push((word_index * 64 + bit) as u16);
+                    }
+                }
+            }
+            positions
+        });
+    }
+
+    #[test]
+    fn cached_candidates_are_a_superset_after_save_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-test.jsonl");
+        std::fs::write(&path, codex_message("a rare cache probe")).unwrap();
+        let source = Source::Codex(path);
+        let session = SessionId::from_u128(42);
+        let updated_at = Utc::now();
+        let cache = dir.path().join("index.bin");
+        let mut index = RecentIndex::default();
+        assert_eq!(
+            index
+                .refresh(&[(session, source.clone(), updated_at)])
+                .rebuilt,
+            1
+        );
+        assert!(index.candidates("cache probe").contains(&session));
+        assert!(!index.candidates("definitely absent").contains(&session));
+        index.save(&cache).unwrap();
+        let mut loaded = RecentIndex::load(&cache);
+        assert!(loaded.candidates("cache probe").contains(&session));
+        assert_eq!(
+            loaded.refresh(&[(session, source, updated_at)]).unchanged,
+            1
+        );
+    }
+
+    #[test]
+    fn exact_match_counts_are_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-test.jsonl");
+        std::fs::write(&path, codex_message("a rare cache probe")).unwrap();
+        let session = SessionId::from_u128(42);
+        let source = Source::Codex(path);
+        let mut index = RecentIndex::default();
+        index.refresh(&[(session, source, Utc::now())]);
+        let candidates = index.candidates("cache probe");
+        let (counts, updated) = index.count_matches("cache probe", &candidates, 1).unwrap();
+        assert_eq!(counts, vec![(session, 1)]);
+        assert!(updated);
+        let (counts, updated) = index.count_matches("cache probe", &candidates, 1).unwrap();
+        assert_eq!(counts, vec![(session, 1)]);
+        assert!(!updated);
+        let absent = index.candidates("definitely absent");
+        let (counts, _) = index
+            .count_matches("definitely absent", &absent, 1)
+            .unwrap();
+        assert!(counts.is_empty());
+    }
+    #[test]
+    fn unicode_lowercase_trigrams_are_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unicode-test.jsonl");
+        std::fs::write(&path, codex_message("\u{212a}ab probe")).unwrap();
+        let source = Source::Codex(path);
+        let session = SessionId::from_u128(42);
+        let mut index = RecentIndex::default();
+        index.refresh(&[(session, source, Utc::now())]);
+        assert!(index.candidates("kab").contains(&session));
+    }
+
+    #[test]
+    fn changed_files_invalidate_cached_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-test.jsonl");
+        std::fs::write(&path, codex_message("a rare cache probe")).unwrap();
+        let session = SessionId::from_u128(42);
+        let source = Source::Codex(path.clone());
+        let mut index = RecentIndex::default();
+        index.refresh(&[(session, source.clone(), Utc::now())]);
+        let candidates = index.candidates("cache probe");
+        let (counts, _) = index.count_matches("cache probe", &candidates, 1).unwrap();
+        assert_eq!(counts, vec![(session, 1)]);
+
+        std::fs::write(
+            &path,
+            codex_message("replacement text without the old needle"),
+        )
+        .unwrap();
+        assert_eq!(index.refresh(&[(session, source, Utc::now())]).rebuilt, 1);
+        assert!(!index.candidates("cache probe").contains(&session));
+    }
+}
