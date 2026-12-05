@@ -259,6 +259,31 @@ impl Transcript {
 
     pub fn apply_owned(&mut self, event: AgentEvent) {
         match event {
+            AgentEvent::UserMessage(text) => {
+                self.revision += 1;
+                self.items.push(Item::User(text));
+            }
+            AgentEvent::TextItemStarted => {
+                self.revision += 1;
+            }
+            AgentEvent::TextDelta(text) => {
+                self.revision += 1;
+                match self.items.last_mut() {
+                    Some(Item::Assistant(existing)) => existing.push_str(&text),
+                    _ => self.items.push(Item::Assistant(text)),
+                }
+            }
+            AgentEvent::ThoughtDelta(text) => {
+                self.revision += 1;
+                match self.items.last_mut() {
+                    Some(Item::Thought(existing)) => existing.push_str(&text),
+                    _ => self.items.push(Item::Thought(text)),
+                }
+            }
+            AgentEvent::TurnEnded(reason) => {
+                self.revision += 1;
+                self.items.push(Item::TurnEnd(reason));
+            }
             AgentEvent::ToolCall(call) => {
                 self.revision += 1;
                 match self.tool_mut(&call.id) {

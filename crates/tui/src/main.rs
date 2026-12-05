@@ -1104,7 +1104,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             continue;
                         };
                         let content =
-                            export::content_as(&events, &meta.title, Some(&meta.cwd), format);
+                            export::content_owned_as(events, &meta.title, Some(&meta.cwd), format);
                         let bytes = content.len();
                         let path = output_dir.join(export::filename(&meta.title, session, format));
                         std::fs::write(&path, &content)?;
@@ -1223,7 +1223,7 @@ async fn run_cli(args: Args) -> Result<()> {
             };
             let _ = engine.commands.send(EngineCommand::Shutdown);
             let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
-            let content = export::content_as(&events, &meta.title, Some(&meta.cwd), format);
+            let content = export::content_owned_as(events, &meta.title, Some(&meta.cwd), format);
             if output.as_os_str() == "-" {
                 print!("{content}");
             } else {

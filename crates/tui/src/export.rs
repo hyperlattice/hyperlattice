@@ -121,6 +121,19 @@ pub fn content_as(
     transcript_content_as(&transcript, title, cwd, format)
 }
 
+pub fn content_owned_as(
+    events: Vec<AgentEvent>,
+    title: &str,
+    cwd: Option<&Path>,
+    format: ExportFormat,
+) -> String {
+    let mut transcript = Transcript::default();
+    for event in events {
+        transcript.apply_owned(event);
+    }
+    transcript_content_as(&transcript, title, cwd, format)
+}
+
 pub fn content(events: &[AgentEvent], title: &str, cwd: Option<&Path>, path: &Path) -> String {
     content_as(events, title, cwd, ExportFormat::from_path(path))
 }
