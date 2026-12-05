@@ -202,6 +202,15 @@ def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, wor
         return f"capture contained a non-final row with a width other than {cols}"
     if len(lines[-1]) != expected_last:
         return f'final row width {len(lines[-1])} != {expected_last}'
+    if workload == 'mixed':
+        alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        end = bytes_per_pane
+        for line in reversed(lines):
+            start = end - len(line)
+            expected = ''.join(alphabet[(start + index) % len(alphabet)] for index in range(len(line)))
+            if line != expected:
+                return 'capture did not contain the exact mixed byte stream in terminal order'
+            end = start
     return None
 
 def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload):
