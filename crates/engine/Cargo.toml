@@ -10,10 +10,12 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+bincode.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 form_urlencoded.workspace = true
 hl-core.workspace = true
+lz4_flex.workspace = true
 memchr.workspace = true
 open.workspace = true
 rayon.workspace = true

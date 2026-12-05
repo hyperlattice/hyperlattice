@@ -2054,6 +2054,7 @@ fn start_global_search(state: &mut AppState, query: &str) -> Vec<Action> {
         Action::Effect(Effect::Engine(EngineCommand::SearchHistory {
             query: query.to_owned(),
             limit: 200,
+            jobs: None,
         })),
     ]
 }
@@ -5062,6 +5063,7 @@ mod tests {
             updated_at: meta.updated_at,
             title_match: false,
             snippet: Some(snippet.to_owned()),
+            matches: 1,
         }
     }
 
@@ -5081,7 +5083,11 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                Effect::Engine(EngineCommand::SearchHistory { query, limit: 200 })
+                Effect::Engine(EngineCommand::SearchHistory {
+                    query,
+                    limit: 200,
+                    jobs: None,
+                })
                     if query == "needle"
             )),
             "{effects:?}"

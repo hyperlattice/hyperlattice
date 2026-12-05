@@ -220,12 +220,23 @@ fn search_fake_histories(
                 push_event_text(&mut text, event);
             }
             let snippet = search_snippet(&text, &folded);
+            let matches = histories
+                .get(&session.id)
+                .into_iter()
+                .flatten()
+                .map(|event| {
+                    let mut text = String::new();
+                    push_event_text(&mut text, event);
+                    text.to_lowercase().matches(&folded).count()
+                })
+                .sum();
             (title_match || snippet.is_some()).then(|| HistorySearchHit {
                 session: session.id,
                 title: session.title.clone(),
                 updated_at: session.updated_at,
                 title_match,
                 snippet,
+                matches,
             })
         })
         .collect();
@@ -970,7 +981,7 @@ impl World {
                     text: format!("{name} connected via {}.", method.short_label()),
                 }));
             }
-            EngineCommand::SearchHistory { query, limit } => {
+            EngineCommand::SearchHistory { query, limit, .. } => {
                 let hits = search_fake_histories(&self.sessions, &self.histories, &query, limit);
                 self.emit(EngineEvent::HistorySearch { query, hits });
             }
@@ -1460,6 +1471,7 @@ mod tests {
             .send(EngineCommand::SearchHistory {
                 query: "slow allocations".into(),
                 limit: 10,
+                jobs: None,
             })
             .unwrap();
         let EngineEvent::HistorySearch { hits, .. } = next_matching(&mut engine, |event| {

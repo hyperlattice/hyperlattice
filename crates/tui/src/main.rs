@@ -1,9 +1,10 @@
 use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
+#[cfg(test)]
+use hl_core::AgentEvent;
 use hl_core::{
-    AccountId, AgentEvent, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId,
-    ToolContent, UsageState,
+    AccountId, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -124,7 +125,7 @@ enum CliCommand {
         #[arg(
             long,
             default_value_t = 8,
-            help = "Number of transcripts to search at once (1-32)"
+            help = "Number of transcript indexing worker threads (1-32)"
         )]
         jobs: usize,
         #[arg(
@@ -464,38 +465,23 @@ async fn run_cli() -> Result<()> {
                 if !(1..=32).contains(&jobs) {
                     bail!("--jobs must be between 1 and 32");
                 }
-                let mut queue: std::collections::VecDeque<_> = sessions.iter().copied().collect();
-                let mut pending = std::collections::HashSet::new();
-                for _ in 0..jobs {
-                    let Some(session) = queue.pop_front() else {
-                        break;
-                    };
-                    engine.commands.send(EngineCommand::LoadHistory {
-                        session: session.id,
-                    })?;
-                    pending.insert(session.id);
-                }
-                while !pending.is_empty() {
-                    match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                        Ok(Some(EngineEvent::History { session, events })) => {
-                            pending.remove(&session);
-                            let matches = events
-                                .iter()
-                                .filter(|event| event_matches_search(event, &query))
-                                .count();
-                            if matches > 0 {
-                                match_counts.insert(session, matches);
+                engine.commands.send(EngineCommand::SearchHistory {
+                    query: query.clone(),
+                    limit: sessions.len().max(1),
+                    jobs: Some(jobs),
+                })?;
+                loop {
+                    match timeout(Duration::from_secs(60), engine.events.recv()).await {
+                        Ok(Some(EngineEvent::HistorySearch {
+                            query: finished,
+                            hits,
+                        })) if finished == query => {
+                            for hit in hits {
+                                if hit.matches > 0 {
+                                    match_counts.insert(hit.session, hit.matches);
+                                }
                             }
-                            if let Some(next) = queue.pop_front() {
-                                engine
-                                    .commands
-                                    .send(EngineCommand::LoadHistory { session: next.id })?;
-                                pending.insert(next.id);
-                            }
-                        }
-                        Ok(Some(EngineEvent::HistoryError { session, error })) => {
-                            let _ = engine.commands.send(EngineCommand::Shutdown);
-                            bail!("failed to load history for {session}: {error}");
+                            break;
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => bail!("engine stopped while searching sessions"),
@@ -1341,11 +1327,13 @@ async fn run_cli() -> Result<()> {
     runtime::run(engine, paths, live, launch).await
 }
 
+#[cfg(test)]
 fn push_search_text(out: &mut String, text: &str) {
     out.push_str(text);
     out.push('\n');
 }
 
+#[cfg(test)]
 fn diff_search_text(out: &mut String, diff: &hl_core::FileDiff) {
     push_search_text(out, &diff.path.display().to_string());
     if let Some(old) = &diff.old_text {
@@ -1354,12 +1342,13 @@ fn diff_search_text(out: &mut String, diff: &hl_core::FileDiff) {
     push_search_text(out, &diff.new_text);
 }
 
-fn content_search_text(out: &mut String, content: &[ToolContent]) {
+#[cfg(test)]
+fn content_search_text(out: &mut String, content: &[hl_core::ToolContent]) {
     for content in content {
         match content {
-            ToolContent::Text(text) => push_search_text(out, text),
-            ToolContent::Diff(diff) => diff_search_text(out, diff),
-            ToolContent::Terminal(output) => {
+            hl_core::ToolContent::Text(text) => push_search_text(out, text),
+            hl_core::ToolContent::Diff(diff) => diff_search_text(out, diff),
+            hl_core::ToolContent::Terminal(output) => {
                 push_search_text(out, &output.command);
                 push_search_text(out, &output.output);
             }
@@ -1392,6 +1381,7 @@ fn parse_since(value: &str) -> std::result::Result<DateTime<Utc>, String> {
     Ok(Utc::now() - duration)
 }
 
+#[cfg(test)]
 fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
     event_search_text(event)
         .to_lowercase()
@@ -1402,6 +1392,7 @@ fn checking(state: &UsageState) -> bool {
     matches!(state, UsageState::Unavailable(reason) if reason == "Checking usage…")
 }
 
+#[cfg(test)]
 fn event_search_text(event: &AgentEvent) -> String {
     let mut out = String::new();
     match event {

@@ -157,6 +157,8 @@ pub enum EngineCommand {
     SearchHistory {
         query: String,
         limit: usize,
+        #[serde(default)]
+        jobs: Option<usize>,
     },
     OpenInCli {
         session: SessionId,
@@ -209,6 +211,8 @@ pub struct HistorySearchHit {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub title_match: bool,
     pub snippet: Option<String>,
+    #[serde(default)]
+    pub matches: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

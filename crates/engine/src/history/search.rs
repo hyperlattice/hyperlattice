@@ -2,9 +2,10 @@ use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, code
 use chrono::{DateTime, Utc};
 use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const CHECK_WINDOW: u64 = 4096;
@@ -19,15 +20,25 @@ pub struct RefreshStats {
     pub appended: usize,
     pub rebuilt: usize,
     pub removed: usize,
+    pub retitled: usize,
     pub bytes_read: u64,
 }
 
 #[derive(Default)]
 pub struct SearchIndex {
     docs: HashMap<SessionId, Doc>,
+    dirty: HashSet<SessionId>,
+    query_cache: Option<QueryCache>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Incremental narrowing follows fzf's per-query chunk caches: later keystrokes scan only
+// documents that matched the previous prefix, plus anything dirtied since then.
+struct QueryCache {
+    query: String,
+    candidates: HashSet<SessionId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Revision {
     File {
         fingerprint: FileFingerprint,
@@ -39,10 +50,26 @@ enum Revision {
     Missing,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+const FILTER_BITS: usize = 8192;
+const FILTER_WORDS: usize = FILTER_BITS / 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Text {
     original: String,
-    folded: String,
+    filter: Vec<u64>,
+    window: u32,
+    window_len: u8,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self {
+            original: String::new(),
+            filter: vec![0; FILTER_WORDS],
+            window: 0,
+            window_len: 0,
+        }
+    }
 }
 
 impl Text {
@@ -51,21 +78,50 @@ impl Text {
         if text.is_empty() {
             return;
         }
+        for &byte in text.as_bytes() {
+            self.feed(byte);
+        }
+        self.feed(b'\n');
         self.original.push_str(text);
         self.original.push('\n');
-        let start = self.folded.len();
-        self.folded.push_str(text);
-        self.folded.push('\n');
-        self.folded[start..].make_ascii_lowercase();
     }
 
-    fn extend(&mut self, other: Text) {
-        if self.original.is_empty() {
-            *self = other;
-        } else {
-            self.original.push_str(&other.original);
-            self.folded.push_str(&other.folded);
+    fn feed(&mut self, byte: u8) {
+        let byte = byte.to_ascii_lowercase();
+        self.window = ((self.window << 8) | u32::from(byte)) & 0x00ff_ffff;
+        self.window_len = (self.window_len + 1).min(3);
+        if self.window_len == 3 {
+            let mixed = self
+                .window
+                .wrapping_mul(0x9e37_79b1)
+                .rotate_left(13)
+                .wrapping_add(0x85eb_ca6b);
+            let bit = (mixed as usize) & (FILTER_BITS - 1);
+            self.filter[bit / 64] |= 1 << (bit % 64);
         }
+    }
+
+    fn could_contain_ascii(&self, query: &str) -> bool {
+        if query.len() < 3 || self.len() < query.len() {
+            return true;
+        }
+        let mut window = 0u32;
+        let mut window_len = 0u8;
+        for &byte in query.as_bytes() {
+            window = ((window << 8) | u32::from(byte.to_ascii_lowercase())) & 0x00ff_ffff;
+            window_len = (window_len + 1).min(3);
+            if window_len == 3 {
+                let mixed = window
+                    .wrapping_mul(0x9e37_79b1)
+                    .rotate_left(13)
+                    .wrapping_add(0x85eb_ca6b);
+                let bit = (mixed as usize) & (FILTER_BITS - 1);
+                if self.filter[bit / 64] & (1 << (bit % 64)) == 0 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn len(&self) -> usize {
@@ -73,15 +129,157 @@ impl Text {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CompressedBlock {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// Ghostty compresses inactive terminal pages; the same tradeoff fits committed
+// transcript text, which is write-once and only decompressed for candidate documents.
+struct CompressedText {
+    blocks: Vec<CompressedBlock>,
+    filter: Vec<u64>,
+    len: usize,
+    tail: [u8; 2],
+    tail_len: u8,
+}
+
+impl Default for CompressedText {
+    fn default() -> Self {
+        Self {
+            blocks: Vec::new(),
+            filter: vec![0; FILTER_WORDS],
+            len: 0,
+            tail: [0; 2],
+            tail_len: 0,
+        }
+    }
+}
+
+impl CompressedText {
+    fn from_text(text: Text) -> Self {
+        let mut compressed = Self {
+            filter: text.filter.clone(),
+            ..Self::default()
+        };
+        compressed.extend_text(text);
+        compressed
+    }
+
+    fn extend_text(&mut self, text: Text) {
+        if text.original.is_empty() {
+            return;
+        }
+        if self.blocks.is_empty() && self.len == 0 {
+            self.filter = text.filter;
+        } else {
+            for (slot, bits) in self.filter.iter_mut().zip(text.filter) {
+                *slot |= bits;
+            }
+        }
+        let bytes = text.original.as_bytes();
+        if bytes.len() < 2 {
+            for &byte in bytes {
+                self.push_tail(byte, self.len > 0);
+            }
+        } else {
+            if self.len > 0 {
+                for &byte in bytes.iter().take(2) {
+                    self.push_tail(byte, true);
+                }
+            }
+            let tail = &bytes[bytes.len() - 2..];
+            self.tail = [tail[0].to_ascii_lowercase(), tail[1].to_ascii_lowercase()];
+            self.tail_len = 2;
+        }
+        self.len += text.original.len();
+        self.blocks.push(CompressedBlock {
+            bytes: lz4_flex::compress_prepend_size(bytes),
+            len: text.original.len(),
+        });
+    }
+
+    fn push_tail(&mut self, byte: u8, insert_trigram: bool) {
+        let byte = byte.to_ascii_lowercase();
+        if insert_trigram && self.tail_len == 2 {
+            insert_filter_trigram(&mut self.filter, self.tail[0], self.tail[1], byte);
+        }
+        self.tail[0] = self.tail[1];
+        self.tail[1] = byte;
+        self.tail_len = (self.tail_len + 1).min(2);
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn could_contain_ascii(&self, query: &str) -> bool {
+        filter_could_contain(&self.filter, self.len, query)
+    }
+
+    fn materialize(&self) -> String {
+        let mut out = String::with_capacity(self.len);
+        for block in &self.blocks {
+            if let Ok(bytes) = lz4_flex::decompress_size_prepended(&block.bytes)
+                && bytes.len() == block.len
+            {
+                match String::from_utf8(bytes) {
+                    Ok(text) => out.push_str(&text),
+                    Err(error) => out.push_str(&String::from_utf8_lossy(error.as_bytes())),
+                }
+            }
+        }
+        out
+    }
+}
+
+fn trigram_hash(a: u8, b: u8, c: u8) -> usize {
+    let window = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+    (window
+        .wrapping_mul(0x9e37_79b1)
+        .rotate_left(13)
+        .wrapping_add(0x85eb_ca6b) as usize)
+        & (FILTER_BITS - 1)
+}
+
+fn insert_filter_trigram(filter: &mut [u64], a: u8, b: u8, c: u8) {
+    let bit = trigram_hash(a, b, c);
+    filter[bit / 64] |= 1 << (bit % 64);
+}
+
+fn filter_could_contain(filter: &[u64], len: usize, query: &str) -> bool {
+    if query.len() < 3 || len < query.len() {
+        return true;
+    }
+    let mut window = 0u32;
+    let mut window_len = 0u8;
+    for &byte in query.as_bytes() {
+        window = ((window << 8) | u32::from(byte.to_ascii_lowercase())) & 0x00ff_ffff;
+        window_len = (window_len + 1).min(3);
+        if window_len == 3 {
+            let mixed = window
+                .wrapping_mul(0x9e37_79b1)
+                .rotate_left(13)
+                .wrapping_add(0x85eb_ca6b);
+            let bit = (mixed as usize) & (FILTER_BITS - 1);
+            if filter[bit / 64] & (1 << (bit % 64)) == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Doc {
     session: SessionId,
     source: Source,
     title: String,
-    title_folded: String,
     updated_at: DateTime<Utc>,
     revision: Revision,
-    committed: Text,
+    committed: CompressedText,
     pending: Text,
 }
 
@@ -89,6 +287,14 @@ enum Plan<'a> {
     Keep,
     Append(&'a Doc, FileFingerprint),
     Rebuild,
+}
+
+const SEARCH_INDEX_CACHE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct SearchIndexSnapshot {
+    version: u32,
+    docs: Vec<Doc>,
 }
 
 impl SearchIndex {
@@ -102,6 +308,54 @@ impl SearchIndex {
 
     pub fn is_empty(&self) -> bool {
         self.docs.is_empty()
+    }
+
+    pub fn load_cached(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() > 512 * 1024 * 1024 {
+            return None;
+        }
+        let snapshot: SearchIndexSnapshot = bincode::deserialize(&bytes).ok()?;
+        if snapshot.version != SEARCH_INDEX_CACHE_VERSION
+            || snapshot.docs.iter().any(|doc| {
+                doc.committed.filter.len() != FILTER_WORDS
+                    || doc.pending.filter.len() != FILTER_WORDS
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            docs: snapshot
+                .docs
+                .into_iter()
+                .map(|doc| (doc.session, doc))
+                .collect(),
+            dirty: HashSet::new(),
+            query_cache: None,
+        })
+    }
+
+    pub fn save_cached(&self, path: &Path) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let snapshot = SearchIndexSnapshot {
+            version: SEARCH_INDEX_CACHE_VERSION,
+            docs: self.docs.values().cloned().collect(),
+        };
+        let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
+            return;
+        };
+        let mut writer = std::io::BufWriter::new(&mut temporary);
+        if bincode::serialize_into(&mut writer, &snapshot).is_ok()
+            && std::io::Write::flush(&mut writer).is_ok()
+        {
+            drop(writer);
+            let _ = temporary.persist(path);
+        }
     }
 
     pub fn refresh(&mut self, found: &[Found]) -> RefreshStats {
@@ -128,8 +382,12 @@ impl SearchIndex {
                     Plan::Keep => {
                         stats.unchanged = 1;
                         let doc = existing.unwrap();
-                        (doc.title != found.title || doc.updated_at != found.updated_at)
-                            .then(|| retitle(doc.clone(), found))
+                        if doc.title != found.title || doc.updated_at != found.updated_at {
+                            stats.retitled = 1;
+                            Some(retitle(doc.clone(), found))
+                        } else {
+                            None
+                        }
                     }
                     Plan::Append(doc, fingerprint) => {
                         match append(doc, found, fingerprint, &mut stats) {
@@ -155,36 +413,51 @@ impl SearchIndex {
             stats.unchanged += delta.unchanged;
             stats.appended += delta.appended;
             stats.rebuilt += delta.rebuilt;
+            stats.retitled += delta.retitled;
             stats.bytes_read += delta.bytes_read;
             if let Some(doc) = doc {
+                self.dirty.insert(doc.session);
                 self.docs.insert(doc.session, doc);
             }
         }
         stats
     }
 
-    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+    pub fn search(&mut self, query: &str, limit: usize) -> Vec<SearchHit> {
         let query = query.trim();
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
         let matcher = Matcher::new(query);
-        let total: usize = self
-            .docs
-            .values()
+        let narrowed = self.query_cache.as_ref().is_some_and(|cache| {
+            query.len() > cache.query.len() && query.starts_with(&cache.query)
+        });
+        let docs: Vec<&Doc> = if narrowed {
+            let cache = self.query_cache.as_ref().unwrap();
+            cache
+                .candidates
+                .iter()
+                .chain(&self.dirty)
+                .filter_map(|session| self.docs.get(session))
+                .collect()
+        } else {
+            self.docs.values().collect()
+        };
+        let total: usize = docs
+            .iter()
             .map(|doc| doc.committed.len() + doc.pending.len())
             .sum();
         let mut hits: Vec<SearchHit> = if total >= PARALLEL_SEARCH_BYTES {
-            self.docs
-                .par_iter()
-                .filter_map(|(_, doc)| matcher.hit(doc))
-                .collect()
+            docs.par_iter().filter_map(|doc| matcher.hit(doc)).collect()
         } else {
-            self.docs
-                .values()
-                .filter_map(|doc| matcher.hit(doc))
-                .collect()
+            docs.iter().filter_map(|doc| matcher.hit(doc)).collect()
         };
+        let candidates = hits.iter().map(|hit| hit.session).collect();
+        self.query_cache = Some(QueryCache {
+            query: query.to_owned(),
+            candidates,
+        });
+        self.dirty.clear();
         hits.sort_by(|a, b| {
             b.title_match
                 .cmp(&a.title_match)
@@ -203,7 +476,6 @@ pub fn search_uncached(found: &[Found], query: &str, limit: usize) -> Vec<Search
 }
 
 fn retitle(mut doc: Doc, found: &Found) -> Doc {
-    doc.title_folded = found.title.to_ascii_lowercase();
     doc.title = found.title.clone();
     doc.updated_at = found.updated_at;
     doc
@@ -236,10 +508,9 @@ fn empty_doc(found: &Found, revision: Revision) -> Doc {
         session: found.session_id(),
         source: found.source.clone(),
         title: found.title.clone(),
-        title_folded: found.title.to_ascii_lowercase(),
         updated_at: found.updated_at,
         revision,
-        committed: Text::default(),
+        committed: CompressedText::default(),
         pending: Text::default(),
     }
 }
@@ -249,7 +520,9 @@ fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
         Source::Devin { db, id } => {
             let mut doc = empty_doc(found, Revision::Activity(found.updated_at));
             if let Ok(builder) = devin::load(db, id) {
-                push_events(&mut doc.committed, &builder.events);
+                let mut committed = Text::default();
+                push_events(&mut committed, &builder.events);
+                doc.committed = CompressedText::from_text(committed);
             }
             doc
         }
@@ -258,23 +531,25 @@ fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
                 return empty_doc(found, Revision::Missing);
             };
             let mut doc = empty_doc(found, Revision::Missing);
-            match read_from(path, 0, fingerprint.len) {
-                Some(bytes) => {
-                    stats.bytes_read += bytes.len() as u64;
-                    let (committed, pending, consumed) = index_lines(&found.source, &bytes);
-                    doc.committed = committed;
+            match index_file(&found.source, path) {
+                Some((committed, pending, consumed, read)) => {
+                    stats.bytes_read += read as u64;
+                    doc.committed = CompressedText::from_text(committed);
                     doc.pending = pending;
                     let offset = consumed as u64;
-                    doc.revision = Revision::File {
-                        fingerprint,
-                        offset,
-                        head: window_hash(&bytes[..consumed], 0, offset.min(CHECK_WINDOW)),
-                        boundary: window_hash(
-                            &bytes[..consumed],
-                            offset.saturating_sub(CHECK_WINDOW),
+                    let head_end = offset.min(CHECK_WINDOW);
+                    let boundary_start = offset.saturating_sub(CHECK_WINDOW);
+                    let head = file_window_hash(path, 0, head_end);
+                    let boundary = file_window_hash(path, boundary_start, offset);
+                    if let (Some(head), Some(boundary)) = (head, boundary) {
+                        stats.bytes_read += head_end + (offset - boundary_start);
+                        doc.revision = Revision::File {
+                            fingerprint,
                             offset,
-                        ),
-                    };
+                            head,
+                            boundary,
+                        };
+                    }
                 }
                 None => doc.revision = Revision::Missing,
             }
@@ -330,7 +605,7 @@ fn append(
     stats.bytes_read += tail.len() as u64;
     let (committed, pending, consumed) = index_lines(&found.source, &tail);
     let mut next = retitle(doc.clone(), found);
-    next.committed.extend(committed);
+    next.committed.extend_text(committed);
     next.pending = pending;
     let new_offset = offset + consumed as u64;
     let boundary = if consumed as u64 >= CHECK_WINDOW {
@@ -367,14 +642,67 @@ fn append(
     Some(next)
 }
 
-fn read_from(path: &Path, start: u64, end: u64) -> Option<Vec<u8>> {
+// Stream lines instead of mapping or loading whole transcripts, matching ripgrep's
+// default searcher behavior and bounding memory for very large single files.
+fn index_file(source: &Source, path: &Path) -> Option<(Text, Text, usize, usize)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut committed = Text::default();
+    let mut pending = Text::default();
+    let mut consumed = 0usize;
+    let mut read = 0usize;
+    loop {
+        let step = {
+            let buffer = reader.fill_buf().ok()?;
+            if buffer.is_empty() {
+                break;
+            }
+            if let Some(end) = memchr::memchr(b'\n', buffer) {
+                if line.is_empty() {
+                    if !too_long {
+                        index_line(source, &buffer[..end], &mut committed);
+                    }
+                } else {
+                    if !too_long && line.len() + end <= MAX_HISTORY_LINE_BYTES {
+                        line.extend_from_slice(&buffer[..end]);
+                        index_line(source, &line, &mut committed);
+                    }
+                    line.clear();
+                }
+                too_long = false;
+                (end + 1, true)
+            } else {
+                if !too_long {
+                    if line.len() + buffer.len() > MAX_HISTORY_LINE_BYTES {
+                        too_long = true;
+                        line.clear();
+                    } else {
+                        line.extend_from_slice(buffer);
+                    }
+                }
+                (buffer.len(), false)
+            }
+        };
+        reader.consume(step.0);
+        read += step.0;
+        if step.1 {
+            consumed += step.0;
+        }
+    }
+    if !line.is_empty() && !too_long {
+        index_line(source, &line, &mut pending);
+    }
+    Some((committed, pending, consumed, read))
+}
+
+fn file_window_hash(path: &Path, start: u64, end: u64) -> Option<u64> {
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::with_capacity(end.saturating_sub(start) as usize);
-    file.take(end.saturating_sub(start))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(bytes)
+    let mut bytes = vec![0; end.saturating_sub(start) as usize];
+    file.read_exact(&mut bytes).ok()?;
+    Some(window_hash(&bytes, 0, bytes.len() as u64))
 }
 
 fn window_hash(bytes: &[u8], start: u64, end: u64) -> u64 {
@@ -470,41 +798,70 @@ fn push_content(out: &mut Text, content: &[ToolContent]) {
 }
 
 enum Matcher {
-    Ascii(Box<memchr::memmem::Finder<'static>>),
+    Ascii {
+        query: String,
+        finder: Box<memchr::memmem::Finder<'static>>,
+    },
     Unicode(String),
 }
 
 impl Matcher {
     fn new(query: &str) -> Self {
         if query.is_ascii() {
-            Self::Ascii(Box::new(
-                memchr::memmem::Finder::new(query.to_ascii_lowercase().as_bytes()).into_owned(),
-            ))
+            let query = query.to_ascii_lowercase();
+            let finder = Box::new(memchr::memmem::Finder::new(query.as_bytes()).into_owned());
+            Self::Ascii { query, finder }
         } else {
             Self::Unicode(query.to_lowercase())
         }
     }
 
     fn hit(&self, doc: &Doc) -> Option<SearchHit> {
-        let (title_match, snippet) = match self {
-            Self::Ascii(finder) => {
-                let title_match = finder.find(doc.title_folded.as_bytes()).is_some();
-                let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    finder
-                        .find(text.folded.as_bytes())
-                        .map(|at| snippet(&text.original, at, finder.needle().len()))
-                });
-                (title_match, snippet)
+        let (title_match, snippet, matches) = match self {
+            Self::Ascii { query, finder } => {
+                let title_match = doc.title.to_ascii_lowercase().contains(query);
+                let mut matches = 0;
+                let mut first_snippet = None;
+                let mut scan = |original: &str| {
+                    let folded = original.to_ascii_lowercase();
+                    let mut first = None;
+                    let mut offset = 0;
+                    while let Some(found) = finder.find(&folded.as_bytes()[offset..]) {
+                        let at = offset + found;
+                        first.get_or_insert(at);
+                        matches += 1;
+                        offset = at + query.len().max(1);
+                    }
+                    if first_snippet.is_none() {
+                        first_snippet = first.map(|at| snippet(original, at, query.len()));
+                    }
+                };
+                if doc.committed.could_contain_ascii(query) {
+                    let committed = doc.committed.materialize();
+                    scan(&committed);
+                }
+                if doc.pending.could_contain_ascii(query) {
+                    scan(&doc.pending.original);
+                }
+                (title_match, first_snippet, matches)
             }
             Self::Unicode(query) => {
                 let title_match = doc.title.to_lowercase().contains(query.as_str());
-                let snippet = [&doc.committed, &doc.pending].into_iter().find_map(|text| {
-                    let lowered = text.original.to_lowercase();
-                    lowered
-                        .find(query.as_str())
-                        .map(|at| snippet(&lowered, at, query.len()))
-                });
-                (title_match, snippet)
+                let mut matches = 0;
+                let mut first_snippet = None;
+                let mut scan = |original: &str| {
+                    let lowered = original.to_lowercase();
+                    matches += lowered.matches(query.as_str()).count();
+                    if first_snippet.is_none() {
+                        first_snippet = lowered
+                            .find(query.as_str())
+                            .map(|at| snippet(&lowered, at, query.len()));
+                    }
+                };
+                let committed = doc.committed.materialize();
+                scan(&committed);
+                scan(&doc.pending.original);
+                (title_match, first_snippet, matches)
             }
         };
         (title_match || snippet.is_some()).then(|| SearchHit {
@@ -513,6 +870,7 @@ impl Matcher {
             updated_at: doc.updated_at,
             title_match,
             snippet,
+            matches,
         })
     }
 }
@@ -646,7 +1004,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_matches_uncached(index: &SearchIndex, found: &[Found], queries: &[&str]) {
+    fn assert_matches_uncached(index: &mut SearchIndex, found: &[Found], queries: &[&str]) {
         for query in queries {
             assert_eq!(
                 index.search(query, 1000),
@@ -659,6 +1017,20 @@ mod tests {
     fn append_to(path: &Path, text: &str) {
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn compressed_text_roundtrips_and_indexes_append_boundaries() {
+        let mut first = Text::default();
+        first.push("alpha end");
+        let mut second = Text::default();
+        second.push("start omega");
+        let mut compressed = CompressedText::from_text(first);
+        compressed.extend_text(second);
+        assert_eq!(compressed.blocks.len(), 2);
+        assert_eq!(compressed.materialize(), "alpha end\nstart omega\n");
+        assert!(compressed.could_contain_ascii("d\nst"));
+        assert!(!compressed.could_contain_ascii("d\nsx"));
     }
 
     #[test]
@@ -680,6 +1052,23 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_index_roundtrips_without_rereading_transcripts() {
+        let fixture = fixture(3);
+        let mut index = SearchIndex::new();
+        index.refresh(&fixture.found);
+        let path = fixture._dir.path().join("search-index.bin");
+        index.save_cached(&path);
+        let mut loaded = SearchIndex::load_cached(path.as_path()).unwrap();
+        let stats = loaded.refresh(&fixture.found);
+        assert_eq!(stats.unchanged, 6);
+        assert_eq!(stats.bytes_read, 0);
+        assert_eq!(
+            loaded.search("retry loop 1", 10),
+            index.search("retry loop 1", 10)
+        );
+    }
+
+    #[test]
     fn unchanged_files_are_not_read_again() {
         let fixture = fixture(4);
         let mut index = SearchIndex::new();
@@ -687,7 +1076,7 @@ mod tests {
         let stats = index.refresh(&fixture.found);
         assert_eq!(stats.unchanged, 8);
         assert_eq!(stats.bytes_read, 0);
-        assert_matches_uncached(&index, &fixture.found, &["retry", "answer 2", "chat"]);
+        assert_matches_uncached(&mut index, &fixture.found, &["retry", "answer 2", "chat"]);
     }
 
     #[test]
@@ -705,7 +1094,7 @@ mod tests {
         assert_eq!(stats.unchanged, 6);
         assert_eq!(index.search("brand new needle", 10).len(), 2);
         assert_matches_uncached(
-            &index,
+            &mut index,
             &found,
             &["brand new needle", "retry", "answer", "chat 1", "cargo"],
         );
@@ -723,13 +1112,13 @@ mod tests {
         let found = refound(&fixture.found);
         index.refresh(&found);
         assert!(index.search("streamed half", 10).is_empty());
-        assert_matches_uncached(&index, &found, &["streamed half", "retry"]);
+        assert_matches_uncached(&mut index, &found, &["streamed half", "retry"]);
         append_to(path, second.trim_end_matches('\n'));
         let found = refound(&fixture.found);
         let stats = index.refresh(&found);
         assert_eq!(stats.appended, 1);
         assert_eq!(index.search("streamed half", 10).len(), 1);
-        assert_matches_uncached(&index, &found, &["streamed half", "retry"]);
+        assert_matches_uncached(&mut index, &found, &["streamed half", "retry"]);
         append_to(
             path,
             &format!("\n{}", codex_line("user", "after the newline")),
@@ -737,7 +1126,7 @@ mod tests {
         let found = refound(&fixture.found);
         index.refresh(&found);
         assert_eq!(index.search("after the newline", 10).len(), 1);
-        assert_matches_uncached(&index, &found, &["streamed half", "after the newline"]);
+        assert_matches_uncached(&mut index, &found, &["streamed half", "after the newline"]);
     }
 
     #[test]
@@ -757,7 +1146,11 @@ mod tests {
         assert!(index.search("retry loop 0", 10).is_empty());
         assert!(index.search("claude answer 0", 10).is_empty());
         assert_eq!(index.search("rewritten from scratch", 10).len(), 1);
-        assert_matches_uncached(&index, &found, &["rewritten", "short", "retry", "answer"]);
+        assert_matches_uncached(
+            &mut index,
+            &found,
+            &["rewritten", "short", "retry", "answer"],
+        );
     }
 
     #[test]
@@ -779,7 +1172,7 @@ mod tests {
         let stats = index.refresh(&found);
         assert_eq!(stats.rebuilt, 1);
         assert_matches_uncached(
-            &index,
+            &mut index,
             &found,
             &["swapped line", "filler line 0199", "appended"],
         );
@@ -796,7 +1189,7 @@ mod tests {
         assert_eq!(stats.removed, 1);
         assert_eq!(index.len(), 5);
         assert!(index.search("retry loop 0", 10).is_empty());
-        assert_matches_uncached(&index, &found, &["retry", "chat"]);
+        assert_matches_uncached(&mut index, &found, &["retry", "chat"]);
     }
 
     #[test]
@@ -835,7 +1228,7 @@ mod tests {
         }];
         assert_eq!(index.refresh(&second).rebuilt, 1);
         assert_eq!(index.search("second draft", 10).len(), 1);
-        assert_matches_uncached(&index, &second, &["draft", "plan"]);
+        assert_matches_uncached(&mut index, &second, &["draft", "plan"]);
     }
 
     #[test]

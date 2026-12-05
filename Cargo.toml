@@ -21,6 +21,7 @@ hl-engine = { path = "crates/engine" }
 
 arboard = "3.7"
 base64 = "0.23"
+bincode = "1.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
@@ -30,6 +31,7 @@ dirs = "7"
 futures-util = { version = "0.3", default-features = false }
 form_urlencoded = "1.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
+lz4_flex = "0.14"
 memchr = "2.7"
 nucleo-matcher = "0.3"
 open = "5"
