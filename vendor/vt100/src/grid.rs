@@ -577,6 +577,33 @@ impl Grid {
         }
     }
 
+    fn push_compressed_scrollback(&mut self, archived: crate::row::Row) {
+        let mut push_entry = true;
+        if let Some(previous) = self.scrollback.back_mut() {
+            if previous.scrollback_run_len() < usize::from(u16::MAX)
+                && previous.same_contents(&archived)
+            {
+                previous.extend_scrollback_run();
+                push_entry = false;
+            }
+        }
+        if push_entry {
+            self.scrollback.push_back(archived);
+        }
+        self.scrollback_row_count += 1;
+        if self.scrollback_row_count > self.scrollback_len {
+            self.scrollback_row_count -= 1;
+            let evict_entry = {
+                let front = self.scrollback.front_mut().unwrap();
+                front.shrink_scrollback_run();
+                front.scrollback_run_len() == 0
+            };
+            if evict_entry {
+                self.scrollback.pop_front();
+            }
+        }
+    }
+
     pub fn scroll_up(&mut self, count: u16) {
         let top = usize::from(self.scroll_top);
         let bottom = usize::from(self.scroll_bottom);
@@ -593,10 +620,22 @@ impl Grid {
         let first_removed = bottom + 1 - count;
         if keep_scrollback {
             for index in first_removed..=bottom {
+                let fast_archived = {
+                    let row = &mut self.rows[index];
+                    row.compress();
+                    row.repeated_plain_archive()
+                };
+                if let Some(archived) = fast_archived {
+                    self.push_compressed_scrollback(archived);
+                    let row = &mut self.rows[index];
+                    row.resize(self.size.cols, crate::Cell::new());
+                    row.clear(crate::attrs::Attrs::default());
+                    continue;
+                }
                 let placeholder = self.new_row();
-                let mut removed = std::mem::replace(&mut self.rows[index], placeholder);
-                removed.compress();
-                let (archived, mut reused) = crate::row::Row::archive_uniform(removed);
+                let removed = std::mem::replace(&mut self.rows[index], placeholder);
+                let archived = crate::row::Row::archive_uncompressed(removed);
+                let mut reused = None;
                 let mut push_entry = None;
                 if let Some(previous) = self.scrollback.back_mut() {
                     if previous.scrollback_run_len() < usize::from(u16::MAX)

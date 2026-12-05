@@ -184,36 +184,28 @@ impl Row {
         }
     }
 
-    // Archive a plain row in compressed form when possible. Uniform rows do
-    // not need a backing allocation. The caller can reuse the returned row
-    // allocation immediately, so steady-state scrolling does not introduce
-    // allocation churn; it is responsible for clearing that row before drawing.
-    pub(crate) fn archive_uniform(row: Self) -> (Self, Option<Self>) {
-        let repeated = match &row.storage {
+    pub(crate) fn repeated_plain_archive(&self) -> Option<Self> {
+        let repeated = match &self.storage {
             RowStorage::Plain(bytes) if !bytes.is_empty() && bytes[0] != 0 => {
                 (bytes.len() == 1 || bytes[1..] == bytes[..bytes.len() - 1])
                     .then_some(bytes[0])
             }
             _ => None,
-        };
-        let Some(byte) = repeated else {
-            let mut row = row;
-            row.scrollback_run_len = 1;
-            return (row, None);
-        };
-        let cols = row.cols();
-        let wrapped = row.wrapped;
-        (
-            Self {
-                storage: RowStorage::RepeatedPlain(byte, cols),
-                wrapped,
-                dirty: false,
-                fresh_len: cols,
-                plain: true,
-                scrollback_run_len: 1,
-            },
-            Some(row),
-        )
+        }?;
+        let cols = self.cols();
+        Some(Self {
+            storage: RowStorage::RepeatedPlain(repeated, cols),
+            wrapped: self.wrapped,
+            dirty: false,
+            fresh_len: cols,
+            plain: true,
+            scrollback_run_len: 1,
+        })
+    }
+
+    pub(crate) fn archive_uncompressed(mut row: Self) -> Self {
+        row.scrollback_run_len = 1;
+        row
     }
 
     pub(crate) fn scrollback_run_len(&self) -> usize {
