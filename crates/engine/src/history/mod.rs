@@ -1037,7 +1037,7 @@ fn ascii_scan_raw_line(bytes: &[u8], needle: &[u8]) -> RawLineScan {
     let Some((&first, rest)) = needle.split_first() else {
         return RawLineScan::MayMatch;
     };
-    if memchr::memchr(b'<', bytes).is_some() || memchr::memmem::find(bytes, b"\\u").is_some() {
+    if memchr::memmem::find(bytes, b"\\u").is_some() {
         return RawLineScan::Fallback;
     }
     if let Some(&second) = rest.first() {
@@ -1045,32 +1045,39 @@ fn ascii_scan_raw_line(bytes: &[u8], needle: &[u8]) -> RawLineScan {
         let upper = first.to_ascii_uppercase();
         let mut offset = 0;
         let mut pair_found = false;
-        while let Some(found) = memchr::memchr2(lower, upper, &bytes[offset..]) {
+        while let Some(found) = memchr::memchr3(lower, upper, b'<', &bytes[offset..]) {
             let start = offset + found;
+            if bytes[start] == b'<' {
+                return RawLineScan::Fallback;
+            }
             let mut next = start + 1;
             while bytes.get(next) == Some(&b'*') {
                 next += 1;
             }
-            if bytes
-                .get(next)
-                .is_some_and(|byte| byte.eq_ignore_ascii_case(&second))
+            if !pair_found
+                && bytes
+                    .get(next)
+                    .is_some_and(|byte| byte.eq_ignore_ascii_case(&second))
             {
                 pair_found = true;
-                break;
             }
             offset = start + 1;
         }
         if !pair_found {
             return RawLineScan::NoMatch;
         }
-    } else if memchr::memchr2(
-        first.to_ascii_lowercase(),
-        first.to_ascii_uppercase(),
-        bytes,
-    )
-    .is_none()
-    {
-        return RawLineScan::NoMatch;
+    } else {
+        let Some(start) = memchr::memchr3(
+            first.to_ascii_lowercase(),
+            first.to_ascii_uppercase(),
+            b'<',
+            bytes,
+        ) else {
+            return RawLineScan::NoMatch;
+        };
+        if bytes[start] == b'<' {
+            return RawLineScan::Fallback;
+        }
     }
     let mut offset = 0;
     while let Some(found) = memchr::memchr3(
