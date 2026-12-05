@@ -960,31 +960,6 @@ fn lines<T: DeserializeOwned>(
     }))
 }
 
-fn ascii_case_insensitive_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some((&first, rest)) = needle.split_first() else {
-        return true;
-    };
-    let mut offset = 0;
-    while let Some(found) = memchr::memchr2(
-        first.to_ascii_lowercase(),
-        first.to_ascii_uppercase(),
-        &haystack[offset..],
-    ) {
-        let start = offset + found;
-        let end = start + needle.len();
-        if end <= haystack.len()
-            && haystack[start + 1..end]
-                .iter()
-                .zip(rest)
-                .all(|(byte, wanted)| byte.eq_ignore_ascii_case(wanted))
-        {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
 fn ascii_bytes_equal(left: u8, right: u8) -> bool {
     left.eq_ignore_ascii_case(&right)
 }
@@ -1003,26 +978,38 @@ fn ascii_match_at_starless(bytes: &[u8], start: usize, needle: &[u8]) -> bool {
     true
 }
 
-fn ascii_line_may_match_without_stars(bytes: &[u8], needle: &[u8]) -> bool {
-    if memchr::memmem::find(bytes, b"**").is_none() {
-        return false;
+enum RawLineScan {
+    NoMatch,
+    MayMatch,
+    Fallback,
+}
+
+fn ascii_scan_raw_line(bytes: &[u8], needle: &[u8]) -> RawLineScan {
+    if !bytes.is_ascii() {
+        return RawLineScan::Fallback;
     }
-    let first = needle[0];
+    let Some((&first, _)) = needle.split_first() else {
+        return RawLineScan::MayMatch;
+    };
     let mut offset = 0;
-    while let Some(found) = memchr::memchr2(
+    while let Some(found) = memchr::memchr3(
+        b'\\',
         first.to_ascii_lowercase(),
         first.to_ascii_uppercase(),
         &bytes[offset..],
     ) {
         let start = offset + found;
-        if ascii_match_at_starless(bytes, start, needle) {
-            return true;
+        if bytes[start] == b'\\' {
+            if bytes.get(start + 1).is_none_or(|byte| *byte == b'u') {
+                return RawLineScan::Fallback;
+            }
+        } else if ascii_match_at_starless(bytes, start, needle) {
+            return RawLineScan::MayMatch;
         }
         offset = start + 1;
     }
-    false
+    RawLineScan::NoMatch
 }
-
 pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
     if query.len() > 1024
         || !query.bytes().all(|byte| {
@@ -1077,16 +1064,11 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
                 if line.len() > MAX_HISTORY_LINE_BYTES {
                     return (false, false);
                 }
-                if line.iter().any(|byte| !byte.is_ascii())
-                    || memchr::memmem::find(line, b"\\u").is_some()
-                {
-                    return (false, true);
+                match ascii_scan_raw_line(line, &needle) {
+                    RawLineScan::NoMatch => (false, false),
+                    RawLineScan::MayMatch => (true, false),
+                    RawLineScan::Fallback => (false, true),
                 }
-                (
-                    ascii_case_insensitive_contains(line, &needle)
-                        || ascii_line_may_match_without_stars(line, &needle),
-                    false,
-                )
             };
             if buffer.is_empty() {
                 if fragment.is_empty() {
@@ -1216,14 +1198,46 @@ fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
     };
-    let mut reader = BufReader::new(file.take(HEADER_BYTES));
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(HEADER_BYTES));
+    let mut fragment = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) if inspect(&line) => {}
-            Ok(_) => break,
+        let mut consume = 0;
+        let mut stop = false;
+        let mut end = false;
+        {
+            let buffer = match reader.fill_buf() {
+                Ok(buffer) => buffer,
+                Err(_) => break,
+            };
+            let mut inspect_line = |line: &[u8]| match std::str::from_utf8(line) {
+                Ok(line) => !inspect(line),
+                Err(_) => true,
+            };
+            if buffer.is_empty() {
+                if !fragment.is_empty() {
+                    stop = inspect_line(&fragment);
+                }
+                end = true;
+            } else if let Some(newline) = memchr::memchr(b'\n', buffer) {
+                consume = newline + 1;
+                let chunk = &buffer[..consume];
+                if fragment.is_empty() {
+                    stop = inspect_line(chunk);
+                } else {
+                    append_capped(&mut fragment, chunk);
+                    stop = inspect_line(&fragment);
+                    fragment.clear();
+                }
+            } else {
+                consume = buffer.len();
+                append_capped(&mut fragment, buffer);
+            }
+        }
+        if consume > 0 {
+            reader.consume(consume);
+        }
+        if stop || end {
+            break;
         }
     }
 }
