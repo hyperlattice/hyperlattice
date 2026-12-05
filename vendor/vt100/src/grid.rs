@@ -717,17 +717,15 @@ impl Grid {
 
     pub fn col_wrap(&mut self, width: u16, wrap: bool) {
         if self.pos.col > self.size.cols - width {
-            let mut prev_pos = self.pos;
+            let row = self.pos.row;
             self.pos.col = 0;
-            let scrolled = self.row_inc_scroll(1);
-            prev_pos.row -= scrolled;
-            let new_pos = self.pos;
-            self.drawing_row_mut(prev_pos.row)
-                // we assume self.pos.row is always valid, and so prev_pos.row
-                // must be valid because it is always less than or equal to
-                // self.pos.row
-                .unwrap()
-                .wrap(wrap && prev_pos.row + 1 == new_pos.row);
+            // Mark the row before scrolling: when the terminal is only one row
+            // high the row moves directly into scrollback, so adjusting its
+            // position after scrolling would underflow.
+            if let Some(row) = self.drawing_row_mut(row) {
+                row.wrap(wrap);
+            }
+            self.row_inc_scroll(1);
         }
     }
 

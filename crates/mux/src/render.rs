@@ -549,6 +549,19 @@ mod tests {
     }
 
     #[test]
+    fn one_row_terminal_scrolling_does_not_panic() {
+        let mut parser = vt100::Parser::new(1, 3, 10);
+        parser.process(b"abcdef");
+        assert_eq!(capture_text(parser.screen(), false, false), "abc\ndef\n");
+        assert_eq!(capture_text(parser.screen(), false, true), "abcdef\n");
+
+        let mut narrow = vt100::Parser::new(2, 1, 10);
+        narrow.process(b"row3");
+        assert_eq!(capture_text(narrow.screen(), false, false), "r\no\nw\n3\n");
+        assert_eq!(capture_text(narrow.screen(), false, true), "row3\n");
+    }
+
+    #[test]
     fn printable_fast_path_is_chunking_invariant() {
         let mut input = vec![b'x'; 2000];
         input.extend_from_slice(b"\r\n\x1b[1;32mok\x1b[m rest");
