@@ -305,81 +305,85 @@ pub fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
 
 pub fn event_search_text(event: &AgentEvent) -> String {
     let mut out = String::new();
+    append_event_search_text(&mut out, event);
+    out
+}
+
+pub fn append_event_search_text(out: &mut String, event: &AgentEvent) {
     match event {
         AgentEvent::UserMessage(text)
         | AgentEvent::TextDelta(text)
         | AgentEvent::ThoughtDelta(text)
-        | AgentEvent::StatusNote(text) => push_search_text(&mut out, text),
+        | AgentEvent::StatusNote(text) => push_search_text(out, text),
         AgentEvent::ToolCall(call) => {
-            push_search_text(&mut out, &call.title);
-            content_search_text(&mut out, &call.content);
+            push_search_text(out, &call.title);
+            content_search_text(out, &call.content);
         }
         AgentEvent::ToolUpdate(update) => {
             if let Some(title) = &update.title {
-                push_search_text(&mut out, title);
+                push_search_text(out, title);
             }
             if let Some(content) = &update.content {
-                content_search_text(&mut out, content);
+                content_search_text(out, content);
             }
         }
-        AgentEvent::Diff(diff) => diff_search_text(&mut out, diff),
+        AgentEvent::Diff(diff) => diff_search_text(out, diff),
         AgentEvent::Plan(items) => {
             for item in items {
-                push_search_text(&mut out, &item.content);
+                push_search_text(out, &item.content);
             }
         }
         AgentEvent::PlanProposal(proposal) => {
-            push_search_text(&mut out, &proposal.title);
-            push_search_text(&mut out, &proposal.summary);
+            push_search_text(out, &proposal.title);
+            push_search_text(out, &proposal.summary);
             for step in &proposal.steps {
-                push_search_text(&mut out, &step.content);
+                push_search_text(out, &step.content);
             }
         }
         AgentEvent::PermissionRequest { title, options, .. } => {
-            push_search_text(&mut out, title);
+            push_search_text(out, title);
             for option in options {
-                push_search_text(&mut out, &option.id);
-                push_search_text(&mut out, &option.label);
+                push_search_text(out, &option.id);
+                push_search_text(out, &option.label);
             }
         }
-        AgentEvent::PermissionResolved { option, .. } => push_search_text(&mut out, option),
+        AgentEvent::PermissionResolved { option, .. } => push_search_text(out, option),
         AgentEvent::QuestionRequest {
             title, questions, ..
         } => {
-            push_search_text(&mut out, title);
+            push_search_text(out, title);
             for question in questions {
-                push_search_text(&mut out, &question.header);
-                push_search_text(&mut out, &question.question);
+                push_search_text(out, &question.header);
+                push_search_text(out, &question.question);
                 for option in &question.options {
-                    push_search_text(&mut out, &option.label);
-                    push_search_text(&mut out, &option.description);
+                    push_search_text(out, &option.label);
+                    push_search_text(out, &option.description);
                 }
             }
         }
         AgentEvent::SubagentUpdate(info) => {
-            push_search_text(&mut out, &info.id);
-            push_search_text(&mut out, &info.title);
-            push_search_text(&mut out, &info.kind);
-            push_search_text(&mut out, &info.summary);
+            push_search_text(out, &info.id);
+            push_search_text(out, &info.title);
+            push_search_text(out, &info.kind);
+            push_search_text(out, &info.summary);
         }
         AgentEvent::ReviewResult(result) => {
-            push_search_text(&mut out, &result.overall_correctness);
-            push_search_text(&mut out, &result.overall_explanation);
+            push_search_text(out, &result.overall_correctness);
+            push_search_text(out, &result.overall_explanation);
             for finding in &result.findings {
-                push_search_text(&mut out, &finding.title);
-                push_search_text(&mut out, &finding.body);
-                push_search_text(&mut out, &finding.path.display().to_string());
+                push_search_text(out, &finding.title);
+                push_search_text(out, &finding.body);
+                push_search_text(out, &finding.path.display().to_string());
             }
         }
-        AgentEvent::Compacted { summary, .. } => push_search_text(&mut out, summary),
+        AgentEvent::Compacted { summary, .. } => push_search_text(out, summary),
         AgentEvent::ShellOutput {
             command, output, ..
         } => {
-            push_search_text(&mut out, command);
-            push_search_text(&mut out, output);
+            push_search_text(out, command);
+            push_search_text(out, output);
         }
-        AgentEvent::Error(error) => push_search_text(&mut out, &error.message),
+        AgentEvent::Error(error) => push_search_text(out, &error.message),
         AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {}
     }
-    out
 }

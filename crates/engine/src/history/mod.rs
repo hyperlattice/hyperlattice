@@ -6,8 +6,8 @@ pub mod search;
 use chrono::{DateTime, Utc};
 use hl_core::{
     AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
-    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate, event_matches_search,
-    event_search_text,
+    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate, append_event_search_text,
+    event_matches_search, event_search_text,
 };
 use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
@@ -699,41 +699,72 @@ fn count_search_cache(
     (position == bytes.len()).then_some(matches)
 }
 
-fn write_search_cache(path: &Path, dir: &Path, fingerprint: FileFingerprint, texts: &[String]) {
-    if texts.iter().any(|text| text.len() > u32::MAX as usize)
-        || std::fs::create_dir_all(dir).is_err()
-    {
-        return;
-    }
-    let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) else {
-        return;
-    };
-    let mut filter = [0; SEARCH_FILTER_BYTES];
-    for text in texts {
-        search_filter_add(&mut filter, text.as_bytes());
-    }
-    use std::io::Write;
-    let ok = {
-        let mut writer = std::io::BufWriter::new(&mut file);
-        writer
-            .write_all(SEARCH_CACHE_MAGIC)
-            .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
-            .and_then(|()| writer.write_all(&fingerprint.modified_secs.to_le_bytes()))
-            .and_then(|()| writer.write_all(&fingerprint.modified_nanos.to_le_bytes()))
-            .and_then(|()| writer.write_all(&(texts.len() as u64).to_le_bytes()))
-            .and_then(|()| writer.write_all(&filter))
-            .is_ok()
-            && texts.iter().all(|text| {
-                writer
-                    .write_all(&(text.len() as u32).to_le_bytes())
-                    .and_then(|()| writer.write_all(text.as_bytes()))
-                    .is_ok()
+fn count_and_write_search_cache(
+    path: &Path,
+    dir: &Path,
+    fingerprint: FileFingerprint,
+    events: &[AgentEvent],
+    needle: &[u8],
+) -> usize {
+    if std::fs::create_dir_all(dir).is_err() {
+        return events
+            .iter()
+            .filter(|event| {
+                memchr::memmem::find(
+                    lowercase_search_text(event_search_text(event)).as_bytes(),
+                    needle,
+                )
+                .is_some()
             })
-            && writer.flush().is_ok()
-    };
-    if ok {
-        let _ = file.persist(path);
+            .count();
     }
+    let mut matches = 0;
+    let mut filter = [0; SEARCH_FILTER_BYTES];
+    let mut text = String::new();
+    let write_result = tempfile::NamedTempFile::new_in(dir)
+        .ok()
+        .and_then(|mut file| {
+            use std::io::Write;
+            let header_ok = {
+                let mut writer = BufWriter::new(&mut file);
+                let mut ok = writer
+                    .write_all(SEARCH_CACHE_MAGIC)
+                    .and_then(|()| writer.write_all(&fingerprint.len.to_le_bytes()))
+                    .and_then(|()| writer.write_all(&fingerprint.modified_secs.to_le_bytes()))
+                    .and_then(|()| writer.write_all(&fingerprint.modified_nanos.to_le_bytes()))
+                    .and_then(|()| writer.write_all(&(events.len() as u64).to_le_bytes()))
+                    .and_then(|()| writer.write_all(&[0; SEARCH_FILTER_BYTES]))
+                    .is_ok();
+                for event in events {
+                    if !ok {
+                        break;
+                    }
+                    text.clear();
+                    append_event_search_text(&mut text, event);
+                    let mut lowered = lowercase_search_text(std::mem::take(&mut text));
+                    search_filter_add(&mut filter, lowered.as_bytes());
+                    if memchr::memmem::find(lowered.as_bytes(), needle).is_some() {
+                        matches += 1;
+                    }
+                    ok = writer
+                        .write_all(&(lowered.len() as u32).to_le_bytes())
+                        .and_then(|()| writer.write_all(lowered.as_bytes()))
+                        .is_ok();
+                    lowered.clear();
+                    text = lowered;
+                }
+                ok && writer.flush().is_ok()
+            };
+            if !header_ok {
+                return None;
+            }
+            file.seek(SeekFrom::Start(36)).ok()?;
+            std::io::Write::write_all(&mut file, &filter).ok()?;
+            file.persist(path).ok()?;
+            Some(())
+        });
+    let _ = write_result;
+    matches
 }
 
 fn lowercase_search_text(mut text: String) -> String {
@@ -794,16 +825,13 @@ pub fn count_matches_cached(
     } else {
         load(source)?
     };
-    let texts: Vec<String> = events
-        .iter()
-        .map(|event| lowercase_search_text(event_search_text(event)))
-        .collect();
-    let matches = texts
-        .iter()
-        .filter(|text| memchr::memmem::find(text.as_bytes(), &needle).is_some())
-        .count();
-    write_search_cache(&cache, &search_dir, fingerprint, &texts);
-    Ok(matches)
+    Ok(count_and_write_search_cache(
+        &cache,
+        &search_dir,
+        fingerprint,
+        &events,
+        &needle,
+    ))
 }
 
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
@@ -1116,9 +1144,13 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
 }
 
 fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static str]) -> Option<T> {
-    if markers
-        .iter()
-        .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
+    if let Some(record) = parse_history_line(bytes, markers) {
+        return Some(record);
+    }
+    if std::str::from_utf8(bytes).is_err()
+        && markers
+            .iter()
+            .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
     {
         serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()
     } else {
