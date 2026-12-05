@@ -46,6 +46,7 @@ pub(super) fn scan(
             native_id: id,
             cwd,
             updated_at: fingerprint.time(),
+            source_len: Some(fingerprint.len),
             source: Source::Codex(path.clone()),
         })
     })

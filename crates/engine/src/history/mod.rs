@@ -59,6 +59,7 @@ pub struct Found {
     pub title: String,
     pub cwd: PathBuf,
     pub updated_at: DateTime<Utc>,
+    pub source_len: Option<u64>,
     pub source: Source,
 }
 

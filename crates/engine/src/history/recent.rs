@@ -105,12 +105,15 @@ impl RecentIndex {
             .map(|_| ())
     }
 
-    pub fn refresh(&mut self, found: &[(SessionId, Source, DateTime<Utc>)]) -> RefreshStats {
+    pub fn refresh(
+        &mut self,
+        found: &[(SessionId, Source, DateTime<Utc>, Option<u64>)],
+    ) -> RefreshStats {
         let mut seen = HashSet::with_capacity(found.len());
         let mut unique = Vec::new();
-        for (session, source, updated_at) in found {
+        for (session, source, updated_at, len) in found {
             if seen.insert(*session) {
-                unique.push((*session, source, *updated_at));
+                unique.push((*session, source, *updated_at, *len));
             }
         }
         let before = self.entries.len();
@@ -118,7 +121,7 @@ impl RecentIndex {
         let removed = before - self.entries.len();
         let mut rebuild = Vec::new();
         for item in unique {
-            let revision = Revision::current(item.1, item.2);
+            let revision = Revision::current(item.1, item.2, item.3);
             if self
                 .entries
                 .get(&item.0)
@@ -134,7 +137,7 @@ impl RecentIndex {
             rebuild
                 .par_iter()
                 .with_min_len(4)
-                .map(|item| (item.0, build_entry(item.1, item.2)))
+                .map(|item| (item.0, build_entry(item.1, item.2, item.3)))
                 .collect()
         };
         for (session, entry) in rebuilt {
@@ -249,15 +252,22 @@ fn count_source_matches(source: &Source, query: &str) -> Result<usize, String> {
 }
 
 impl Revision {
-    fn current(source: &Source, updated_at: DateTime<Utc>) -> Self {
+    fn current(source: &Source, updated_at: DateTime<Utc>, len: Option<u64>) -> Self {
         match source {
-            Source::Codex(path) | Source::Claude(path) => {
-                FileFingerprint::at(path).map_or(Self::Missing, |fingerprint| Self::File {
-                    len: fingerprint.len,
-                    modified_secs: fingerprint.modified_secs,
-                    modified_nanos: fingerprint.modified_nanos,
-                })
-            }
+            Source::Codex(path) | Source::Claude(path) => len.map_or_else(
+                || {
+                    FileFingerprint::at(path).map_or(Self::Missing, |fingerprint| Self::File {
+                        len: fingerprint.len,
+                        modified_secs: fingerprint.modified_secs,
+                        modified_nanos: fingerprint.modified_nanos,
+                    })
+                },
+                |len| Self::File {
+                    len,
+                    modified_secs: updated_at.timestamp(),
+                    modified_nanos: updated_at.timestamp_subsec_nanos(),
+                },
+            ),
             Source::Devin { .. } => Self::Activity {
                 secs: updated_at.timestamp(),
                 nanos: updated_at.timestamp_subsec_nanos(),
@@ -312,8 +322,8 @@ impl BloomWriter {
     }
 }
 
-fn build_entry(source: &Source, updated_at: DateTime<Utc>) -> Entry {
-    let revision = Revision::current(source, updated_at);
+fn build_entry(source: &Source, updated_at: DateTime<Utc>, len: Option<u64>) -> Entry {
+    let revision = Revision::current(source, updated_at, len);
     let bloom = load(source).ok().map(|events| {
         let mut bloom = BloomWriter::new();
         for event in &events {
@@ -419,7 +429,7 @@ mod tests {
         let mut index = RecentIndex::default();
         assert_eq!(
             index
-                .refresh(&[(session, source.clone(), updated_at)])
+                .refresh(&[(session, source.clone(), updated_at, None)])
                 .rebuilt,
             1
         );
@@ -429,7 +439,9 @@ mod tests {
         let mut loaded = RecentIndex::load(&cache);
         assert!(loaded.candidates("cache probe").contains(&session));
         assert_eq!(
-            loaded.refresh(&[(session, source, updated_at)]).unchanged,
+            loaded
+                .refresh(&[(session, source, updated_at, None)])
+                .unchanged,
             1
         );
     }
@@ -442,7 +454,7 @@ mod tests {
         let session = SessionId::from_u128(42);
         let source = Source::Codex(path);
         let mut index = RecentIndex::default();
-        index.refresh(&[(session, source, Utc::now())]);
+        index.refresh(&[(session, source, Utc::now(), None)]);
         let candidates = index.candidates("cache probe");
         let (counts, updated) = index.count_matches("cache probe", &candidates, 1).unwrap();
         assert_eq!(counts, vec![(session, 1)]);
@@ -464,7 +476,7 @@ mod tests {
         let source = Source::Codex(path);
         let session = SessionId::from_u128(42);
         let mut index = RecentIndex::default();
-        index.refresh(&[(session, source, Utc::now())]);
+        index.refresh(&[(session, source, Utc::now(), None)]);
         assert!(index.candidates("kab").contains(&session));
         assert!(index.candidates("ος").contains(&session));
     }
@@ -477,7 +489,7 @@ mod tests {
         let session = SessionId::from_u128(42);
         let source = Source::Codex(path.clone());
         let mut index = RecentIndex::default();
-        index.refresh(&[(session, source.clone(), Utc::now())]);
+        index.refresh(&[(session, source.clone(), Utc::now(), None)]);
         let candidates = index.candidates("cache probe");
         let (counts, _) = index.count_matches("cache probe", &candidates, 1).unwrap();
         assert_eq!(counts, vec![(session, 1)]);
@@ -487,7 +499,12 @@ mod tests {
             codex_message("replacement text without the old needle"),
         )
         .unwrap();
-        assert_eq!(index.refresh(&[(session, source, Utc::now())]).rebuilt, 1);
+        assert_eq!(
+            index
+                .refresh(&[(session, source, Utc::now(), None)])
+                .rebuilt,
+            1
+        );
         assert!(!index.candidates("cache probe").contains(&session));
     }
 }

@@ -49,6 +49,7 @@ pub(super) fn scan(
             title: title?,
             cwd,
             updated_at: fingerprint.time(),
+            source_len: Some(fingerprint.len),
             source: Source::Claude(path.clone()),
         })
     })

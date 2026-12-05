@@ -104,6 +104,7 @@ struct Entry {
     account: AccountId,
     native: Option<String>,
     source: Option<Source>,
+    source_len: Option<u64>,
     fork: Option<ForkLaunch>,
     history_cutoff: Option<usize>,
 }
@@ -720,6 +721,7 @@ impl Live {
                 account: found.account.id,
                 native: Some(found.native_id),
                 source: Some(found.source),
+                source_len: found.source_len,
                 fork: None,
                 history_cutoff: None,
             },
@@ -842,6 +844,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        source_len: None,
                         fork: None,
                         history_cutoff: None,
                     },
@@ -894,6 +897,7 @@ impl Live {
                                 account,
                                 native: None,
                                 source: None,
+                                source_len: None,
                                 fork: None,
                                 history_cutoff: None,
                             },
@@ -943,6 +947,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        source_len: None,
                         fork: None,
                         history_cutoff: None,
                     },
@@ -1017,6 +1022,7 @@ impl Live {
                             account,
                             native: None,
                             source: None,
+                            source_len: None,
                             fork: None,
                             history_cutoff: None,
                         },
@@ -1083,6 +1089,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        source_len: None,
                         fork: None,
                         history_cutoff: None,
                     },
@@ -1415,6 +1422,7 @@ impl Live {
         let native = entry.native.clone();
         let pending_fork = entry.fork.clone();
         let mut source = entry.source.clone();
+        let mut source_len = entry.source_len;
         let provider = self.provider_of(account);
         if provider == Some(ProviderId::Devin) {
             return self.notice(
@@ -1430,14 +1438,16 @@ impl Live {
         }
         if provider == Some(ProviderId::Codex)
             && let Some(native_id) = native.as_deref()
-            && let Some(refreshed) = history::scan(&self.stores(Some(account)))
+            && let Some((refreshed, refreshed_len)) = history::scan(&self.stores(Some(account)))
                 .into_iter()
                 .find(|found| found.native_id == native_id)
-                .map(|found| found.source)
+                .map(|found| (found.source, found.source_len))
         {
             source = Some(refreshed);
+            source_len = refreshed_len;
             if let Some(entry) = self.sessions.get_mut(&session) {
                 entry.source = source.clone();
+                entry.source_len = source_len;
             }
         }
         let before_turn_id = match (provider, at_turn, native.as_deref()) {
@@ -1498,6 +1508,7 @@ impl Live {
                 account,
                 native: None,
                 source,
+                source_len,
                 fork: fork.clone(),
                 history_cutoff: at_turn,
             },
@@ -1979,10 +1990,17 @@ impl Live {
     fn search_recent_history(&mut self, query: String, jobs: usize) {
         let recent_cache = self.data.join("recent-search-v1.bin");
         let allowed: HashSet<SessionId> = self.sessions.keys().copied().collect();
-        let found: Vec<(SessionId, Source, DateTime<Utc>)> = self
+        let found: Vec<(SessionId, Source, DateTime<Utc>, Option<u64>)> = self
             .sessions
             .values()
-            .filter_map(|entry| Some((entry.meta.id, entry.source.clone()?, entry.meta.updated_at)))
+            .filter_map(|entry| {
+                Some((
+                    entry.meta.id,
+                    entry.source.clone()?,
+                    entry.meta.updated_at,
+                    entry.source_len,
+                ))
+            })
             .collect();
         let cutoffs: HashMap<SessionId, usize> = self
             .sessions
@@ -2001,7 +2019,7 @@ impl Live {
                     .collect();
                 let cutoff_candidates: Vec<_> = found
                     .iter()
-                    .filter_map(|(session, source, _)| {
+                    .filter_map(|(session, source, _, _)| {
                         cutoffs.get(session).and_then(|cutoff| {
                             candidates.contains(session).then_some((
                                 *session,
@@ -3034,6 +3052,7 @@ mod tests {
                 account,
                 native: Some("native-1".into()),
                 source: Some(Source::Codex(rollout.clone())),
+                source_len: None,
                 fork: None,
                 history_cutoff: None,
             },
@@ -3065,6 +3084,7 @@ mod tests {
             title: "old".into(),
             cwd: cwd.as_ref().clone(),
             updated_at: Utc::now(),
+            source_len: None,
             source: Source::Codex(rollout),
         };
         let rediscovered = found.session_id();

@@ -588,6 +588,12 @@ mod tests {
             title: title.into(),
             cwd: PathBuf::from("/code"),
             updated_at,
+            source_len: match &source {
+                Source::Codex(path) | Source::Claude(path) => {
+                    FileFingerprint::at(path).map(|fingerprint| fingerprint.len)
+                }
+                Source::Devin { .. } => None,
+            },
             source,
         }
     }
