@@ -276,6 +276,9 @@ if download_with_gh || { download "$base_url/$asset" "$tmp/$asset" && download "
     tar -xzf "$tmp/$asset" -C "$tmp"
     mkdir -p "$install_dir"
     cp "$tmp/hyperlattice" "$install_dir/hyperlattice"
+    if [ -f "$tmp/hyperlattice-mux-server" ]; then
+        cp "$tmp/hyperlattice-mux-server" "$install_dir/hyperlattice-mux-server"
+    fi
     chmod 755 "$install_dir/hyperlattice"
 else
     echo "The release download failed. For this private repository, sign in with GitHub CLI first: gh auth login. Direct downloads need curl or wget." >&2

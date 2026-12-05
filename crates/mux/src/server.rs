@@ -108,21 +108,47 @@ fn write_server_file(root: &Path, file: &ServerFile) -> Result<()> {
     Ok(())
 }
 
+pub fn server_executable() -> PathBuf {
+    let current = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice"));
+    if let Some(parent) = current.parent() {
+        let companion = parent.join(if cfg!(windows) {
+            "hyperlattice-mux-server.exe"
+        } else {
+            "hyperlattice-mux-server"
+        });
+        if companion.is_file() {
+            return companion;
+        }
+    }
+    current
+}
+
+pub fn server_executable_is_companion() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|current| current != server_executable())
+}
+
 pub async fn start_detached(root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
-    let exe = std::env::current_exe()?;
+    let exe = server_executable();
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(server_log(root))?;
     let err = log.try_clone()?;
-    let mut command = std::process::Command::new(exe);
+    let mut command = std::process::Command::new(&exe);
+    if server_executable_is_companion() {
+        command.arg("--root").arg(root);
+    } else {
+        command
+            .arg("mux")
+            .arg("server")
+            .arg("run")
+            .arg("--root")
+            .arg(root);
+    }
     command
-        .arg("mux")
-        .arg("server")
-        .arg("run")
-        .arg("--root")
-        .arg(root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(err));
@@ -917,43 +943,48 @@ fn resolve_pane(
     let session_filter = session_target
         .map(|target| resolve_session(state, Some(target)))
         .transpose()?;
-    let inner = state.inner.read().unwrap();
-    if let Some(target) = target {
-        let matches: Vec<_> = inner
-            .panes
-            .values()
-            .filter(|pane| {
-                if let Some(session) = session_filter.as_ref()
-                    && pane.session != *session
-                {
-                    return false;
-                }
-                pane.id.as_str() == target
-                    || pane.label.read().unwrap().as_deref() == Some(target)
-                    || matches_id(pane.id.as_str(), target)
-            })
-            .cloned()
-            .collect();
-        return match matches.len() {
-            0 => Err(eyre!("pane not found: {target}")),
-            1 => Ok(matches[0].clone()),
-            _ => Err(eyre!("pane target is ambiguous: {target}")),
+    if target.is_none() {
+        let session_id = match session_filter {
+            Some(session) => session,
+            None => resolve_session(state, None)?,
         };
+        let inner = state.inner.read().unwrap();
+        let session = inner
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let window = session
+            .windows
+            .get(session.active_window)
+            .ok_or_else(|| eyre!("session has no active window"))?;
+        return inner
+            .panes
+            .get(&window.focused)
+            .cloned()
+            .ok_or_else(|| eyre!("focused pane not found"));
     }
-    let session_id = resolve_session(state, session_target)?;
-    let session = inner
-        .sessions
-        .get(&session_id)
-        .ok_or_else(|| eyre!("session not found"))?;
-    let window = session
-        .windows
-        .get(session.active_window)
-        .ok_or_else(|| eyre!("session has no active window"))?;
-    inner
+    let target = target.unwrap();
+    let inner = state.inner.read().unwrap();
+    let matches: Vec<_> = inner
         .panes
-        .get(&window.focused)
+        .values()
+        .filter(|pane| {
+            if let Some(session) = session_filter.as_ref()
+                && pane.session != *session
+            {
+                return false;
+            }
+            pane.id.as_str() == target
+                || pane.label.read().unwrap().as_deref() == Some(target)
+                || matches_id(pane.id.as_str(), target)
+        })
         .cloned()
-        .ok_or_else(|| eyre!("focused pane not found"))
+        .collect();
+    match matches.len() {
+        0 => Err(eyre!("pane not found: {target}")),
+        1 => Ok(matches[0].clone()),
+        _ => Err(eyre!("pane target is ambiguous: {target}")),
+    }
 }
 
 fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {
@@ -1567,7 +1598,7 @@ async fn wait_target(
 ) -> Result<WaitResult> {
     let mut events = state.events.subscribe();
     let initial = target_state(&state, &target, session_target.as_deref());
-    let Some((kind, status, done)) = initial else {
+    let Some((kind, status, done, canonical_target)) = initial else {
         bail!("wait target not found: {target}");
     };
     if done {
@@ -1578,7 +1609,7 @@ async fn wait_target(
             timed_out: false,
         });
     }
-    let wait_target_name = target.clone();
+    let wait_target_name = canonical_target;
     let wait_kind = kind.clone();
     let wait = async {
         loop {
@@ -1644,15 +1675,17 @@ fn target_state(
     state: &Arc<ServerState>,
     target: &str,
     session_target: Option<&str>,
-) -> Option<(String, Option<i32>, bool)> {
+) -> Option<(String, Option<i32>, bool, String)> {
+    let session_filter =
+        session_target.and_then(|target| resolve_session(state, Some(target)).ok());
     let inner = state.inner.read().unwrap();
     for pane in inner.panes.values() {
         if pane.id.as_str() == target
             || matches_id(pane.id.as_str(), target)
             || pane.label.read().unwrap().as_deref() == Some(target)
         {
-            if let Some(session_target) = session_target
-                && resolve_session(state, Some(session_target)).ok().as_ref() != Some(&pane.session)
+            if let Some(session) = session_filter.as_ref()
+                && pane.session != *session
             {
                 continue;
             }
@@ -1664,25 +1697,33 @@ fn target_state(
                     _ => None,
                 },
                 !matches!(status, PaneStatus::Running),
+                pane.id.as_str().to_owned(),
             ));
         }
     }
-    if let Some((kind, status)) = inner.tombstones.get(target) {
-        return Some((kind.clone(), *status, true));
+    for (id, (kind, status)) in &inner.tombstones {
+        if matches_id(id, target) {
+            return Some((kind.clone(), *status, true, id.clone()));
+        }
     }
     for session in inner.sessions.values() {
         if session.id.as_str() == target
             || session.label.as_deref() == Some(target)
             || matches_id(session.id.as_str(), target)
         {
-            return Some(("session".into(), None, false));
+            return Some((
+                "session".into(),
+                None,
+                false,
+                session.id.as_str().to_owned(),
+            ));
         }
         for window in &session.windows {
             if window.id.as_str() == target
                 || window.label.as_deref() == Some(target)
                 || matches_id(window.id.as_str(), target)
             {
-                return Some(("window".into(), None, false));
+                return Some(("window".into(), None, false, window.id.as_str().to_owned()));
             }
         }
     }

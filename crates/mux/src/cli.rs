@@ -1,7 +1,9 @@
 use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
-use crate::server::{read_server_file, run_server, start_detached};
+use crate::server::{
+    read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
+};
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
@@ -179,7 +181,12 @@ pub struct SpawnArgs {
     pub interactive: bool,
     #[arg(long = "env")]
     pub env: Vec<String>,
-    #[arg(long = "pane-label", help = "Label the pane")]
+    #[arg(
+        long = "label",
+        id = "pane_label",
+        alias = "pane-label",
+        help = "Label the pane"
+    )]
     pub pane_label: Option<String>,
     #[arg(long, help = "Start COMMAND directly instead of through a shell", num_args = 0..=1, require_equals = true, default_missing_value = "none")]
     pub shell_none: Option<String>,
@@ -317,7 +324,19 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             },
     } = command
     {
-        return run_server(server_root.unwrap_or(root), scrollback).await;
+        let root = server_root.unwrap_or(root);
+        #[cfg(unix)]
+        if server_executable_is_companion() {
+            use std::os::unix::process::CommandExt as _;
+            let error = std::process::Command::new(server_executable())
+                .arg("--root")
+                .arg(&root)
+                .arg("--scrollback")
+                .arg(scrollback.to_string())
+                .exec();
+            return Err(error.into());
+        }
+        return run_server(root, scrollback).await;
     }
     if matches!(
         command,

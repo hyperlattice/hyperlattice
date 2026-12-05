@@ -178,7 +178,7 @@ async fn wait_reports_command_exit_status() {
         shell_none: true,
         interactive: false,
         env: Vec::new(),
-        label: None,
+        label: Some("waiter".into()),
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -193,7 +193,7 @@ async fn wait_reports_command_exit_status() {
     };
     let Response::Wait(result) = client
         .request(Request::Wait {
-            target: created.pane_ids[0].to_string(),
+            target: "waiter".into(),
             session: Some(created.session_id.to_string()),
             timeout_ms: Some(5_000),
         })
