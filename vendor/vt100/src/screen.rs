@@ -157,6 +157,34 @@ impl Screen {
         })
     }
 
+    /// Returns the text contents and soft-wrap marker for each visible row.
+    ///
+    /// This is useful for terminal multiplexers that reconstruct scrollback
+    /// row-by-row without losing whether a row continues on the next row.
+    pub fn rows_detailed(
+        &self,
+        start: u16,
+        width: u16,
+    ) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.grid().visible_rows().map(move |row| {
+            let mut contents = String::new();
+            row.write_contents(&mut contents, start, width, false);
+            (contents, row.wrapped())
+        })
+    }
+
+    /// Returns the maximum number of scrollback rows retained by this screen.
+    #[must_use]
+    pub fn scrollback_capacity(&self) -> usize {
+        self.grid().scrollback_len()
+    }
+
+    /// Returns the number of scrollback rows currently retained by this screen.
+    #[must_use]
+    pub fn scrollback_rows(&self) -> usize {
+        self.grid().scrollback_rows()
+    }
+
     /// Returns the text contents of the terminal logically between two cells.
     /// This will include the remainder of the starting row after `start_col`,
     /// followed by the entire contents of the rows between `start_row` and
@@ -792,6 +820,19 @@ impl Screen {
         }
         self.grid_mut().col_wrap(width, wrap);
         let pos = self.grid().pos();
+
+        if c.is_ascii() && c >= ' ' && c != '\x7f' && width == 1 {
+            let grid = self.grid_mut();
+            let row = grid.drawing_row_mut(pos.row).unwrap();
+            if row
+                .get(pos.col)
+                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
+                && row.write_ascii(pos.col, c as u8, attrs)
+            {
+                grid.col_inc(1);
+                return;
+            }
+        }
 
         if width == 0 {
             if pos.col > 0 {

@@ -769,6 +769,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-mux"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "chrono",
+ "clap",
+ "crossterm",
+ "eyre",
+ "futures-util",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "vt100",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -793,6 +813,7 @@ dependencies = [
  "hashbrown",
  "hl-core",
  "hl-engine",
+ "hl-mux",
  "image",
  "memchr",
  "nucleo-matcher",

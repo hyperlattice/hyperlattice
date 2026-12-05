@@ -1,8 +1,18 @@
 use crate::term::BufWrite as _;
 
 #[derive(Clone, Debug)]
+enum RowStorage {
+    Cells(Vec<crate::Cell>),
+    // One byte per terminal column for rows containing only empty cells or
+    // printable ASCII cells with default attributes. Zero means an empty cell;
+    // printable ASCII bytes are stored directly. This avoids the per-cell
+    // memory and write amplification of the general representation.
+    Plain(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
 pub struct Row {
-    cells: Vec<crate::Cell>,
+    storage: RowStorage,
     wrapped: bool,
     dirty: bool,
     fresh_len: u16,
@@ -11,10 +21,57 @@ pub struct Row {
 
 static EMPTY_CELL: crate::Cell = crate::Cell::empty();
 
+fn plain_cell(byte: u8) -> &'static crate::Cell {
+    static CELLS: std::sync::OnceLock<Vec<crate::Cell>> = std::sync::OnceLock::new();
+    let cells = CELLS.get_or_init(|| {
+        (0..=127)
+            .map(|byte| {
+                let mut cell = crate::Cell::new();
+                if byte != 0 {
+                    cell.set_ascii(byte, crate::attrs::Attrs::default());
+                }
+                cell
+            })
+            .collect()
+    });
+    &cells[usize::from(byte)]
+}
+
+enum CellIter<'a> {
+    Cells {
+        iter: std::slice::Iter<'a, crate::Cell>,
+        dirty: bool,
+        fresh_len: usize,
+        index: usize,
+    },
+    Plain(std::slice::Iter<'a, u8>),
+}
+
+impl<'a> Iterator for CellIter<'a> {
+    type Item = &'a crate::Cell;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Cells {
+                iter,
+                dirty,
+                fresh_len,
+                index,
+            } => {
+                let cell = iter.next()?;
+                let virtual_empty = *dirty && *index >= *fresh_len;
+                *index += 1;
+                if virtual_empty { Some(&EMPTY_CELL) } else { Some(cell) }
+            }
+            Self::Plain(iter) => iter.next().map(|byte| plain_cell(*byte)),
+        }
+    }
+}
+
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
-            cells: vec![crate::Cell::new(); usize::from(cols)],
+            storage: RowStorage::Plain(vec![0; usize::from(cols)]),
             wrapped: false,
             dirty: false,
             fresh_len: cols,
@@ -23,21 +80,61 @@ impl Row {
     }
 
     fn cols(&self) -> u16 {
-        self.cells
-            .len()
-            .try_into()
-            // we limit the number of cols to a u16 (see Size)
-            .unwrap()
+        match &self.storage {
+            RowStorage::Cells(cells) => cells.len(),
+            RowStorage::Plain(bytes) => bytes.len(),
+        }
+        .try_into()
+        // we limit the number of cols to a u16 (see Size)
+        .unwrap()
+    }
+
+    fn cells_vec(&self) -> &Vec<crate::Cell> {
+        match &self.storage {
+            RowStorage::Cells(cells) => cells,
+            RowStorage::Plain(_) => unreachable!("compressed row was not materialized"),
+        }
+    }
+
+    fn cells_vec_mut(&mut self) -> &mut Vec<crate::Cell> {
+        match &mut self.storage {
+            RowStorage::Cells(cells) => cells,
+            RowStorage::Plain(_) => unreachable!("compressed row was not materialized"),
+        }
+    }
+
+    fn materialize(&mut self) {
+        if !matches!(self.storage, RowStorage::Cells(_)) {
+            let cells = self.cells().cloned().collect();
+            self.storage = RowStorage::Cells(cells);
+            self.dirty = false;
+            self.fresh_len = self.cols();
+            self.plain = true;
+        }
+        if self.dirty {
+            let cols = self.cols();
+            for index in usize::from(self.fresh_len)..self.cells_vec().len() {
+                self.cells_vec_mut()[index].clear(crate::attrs::Attrs::default());
+            }
+            self.dirty = false;
+            self.fresh_len = cols;
+        }
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
         if attrs == crate::attrs::Attrs::default() {
+            if let RowStorage::Plain(bytes) = &mut self.storage {
+                bytes.fill(0);
+                self.wrapped = false;
+                return;
+            }
             self.dirty = true;
             self.fresh_len = 0;
         } else {
+            self.materialize();
             self.dirty = false;
             self.fresh_len = self.cols();
-            for cell in &mut self.cells {
+            for cell in self.cells_vec_mut() {
                 cell.clear(attrs);
             }
             self.plain = true;
@@ -45,39 +142,66 @@ impl Row {
         self.wrapped = false;
     }
 
-    fn materialize(&mut self) {
-        if self.dirty {
-            for index in usize::from(self.fresh_len)..self.cells.len() {
-                self.cells[index].clear(crate::attrs::Attrs::default());
-            }
-            self.dirty = false;
-            self.fresh_len = self.cols();
+    pub(crate) fn compress(&mut self) {
+        if matches!(self.storage, RowStorage::Plain(_)) {
+            return;
         }
+        let RowStorage::Cells(cells) = &self.storage else {
+            return;
+        };
+        // Cells at or after fresh_len are logically empty without being
+        // materialized. Scan before allocating so non-ASCII or styled rows
+        // (which cannot use this representation) cost almost nothing.
+        let fresh_len = if self.dirty {
+            usize::from(self.fresh_len)
+        } else {
+            cells.len()
+        };
+        for cell in cells.iter().take(fresh_len) {
+            if cell.compressible_ascii().is_none() {
+                return;
+            }
+        }
+        let mut bytes = vec![0; cells.len()];
+        for (index, cell) in cells.iter().enumerate().take(fresh_len) {
+            bytes[index] = cell.compressible_ascii().unwrap();
+        }
+        self.storage = RowStorage::Plain(bytes);
+        self.dirty = false;
+        self.fresh_len = self.cols();
+        self.plain = true;
     }
 
     pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
-        let dirty = self.dirty;
-        let fresh_len = usize::from(self.fresh_len);
-        self.cells.iter().enumerate().map(move |(index, cell)| {
-            if dirty && index >= fresh_len {
-                &EMPTY_CELL
-            } else {
-                cell
-            }
-        })
+        match &self.storage {
+            RowStorage::Cells(cells) => CellIter::Cells {
+                iter: cells.iter(),
+                dirty: self.dirty,
+                fresh_len: usize::from(self.fresh_len),
+                index: 0,
+            },
+            RowStorage::Plain(bytes) => CellIter::Plain(bytes.iter()),
+        }
     }
 
     pub fn get(&self, col: u16) -> Option<&crate::Cell> {
-        if self.dirty && col >= self.fresh_len {
-            return (col < self.cols()).then_some(&EMPTY_CELL);
+        match &self.storage {
+            RowStorage::Plain(bytes) => bytes
+                .get(usize::from(col))
+                .map(|byte| plain_cell(*byte)),
+            RowStorage::Cells(cells) => {
+                if self.dirty && col >= self.fresh_len {
+                    return (col < self.cols()).then_some(&EMPTY_CELL);
+                }
+                cells.get(usize::from(col))
+            }
         }
-        self.cells.get(usize::from(col))
     }
 
     pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::Cell> {
         self.materialize();
         self.plain = false;
-        self.cells.get_mut(usize::from(col))
+        self.cells_vec_mut().get_mut(usize::from(col))
     }
 
     pub(crate) fn write_ascii(&mut self, col: u16, c: u8, attrs: crate::attrs::Attrs) -> bool {
@@ -93,21 +217,33 @@ impl Row {
         if col >= self.cols() {
             return 0;
         }
+        if attrs == crate::attrs::Attrs::default() {
+            if let RowStorage::Plain(row) = &mut self.storage {
+                let start = usize::from(col);
+                let available = bytes.len().min(row.len() - start);
+                row[start..start + available].copy_from_slice(&bytes[..available]);
+                return available;
+            }
+        }
+        if !matches!(self.storage, RowStorage::Cells(_)) {
+            self.materialize();
+        }
         let start = usize::from(col);
-        let available = bytes.len().min(self.cells.len() - start);
+        let cols = self.cells_vec().len();
+        let available = bytes.len().min(cols - start);
         let mut written = 0usize;
         if self.dirty && start > self.fresh_len.into() {
             for index in usize::from(self.fresh_len)..start {
                 if self.plain {
-                    self.cells[index].clear_plain(crate::attrs::Attrs::default());
+                    self.cells_vec_mut()[index].clear_plain(crate::attrs::Attrs::default());
                 } else {
-                    self.cells[index].clear(crate::attrs::Attrs::default());
+                    self.cells_vec_mut()[index].clear(crate::attrs::Attrs::default());
                 }
             }
             self.fresh_len = col;
         }
         if self.plain {
-            for (cell, &byte) in self.cells[start..start + available]
+            for (cell, &byte) in self.cells_vec_mut()[start..start + available]
                 .iter_mut()
                 .zip(&bytes[..available])
             {
@@ -122,18 +258,18 @@ impl Row {
             };
             while written < valid {
                 let index = start + written;
-                let cell = &self.cells[index];
+                let cell = &self.cells_vec()[index];
                 if cell.is_wide() || cell.is_wide_continuation() {
                     break;
                 }
                 let byte = bytes[written];
-                self.cells[index].set_ascii(byte, attrs);
+                self.cells_vec_mut()[index].set_ascii(byte, attrs);
                 written += 1;
             }
             if written == valid {
                 while written < available {
                     let index = start + written;
-                    self.cells[index].set_ascii(bytes[written], attrs);
+                    self.cells_vec_mut()[index].set_ascii(bytes[written], attrs);
                     written += 1;
                 }
             }
@@ -150,22 +286,22 @@ impl Row {
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
         self.materialize();
         self.plain &= cell.is_plain();
-        self.cells.insert(usize::from(i), cell);
+        self.cells_vec_mut().insert(usize::from(i), cell);
         self.wrapped = false;
     }
 
     pub fn remove(&mut self, i: u16) {
         self.materialize();
         self.clear_wide(i);
-        self.cells.remove(usize::from(i));
+        self.cells_vec_mut().remove(usize::from(i));
         self.wrapped = false;
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
         self.materialize();
-        let wide = self.cells[usize::from(i)].is_wide();
+        let wide = self.cells_vec()[usize::from(i)].is_wide();
         self.clear_wide(i);
-        self.cells[usize::from(i)].clear(attrs);
+        self.cells_vec_mut()[usize::from(i)].clear(attrs);
         if i == self.cols() - if wide { 2 } else { 1 } {
             self.wrapped = false;
         }
@@ -173,19 +309,27 @@ impl Row {
 
     pub fn truncate(&mut self, len: u16) {
         self.materialize();
-        self.cells.truncate(usize::from(len));
+        self.cells_vec_mut().truncate(usize::from(len));
         self.wrapped = false;
-        let last_cell = &mut self.cells[usize::from(len) - 1];
+        let last_cell = &mut self.cells_vec_mut()[usize::from(len) - 1];
         if last_cell.is_wide() {
             last_cell.clear(*last_cell.attrs());
         }
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
-        if usize::from(len) > self.cells.len() {
+        if let RowStorage::Plain(bytes) = &mut self.storage {
+            if cell.compressible_ascii() == Some(0) {
+                bytes.resize(usize::from(len), 0);
+                self.wrapped = false;
+                return;
+            }
+        }
+        self.materialize();
+        if usize::from(len) > self.cells_vec().len() {
             self.plain &= cell.is_plain();
         }
-        self.cells.resize(usize::from(len), cell);
+        self.cells_vec_mut().resize(usize::from(len), cell);
         self.fresh_len = self.fresh_len.min(len);
         self.wrapped = false;
     }
@@ -200,11 +344,11 @@ impl Row {
 
     pub fn clear_wide(&mut self, col: u16) {
         self.materialize();
-        let cell = &self.cells[usize::from(col)];
+        let cell = &self.cells_vec()[usize::from(col)];
         let other = if cell.is_wide() {
-            &mut self.cells[usize::from(col + 1)]
+            &mut self.cells_vec_mut()[usize::from(col + 1)]
         } else if cell.is_wide_continuation() {
-            &mut self.cells[usize::from(col - 1)]
+            &mut self.cells_vec_mut()[usize::from(col - 1)]
         } else {
             return;
         };

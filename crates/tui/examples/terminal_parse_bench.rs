@@ -29,11 +29,18 @@ fn main() {
             format!("\x1b[32mok\x1b[0m line {index}: colored build output\r\n").as_bytes(),
         );
     }
+    let mut stream = vec![b'x'; 1_000_000];
+    stream.extend_from_slice(&vec![b'x'; 1_000_000]);
     let mut control = Vec::new();
     for index in 0..20_000 {
         control.extend_from_slice(format!("\x1b[2K\rprogress {index}\x1b[1A\x1b[1B").as_bytes());
     }
-    for (label, bytes) in [("plain", plain), ("colored", colored), ("control", control)] {
+    for (label, bytes) in [
+        ("plain", plain),
+        ("stream", stream),
+        ("colored", colored),
+        ("control", control),
+    ] {
         for scrollback in [2000, 200, 50, 0] {
             measure(label, &bytes, scrollback);
         }

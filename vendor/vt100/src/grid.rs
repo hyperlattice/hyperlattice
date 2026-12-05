@@ -187,6 +187,10 @@ impl Grid {
         self.scrollback_len
     }
 
+    pub fn scrollback_rows(&self) -> usize {
+        self.scrollback.len()
+    }
+
     pub fn scrollback(&self) -> usize {
         self.scrollback_offset
     }
@@ -577,7 +581,8 @@ impl Grid {
                 };
                 blank.resize(self.size.cols, crate::Cell::new());
                 blank.clear(crate::attrs::Attrs::default());
-                let removed = std::mem::replace(&mut self.rows[index], blank);
+                let mut removed = std::mem::replace(&mut self.rows[index], blank);
+                removed.compress();
                 self.scrollback.push_back(removed);
             }
             if self.scrollback_offset > 0 {
