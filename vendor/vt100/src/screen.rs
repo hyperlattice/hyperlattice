@@ -157,6 +157,48 @@ impl Screen {
         })
     }
 
+    /// Returns the text contents and soft-wrap marker for each visible row.
+    ///
+    /// This is useful for terminal multiplexers that reconstruct scrollback
+    /// row-by-row without losing whether a row continues on the next row.
+    pub fn rows_detailed(
+        &self,
+        start: u16,
+        width: u16,
+    ) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.grid().visible_rows().map(move |row| {
+            let mut contents = String::new();
+            row.write_contents(&mut contents, start, width, false);
+            (contents, row.wrapped())
+        })
+    }
+
+    /// Returns text contents and soft-wrap markers for retained scrollback rows,
+    /// oldest first, without applying the screen's interactive scrollback offset.
+    pub fn scrollback_rows_detailed(
+        &self,
+        start: u16,
+        width: u16,
+    ) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.grid().scrollback_row_iter().map(move |row| {
+            let mut contents = String::new();
+            row.write_contents(&mut contents, start, width, false);
+            (contents, row.wrapped())
+        })
+    }
+
+    /// Returns the maximum number of scrollback rows retained by this screen.
+    #[must_use]
+    pub fn scrollback_capacity(&self) -> usize {
+        self.grid().scrollback_len()
+    }
+
+    /// Returns the number of scrollback rows currently retained by this screen.
+    #[must_use]
+    pub fn scrollback_rows(&self) -> usize {
+        self.grid().scrollback_rows()
+    }
+
     /// Returns the text contents of the terminal logically between two cells.
     /// This will include the remainder of the starting row after `start_col`,
     /// followed by the entire contents of the rows between `start_row` and
@@ -541,6 +583,25 @@ impl Screen {
         self.grid().visible_row(row).map(crate::row::Row::cells)
     }
 
+    /// Returns the cells in a retained scrollback row, oldest first.
+    #[must_use]
+    pub fn scrollback_row_cells(
+        &self,
+        row: usize,
+    ) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
+        self.grid()
+            .scrollback_row(row)
+            .map(crate::row::Row::cells)
+    }
+
+    /// Returns whether a retained scrollback row soft-wraps to the next row.
+    #[must_use]
+    pub fn scrollback_row_wrapped(&self, row: usize) -> bool {
+        self.grid()
+            .scrollback_row(row)
+            .is_some_and(crate::row::Row::wrapped)
+    }
+
     /// Returns whether the text in row `row` should wrap to the next line.
     #[must_use]
     pub fn row_wrapped(&self, row: u16) -> bool {
@@ -714,8 +775,15 @@ impl Screen {
             let pos = self.grid().pos();
             let size = self.grid().size();
             if pos.col >= size.cols {
-                self.text(bytes[index] as char);
-                index += 1;
+                let last_cell = self
+                    .grid()
+                    .drawing_cell(crate::grid::Pos {
+                        row: pos.row,
+                        col: size.cols - 1,
+                    })
+                    .unwrap();
+                let wrap = last_cell.has_contents() || last_cell.is_wide_continuation();
+                self.grid_mut().col_wrap(1, wrap);
                 continue;
             }
             let attrs = self.attrs;
@@ -752,6 +820,11 @@ impl Screen {
             .try_into()
             // width() can only return 0, 1, or 2
             .unwrap();
+        if width > size.cols {
+            // A wide character cannot be represented in a narrower terminal:
+            // there is no column available for its continuation cell.
+            return;
+        }
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && pos.col < size.cols {
             let grid = self.grid_mut();
@@ -792,6 +865,19 @@ impl Screen {
         }
         self.grid_mut().col_wrap(width, wrap);
         let pos = self.grid().pos();
+
+        if c.is_ascii() && c >= ' ' && c != '\x7f' && width == 1 {
+            let grid = self.grid_mut();
+            let row = grid.drawing_row_mut(pos.row).unwrap();
+            if row
+                .get(pos.col)
+                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
+                && row.write_ascii(pos.col, c as u8, attrs)
+            {
+                grid.col_inc(1);
+                return;
+            }
+        }
 
         if width == 0 {
             if pos.col > 0 {

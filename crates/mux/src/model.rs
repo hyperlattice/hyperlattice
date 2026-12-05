@@ -1,0 +1,556 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const DEFAULT_ROWS: u16 = 24;
+pub const DEFAULT_COLS: u16 = 80;
+pub const DEFAULT_SCROLLBACK: usize = 2_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionId(String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowId(String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PaneId(String);
+
+macro_rules! id_type {
+    ($ty:ty, $prefix:literal) => {
+        impl $ty {
+            pub fn new() -> Self {
+                Self(format!("{}:{}", $prefix, Uuid::new_v4()))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            pub fn short(&self) -> &str {
+                let start = self.0.len().saturating_sub(6);
+                &self.0[start..]
+            }
+
+            pub fn suffix(&self) -> &str {
+                self.0.split_once(':').map_or(&self.0, |(_, id)| id)
+            }
+        }
+
+        impl Default for $ty {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl std::str::FromStr for $ty {
+            type Err = std::convert::Infallible;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Ok(Self(value.to_owned()))
+            }
+        }
+    };
+}
+
+id_type!(SessionId, "session");
+id_type!(WindowId, "window");
+id_type!(PaneId, "pane");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitDirection {
+    Right,
+    Left,
+    Above,
+    Below,
+}
+
+impl SplitDirection {
+    pub fn axis(self) -> SplitAxis {
+        match self {
+            Self::Right | Self::Left => SplitAxis::Horizontal,
+            Self::Above | Self::Below => SplitAxis::Vertical,
+        }
+    }
+
+    pub fn new_first(self) -> bool {
+        matches!(self, Self::Left | Self::Above)
+    }
+}
+
+impl std::str::FromStr for SplitDirection {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "right" => Ok(Self::Right),
+            "left" => Ok(Self::Left),
+            "above" => Ok(Self::Above),
+            "below" => Ok(Self::Below),
+            _ => Err("direction must be right, left, above, or below".into()),
+        }
+    }
+}
+
+impl clap::ValueEnum for SplitDirection {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Right, Self::Left, Self::Above, Self::Below]
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(match self {
+            Self::Right => clap::builder::PossibleValue::new("right"),
+            Self::Left => clap::builder::PossibleValue::new("left"),
+            Self::Above => clap::builder::PossibleValue::new("above"),
+            Self::Below => clap::builder::PossibleValue::new("below"),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Layout {
+    Pane(PaneId),
+    Split {
+        axis: SplitAxis,
+        ratio: u8,
+        first: Box<Layout>,
+        second: Box<Layout>,
+    },
+}
+
+impl Layout {
+    pub fn pane_ids(&self) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        self.collect_panes(&mut out);
+        out
+    }
+
+    fn collect_panes(&self, out: &mut Vec<PaneId>) {
+        match self {
+            Self::Pane(id) => out.push(id.clone()),
+            Self::Split { first, second, .. } => {
+                first.collect_panes(out);
+                second.collect_panes(out);
+            }
+        }
+    }
+
+    pub fn contains(&self, id: &PaneId) -> bool {
+        match self {
+            Self::Pane(pane) => pane == id,
+            Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
+        }
+    }
+
+    pub fn split(
+        &mut self,
+        anchor: &PaneId,
+        new_pane: PaneId,
+        direction: SplitDirection,
+        ratio: u8,
+    ) -> bool {
+        match self {
+            Self::Pane(id) if id == anchor => {
+                let old = Self::Pane(anchor.clone());
+                let new = Self::Pane(new_pane);
+                let axis = direction.axis();
+                let (first, second) = if direction.new_first() {
+                    (new, old)
+                } else {
+                    (old, new)
+                };
+                let first_ratio = if direction.new_first() {
+                    ratio
+                } else {
+                    100_u8.saturating_sub(ratio)
+                };
+                *self = Self::Split {
+                    axis,
+                    ratio: first_ratio.clamp(1, 99),
+                    first: Box::new(first),
+                    second: Box::new(second),
+                };
+                true
+            }
+            Self::Pane(_) => false,
+            Self::Split { first, second, .. } => {
+                first.split(anchor, new_pane.clone(), direction, ratio)
+                    || second.split(anchor, new_pane, direction, ratio)
+            }
+        }
+    }
+
+    pub fn remove(&mut self, target: &PaneId) -> bool {
+        if matches!(self, Self::Pane(id) if id == target) {
+            return true;
+        }
+        let mut replacement = None;
+        if let Self::Split { first, second, .. } = self {
+            if matches!(first.as_ref(), Self::Pane(id) if id == target) {
+                replacement = Some(second.as_ref().clone());
+            } else if matches!(second.as_ref(), Self::Pane(id) if id == target) {
+                replacement = Some(first.as_ref().clone());
+            } else {
+                return first.remove(target) || second.remove(target);
+            }
+        }
+        if let Some(replacement) = replacement {
+            *self = replacement;
+        }
+        false
+    }
+
+    pub fn first_pane(&self) -> Option<PaneId> {
+        match self {
+            Self::Pane(id) => Some(id.clone()),
+            Self::Split { first, .. } => first.first_pane(),
+        }
+    }
+
+    pub fn resize_ratio(&mut self, target: &PaneId, ratio: u8) -> bool {
+        match self {
+            Self::Pane(_) => false,
+            Self::Split {
+                axis: _,
+                ratio: node_ratio,
+                first,
+                second,
+            } => {
+                let target_in_first = matches!(first.as_ref(), Self::Pane(id) if id == target);
+                let target_in_second = matches!(second.as_ref(), Self::Pane(id) if id == target);
+                if target_in_first || target_in_second {
+                    let ratio = ratio.clamp(1, 99);
+                    *node_ratio = if target_in_first {
+                        ratio
+                    } else {
+                        100_u8.saturating_sub(ratio)
+                    };
+                    true
+                } else {
+                    first.resize_ratio(target, ratio) || second.resize_ratio(target, ratio)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Rect {
+    pub fn is_empty(self) -> bool {
+        self.cols == 0 || self.rows == 0
+    }
+}
+
+pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
+    fn walk(layout: &Layout, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
+        if area.is_empty() {
+            return;
+        }
+        match layout {
+            Layout::Pane(id) => out.push((id.clone(), area)),
+            Layout::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match axis {
+                SplitAxis::Horizontal => {
+                    if area.cols < 3 {
+                        first_rect_fallback(area, out, first, second, true);
+                        return;
+                    }
+                    let usable = area.cols.saturating_sub(1);
+                    let first_cols = ((u32::from(usable) * u32::from(*ratio)) / 100) as u16;
+                    let first_cols = first_cols.clamp(1, usable.saturating_sub(1).max(1));
+                    let second_cols = usable.saturating_sub(first_cols);
+                    walk(
+                        first,
+                        Rect {
+                            x: area.x,
+                            y: area.y,
+                            cols: first_cols,
+                            rows: area.rows,
+                        },
+                        out,
+                    );
+                    walk(
+                        second,
+                        Rect {
+                            x: area.x + first_cols + 1,
+                            y: area.y,
+                            cols: second_cols,
+                            rows: area.rows,
+                        },
+                        out,
+                    );
+                }
+                SplitAxis::Vertical => {
+                    if area.rows < 3 {
+                        first_rect_fallback(area, out, first, second, false);
+                        return;
+                    }
+                    let usable = area.rows.saturating_sub(1);
+                    let first_rows = ((u32::from(usable) * u32::from(*ratio)) / 100) as u16;
+                    let first_rows = first_rows.clamp(1, usable.saturating_sub(1).max(1));
+                    let second_rows = usable.saturating_sub(first_rows);
+                    walk(
+                        first,
+                        Rect {
+                            x: area.x,
+                            y: area.y,
+                            cols: area.cols,
+                            rows: first_rows,
+                        },
+                        out,
+                    );
+                    walk(
+                        second,
+                        Rect {
+                            x: area.x,
+                            y: area.y + first_rows + 1,
+                            cols: area.cols,
+                            rows: second_rows,
+                        },
+                        out,
+                    );
+                }
+            },
+        }
+    }
+
+    fn first_rect_fallback(
+        area: Rect,
+        out: &mut Vec<(PaneId, Rect)>,
+        first: &Layout,
+        second: &Layout,
+        horizontal: bool,
+    ) {
+        if horizontal {
+            let first_cols = (area.cols / 2).max(1);
+            walk(
+                first,
+                Rect {
+                    cols: first_cols.min(area.cols),
+                    ..area
+                },
+                out,
+            );
+            if area.cols > first_cols {
+                walk(
+                    second,
+                    Rect {
+                        x: area.x + first_cols,
+                        cols: area.cols - first_cols,
+                        ..area
+                    },
+                    out,
+                );
+            }
+        } else {
+            let first_rows = (area.rows / 2).max(1);
+            walk(
+                first,
+                Rect {
+                    rows: first_rows.min(area.rows),
+                    ..area
+                },
+                out,
+            );
+            if area.rows > first_rows {
+                walk(
+                    second,
+                    Rect {
+                        y: area.y + first_rows,
+                        rows: area.rows - first_rows,
+                        ..area
+                    },
+                    out,
+                );
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(layout, area, &mut out);
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PaneStatus {
+    Running,
+    Exited(i32),
+    Closed,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub argv: Vec<String>,
+    pub shell: Option<String>,
+    pub shell_none: bool,
+    pub interactive: bool,
+    pub env: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpawnSpec {
+    pub command: CommandSpec,
+    pub cwd: Option<String>,
+    pub keep_open: bool,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub label: Option<String>,
+    pub windows: usize,
+    pub panes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub label: Option<String>,
+    pub active: bool,
+    pub focused_pane: Option<PaneId>,
+    pub panes: Vec<PaneId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneInfo {
+    pub id: PaneId,
+    pub session: SessionId,
+    pub window: Option<WindowId>,
+    pub label: Option<String>,
+    pub status: PaneStatus,
+    pub rows: u16,
+    pub cols: u16,
+    pub output_bytes: u64,
+    pub cwd: Option<String>,
+    pub command: Vec<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionInspection {
+    pub session: SessionInfo,
+    pub active_window: Option<WindowId>,
+    pub windows: Vec<WindowInfo>,
+    pub panes: Vec<PaneInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureFormat {
+    Text,
+    Vt,
+    Html,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub kind: String,
+    pub session: Option<SessionId>,
+    pub window: Option<WindowId>,
+    pub pane: Option<PaneId>,
+    pub data: serde_json::Value,
+}
+
+impl Event {
+    pub fn new(kind: impl Into<String>) -> Self {
+        Self {
+            at: chrono::Utc::now(),
+            kind: kind.into(),
+            session: None,
+            window: None,
+            pane: None,
+            data: serde_json::Value::Null,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_and_remove_layout() {
+        let a = PaneId::new();
+        let b = PaneId::new();
+        let c = PaneId::new();
+        let mut layout = Layout::Pane(a.clone());
+        assert!(layout.split(&a, b.clone(), SplitDirection::Right, 50));
+        assert!(layout.split(&b, c.clone(), SplitDirection::Below, 40));
+        assert_eq!(layout.pane_ids().len(), 3);
+        assert!(!layout.remove(&b));
+        assert_eq!(layout.pane_ids().len(), 2);
+        assert!(layout.contains(&a));
+        assert!(layout.contains(&c));
+    }
+
+    #[test]
+    fn resize_ratio_changes_the_innermost_parent_split() {
+        let a = PaneId::new();
+        let b = PaneId::new();
+        let c = PaneId::new();
+        let mut layout = Layout::Pane(a.clone());
+        assert!(layout.split(&a, b.clone(), SplitDirection::Right, 50));
+        assert!(layout.split(&b, c.clone(), SplitDirection::Below, 40));
+        assert!(layout.resize_ratio(&c, 80));
+
+        let Layout::Split {
+            ratio: outer_ratio,
+            second,
+            ..
+        } = &layout
+        else {
+            panic!("outer split missing")
+        };
+        assert_eq!(*outer_ratio, 50);
+        let Layout::Split {
+            ratio: inner_ratio, ..
+        } = second.as_ref()
+        else {
+            panic!("inner split missing")
+        };
+        assert_eq!(*inner_ratio, 20);
+    }
+
+    #[test]
+    fn horizontal_rects_use_divider() {
+        let a = PaneId::new();
+        let b = PaneId::new();
+        let mut layout = Layout::Pane(a.clone());
+        layout.split(&a, b.clone(), SplitDirection::Right, 50);
+        let rects = layout_rects(
+            &layout,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 81,
+                rows: 24,
+            },
+        );
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].1.cols + rects[1].1.cols, 80);
+        assert_eq!(rects[1].1.x, rects[0].1.cols + 1);
+    }
+}

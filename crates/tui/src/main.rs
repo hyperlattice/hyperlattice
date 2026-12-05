@@ -74,6 +74,11 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    #[command(about = "Manage persistent terminal multiplexor sessions")]
+    Mux {
+        #[command(subcommand)]
+        command: hl_mux::cli::MuxCommand,
+    },
     #[command(about = "Print shell completions", visible_alias = "completions")]
     Completion {
         #[arg(value_enum)]
@@ -282,6 +287,10 @@ async fn run_cli() -> Result<()> {
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let live_engine = matches!(args.engine, EngineKind::Live);
     match args.command {
+        Some(CliCommand::Mux { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return hl_mux::cli::run_mux(paths.data.join("mux"), command).await;
+        }
         Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {
                 bail!("unsupported completion shell");

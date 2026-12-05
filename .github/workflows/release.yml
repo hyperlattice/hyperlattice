@@ -67,7 +67,8 @@ jobs:
         run: |
           mkdir -p artifact/package
           cp "target/${{ matrix.target }}/release/hyperlattice" artifact/package/hyperlattice
-          tar -czf "artifact/hyperlattice-${{ matrix.target }}.tar.gz" -C artifact/package hyperlattice
+          cp "target/${{ matrix.target }}/release/hyperlattice-mux-server" artifact/package/hyperlattice-mux-server
+          tar -czf "artifact/hyperlattice-${{ matrix.target }}.tar.gz" -C artifact/package hyperlattice hyperlattice-mux-server
           cd artifact
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "hyperlattice-${{ matrix.target }}.tar.gz" > "hyperlattice-${{ matrix.target }}.tar.gz.sha256"
@@ -80,7 +81,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path artifact/package | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/hyperlattice.exe" artifact/package/hyperlattice.exe
-          Compress-Archive -Path artifact/package/hyperlattice.exe -DestinationPath "artifact/hyperlattice-${{ matrix.target }}.zip" -Force
+          Copy-Item "target/${{ matrix.target }}/release/hyperlattice-mux-server.exe" artifact/package/hyperlattice-mux-server.exe
+          Compress-Archive -Path artifact/package/hyperlattice.exe, artifact/package/hyperlattice-mux-server.exe -DestinationPath "artifact/hyperlattice-${{ matrix.target }}.zip" -Force
           $name = "hyperlattice-${{ matrix.target }}.zip"
           $hash = (Get-FileHash -Path "artifact/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Out-File -FilePath "artifact/$name.sha256" -Encoding ascii

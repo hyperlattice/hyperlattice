@@ -66,6 +66,10 @@ try {
     Expand-Archive -Path $assetPath -DestinationPath $packageDir -Force
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item (Join-Path $packageDir "hyperlattice.exe") (Join-Path $InstallDir "hyperlattice.exe") -Force
+    $muxServer = Join-Path $packageDir "hyperlattice-mux-server.exe"
+    if (Test-Path $muxServer) {
+        Copy-Item $muxServer (Join-Path $InstallDir "hyperlattice-mux-server.exe") -Force
+    }
 
     if (-not $NoPath) {
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

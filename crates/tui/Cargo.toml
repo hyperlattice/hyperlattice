@@ -21,6 +21,7 @@ futures-util.workspace = true
 hashbrown.workspace = true
 hl-core.workspace = true
 hl-engine.workspace = true
+hl-mux.workspace = true
 image.workspace = true
 memchr.workspace = true
 nucleo-matcher.workspace = true
