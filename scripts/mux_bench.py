@@ -87,8 +87,12 @@ def inspect_pane(binary, home, pane):
     return json.loads(cli(binary, home, 'pane', 'inspect', pane, '--json'))
 
 
+def writer_mode(workload):
+    return '1' if workload == 'mixed' else '0'
+
+
 def ensure_writer():
-    path = Path(f'/tmp/hlmux-bench-writer-{os.getuid()}')
+    path = Path(f'/tmp/hlmux-bench-writer-v2-{os.getuid()}')
     source_path = Path(str(path) + '.c')
     source = r"""
 #include <stdio.h>
@@ -96,19 +100,29 @@ def ensure_writer():
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 4) return 2;
     long long total = atoll(argv[1]);
     const char *release = argv[2];
+    int mixed = atoi(argv[3]);
+    const char alphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     while (access(release, F_OK) != 0) usleep(1000);
     char chunk[8192];
-    memset(chunk, 'x', sizeof(chunk));
     long long written = 0;
     while (written < total) {
         size_t amount = sizeof(chunk);
         if (total - written < (long long)amount) amount = (size_t)(total - written);
-        ssize_t rc = write(1, chunk, amount);
-        if (rc <= 0) return 1;
-        written += rc;
+        if (mixed) {
+            for (size_t i = 0; i < amount; i++) chunk[i] = alphabet[(written + (long long)i) % 62];
+        } else {
+            memset(chunk, 'x', amount);
+        }
+        size_t offset = 0;
+        while (offset < amount) {
+            ssize_t rc = write(1, chunk + offset, amount - offset);
+            if (rc <= 0) return 1;
+            offset += (size_t)rc;
+            written += rc;
+        }
     }
     sleep(120);
     return 0;
@@ -173,12 +187,15 @@ class PaneProbe:
     def close(self):
         self.sock.close()
 
-def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols):
+def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols, workload):
     text = cli(binary, home, 'capture', '--session', session, '--block', pane, '--format', 'text')
     lines = [line for line in text.splitlines() if line]
     if not lines:
         return 'capture had no output rows'
-    if any(set(line) != {'x'} for line in lines):
+    if workload == 'mixed':
+        if any(not line.isalnum() for line in lines):
+            return 'capture contained rows other than mixed printable terminal output'
+    elif any(set(line) != {'x'} for line in lines):
         return 'capture contained rows other than x-only terminal output'
     expected_last = bytes_per_pane % cols or cols
     if any(len(line) != cols for line in lines[:-1]):
@@ -187,7 +204,7 @@ def validate_output_shape(binary, home, session, pane, bytes_per_pane, cols):
         return f'final row width {len(lines[-1])} != {expected_last}'
     return None
 
-def throughput(binary, home, session, panes, bytes_per_pane, sampler):
+def throughput(binary, home, session, panes, bytes_per_pane, sampler, workload):
     chunk = 8192
     writes = bytes_per_pane // chunk
     if writes * chunk != bytes_per_pane:
@@ -196,7 +213,7 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler):
     writer = ensure_writer()
     targets = []
     for _ in range(panes):
-        out = cli(binary, home, 'run', '--session', session, '--shell-none=none', '--', writer, str(bytes_per_pane), release)
+        out = cli(binary, home, 'run', '--session', session, '--shell-none=none', '--', writer, str(bytes_per_pane), release, writer_mode(workload))
         targets.append(out.strip().splitlines()[-1])
     # All writers are blocked before this point, so the measurement starts with
     # byte production rather than CLI/process startup.
@@ -228,7 +245,7 @@ def throughput(binary, home, session, panes, bytes_per_pane, sampler):
         info = inspect_pane(binary, home, pane)
         completed += info.get('output_bytes', 0)
         exact += info.get('output_bytes') == expected
-        shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, int(info.get("cols", 80)))
+        shape_error = validate_output_shape(binary, home, session, pane, bytes_per_pane, int(info.get("cols", 80)), workload)
         if shape_error:
             errors += 1
     for pane in targets:
@@ -279,7 +296,7 @@ def attach_latency(binary, home, session):
     os.close(master)
     return latency
 
-def one_iteration(binary, panes, bytes_per_pane, scrollback):
+def one_iteration(binary, panes, bytes_per_pane, scrollback, workload):
     binary = os.path.abspath(binary)
     with tempfile.TemporaryDirectory(prefix='hlmux-bench-') as home:
         root = os.path.join(home, 'mux')
@@ -297,15 +314,15 @@ def one_iteration(binary, panes, bytes_per_pane, scrollback):
             wait_file(Path(root) / 'server.json')
             writer = ensure_writer()
             release = os.path.join(home, 'start-writers')
-            session = cli(binary, home, 'new', 'bench', '--shell-none=none', '--', writer, '0', release).strip()
+            session = cli(binary, home, 'new', 'bench', '--shell-none=none', '--', writer, '0', release, writer_mode(workload)).strip()
             # Pane creation latency measures the normal CLI entry point end to end.
             create_start = time.perf_counter()
-            pane = cli(binary, home, 'run', '--session', session, '--shell-none=none', '--', writer, '0', release).strip().splitlines()[-1]
+            pane = cli(binary, home, 'run', '--session', session, '--shell-none=none', '--', writer, '0', release, writer_mode(workload)).strip().splitlines()[-1]
             create_latency = time.perf_counter() - create_start
             run([binary, '--home', home, 'mux', 'pane', 'close', pane, '--session', session], timeout=5)
             attach = attach_latency(binary, home, session)
             with RssSampler(server.pid) as sampler:
-                output = throughput(binary, home, session, panes, bytes_per_pane, sampler)
+                output = throughput(binary, home, session, panes, bytes_per_pane, sampler, workload)
             run([binary, '--home', home, 'mux', 'kill', session], timeout=5)
             return {
                 'pane_create_ms': create_latency * 1000,
@@ -346,11 +363,12 @@ def main():
     parser.add_argument('--panes', type=int, default=4)
     parser.add_argument('--bytes-per-pane', type=int, default=8 * 1024 * 1024)
     parser.add_argument('--scrollback', type=int, default=2000)
+    parser.add_argument('--workload', choices=['uniform', 'mixed'], default='uniform')
     parser.add_argument('--json-out')
     args = parser.parse_args()
     if args.binary:
-        rows = [one_iteration(args.binary, args.panes, args.bytes_per_pane, args.scrollback) for _ in range(args.runs)]
-        result = {'binary': os.path.abspath(args.binary), 'rows': rows, 'summary': summarize(rows)}
+        rows = [one_iteration(args.binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload) for _ in range(args.runs)]
+        result = {'binary': os.path.abspath(args.binary), 'workload': args.workload, 'rows': rows, 'summary': summarize(rows)}
     else:
         results = {'baseline': [], 'candidate': []}
         for index in range(args.runs):
@@ -359,6 +377,7 @@ def main():
                 binary = args.baseline if side == 'baseline' else args.candidate
                 results[side].append(one_iteration(binary, args.panes, args.bytes_per_pane, args.scrollback))
         result = {
+            'workload': args.workload,
             'baseline': {'binary': os.path.abspath(args.baseline), 'rows': results['baseline'], 'summary': summarize(results['baseline'])},
             'candidate': {'binary': os.path.abspath(args.candidate), 'rows': results['candidate'], 'summary': summarize(results['candidate'])},
         }
