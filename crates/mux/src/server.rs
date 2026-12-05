@@ -1124,7 +1124,16 @@ fn create_pane(
             }
             window_id
         } else {
-            let window_index = resolve_window_in(session, window_target.as_deref())?;
+            let window_index = if window_target.is_none() && anchor_target.is_some() {
+                let anchor = PaneId::from_str_lenient(anchor_target.as_deref().unwrap());
+                session
+                    .windows
+                    .iter()
+                    .position(|window| window.layout.contains(&anchor))
+                    .ok_or_else(|| eyre!("split anchor is not in the session"))?
+            } else {
+                resolve_window_in(session, window_target.as_deref())?
+            };
             let window = &mut session.windows[window_index];
             let anchor = if let Some(anchor) = anchor_target.as_deref() {
                 PaneId::from_str_lenient(anchor)

@@ -12,6 +12,9 @@ run('send','--session',session,'printf typed-ok\\n')
 time.sleep(.3)
 cap=run('capture','--session',session).stdout
 assert 'typed-ok' in cap,cap
+# A split anchored at a pane in an inactive window infers that pane's window.
+run('window','new','--session',session,'--shell','none','--','/bin/sh','-c','sleep 30')
+run('split','--session',session,'--block',pane,'--shell','none','--','/bin/sh','-c','sleep 30')
 # resize and focus controls exercise normal CLI paths
 run('resize',pane,'--session',session,'--ratio','60')
 run('focus',pane,'--session',session)
