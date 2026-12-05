@@ -54,6 +54,15 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
+    // A fast server can publish the first frame before this receiver is
+    // created. Consume any already-current frame explicitly; otherwise an idle
+    // session would never produce a later version for changed() to observe.
+    if let Some(payload) = snapshots.borrow_and_update().clone()
+        && let Some(snapshot) = decode_snapshot(&payload)
+    {
+        draw(&snapshot)?;
+        latest = Some(snapshot);
+    }
     let mut prefix = false;
     let mut events = event::EventStream::new();
     use futures_util::StreamExt as _;
@@ -63,7 +72,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 if changed.is_err() {
                     break;
                 }
-                let payload = snapshots.borrow().clone();
+                let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
                         draw(&snapshot)?;
