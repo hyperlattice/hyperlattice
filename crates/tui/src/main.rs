@@ -1089,7 +1089,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 let Some(meta) = queue.pop_front() else { break };
                 engine
                     .commands
-                    .send(EngineCommand::LoadHistory { session: meta.id })?;
+                    .send(EngineCommand::LoadHistoryUncached { session: meta.id })?;
                 pending.insert(meta.id, meta);
             }
             while !pending.is_empty() {
@@ -1109,7 +1109,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         if let Some(next) = queue.pop_front() {
                             engine
                                 .commands
-                                .send(EngineCommand::LoadHistory { session: next.id })?;
+                                .send(EngineCommand::LoadHistoryUncached { session: next.id })?;
                             pending.insert(next.id, next);
                         }
                     }

@@ -974,7 +974,8 @@ impl World {
                 let hits = search_fake_histories(&self.sessions, &self.histories, &query, limit);
                 self.emit(EngineEvent::HistorySearch { query, hits });
             }
-            EngineCommand::LoadHistory { session } => {
+            EngineCommand::LoadHistory { session }
+            | EngineCommand::LoadHistoryUncached { session } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();
                     self.emit(EngineEvent::History { session, events });

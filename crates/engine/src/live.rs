@@ -1192,6 +1192,9 @@ impl Live {
             }
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
+            EngineCommand::LoadHistoryUncached { session } => {
+                self.load_history_inner(session, None, None, false);
+            }
             EngineCommand::LoadHistoryPrefilter { session, query } => {
                 self.load_history_prefilter(session, query);
             }
@@ -1539,11 +1542,11 @@ impl Live {
     }
 
     fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
-        self.load_history_inner(session, truncate_turn, None);
+        self.load_history_inner(session, truncate_turn, None, true);
     }
 
     fn load_history_prefilter(&mut self, session: SessionId, query: String) {
-        self.load_history_inner(session, None, Some(query));
+        self.load_history_inner(session, None, Some(query), true);
     }
 
     fn load_history_inner(
@@ -1551,6 +1554,7 @@ impl Live {
         session: SessionId,
         truncate_turn: Option<usize>,
         query: Option<String>,
+        cache_events: bool,
     ) {
         self.emit_prompt_commands(session);
         let generation = self.history_generation.entry(session).or_insert(0);
@@ -1578,8 +1582,11 @@ impl Live {
                             });
                         if skip {
                             Ok(Vec::new())
-                        } else {
+                        } else if cache_events || history::cached_events_fresh(&source, &cache_dir)
+                        {
                             history::load_cached(&source, &cache_dir)
+                        } else {
+                            history::load(&source)
                         }
                     })
                     .await

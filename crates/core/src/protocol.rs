@@ -154,6 +154,9 @@ pub enum EngineCommand {
     LoadHistory {
         session: SessionId,
     },
+    LoadHistoryUncached {
+        session: SessionId,
+    },
     LoadHistoryPrefilter {
         session: SessionId,
         query: String,
