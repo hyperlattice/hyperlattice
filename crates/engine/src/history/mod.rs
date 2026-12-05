@@ -593,7 +593,7 @@ fn lines<T: DeserializeOwned>(
             if markers
                 .iter()
                 .any(|marker| memchr::memmem::find(&bytes, marker.as_bytes()).is_some())
-                && let Ok(entry) = serde_json::from_slice(&bytes)
+                && let Ok(entry) = sonic_rs::from_slice(&bytes)
             {
                 return Some(entry);
             }
@@ -609,7 +609,7 @@ fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static st
     {
         return None;
     }
-    serde_json::from_slice(bytes).ok()
+    sonic_rs::from_slice(bytes).ok()
 }
 
 fn tail_values<T: DeserializeOwned>(
