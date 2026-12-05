@@ -1,4 +1,9 @@
-use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, devin, load};
+#[cfg(test)]
+use super::load;
+use super::{
+    FileFingerprint, Found, MAX_EVENTS, MAX_HISTORY_LINE_BYTES, Source, claude, codex, devin,
+    load_with_truncation,
+};
 use chrono::{DateTime, Utc};
 use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
 use rayon::prelude::*;
@@ -210,7 +215,7 @@ const COUNT_CACHE_FILE: &str = "match-counts-v1.bin";
 const COUNT_CACHE_MAGIC: &[u8; 8] = b"HLCNT001";
 const COUNT_CACHE_ENTRY_LIMIT: usize = 4096;
 const TEXT_CACHE_DIR: &str = "text-v1";
-const TEXT_CACHE_MAGIC: &[u8; 8] = b"HLTEXT01";
+const TEXT_CACHE_MAGIC: &[u8; 8] = b"HLTEXT03";
 const TEXT_CACHE_ENTRY_LIMIT: usize = 2048;
 const TEXT_CACHE_BYTES_LIMIT: u64 = 256 * 1024 * 1024;
 const TEXT_CACHE_ENTRY_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
@@ -515,16 +520,35 @@ fn query_key(query: &str) -> u128 {
     u128::from_le_bytes(digest[..16].try_into().unwrap_or_default())
 }
 
-#[derive(Default)]
 struct SearchDocument {
     lengths: Vec<u64>,
     text: Vec<u8>,
+    ends_text: bool,
+    complete: bool,
+}
+
+impl Default for SearchDocument {
+    fn default() -> Self {
+        Self {
+            lengths: Vec::new(),
+            text: Vec::new(),
+            ends_text: false,
+            complete: true,
+        }
+    }
 }
 
 impl SearchDocument {
     fn add(&mut self, text: &str) {
         self.lengths.push(text.len() as u64);
         self.text.extend_from_slice(text.as_bytes());
+    }
+
+    fn add_event(&mut self, event: &AgentEvent) {
+        if !matches!(event, AgentEvent::TurnEnded(_)) {
+            self.ends_text = matches!(event, AgentEvent::TextDelta(_));
+        }
+        self.add(&event.search_text().to_lowercase());
     }
 
     fn count(&self, query: &str) -> usize {
@@ -547,26 +571,27 @@ fn text_cache_path(dir: &Path, key: u128) -> PathBuf {
     dir.join(TEXT_CACHE_DIR).join(format!("{key:032x}"))
 }
 
-fn read_document_cache(
-    dir: &Path,
-    key: u128,
+struct CachedDocument {
     fingerprint: FileFingerprint,
-) -> Option<SearchDocument> {
+    content_hash: [u8; 32],
+    document: SearchDocument,
+}
+
+fn read_document_cache_any(dir: &Path, key: u128) -> Option<CachedDocument> {
     let bytes = std::fs::read(text_cache_path(dir, key)).ok()?;
     let mut cursor = Cursor::new(&bytes);
     if cursor.take(TEXT_CACHE_MAGIC.len())? != TEXT_CACHE_MAGIC {
         return None;
     }
-    let cached = FileFingerprint {
+    let fingerprint = FileFingerprint {
         len: cursor.u64()?,
         modified_secs: cursor.i64()?,
         modified_nanos: cursor.u32()?,
     };
-    if cached != fingerprint {
-        return None;
-    }
+    let content_hash: [u8; 32] = cursor.take(32)?.try_into().ok()?;
     let events = cursor.u32()? as usize;
     let uncompressed_len = usize::try_from(cursor.u64()?).ok()?;
+    let flags = cursor.u32()?;
     if uncompressed_len as u64 > TEXT_CACHE_ENTRY_BYTES_LIMIT {
         return None;
     }
@@ -582,13 +607,33 @@ fn read_document_cache(
     }
     let compressed = cursor.take(cursor.bytes.len().checked_sub(cursor.at)?)?;
     let text = lz4_flex::block::decompress(compressed, uncompressed_len).ok()?;
-    (text.len() == uncompressed_len).then_some(SearchDocument { lengths, text })
+    (text.len() == uncompressed_len).then_some(CachedDocument {
+        fingerprint,
+        content_hash,
+        document: SearchDocument {
+            lengths,
+            text,
+            ends_text: flags & 1 != 0,
+            complete: flags & 2 != 0,
+        },
+    })
+}
+
+#[cfg(test)]
+fn read_document_cache(
+    dir: &Path,
+    key: u128,
+    fingerprint: FileFingerprint,
+) -> Option<SearchDocument> {
+    let cached = read_document_cache_any(dir, key)?;
+    (cached.fingerprint == fingerprint).then_some(cached.document)
 }
 
 fn write_document_cache(
     dir: &Path,
     key: u128,
     fingerprint: FileFingerprint,
+    content_hash: [u8; 32],
     document: &SearchDocument,
 ) {
     if document.text.len() as u64 > TEXT_CACHE_ENTRY_BYTES_LIMIT
@@ -602,8 +647,13 @@ fn write_document_cache(
     push_u64(&mut out, fingerprint.len);
     push_i64(&mut out, fingerprint.modified_secs);
     push_u32(&mut out, fingerprint.modified_nanos);
+    out.extend_from_slice(&content_hash);
     push_u32(&mut out, document.lengths.len() as u32);
     push_u64(&mut out, document.text.len() as u64);
+    push_u32(
+        &mut out,
+        u32::from(document.ends_text) | u32::from(document.complete) << 1,
+    );
     for length in &document.lengths {
         push_u64(&mut out, *length);
     }
@@ -655,6 +705,120 @@ fn prune_text_cache(dir: &Path) {
     }
 }
 
+fn cache_hash(value: u128) -> [u8; 32] {
+    let mut out = [0; 32];
+    out[..16].copy_from_slice(&value.to_le_bytes());
+    out
+}
+
+fn hash_file(path: &Path, len: u64) -> Option<[u8; 32]> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = file.take(len);
+    let mut hasher = twox_hash::XxHash3_128::new();
+    let mut buffer = vec![0; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        hasher.write(&buffer[..read]);
+    }
+    (total == len).then(|| cache_hash(hasher.finish_128()))
+}
+
+fn read_appendix(
+    path: &Path,
+    prefix_len: u64,
+    total_len: u64,
+) -> Option<([u8; 32], [u8; 32], Vec<u8>)> {
+    if prefix_len == 0 || prefix_len >= total_len {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = file.take(total_len);
+    let mut hasher = twox_hash::XxHash3_128::new();
+    let mut prefix_hash = None;
+    let mut suffix = Vec::new();
+    let mut position = 0u64;
+    let mut buffer = vec![0; 256 * 1024];
+    while position < total_len {
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            return None;
+        }
+        let chunk = &buffer[..read];
+        let end = position + read as u64;
+        if position < prefix_len {
+            let split = (prefix_len - position).min(read as u64) as usize;
+            hasher.write(&chunk[..split]);
+            if end >= prefix_len {
+                prefix_hash = Some(cache_hash(hasher.clone().finish_128()));
+                if split < read {
+                    hasher.write(&chunk[split..]);
+                    suffix.extend_from_slice(&chunk[split..]);
+                }
+            }
+        } else {
+            hasher.write(chunk);
+            suffix.extend_from_slice(chunk);
+        }
+        position = end;
+    }
+    Some((prefix_hash?, cache_hash(hasher.finish_128()), suffix))
+}
+
+fn append_document(
+    source: &Source,
+    path: &Path,
+    cached: CachedDocument,
+    current: FileFingerprint,
+) -> Option<(SearchDocument, [u8; 32])> {
+    let old = cached.fingerprint;
+    if current.len <= old.len || !cached.document.complete {
+        return None;
+    }
+    let boundary = read_from(path, old.len - 1, old.len)?;
+    if boundary.first() != Some(&b'\n') {
+        return None;
+    }
+    let (prefix_hash, full_hash, suffix) = read_appendix(path, old.len, current.len)?;
+    if prefix_hash != cached.content_hash {
+        return None;
+    }
+    let mut document = cached.document;
+    let mut events = Vec::new();
+    for line in suffix.split(|byte| *byte == b'\n') {
+        events.extend(line_events(source, line));
+    }
+    let had_open_tail = document.lengths.last() == Some(&0);
+    if !matches!(events.first(), Some(AgentEvent::UserMessage(_))) && had_open_tail {
+        document.lengths.pop();
+    }
+    let mut event_slots = document.lengths.len();
+    for event in events {
+        event_slots += 1 + usize::from(matches!(event, AgentEvent::UserMessage(_)));
+        let is_text = matches!(event, AgentEvent::TextDelta(_));
+        let mut text = event.search_text().to_lowercase();
+        if is_text && document.ends_text {
+            text.insert_str(0, "\n\n");
+        }
+        document.add(&text);
+        if !matches!(event, AgentEvent::TurnEnded(_)) {
+            document.ends_text = is_text;
+        }
+    }
+    if had_open_tail {
+        document.add("");
+        event_slots += 1;
+    }
+    if event_slots > MAX_EVENTS {
+        return None;
+    }
+    Some((document, full_hash))
+}
+
 fn count_source(
     source: &Source,
     folded_query: &str,
@@ -665,22 +829,26 @@ fn count_source(
         Source::Devin { .. } => None,
     };
     let before = path.as_deref().and_then(FileFingerprint::at);
-    let events = load(source)?;
+    let (events, truncated) = load_with_truncation(source)?;
     let mut count = 0;
     let mut signature = Signature::default();
-    let mut document = SearchDocument::default();
+    let mut document = SearchDocument {
+        complete: !truncated,
+        ..SearchDocument::default()
+    };
     for event in &events {
         let text = event.search_text().to_lowercase();
         if text.contains(folded_query) {
             count += 1;
         }
         signature.add(&text);
-        document.add(&text);
+        document.add_event(event);
     }
     let cached = path.zip(before).and_then(|(path, before)| {
         let after = FileFingerprint::at(&path)?;
         if after == before {
-            write_document_cache(cache_dir, path_key(&path), before, &document);
+            let content_hash = hash_file(&path, before.len)?;
+            write_document_cache(cache_dir, path_key(&path), before, content_hash, &document);
             Some((
                 path,
                 CachedSignature {
@@ -750,16 +918,42 @@ pub fn count_matches(
                         return Ok((*index, *session, 0, None, *identity));
                     }
                     if let Some((path_key, fingerprint)) = identity
-                        && let Some(document) =
-                            read_document_cache(cache_dir, *path_key, *fingerprint)
+                        && let Some(cached) = read_document_cache_any(cache_dir, *path_key)
                     {
-                        return Ok((
-                            *index,
-                            *session,
-                            document.count(&folded_query),
-                            None,
-                            *identity,
-                        ));
+                        if cached.fingerprint == *fingerprint {
+                            return Ok((
+                                *index,
+                                *session,
+                                cached.document.count(&folded_query),
+                                None,
+                                *identity,
+                            ));
+                        }
+                        let source_path = match *source {
+                            Source::Codex(path) | Source::Claude(path) => Some(path),
+                            Source::Devin { .. } => None,
+                        };
+                        if !folded_query.is_empty()
+                            && let Some(path) = source_path
+                            && let Some((document, content_hash)) =
+                                append_document(source, path, cached, *fingerprint)
+                            && FileFingerprint::at(path) == Some(*fingerprint)
+                        {
+                            write_document_cache(
+                                cache_dir,
+                                *path_key,
+                                *fingerprint,
+                                content_hash,
+                                &document,
+                            );
+                            return Ok((
+                                *index,
+                                *session,
+                                document.count(&folded_query),
+                                None,
+                                *identity,
+                            ));
+                        }
                     }
                     count_source(source, &folded_query, cache_dir)
                         .map(|(count, signature)| (*index, *session, count, signature, None))
@@ -1010,37 +1204,41 @@ fn index_lines(source: &Source, bytes: &[u8]) -> (Text, Text, usize) {
     (committed, pending, consumed)
 }
 
-fn index_line(source: &Source, line: &[u8], out: &mut Text) {
+fn line_events(source: &Source, line: &[u8]) -> Vec<AgentEvent> {
     if line.is_empty() || line.len() > MAX_HISTORY_LINE_BYTES {
-        return;
+        return Vec::new();
     }
     let markers: &[&str] = match source {
         Source::Codex(_) => &["\"response_item\""],
         Source::Claude(_) => &["\"user\"", "\"assistant\""],
-        Source::Devin { .. } => return,
+        Source::Devin { .. } => return Vec::new(),
     };
     let Ok(line) = std::str::from_utf8(line) else {
-        return;
+        return Vec::new();
     };
     if !markers.iter().any(|marker| line.contains(marker)) {
-        return;
+        return Vec::new();
     }
     let builder = match source {
         Source::Codex(_) => {
             let Ok(entry): Result<codex::Record, _> = serde_json::from_str(line) else {
-                return;
+                return Vec::new();
             };
             codex::build(std::iter::once(entry))
         }
         Source::Claude(_) => {
             let Ok(entry): Result<claude::Record, _> = serde_json::from_str(line) else {
-                return;
+                return Vec::new();
             };
             claude::build(std::iter::once(entry))
         }
-        Source::Devin { .. } => return,
+        Source::Devin { .. } => return Vec::new(),
     };
-    push_events(out, &builder.finish());
+    builder.finish()
+}
+
+fn index_line(source: &Source, line: &[u8], out: &mut Text) {
+    push_events(out, &line_events(source, line));
 }
 
 fn push_events(out: &mut Text, events: &[AgentEvent]) {
@@ -1296,7 +1494,7 @@ mod tests {
             "no match here
 ",
         );
-        write_document_cache(dir.path(), key, fingerprint, &document);
+        write_document_cache(dir.path(), key, fingerprint, [7; 32], &document);
         let loaded = read_document_cache(dir.path(), key, fingerprint).unwrap();
         for query in [
             "retry", "ÉCOLE", "missing", "", "backoff
@@ -1361,11 +1559,134 @@ mod tests {
         );
         append_to(&fixture.paths[0], &codex_line("user", "brand new needle"));
         append_to(&fixture.paths[1], &claude_line("Another brand new needle"));
-        let counts = count_matches(&requests, "brand new needle", 2, &cache).unwrap();
-        assert_eq!(
-            counts,
-            vec![(SessionId::from_u128(1), 1), (SessionId::from_u128(2), 1)]
-        );
+        for query in ["brand new needle", "retry loop", "BASH  cargo build"] {
+            let counts = count_matches(&requests, query, 2, &cache).unwrap();
+            for (session, count) in counts {
+                let source = &requests[usize::try_from(session.0.as_u128()).unwrap() - 1].1;
+                let expected = load(source)
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.matches_search(query))
+                    .count();
+                assert_eq!(count, expected, "query {query:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_search_documents_extend_appended_files_exactly() {
+        let fixture = fixture(1);
+        let cache = fixture._dir.path().join("count-cache");
+        for (path, source, appended) in [
+            (
+                &fixture.paths[0],
+                &fixture.found[0].source,
+                codex_line("user", "an appended exact needle"),
+            ),
+            (
+                &fixture.paths[1],
+                &fixture.found[1].source,
+                claude_line("an appended exact needle"),
+            ),
+        ] {
+            let before = FileFingerprint::at(path).unwrap();
+            count_source(source, "needle", &cache).unwrap();
+            let cached = read_document_cache_any(&cache, path_key(path)).unwrap();
+            append_to(path, &appended);
+            let current = FileFingerprint::at(path).unwrap();
+            let (document, content_hash) = append_document(source, path, cached, current).unwrap();
+            write_document_cache(&cache, path_key(path), current, content_hash, &document);
+            append_to(path, &appended);
+            let second_current = FileFingerprint::at(path).unwrap();
+            let second_cached = read_document_cache_any(&cache, path_key(path)).unwrap();
+            let (document, _) =
+                append_document(source, path, second_cached, second_current).unwrap();
+            let events = load(source).unwrap();
+            let mut expected = SearchDocument::default();
+            for event in &events {
+                expected.add_event(event);
+            }
+            let nonzero = |document: &SearchDocument| {
+                document
+                    .lengths
+                    .iter()
+                    .filter(|length| **length != 0)
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(nonzero(&document), nonzero(&expected));
+            assert_eq!(document.text, expected.text);
+            assert_eq!(
+                document.count("exact needle"),
+                expected.count("exact needle")
+            );
+            assert!(before.len < current.len);
+        }
+    }
+
+    #[test]
+    fn compressed_search_documents_continue_adjacent_assistant_text() {
+        let fixture = fixture(1);
+        let cache = fixture._dir.path().join("count-cache");
+        let path = &fixture.paths[0];
+        let source = &fixture.found[0].source;
+        count_source(source, "needle", &cache).unwrap();
+        let cached = read_document_cache_any(&cache, path_key(path)).unwrap();
+        append_to(path, &codex_line("assistant", "second exact needle"));
+        let current = FileFingerprint::at(path).unwrap();
+        let (document, _) = append_document(source, path, cached, current).unwrap();
+        let events = load(source).unwrap();
+        let mut expected = SearchDocument::default();
+        for event in &events {
+            expected.add_event(event);
+        }
+        let nonzero = |document: &SearchDocument| {
+            document
+                .lengths
+                .iter()
+                .filter(|length| **length != 0)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nonzero(&document), nonzero(&expected));
+        assert_eq!(document.text, expected.text);
+        assert!(document.count("\n\nsecond exact needle") > 0);
+    }
+
+    #[test]
+    fn compressed_search_documents_rebuild_after_truncated_histories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-long.jsonl");
+        let mut text = String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"x\"}}\n");
+        for index in 0..650 {
+            text.push_str(&codex_line("user", &format!("question {index}")));
+            text.push_str(&codex_line("assistant", &format!("answer {index}")));
+        }
+        std::fs::write(&path, text).unwrap();
+        let source = Source::Codex(path.clone());
+        let cache = dir.path().join("cache");
+        count_source(&source, "answer", &cache).unwrap();
+        let cached = read_document_cache_any(&cache, path_key(&path)).unwrap();
+        append_to(&path, &codex_line("assistant", "appended answer"));
+        let current = FileFingerprint::at(&path).unwrap();
+        assert!(append_document(&source, &path, cached, current).is_none());
+    }
+
+    #[test]
+    fn compressed_search_documents_reject_rewritten_prefixes() {
+        let fixture = fixture(1);
+        let cache = fixture._dir.path().join("count-cache");
+        let path = &fixture.paths[0];
+        let source = &fixture.found[0].source;
+        count_source(source, "needle", &cache).unwrap();
+        let cached = read_document_cache_any(&cache, path_key(path)).unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        let position = bytes.iter().position(|byte| *byte == b'x').unwrap();
+        bytes[position] = b'y';
+        bytes.extend_from_slice(codex_line("user", "an appended needle").as_bytes());
+        std::fs::write(path, bytes).unwrap();
+        let current = FileFingerprint::at(path).unwrap();
+        assert!(append_document(source, path, cached, current).is_none());
     }
 
     #[test]

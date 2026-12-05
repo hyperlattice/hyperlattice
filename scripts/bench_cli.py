@@ -15,6 +15,10 @@ def run_once(binary, corpus, workload):
     elif workload == 'sessions-warm':
         args = base + ['sessions', '--json']
         expected = ('rows', 300)
+    elif workload == 'search-cold':
+        shutil.rmtree(data / 'history-search', ignore_errors=True)
+        args = base + ['sessions', '--json', '--search', 'unique needle session 00037', '--jobs', '8']
+        expected = ('rows', 2)
     elif workload == 'search-selective':
         args = base + ['sessions', '--json', '--search', 'unique needle session 00037', '--jobs', '8']
         expected = ('rows', 2)

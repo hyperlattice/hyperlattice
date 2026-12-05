@@ -517,12 +517,16 @@ pub fn source_stamp(source: &Source) -> Option<String> {
 }
 
 pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
+    Ok(load_with_truncation(source)?.0)
+}
+
+pub(crate) fn load_with_truncation(source: &Source) -> Result<(Vec<AgentEvent>, bool), String> {
     let builder = match source {
         Source::Codex(path) => codex::load(path)?,
         Source::Claude(path) => claude::load(path)?,
         Source::Devin { db, id } => devin::load(db, id)?,
     };
-    Ok(builder.finish())
+    Ok(builder.finish_with_truncation())
 }
 
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
@@ -998,11 +1002,17 @@ impl Builder {
         }));
     }
 
-    fn finish(mut self) -> Vec<AgentEvent> {
+    fn finish(self) -> Vec<AgentEvent> {
+        self.finish_with_truncation().0
+    }
+
+    fn finish_with_truncation(mut self) -> (Vec<AgentEvent>, bool) {
         if self.open_turn {
             self.events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
         }
+        let mut truncated = false;
         if self.events.len() > MAX_EVENTS {
+            truncated = true;
             let from = self.events.len() - MAX_EVENTS;
             let start = self.events[from..]
                 .iter()
@@ -1010,7 +1020,7 @@ impl Builder {
                 .map_or(from, |offset| from + offset);
             self.events.drain(..start);
         }
-        self.events
+        (self.events, truncated)
     }
 }
 
