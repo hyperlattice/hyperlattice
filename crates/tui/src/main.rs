@@ -1206,6 +1206,44 @@ async fn run_cli(args: Args) -> Result<()> {
                 bail!("no session matches {}", session.unwrap());
             };
             let meta = meta.clone();
+            let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
+            engine.commands.send(EngineCommand::HistoryStamps {
+                sessions: vec![meta.id],
+            })?;
+            let stamp = loop {
+                match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                    Ok(Some(EngineEvent::HistoryStamps { stamps })) => {
+                        break stamps.into_iter().next().and_then(|(_, stamp)| stamp);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while inspecting the session"),
+                    Err(_) => bail!("inspecting the session timed out"),
+                }
+            };
+            let cache_dir = paths.data.join("export-cache-v1");
+            let key = stamp
+                .as_deref()
+                .map(|stamp| export::cache_key(stamp, &meta.title, &meta.cwd, format));
+            if let Some(key) = &key {
+                let cache_path = cache_dir.join(key);
+                if export_cache::has_cached_content(&cache_dir, key) {
+                    if output.as_os_str() == "-" {
+                        let mut input = std::fs::File::open(cache_path)?;
+                        let mut out = std::io::stdout().lock();
+                        std::io::copy(&mut input, &mut out)?;
+                    } else {
+                        if let Some(parent) = output.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        export_cache::copy_if_changed(&cache_path, &output)?;
+                        println!("Exported {} to {}", meta.title, output.display());
+                    }
+                    let _ = engine.commands.send(EngineCommand::Shutdown);
+                    return Ok(());
+                }
+            }
             engine
                 .commands
                 .send(EngineCommand::LoadHistory { session: meta.id })?;
@@ -1222,7 +1260,6 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
             };
             let _ = engine.commands.send(EngineCommand::Shutdown);
-            let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
             let content = export::content_owned_as(events, &meta.title, Some(&meta.cwd), format);
             if output.as_os_str() == "-" {
                 print!("{content}");
@@ -1232,8 +1269,13 @@ async fn run_cli(args: Args) -> Result<()> {
                 {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&output, content)?;
+                std::fs::write(&output, content.as_bytes())?;
                 println!("Exported {} to {}", meta.title, output.display());
+            }
+            if let Some(key) = key
+                && export_cache::write_cached_content(&cache_dir, &key, content.as_bytes())
+            {
+                export_cache::prune_cache(&cache_dir);
             }
             return Ok(());
         }
