@@ -981,6 +981,17 @@ impl World {
                     self.emit(EngineEvent::History { session, events });
                 }
             }
+            EngineCommand::LoadHistoryBatch { sessions, .. } => {
+                let results = sessions
+                    .into_iter()
+                    .filter(|session| self.sessions.iter().any(|meta| meta.id == *session))
+                    .map(|session| {
+                        let events = self.histories.get(&session).cloned().unwrap_or_default();
+                        (session, Ok(events))
+                    })
+                    .collect();
+                self.emit(EngineEvent::HistoryBatch { results });
+            }
             EngineCommand::LoadHistoryPrefilter { session, .. } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();

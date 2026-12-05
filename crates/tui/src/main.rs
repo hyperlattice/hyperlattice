@@ -256,6 +256,11 @@ enum CliCommand {
 fn main() -> Result<()> {
     clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
+    if let Some(CliCommand::ExportAll { jobs, .. }) = &args.command {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(*jobs)
+            .build_global();
+    }
     let batch = args.command.is_some();
     let runtime = if batch {
         tokio::runtime::Builder::new_current_thread()
@@ -1092,67 +1097,80 @@ async fn run_cli(args: Args) -> Result<()> {
                 Result<(std::path::PathBuf, usize), String>,
             )>();
             let mut rendered_pending = 0usize;
-            for _ in 0..jobs {
+            let batch_len = jobs.max(1) * 4;
+            for _ in 0..batch_len {
                 let Some(meta) = queue.pop_front() else { break };
-                engine.commands.send(EngineCommand::LoadHistoryUncached {
-                    session: meta.id,
+                pending.insert(meta.id, meta);
+            }
+            if !pending.is_empty() {
+                engine.commands.send(EngineCommand::LoadHistoryBatch {
+                    sessions: pending.keys().copied().collect(),
                     tool_content,
                 })?;
-                pending.insert(meta.id, meta);
             }
             while !pending.is_empty() {
                 match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                    Ok(Some(EngineEvent::History { session, events })) => {
-                        let Some(meta) = pending.remove(&session) else {
-                            continue;
-                        };
-                        while let Ok((session, result)) = rendered_rx.try_recv() {
-                            let (path, bytes) = result.map_err(|error| eyre!(error))?;
-                            results.insert(session, (path, bytes));
-                            rendered_pending -= 1;
+                    Ok(Some(EngineEvent::HistoryBatch {
+                        results: batch_results,
+                    })) => {
+                        let mut sessions = Vec::new();
+                        for _ in 0..batch_len {
+                            let Some(meta) = queue.pop_front() else { break };
+                            sessions.push(meta.id);
+                            pending.insert(meta.id, meta);
                         }
-                        if rendered_pending >= jobs.min(4) {
-                            let (session, result) = rendered_rx
-                                .recv()
-                                .map_err(|_| eyre!("export rendering stopped"))?;
-                            let (path, bytes) = result.map_err(|error| eyre!(error))?;
-                            results.insert(session, (path, bytes));
-                            rendered_pending -= 1;
-                        }
-                        let rendered_tx = rendered_tx.clone();
-                        let data = paths.data.clone();
-                        let output_dir = output_dir.clone();
-                        rayon::spawn(move || {
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let content = export::content_as_owned(
-                                        events,
-                                        &meta.title,
-                                        Some(&meta.cwd),
-                                        format,
-                                    );
-                                    let key = export_cache_key(&meta, format.name());
-                                    write_export_cache(&data, &key, &content);
-                                    let bytes = content.len();
-                                    let path = output_dir.join(export::filename(
-                                        &meta.title,
-                                        session,
-                                        format,
-                                    ));
-                                    std::fs::write(&path, content)
-                                        .map(|()| (path, bytes))
-                                        .map_err(|error| error.to_string())
-                                }))
-                                .unwrap_or_else(|_| Err("export rendering panicked".into()));
-                            let _ = rendered_tx.send((session, result));
-                        });
-                        rendered_pending += 1;
-                        if let Some(next) = queue.pop_front() {
-                            engine.commands.send(EngineCommand::LoadHistoryUncached {
-                                session: next.id,
+                        if !sessions.is_empty() {
+                            engine.commands.send(EngineCommand::LoadHistoryBatch {
+                                sessions,
                                 tool_content,
                             })?;
-                            pending.insert(next.id, next);
+                        }
+                        for (session, result) in batch_results {
+                            let Some(meta) = pending.remove(&session) else {
+                                continue;
+                            };
+                            while let Ok((session, result)) = rendered_rx.try_recv() {
+                                let (path, bytes) = result.map_err(|error| eyre!(error))?;
+                                results.insert(session, (path, bytes));
+                                rendered_pending -= 1;
+                            }
+                            if rendered_pending >= jobs.min(4) {
+                                let (session, result) = rendered_rx
+                                    .recv()
+                                    .map_err(|_| eyre!("export rendering stopped"))?;
+                                let (path, bytes) = result.map_err(|error| eyre!(error))?;
+                                results.insert(session, (path, bytes));
+                                rendered_pending -= 1;
+                            }
+                            let events = result.map_err(|error| eyre!(error))?;
+                            let rendered_tx = rendered_tx.clone();
+                            let data = paths.data.clone();
+                            let output_dir = output_dir.clone();
+                            rayon::spawn(move || {
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        let content = export::content_as_owned(
+                                            events,
+                                            &meta.title,
+                                            Some(&meta.cwd),
+                                            format,
+                                        );
+                                        let key = export_cache_key(&meta, format.name());
+                                        write_export_cache(&data, &key, &content);
+                                        let bytes = content.len();
+                                        let path = output_dir.join(export::filename(
+                                            &meta.title,
+                                            session,
+                                            format,
+                                        ));
+                                        std::fs::write(&path, content)
+                                            .map(|()| (path, bytes))
+                                            .map_err(|error| error.to_string())
+                                    }))
+                                    .unwrap_or_else(|_| Err("export rendering panicked".into()));
+                                let _ = rendered_tx.send((session, result));
+                            });
+                            rendered_pending += 1;
                         }
                     }
                     Ok(Some(_)) => {}

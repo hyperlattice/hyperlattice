@@ -130,6 +130,7 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, u64, Result<Vec<AgentEvent>, String>),
+    HistoryBatch(Vec<(SessionId, Result<Vec<AgentEvent>, String>)>),
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
@@ -1204,6 +1205,10 @@ impl Live {
             } => {
                 self.load_history_inner(session, None, None, false, tool_content, false);
             }
+            EngineCommand::LoadHistoryBatch {
+                sessions,
+                tool_content,
+            } => self.load_history_batch(sessions, tool_content),
             EngineCommand::LoadHistoryPrefilter { session, query } => {
                 self.load_history_prefilter(session, query);
             }
@@ -1620,6 +1625,47 @@ impl Live {
             }),
             None => {}
         }
+    }
+
+    fn load_history_batch(&mut self, sessions: Vec<SessionId>, tool_content: bool) {
+        let items: Vec<_> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                let entry = self.sessions.get(&session)?;
+                Some((session, entry.source.clone(), entry.history_cutoff))
+            })
+            .collect();
+        let cache_dir = self.data.join("history-events");
+        self.tasks.spawn(async move {
+            let results = tokio::task::spawn_blocking(move || {
+                use rayon::prelude::*;
+                let load =
+                    |(session, source, cutoff): (SessionId, Option<Source>, Option<usize>)| {
+                        let result = source.map_or_else(
+                            || Ok(Vec::new()),
+                            |source| {
+                                if history::cached_events_fresh(&source, &cache_dir) {
+                                    history::load_cached(&source, &cache_dir)
+                                } else if tool_content {
+                                    history::load(&source)
+                                } else {
+                                    history::load_without_tool_outputs(&source)
+                                }
+                            },
+                        );
+                        let result = result.map(|events| {
+                            cutoff
+                                .map(|turn| history::truncate(&events, turn))
+                                .unwrap_or(events)
+                        });
+                        (session, result)
+                    };
+                items.into_par_iter().map(load).collect()
+            })
+            .await
+            .unwrap_or_default();
+            Job::HistoryBatch(results)
+        });
     }
 
     fn count_history_batch(&mut self, sessions: Vec<SessionId>, query: String, jobs: usize) {
@@ -2484,6 +2530,9 @@ impl Live {
                     Ok(events) => self.emit(EngineEvent::History { session, events }),
                     Err(error) => self.notice(NoticeLevel::Warning, error),
                 }
+            }
+            Job::HistoryBatch(results) => {
+                self.emit(EngineEvent::HistoryBatch { results });
             }
             Job::HistoryCounts(results) => {
                 let mut counts = Vec::new();

@@ -158,6 +158,10 @@ pub enum EngineCommand {
         session: SessionId,
         tool_content: bool,
     },
+    LoadHistoryBatch {
+        sessions: Vec<SessionId>,
+        tool_content: bool,
+    },
     LoadHistoryPrefilter {
         session: SessionId,
         query: String,
@@ -272,6 +276,9 @@ pub enum EngineEvent {
     History {
         session: SessionId,
         events: Vec<AgentEvent>,
+    },
+    HistoryBatch {
+        results: Vec<(SessionId, Result<Vec<AgentEvent>, String>)>,
     },
     HistoryError {
         session: SessionId,
