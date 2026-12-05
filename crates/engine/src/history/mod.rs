@@ -818,23 +818,20 @@ pub fn truncate(events: &[AgentEvent], turn: usize) -> Vec<AgentEvent> {
     events[..end].to_vec()
 }
 
-fn capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<(usize, bool)> {
-    line.clear();
-    let mut consumed = 0;
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok((consumed, false));
-        }
-        let newline = memchr::memchr(b'\n', buffer);
-        let count = newline.map_or(buffer.len(), |index| index + 1);
-        let room = (MAX_HISTORY_LINE_BYTES + 1).saturating_sub(line.len());
-        line.extend_from_slice(&buffer[..count.min(room)]);
-        consumed += count;
-        reader.consume(count);
-        if newline.is_some() {
-            return Ok((consumed, true));
-        }
+fn append_capped(line: &mut Vec<u8>, bytes: &[u8]) {
+    let room = (MAX_HISTORY_LINE_BYTES + 1).saturating_sub(line.len());
+    line.extend_from_slice(&bytes[..bytes.len().min(room)]);
+}
+
+fn parse_history_line<T: DeserializeOwned>(bytes: &[u8], markers: &[&str]) -> Option<T> {
+    if bytes.len() > MAX_HISTORY_LINE_BYTES {
+        return None;
+    }
+    let line = std::str::from_utf8(bytes).ok()?;
+    if markers.iter().any(|marker| line.contains(marker)) {
+        serde_json::from_str(line).ok()
+    } else {
+        None
     }
 }
 
@@ -843,26 +840,45 @@ fn lines<T: DeserializeOwned>(
     markers: &'static [&'static str],
 ) -> Result<impl Iterator<Item = T>, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut bytes = Vec::new();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut fragment = Vec::new();
     Ok(std::iter::from_fn(move || {
         loop {
-            let Ok((_, complete)) = capped_line(&mut reader, &mut bytes) else {
-                return None;
-            };
-            if !complete && bytes.is_empty() {
-                return None;
-            }
-            if bytes.len() > MAX_HISTORY_LINE_BYTES {
-                continue;
-            }
-            let Ok(line) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            if markers.iter().any(|marker| line.contains(marker))
-                && let Ok(entry) = serde_json::from_str(line)
+            let mut consume = 0;
+            let mut parsed = None;
+            let mut end = false;
             {
-                return Some(entry);
+                let buffer = match reader.fill_buf() {
+                    Ok(buffer) => buffer,
+                    Err(_) => return None,
+                };
+                if buffer.is_empty() {
+                    if fragment.is_empty() {
+                        return None;
+                    }
+                    parsed = parse_history_line(&fragment, markers);
+                    fragment.clear();
+                    end = true;
+                } else if let Some(newline) = memchr::memchr(b'\n', buffer) {
+                    consume = newline + 1;
+                    let chunk = &buffer[..consume];
+                    if fragment.is_empty() {
+                        parsed = parse_history_line(chunk, markers);
+                    } else {
+                        append_capped(&mut fragment, chunk);
+                        parsed = parse_history_line(&fragment, markers);
+                        fragment.clear();
+                    }
+                } else {
+                    consume = buffer.len();
+                    append_capped(&mut fragment, buffer);
+                }
+            }
+            if consume > 0 {
+                reader.consume(consume);
+            }
+            if parsed.is_some() || end {
+                return parsed;
             }
         }
     }))
