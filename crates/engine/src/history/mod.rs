@@ -687,23 +687,32 @@ pub fn count_matches_cached(
     source: &Source,
     cache_root: &Path,
     query: &str,
+    truncate_turn: Option<usize>,
 ) -> Result<usize, String> {
     let needle = query.to_lowercase().into_bytes();
+    let direct_count = |events: Vec<AgentEvent>| {
+        truncate_turn
+            .map(|turn| truncate(&events, turn))
+            .unwrap_or(events)
+            .iter()
+            .filter(|event| event_matches_search(event, query))
+            .count()
+    };
+    if truncate_turn.is_some() {
+        return Ok(direct_count(load_cached(
+            source,
+            &cache_root.join("history-events"),
+        )?));
+    }
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
         Source::Devin { .. } => {
-            return Ok(load(source)?
-                .iter()
-                .filter(|event| event_matches_search(event, query))
-                .count());
+            return Ok(direct_count(load(source)?));
         }
     };
     let Some(fingerprint) = FileFingerprint::at(path) else {
-        return Ok(load(source)?
-            .iter()
-            .filter(|event| event_matches_search(event, query))
-            .count());
+        return Ok(direct_count(load(source)?));
     };
     let search_dir = cache_root.join("history-search-events");
     let cache = search_dir.join(search_cache_key(kind, path));
@@ -1521,7 +1530,7 @@ mod tests {
         assert!(!events.is_empty());
         for query in ["PARSER", "résumé parser", "missing token"] {
             assert_eq!(
-                count_matches_cached(&source, dir.path(), query).unwrap(),
+                count_matches_cached(&source, dir.path(), query, None).unwrap(),
                 events
                     .iter()
                     .filter(|event| event_matches_search(event, query))
@@ -1529,7 +1538,7 @@ mod tests {
                 "{query}"
             );
             assert_eq!(
-                count_matches_cached(&source, dir.path(), query).unwrap(),
+                count_matches_cached(&source, dir.path(), query, None).unwrap(),
                 events
                     .iter()
                     .filter(|event| event_matches_search(event, query))

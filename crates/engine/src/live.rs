@@ -1600,20 +1600,20 @@ impl Live {
         match self
             .sessions
             .get(&session)
-            .map(|entry| entry.source.clone())
+            .map(|entry| (entry.source.clone(), entry.history_cutoff))
         {
-            Some(Some(source)) => {
+            Some((Some(source), cutoff)) => {
                 let cache_root = self.data.clone();
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        history::count_matches_cached(&source, &cache_root, &query)
+                        history::count_matches_cached(&source, &cache_root, &query, cutoff)
                     })
                     .await
                     .unwrap_or_else(|_| Err("Could not read the session".into()));
                     Job::HistoryCount(session, result)
                 });
             }
-            Some(None) => self.emit(EngineEvent::HistoryMatchCount {
+            Some((None, _)) => self.emit(EngineEvent::HistoryMatchCount {
                 session,
                 matches: 0,
             }),
