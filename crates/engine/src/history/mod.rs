@@ -1023,55 +1023,6 @@ fn ascii_line_may_match_without_stars(bytes: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn ascii_without_stars_contains(path: &Path, needle: &[u8]) -> Option<bool> {
-    if needle.is_empty() {
-        return Some(true);
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut fragment = Vec::new();
-    loop {
-        let mut consume = 0;
-        let mut matched = false;
-        let mut end = false;
-        {
-            let buffer = match reader.fill_buf() {
-                Ok(buffer) => buffer,
-                Err(_) => return None,
-            };
-            if buffer.is_empty() {
-                if fragment.is_empty() {
-                    return Some(false);
-                }
-                matched = ascii_line_may_match_without_stars(&fragment, needle);
-                end = true;
-            } else if let Some(newline) = memchr::memchr(b'\n', buffer) {
-                consume = newline + 1;
-                let chunk = &buffer[..consume];
-                if fragment.is_empty() {
-                    matched = ascii_line_may_match_without_stars(chunk, needle);
-                } else {
-                    append_capped(&mut fragment, chunk);
-                    matched = ascii_line_may_match_without_stars(&fragment, needle);
-                    fragment.clear();
-                }
-            } else {
-                consume = buffer.len();
-                append_capped(&mut fragment, buffer);
-            }
-        }
-        if consume > 0 {
-            reader.consume(consume);
-        }
-        if matched {
-            return Some(true);
-        }
-        if end {
-            return Some(false);
-        }
-    }
-}
-
 pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
     if query.len() > 1024
         || !query.bytes().all(|byte| {
@@ -1109,52 +1060,66 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
         return None;
     }
     let needle = query.to_ascii_lowercase().into_bytes();
-    let mut file = std::fs::File::open(path).ok()?;
-    let keep = needle.len().max(2) - 1;
-    let mut tail = Vec::new();
-    let mut double_star = false;
-    let mut chunk = [0; 128 * 1024];
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut fragment = Vec::new();
     loop {
-        let read = file.read(&mut chunk).ok()?;
-        if read == 0 {
-            return if double_star {
-                ascii_without_stars_contains(path, &needle)
-            } else {
-                Some(false)
-            };
-        }
-        let chunk = &chunk[..read];
-        if chunk.iter().any(|byte| !byte.is_ascii())
-            || memchr::memmem::find(chunk, b"\\u").is_some()
+        let mut consume = 0;
+        let mut matched = false;
+        let mut fallback = false;
+        let mut end = false;
         {
+            let buffer = match reader.fill_buf() {
+                Ok(buffer) => buffer,
+                Err(_) => return None,
+            };
+            let scan = |line: &[u8]| {
+                if line.len() > MAX_HISTORY_LINE_BYTES {
+                    return (false, false);
+                }
+                if line.iter().any(|byte| !byte.is_ascii())
+                    || memchr::memmem::find(line, b"\\u").is_some()
+                {
+                    return (false, true);
+                }
+                (
+                    ascii_case_insensitive_contains(line, &needle)
+                        || ascii_line_may_match_without_stars(line, &needle),
+                    false,
+                )
+            };
+            if buffer.is_empty() {
+                if fragment.is_empty() {
+                    return Some(false);
+                }
+                (matched, fallback) = scan(&fragment);
+                end = true;
+            } else if let Some(newline) = memchr::memchr(b'\n', buffer) {
+                consume = newline + 1;
+                let chunk = &buffer[..consume];
+                if fragment.is_empty() {
+                    (matched, fallback) = scan(chunk);
+                } else {
+                    append_capped(&mut fragment, chunk);
+                    (matched, fallback) = scan(&fragment);
+                    fragment.clear();
+                }
+            } else {
+                consume = buffer.len();
+                append_capped(&mut fragment, buffer);
+            }
+        }
+        if consume > 0 {
+            reader.consume(consume);
+        }
+        if fallback {
             return None;
         }
-        double_star |= memchr::memmem::find(chunk, b"**").is_some();
-        if ascii_case_insensitive_contains(chunk, &needle) {
+        if matched {
             return Some(true);
         }
-        if !tail.is_empty() {
-            let boundary_len = (tail.len() + keep.min(chunk.len())).min(tail.len() + chunk.len());
-            let mut boundary = Vec::with_capacity(boundary_len);
-            boundary.extend_from_slice(&tail);
-            boundary.extend_from_slice(&chunk[..boundary_len - tail.len()]);
-            if memchr::memmem::find(&boundary, b"\\u").is_some() {
-                return None;
-            }
-            double_star |= memchr::memmem::find(&boundary, b"**").is_some();
-            if ascii_case_insensitive_contains(&boundary, &needle) {
-                return Some(true);
-            }
-        }
-        if chunk.len() >= keep {
-            tail.clear();
-            tail.extend_from_slice(&chunk[chunk.len() - keep..]);
-        } else {
-            let keep_tail = keep - chunk.len();
-            if tail.len() > keep_tail {
-                tail.drain(..tail.len() - keep_tail);
-            }
-            tail.extend_from_slice(chunk);
+        if end {
+            return Some(false);
         }
     }
 }
