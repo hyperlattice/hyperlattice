@@ -1557,20 +1557,23 @@ impl Live {
         {
             Some((Some(source), cutoff)) => {
                 let cutoff = truncate_turn.or(cutoff);
+                let cache_dir = self.data.join("history-events");
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        let skip = query.as_deref().is_some_and(|query| {
-                            let path = match &source {
-                                Source::Codex(path) | Source::Claude(path) => Some(path),
-                                Source::Devin { .. } => None,
-                            };
-                            path.and_then(|path| history::ascii_file_may_contain(path, query))
-                                == Some(false)
-                        });
+                        let cache_fresh = history::cached_events_fresh(&source, &cache_dir);
+                        let skip = !cache_fresh
+                            && query.as_deref().is_some_and(|query| {
+                                let path = match &source {
+                                    Source::Codex(path) | Source::Claude(path) => Some(path),
+                                    Source::Devin { .. } => None,
+                                };
+                                path.and_then(|path| history::ascii_file_may_contain(path, query))
+                                    == Some(false)
+                            });
                         if skip {
                             Ok(Vec::new())
                         } else {
-                            history::load(&source)
+                            history::load_cached(&source, &cache_dir)
                         }
                     })
                     .await

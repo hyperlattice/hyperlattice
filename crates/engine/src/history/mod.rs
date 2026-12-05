@@ -510,6 +510,101 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
     Ok(builder.finish())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedEvents {
+    len: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
+    events: Vec<AgentEvent>,
+}
+
+fn event_cache_key(kind: &str, path: &Path) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"hyperlattice-history-events-v1\0");
+    hash.update(kind.as_bytes());
+    hash.update([0]);
+    hash.update(path.as_os_str().as_encoded_bytes());
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct CachedEventsHeader {
+    len: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
+}
+
+pub fn cached_events_fresh(source: &Source, cache_dir: &Path) -> bool {
+    let (kind, path) = match source {
+        Source::Codex(path) => ("codex", path),
+        Source::Claude(path) => ("claude", path),
+        Source::Devin { .. } => return false,
+    };
+    let Some(fingerprint) = FileFingerprint::at(path) else {
+        return false;
+    };
+    let cache = cache_dir.join(event_cache_key(kind, path));
+    std::fs::File::open(cache)
+        .ok()
+        .and_then(|file| bincode::deserialize_from::<_, CachedEventsHeader>(file).ok())
+        .is_some_and(|cached| {
+            cached.len == fingerprint.len
+                && cached.modified_secs == fingerprint.modified_secs
+                && cached.modified_nanos == fingerprint.modified_nanos
+        })
+}
+
+pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>, String> {
+    let (kind, path) = match source {
+        Source::Codex(path) => ("codex", path),
+        Source::Claude(path) => ("claude", path),
+        Source::Devin { .. } => return load(source),
+    };
+    let Some(fingerprint) = FileFingerprint::at(path) else {
+        return load(source);
+    };
+    let cache = cache_dir.join(event_cache_key(kind, path));
+    if let Ok(file) = std::fs::File::open(&cache)
+        && let Ok(cached) = bincode::deserialize_from::<_, CachedEvents>(file)
+        && cached.len == fingerprint.len
+        && cached.modified_secs == fingerprint.modified_secs
+        && cached.modified_nanos == fingerprint.modified_nanos
+    {
+        return Ok(cached.events);
+    }
+    let events = load(source)?;
+    #[derive(serde::Serialize)]
+    struct CachedEventsRef<'a> {
+        len: u64,
+        modified_secs: i64,
+        modified_nanos: u32,
+        events: &'a [AgentEvent],
+    }
+    if std::fs::create_dir_all(cache_dir).is_ok()
+        && let Ok(mut temporary) = tempfile::NamedTempFile::new_in(cache_dir)
+    {
+        use std::io::Write;
+        if bincode::serialize_into(
+            &mut temporary,
+            &CachedEventsRef {
+                len: fingerprint.len,
+                modified_secs: fingerprint.modified_secs,
+                modified_nanos: fingerprint.modified_nanos,
+                events: &events,
+            },
+        )
+        .is_ok()
+            && temporary.flush().is_ok()
+        {
+            let _ = temporary.persist(cache);
+        }
+    }
+    Ok(events)
+}
+
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
     match source {
         Source::Codex(path) => codex::turn_ids(path),
@@ -1251,6 +1346,28 @@ mod tests {
         let before = scan_key(&stores);
         std::fs::write(dir.path().join("sessions.db-wal"), "committed chat").unwrap();
         assert_ne!(scan_key(&stores), before);
+    }
+
+    #[test]
+    fn cached_event_headers_validate_file_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(&transcript, "first").unwrap();
+        let source = Source::Codex(transcript.clone());
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir(&cache_dir).unwrap();
+        let fingerprint = FileFingerprint::at(&transcript).unwrap();
+        let bytes = bincode::serialize(&CachedEvents {
+            len: fingerprint.len,
+            modified_secs: fingerprint.modified_secs,
+            modified_nanos: fingerprint.modified_nanos,
+            events: Vec::new(),
+        })
+        .unwrap();
+        std::fs::write(cache_dir.join(event_cache_key("codex", &transcript)), bytes).unwrap();
+        assert!(cached_events_fresh(&source, &cache_dir));
+        std::fs::write(&transcript, "first and second").unwrap();
+        assert!(!cached_events_fresh(&source, &cache_dir));
     }
 
     #[test]
