@@ -130,7 +130,7 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, u64, Result<Vec<AgentEvent>, String>),
-    HistoryCount(SessionId, Result<usize, String>),
+    HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
         found: Vec<Found>,
@@ -1195,7 +1195,11 @@ impl Live {
             EngineCommand::LoadHistoryPrefilter { session, query } => {
                 self.load_history_prefilter(session, query);
             }
-            EngineCommand::CountHistory { session, query } => self.count_history(session, query),
+            EngineCommand::CountHistoryBatch {
+                sessions,
+                query,
+                jobs,
+            } => self.count_history_batch(sessions, query, jobs),
             EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
@@ -1596,29 +1600,42 @@ impl Live {
         }
     }
 
-    fn count_history(&mut self, session: SessionId, query: String) {
-        match self
-            .sessions
-            .get(&session)
-            .map(|entry| (entry.source.clone(), entry.history_cutoff))
-        {
-            Some((Some(source), cutoff)) => {
-                let cache_root = self.data.clone();
-                self.tasks.spawn(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        history::count_matches_cached(&source, &cache_root, &query, cutoff)
-                    })
-                    .await
-                    .unwrap_or_else(|_| Err("Could not read the session".into()));
-                    Job::HistoryCount(session, result)
-                });
-            }
-            Some((None, _)) => self.emit(EngineEvent::HistoryMatchCount {
-                session,
-                matches: 0,
-            }),
-            None => {}
-        }
+    fn count_history_batch(&mut self, sessions: Vec<SessionId>, query: String, jobs: usize) {
+        let items: Vec<_> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                let entry = self.sessions.get(&session)?;
+                Some((session, entry.source.clone(), entry.history_cutoff))
+            })
+            .collect();
+        let cache_root = self.data.clone();
+        let fallback_session = items.first().map(|(session, _, _)| *session);
+        self.tasks.spawn(async move {
+            let results = tokio::task::spawn_blocking(move || {
+                let count =
+                    |(session, source, cutoff): (SessionId, Option<Source>, Option<usize>)| {
+                        let result = source.map_or(Ok(0), |source| {
+                            history::count_matches_cached(&source, &cache_root, &query, cutoff)
+                        });
+                        (session, result)
+                    };
+                if jobs <= 1 || items.len() <= 1 {
+                    return items.into_iter().map(count).collect();
+                }
+                let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(jobs).build() else {
+                    return items.into_iter().map(count).collect();
+                };
+                use rayon::prelude::*;
+                pool.install(|| items.into_par_iter().map(count).collect())
+            })
+            .await
+            .unwrap_or_else(|_| {
+                fallback_session
+                    .map(|session| vec![(session, Err("Could not read the session".into()))])
+                    .unwrap_or_default()
+            });
+            Job::HistoryCounts(results)
+        });
     }
 
     fn next_id(&mut self) -> u64 {
@@ -2446,10 +2463,17 @@ impl Live {
                     Err(error) => self.notice(NoticeLevel::Warning, error),
                 }
             }
-            Job::HistoryCount(session, result) => match result {
-                Ok(matches) => self.emit(EngineEvent::HistoryMatchCount { session, matches }),
-                Err(error) => self.emit(EngineEvent::HistoryError { session, error }),
-            },
+            Job::HistoryCounts(results) => {
+                let mut counts = Vec::new();
+                let mut errors = Vec::new();
+                for (session, result) in results {
+                    match result {
+                        Ok(matches) => counts.push((session, matches)),
+                        Err(error) => errors.push((session, error)),
+                    }
+                }
+                self.emit(EngineEvent::HistoryMatchCounts { counts, errors });
+            }
             Job::PromptCommands(session, commands) => {
                 if self.sessions.contains_key(&session) {
                     self.emit(EngineEvent::PromptCommands { session, commands });

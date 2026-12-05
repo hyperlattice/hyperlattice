@@ -986,17 +986,27 @@ impl World {
                     self.emit(EngineEvent::History { session, events });
                 }
             }
-            EngineCommand::CountHistory { session, query } => {
-                if self.sessions.iter().any(|meta| meta.id == session) {
-                    let matches = self
-                        .histories
-                        .get(&session)
-                        .into_iter()
-                        .flatten()
-                        .filter(|event| event_matches_search(event, &query))
-                        .count();
-                    self.emit(EngineEvent::HistoryMatchCount { session, matches });
-                }
+            EngineCommand::CountHistoryBatch {
+                sessions, query, ..
+            } => {
+                let counts = sessions
+                    .into_iter()
+                    .filter(|session| self.sessions.iter().any(|meta| meta.id == *session))
+                    .map(|session| {
+                        let matches = self
+                            .histories
+                            .get(&session)
+                            .into_iter()
+                            .flatten()
+                            .filter(|event| event_matches_search(event, &query))
+                            .count();
+                        (session, matches)
+                    })
+                    .collect();
+                self.emit(EngineEvent::HistoryMatchCounts {
+                    counts,
+                    errors: Vec::new(),
+                });
             }
             EngineCommand::RefreshPromptCommands { .. }
             | EngineCommand::OpenInCli { .. }

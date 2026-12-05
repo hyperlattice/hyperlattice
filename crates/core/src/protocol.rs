@@ -158,9 +158,10 @@ pub enum EngineCommand {
         session: SessionId,
         query: String,
     },
-    CountHistory {
-        session: SessionId,
+    CountHistoryBatch {
+        sessions: Vec<SessionId>,
         query: String,
+        jobs: usize,
     },
     SearchHistory {
         query: String,
@@ -272,9 +273,9 @@ pub enum EngineEvent {
         session: SessionId,
         error: String,
     },
-    HistoryMatchCount {
-        session: SessionId,
-        matches: usize,
+    HistoryMatchCounts {
+        counts: Vec<(SessionId, usize)>,
+        errors: Vec<(SessionId, String)>,
     },
     HistorySearch {
         query: String,

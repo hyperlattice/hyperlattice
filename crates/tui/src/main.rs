@@ -479,37 +479,23 @@ async fn run_cli(args: Args) -> Result<()> {
                 if let Some(cached) = read_session_search_cache(&paths.data, &cache_key) {
                     match_counts = cached;
                 } else {
-                    let mut queue: std::collections::VecDeque<_> =
-                        sessions.iter().copied().collect();
-                    let mut pending = std::collections::HashSet::new();
-                    for _ in 0..jobs {
-                        let Some(session) = queue.pop_front() else {
-                            break;
-                        };
-                        engine.commands.send(EngineCommand::CountHistory {
-                            session: session.id,
-                            query: query.clone(),
-                        })?;
-                        pending.insert(session.id);
-                    }
-                    while !pending.is_empty() {
+                    engine.commands.send(EngineCommand::CountHistoryBatch {
+                        sessions: sessions.iter().map(|session| session.id).collect(),
+                        query: query.clone(),
+                        jobs,
+                    })?;
+                    loop {
                         match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                            Ok(Some(EngineEvent::HistoryMatchCount { session, matches })) => {
-                                pending.remove(&session);
-                                if matches > 0 {
-                                    match_counts.insert(session, matches);
+                            Ok(Some(EngineEvent::HistoryMatchCounts { counts, errors })) => {
+                                if let Some((session, error)) = errors.first() {
+                                    let _ = engine.commands.send(EngineCommand::Shutdown);
+                                    bail!("failed to load history for {session}: {error}");
                                 }
-                                if let Some(next) = queue.pop_front() {
-                                    engine.commands.send(EngineCommand::CountHistory {
-                                        session: next.id,
-                                        query: query.clone(),
-                                    })?;
-                                    pending.insert(next.id);
-                                }
-                            }
-                            Ok(Some(EngineEvent::HistoryError { session, error })) => {
-                                let _ = engine.commands.send(EngineCommand::Shutdown);
-                                bail!("failed to load history for {session}: {error}");
+                                match_counts = counts
+                                    .into_iter()
+                                    .filter(|(_, matches)| *matches > 0)
+                                    .collect();
+                                break;
                             }
                             Ok(Some(_)) => {}
                             Ok(None) => bail!("engine stopped while searching sessions"),
