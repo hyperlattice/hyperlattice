@@ -430,6 +430,13 @@ impl Row {
             self.plain &= cell.is_plain();
         }
         self.cells_vec_mut().resize(usize::from(len), cell);
+        if len > 0 {
+            let last = usize::from(len - 1);
+            if self.cells_vec()[last].is_wide() {
+                let attrs = *self.cells_vec()[last].attrs();
+                self.cells_vec_mut()[last].clear(attrs);
+            }
+        }
         self.fresh_len = self.fresh_len.min(len);
         self.wrapped = false;
     }

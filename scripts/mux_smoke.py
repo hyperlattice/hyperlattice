@@ -34,4 +34,5 @@ p.wait(timeout=5)
 assert p.returncode==0,p.returncode
 os.close(master)
 run('kill',session)
+run('server','stop',check=False)
 print('SMOKE_OK',home)

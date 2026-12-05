@@ -820,6 +820,11 @@ impl Screen {
             .try_into()
             // width() can only return 0, 1, or 2
             .unwrap();
+        if width > size.cols {
+            // A wide character cannot be represented in a narrower terminal:
+            // there is no column available for its continuation cell.
+            return;
+        }
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && pos.col < size.cols {
             let grid = self.grid_mut();

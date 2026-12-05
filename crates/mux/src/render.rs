@@ -559,6 +559,15 @@ mod tests {
         narrow.process(b"row3");
         assert_eq!(capture_text(narrow.screen(), false, false), "r\no\nw\n3\n");
         assert_eq!(capture_text(narrow.screen(), false, true), "row3\n");
+
+        let mut wide = vt100::Parser::new(1, 1, 10);
+        wide.process("漢字x".as_bytes());
+        assert_eq!(capture_text(wide.screen(), false, false), "x\n");
+
+        let mut resized = vt100::Parser::new(2, 5, 10);
+        resized.process("漢".as_bytes());
+        resized.screen_mut().set_size(1, 1);
+        resized.process(b"x");
     }
 
     #[test]
