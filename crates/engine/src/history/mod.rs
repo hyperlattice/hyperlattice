@@ -816,6 +816,31 @@ fn lines<T: DeserializeOwned>(
     }))
 }
 
+fn ascii_case_insensitive_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let mut offset = 0;
+    while let Some(found) = memchr::memchr2(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        &haystack[offset..],
+    ) {
+        let start = offset + found;
+        let end = start + needle.len();
+        if end <= haystack.len()
+            && haystack[start + 1..end]
+                .iter()
+                .zip(rest)
+                .all(|(byte, wanted)| byte.eq_ignore_ascii_case(wanted))
+        {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
     if query.len() > 1024
         || !query.bytes().all(|byte| {
@@ -851,6 +876,7 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
     }
     let needle = query.to_ascii_lowercase().into_bytes();
     let mut file = std::fs::File::open(path).ok()?;
+    let keep = needle.len().max(2) - 1;
     let mut tail = Vec::new();
     let mut chunk = [0; 128 * 1024];
     loop {
@@ -858,18 +884,37 @@ pub fn ascii_file_may_contain(path: &Path, query: &str) -> Option<bool> {
         if read == 0 {
             return Some(false);
         }
-        let mut scan = tail.clone();
-        scan.extend_from_slice(&chunk[..read]);
-        if scan.iter().any(|byte| !byte.is_ascii()) || memchr::memmem::find(&scan, b"\\u").is_some()
+        let chunk = &chunk[..read];
+        if chunk.iter().any(|byte| !byte.is_ascii())
+            || memchr::memmem::find(chunk, b"\\u").is_some()
         {
             return None;
         }
-        scan.make_ascii_lowercase();
-        if memchr::memmem::find(&scan, &needle).is_some() {
+        if ascii_case_insensitive_contains(chunk, &needle) {
             return Some(true);
         }
-        let keep = (needle.len().max(2) - 1).min(scan.len());
-        tail = scan[scan.len() - keep..].to_vec();
+        if !tail.is_empty() {
+            let boundary_len = (tail.len() + keep.min(chunk.len())).min(tail.len() + chunk.len());
+            let mut boundary = Vec::with_capacity(boundary_len);
+            boundary.extend_from_slice(&tail);
+            boundary.extend_from_slice(&chunk[..boundary_len - tail.len()]);
+            if memchr::memmem::find(&boundary, b"\\u").is_some() {
+                return None;
+            }
+            if ascii_case_insensitive_contains(&boundary, &needle) {
+                return Some(true);
+            }
+        }
+        if chunk.len() >= keep {
+            tail.clear();
+            tail.extend_from_slice(&chunk[chunk.len() - keep..]);
+        } else {
+            let keep_tail = keep - chunk.len();
+            if tail.len() > keep_tail {
+                tail.drain(..tail.len() - keep_tail);
+            }
+            tail.extend_from_slice(chunk);
+        }
     }
 }
 
@@ -1568,12 +1613,26 @@ mod tests {
     }
 
     #[test]
+    fn ascii_prefilter_checks_matches_and_escapes_across_chunk_boundaries() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut data = vec![b'a'; 128 * 1024 - 2];
+        data.extend_from_slice(b"Rest");
+        std::fs::write(file.path(), data).unwrap();
+        assert_eq!(ascii_file_may_contain(file.path(), "rest"), Some(true));
+
+        let mut data = vec![b'a'; 128 * 1024 - 1];
+        data.extend_from_slice(b"\\u0041");
+        std::fs::write(file.path(), data).unwrap();
+        assert_eq!(ascii_file_may_contain(file.path(), "zz"), None);
+    }
+
+    #[test]
     fn ascii_prefilter_falls_back_for_unicode_content_or_escapes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "{\"text\":\"é\"}\n").unwrap();
         assert_eq!(ascii_file_may_contain(file.path(), "e"), None);
         std::fs::write(file.path(), "{\"text\":\"\\u0041\"}\n").unwrap();
-        assert_eq!(ascii_file_may_contain(file.path(), "a"), None);
+        assert_eq!(ascii_file_may_contain(file.path(), "zz"), None);
     }
 
     #[test]
