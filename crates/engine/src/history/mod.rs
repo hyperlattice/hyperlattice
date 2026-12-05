@@ -1034,16 +1034,41 @@ fn ascii_scan_raw_line(bytes: &[u8], needle: &[u8]) -> RawLineScan {
     if !bytes.is_ascii() {
         return RawLineScan::Fallback;
     }
-    let Some((&first, _)) = needle.split_first() else {
+    let Some((&first, rest)) = needle.split_first() else {
         return RawLineScan::MayMatch;
     };
-    if memchr::memchr2(
+    if memchr::memchr(b'<', bytes).is_some() || memchr::memmem::find(bytes, b"\\u").is_some() {
+        return RawLineScan::Fallback;
+    }
+    if let Some(&second) = rest.first() {
+        let lower = first.to_ascii_lowercase();
+        let upper = first.to_ascii_uppercase();
+        let mut offset = 0;
+        let mut pair_found = false;
+        while let Some(found) = memchr::memchr2(lower, upper, &bytes[offset..]) {
+            let start = offset + found;
+            let mut next = start + 1;
+            while bytes.get(next) == Some(&b'*') {
+                next += 1;
+            }
+            if bytes
+                .get(next)
+                .is_some_and(|byte| byte.eq_ignore_ascii_case(&second))
+            {
+                pair_found = true;
+                break;
+            }
+            offset = start + 1;
+        }
+        if !pair_found {
+            return RawLineScan::NoMatch;
+        }
+    } else if memchr::memchr2(
         first.to_ascii_lowercase(),
         first.to_ascii_uppercase(),
         bytes,
     )
     .is_none()
-        && memchr::memmem::find(bytes, b"\\u").is_none()
     {
         return RawLineScan::NoMatch;
     }
@@ -1950,6 +1975,14 @@ mod tests {
         .unwrap();
         assert_eq!(ascii_file_may_contain(file.path(), "token"), Some(true));
         assert_eq!(ascii_file_may_contain(file.path(), "shell  echo"), None);
+
+        std::fs::write(
+            file.path(),
+            br#"{"text":"to<foo>discarded</foo>ken"}
+"#,
+        )
+        .unwrap();
+        assert_eq!(ascii_file_may_contain(file.path(), "token"), None);
     }
 
     #[test]
