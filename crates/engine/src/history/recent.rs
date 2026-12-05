@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::thread;
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const QUERY_CACHE_LIMIT: usize = 8;
-const BLOOM_BYTES: usize = 8 * 1024;
+const BLOOM_BYTES: usize = 2 * 1024;
 const BLOOM_BITS: usize = BLOOM_BYTES * 8;
 const BLOOM_HASHES: u64 = 2;
 const ASCII_LOWER: [u8; 256] = ascii_lower_table();
@@ -240,9 +240,19 @@ where
 }
 
 pub fn count_events(events: &[AgentEvent], query: &str) -> usize {
+    let mut text = String::new();
     events
         .iter()
-        .filter(|event| event_search_text(event).to_lowercase().contains(query))
+        .filter(|event| {
+            text.clear();
+            emit_event_search_text(event, &mut |part| text.push_str(part));
+            if text.is_ascii() {
+                text.make_ascii_lowercase();
+                text.contains(query)
+            } else {
+                text.to_lowercase().contains(query)
+            }
+        })
         .count()
 }
 
@@ -468,6 +478,16 @@ mod tests {
             .unwrap();
         assert!(counts.is_empty());
     }
+    #[test]
+    fn exact_counts_use_unicode_lowercase_semantics() {
+        let events = vec![
+            AgentEvent::UserMessage("ΟΣ".into()),
+            AgentEvent::UserMessage("ABC".into()),
+        ];
+        assert_eq!(count_events(&events, "ος"), 1);
+        assert_eq!(count_events(&events, "abc"), 1);
+    }
+
     #[test]
     fn unicode_lowercase_trigrams_are_indexed() {
         let dir = tempfile::tempdir().unwrap();
