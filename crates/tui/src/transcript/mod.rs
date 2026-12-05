@@ -23,6 +23,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -259,6 +260,31 @@ impl Transcript {
 
     pub fn apply_owned(&mut self, event: AgentEvent) {
         match event {
+            AgentEvent::UserMessage(text) => {
+                self.revision += 1;
+                self.items.push(Item::User(text));
+            }
+            AgentEvent::TextItemStarted => {
+                self.revision += 1;
+            }
+            AgentEvent::TextDelta(text) => {
+                self.revision += 1;
+                match self.items.last_mut() {
+                    Some(Item::Assistant(existing)) => existing.push_str(&text),
+                    _ => self.items.push(Item::Assistant(text)),
+                }
+            }
+            AgentEvent::ThoughtDelta(text) => {
+                self.revision += 1;
+                match self.items.last_mut() {
+                    Some(Item::Thought(existing)) => existing.push_str(&text),
+                    _ => self.items.push(Item::Thought(text)),
+                }
+            }
+            AgentEvent::TurnEnded(reason) => {
+                self.revision += 1;
+                self.items.push(Item::TurnEnd(reason));
+            }
             AgentEvent::ToolCall(call) => {
                 self.revision += 1;
                 match self.tool_mut(&call.id) {
@@ -480,52 +506,60 @@ impl Transcript {
     }
 
     pub fn to_html(&self, title: &str) -> String {
-        let escape = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        };
-        let mut out = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title>\
-<style>body{{font-family:ui-sans-serif,system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}} \
-pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
-.user{{background:#1c2430;padding:0.8rem 1rem;border-radius:8px;margin:1rem 0}} \
-.thought{{color:#9aa;font-style:italic}} .tool{{color:#aab;font-size:0.9rem}}</style></head><body><h1>{}</h1>\n",
-            escape(title),
-            escape(title),
+        fn write_escaped(out: &mut String, text: &str) {
+            let mut start = 0;
+            for (index, character) in text.char_indices() {
+                let escaped = match character {
+                    '&' => "&amp;",
+                    '<' => "&lt;",
+                    '>' => "&gt;",
+                    _ => continue,
+                };
+                out.push_str(&text[start..index]);
+                out.push_str(escaped);
+                start = index + character.len_utf8();
+            }
+            out.push_str(&text[start..]);
+        }
+
+        let mut out = String::with_capacity(title.len() * 2 + 1024);
+        out.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>");
+        write_escaped(&mut out, title);
+        out.push_str(
+            "</title>\
+<style>body{font-family:ui-sans-serif,system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee} \
+pre{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto} \
+.user{background:#1c2430;padding:0.8rem 1rem;border-radius:8px;margin:1rem 0} \
+.thought{color:#9aa;font-style:italic} .tool{color:#aab;font-size:0.9rem}</style></head><body><h1>",
         );
+        write_escaped(&mut out, title);
+        out.push_str("</h1>\n");
         for item in &self.items {
             match item {
                 Item::User(text) => {
-                    out.push_str(&format!(
-                        "<div class=\"user\"><strong>User</strong><pre>{}</pre></div>\n",
-                        escape(text)
-                    ));
+                    out.push_str("<div class=\"user\"><strong>User</strong><pre>");
+                    write_escaped(&mut out, text);
+                    out.push_str("</pre></div>\n");
                 }
                 Item::Assistant(text) => {
-                    out.push_str(&format!(
-                        "<div class=\"assistant\"><pre>{}</pre></div>\n",
-                        escape(text)
-                    ));
+                    out.push_str("<div class=\"assistant\"><pre>");
+                    write_escaped(&mut out, text);
+                    out.push_str("</pre></div>\n");
                 }
                 Item::Thought(text) => {
-                    out.push_str(&format!(
-                        "<p class=\"thought\">Thinking: {}</p>\n",
-                        escape(text)
-                    ));
+                    out.push_str("<p class=\"thought\">Thinking: ");
+                    write_escaped(&mut out, text);
+                    out.push_str("</p>\n");
                 }
                 Item::Review(result) => {
-                    out.push_str(&format!(
-                        "<div class=\"review\"><h2>Review</h2><pre>{}</pre></div>\n",
-                        escape(&review_export_text(result))
-                    ));
+                    out.push_str("<div class=\"review\"><h2>Review</h2><pre>");
+                    write_escaped(&mut out, &review_export_text(result));
+                    out.push_str("</pre></div>\n");
                 }
                 Item::Tool(call) => {
-                    out.push_str(&format!(
-                        "<p class=\"tool\">Tool: {} ({:?})</p>\n",
-                        escape(&call.title),
-                        call.status
-                    ));
+                    out.push_str("<p class=\"tool\">Tool: ");
+                    write_escaped(&mut out, &call.title);
+                    let _ = writeln!(out, " ({:?})</p>", call.status);
                 }
                 Item::Shell {
                     command,
@@ -541,24 +575,21 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     } else {
                         "!"
                     };
-                    out.push_str(&format!(
-                        "<pre>{prefix} {}\n{}\n[exit {:?}]</pre>\n",
-                        escape(command),
-                        escape(output),
-                        exit_code
-                    ));
+                    let _ = write!(out, "<pre>{prefix} ");
+                    write_escaped(&mut out, command);
+                    out.push('\n');
+                    write_escaped(&mut out, output);
+                    let _ = write!(out, "\n[exit {:?}]</pre>\n", exit_code);
                 }
                 Item::Compacted { summary, .. } => {
-                    out.push_str(&format!(
-                        "<hr><p><em>Compacted: {}</em></p><hr>\n",
-                        escape(summary)
-                    ));
+                    out.push_str("<hr><p><em>Compacted: ");
+                    write_escaped(&mut out, summary);
+                    out.push_str("</em></p><hr>\n");
                 }
                 Item::Error(err) => {
-                    out.push_str(&format!(
-                        "<p><strong>Error:</strong> {}</p>\n",
-                        escape(&err.message)
-                    ));
+                    out.push_str("<p><strong>Error:</strong> ");
+                    write_escaped(&mut out, &err.message);
+                    out.push_str("</p>\n");
                 }
                 _ => {}
             }
@@ -568,53 +599,122 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn to_jsonl_with_cwd(&self, title: &str, cwd: Option<&std::path::Path>) -> String {
-        let mut lines = Vec::new();
-        lines.push(
-            serde_json::json!({
-                "type": "session",
-                "title": title,
-                "cwd": cwd.map(|path| path.to_string_lossy()),
-            })
-            .to_string(),
+        #[derive(serde::Serialize)]
+        struct SessionRow<'a> {
+            cwd: Option<std::borrow::Cow<'a, str>>,
+            title: &'a str,
+            r#type: &'static str,
+        }
+        #[derive(serde::Serialize)]
+        struct TextRow<'a> {
+            role: &'static str,
+            text: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct ReviewRow<'a> {
+            review: serde_json::Value,
+            role: &'static str,
+            #[serde(skip)]
+            _marker: std::marker::PhantomData<&'a ()>,
+        }
+        #[derive(serde::Serialize)]
+        struct ShellRow<'a> {
+            command: &'a str,
+            exit_code: Option<i32>,
+            local_only: bool,
+            output: &'a str,
+            role: &'static str,
+            verification: bool,
+        }
+        #[derive(serde::Serialize)]
+        struct CompactedRow<'a> {
+            after_tokens: Option<u64>,
+            before_tokens: Option<u64>,
+            role: &'static str,
+            summary: &'a str,
+        }
+
+        fn push_row<T: serde::Serialize>(out: &mut Vec<u8>, row: T) {
+            serde_json::to_writer(&mut *out, &row).expect("writing JSON to a vector cannot fail");
+            out.push(b'\n');
+        }
+
+        let mut out = Vec::new();
+        push_row(
+            &mut out,
+            SessionRow {
+                cwd: cwd.map(|path| path.to_string_lossy()),
+                title,
+                r#type: "session",
+            },
         );
         for item in &self.items {
-            let value = match item {
-                Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
-                Item::Assistant(text) => serde_json::json!({ "role": "assistant", "text": text }),
-                Item::Thought(text) => serde_json::json!({ "role": "thought", "text": text }),
-                Item::Review(result) => {
-                    serde_json::json!({ "role": "review", "review": result })
-                }
+            match item {
+                Item::User(text) => push_row(&mut out, TextRow { role: "user", text }),
+                Item::Assistant(text) => push_row(
+                    &mut out,
+                    TextRow {
+                        role: "assistant",
+                        text,
+                    },
+                ),
+                Item::Thought(text) => push_row(
+                    &mut out,
+                    TextRow {
+                        role: "thought",
+                        text,
+                    },
+                ),
+                Item::Review(result) => push_row(
+                    &mut out,
+                    ReviewRow {
+                        review: serde_json::to_value(result)
+                            .expect("review results serialize to JSON"),
+                        role: "review",
+                        _marker: std::marker::PhantomData,
+                    },
+                ),
                 Item::Shell {
                     command,
                     output,
                     exit_code,
                     local_only,
                     verification,
-                } => serde_json::json!({
-                    "role": "shell",
-                    "command": command,
-                    "output": output,
-                    "exit_code": exit_code,
-                    "local_only": local_only,
-                    "verification": verification,
-                }),
+                } => push_row(
+                    &mut out,
+                    ShellRow {
+                        command,
+                        exit_code: *exit_code,
+                        local_only: *local_only,
+                        output,
+                        role: "shell",
+                        verification: *verification,
+                    },
+                ),
                 Item::Compacted {
                     summary,
                     before_tokens,
                     after_tokens,
-                } => serde_json::json!({
-                    "role": "compacted",
-                    "summary": summary,
-                    "before_tokens": before_tokens,
-                    "after_tokens": after_tokens,
-                }),
-                Item::StatusNote(note) => serde_json::json!({ "role": "note", "text": note }),
-                _ => continue,
-            };
-            lines.push(value.to_string());
+                } => push_row(
+                    &mut out,
+                    CompactedRow {
+                        after_tokens: *after_tokens,
+                        before_tokens: *before_tokens,
+                        role: "compacted",
+                        summary,
+                    },
+                ),
+                Item::StatusNote(note) => push_row(
+                    &mut out,
+                    TextRow {
+                        role: "note",
+                        text: note,
+                    },
+                ),
+                _ => {}
+            }
         }
-        lines.join("\n") + "\n"
+        String::from_utf8(out).expect("JSON serialization produces UTF-8")
     }
 
     pub fn from_jsonl(content: &str) -> (Option<String>, Option<PathBuf>, Vec<AgentEvent>) {
@@ -802,7 +902,25 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn to_markdown(&self, title: &str) -> String {
-        let mut out = format!("# {title}\n\n");
+        let capacity = title.len()
+            + self
+                .items
+                .iter()
+                .map(|item| match item {
+                    Item::User(text) | Item::Assistant(text) => text.len() + 20,
+                    Item::Thought(text) => text.len() + 20,
+                    Item::Tool(call) => call.title.len() + 32,
+                    Item::Shell {
+                        command, output, ..
+                    } => command.len() + output.len() + 64,
+                    Item::Compacted { summary, .. } => summary.len() + 32,
+                    Item::StatusNote(note) => note.len() + 8,
+                    Item::Error(error) => error.message.len() + 16,
+                    _ => 0,
+                })
+                .sum::<usize>();
+        let mut out = String::with_capacity(capacity);
+        let _ = write!(out, "# {title}\n\n");
         for item in &self.items {
             match item {
                 Item::User(text) => {
@@ -826,10 +944,10 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     out.push('\n');
                 }
                 Item::Tool(call) => {
-                    out.push_str(&format!("- Tool: `{}` ({:?})\n", call.title, call.status));
+                    let _ = writeln!(out, "- Tool: `{}` ({:?})", call.title, call.status);
                 }
                 Item::Diff(diff) => {
-                    out.push_str(&format!("- Diff: `{}`\n", diff.path.display()));
+                    let _ = writeln!(out, "- Diff: `{}`", diff.path.display());
                 }
                 Item::Shell {
                     command,
@@ -837,19 +955,20 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     exit_code,
                     ..
                 } => {
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "```sh\n$ {command}\n{output}\n```\nExit: {:?}\n\n",
                         exit_code
-                    ));
+                    );
                 }
                 Item::Compacted { summary, .. } => {
-                    out.push_str(&format!("---\n*Compacted: {summary}*\n---\n\n"));
+                    let _ = write!(out, "---\n*Compacted: {summary}*\n---\n\n");
                 }
                 Item::StatusNote(note) => {
-                    out.push_str(&format!("*{note}*\n\n"));
+                    let _ = write!(out, "*{note}*\n\n");
                 }
                 Item::Error(err) => {
-                    out.push_str(&format!("**Error:** {}\n\n", err.message));
+                    let _ = write!(out, "**Error:** {}\n\n", err.message);
                 }
                 _ => {}
             }

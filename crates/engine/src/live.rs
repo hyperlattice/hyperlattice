@@ -139,6 +139,10 @@ enum Job {
         index: history::search::SearchIndex,
         hits: Vec<HistorySearchHit>,
     },
+    MatchCounts {
+        query: String,
+        result: Result<Vec<(SessionId, usize)>, String>,
+    },
 }
 
 struct PendingRevert {
@@ -1186,6 +1190,12 @@ impl Live {
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
             EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
+            EngineCommand::CountHistoryMatches {
+                query,
+                sessions,
+                jobs,
+            } => self.count_history_matches(query, sessions, jobs),
+            EngineCommand::HistoryStamps { sessions } => self.history_stamps(sessions),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
                 let ids: Vec<AccountId> = self
@@ -1984,6 +1994,43 @@ impl Live {
         });
     }
 
+    fn history_stamps(&mut self, sessions: Vec<SessionId>) {
+        let stamps = sessions
+            .into_iter()
+            .map(|session| {
+                let stamp = self
+                    .sessions
+                    .get(&session)
+                    .and_then(|entry| entry.source.as_ref())
+                    .and_then(history::source_stamp);
+                (session, stamp)
+            })
+            .collect();
+        self.emit(EngineEvent::HistoryStamps { stamps });
+    }
+
+    fn count_history_matches(&mut self, query: String, sessions: Vec<SessionId>, jobs: usize) {
+        let requests: Vec<(SessionId, Source)> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                self.sessions
+                    .get(&session)
+                    .and_then(|entry| entry.source.clone())
+                    .map(|source| (session, source))
+            })
+            .collect();
+        let cache = self.data.join("history-search");
+        self.tasks.spawn(async move {
+            let count_query = query.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                history::search::count_matches(&requests, &count_query, jobs, &cache)
+            })
+            .await
+            .unwrap_or_else(|_| Err("Could not search session history".into()));
+            Job::MatchCounts { query, result }
+        });
+    }
+
     fn tally(&mut self) {
         let stores = self.stores(None);
         let ledger = std::sync::Arc::clone(&self.ledger);
@@ -2388,6 +2435,17 @@ impl Live {
             Job::Search { query, index, hits } => {
                 self.search_index = index;
                 self.emit(EngineEvent::HistorySearch { query, hits });
+            }
+            Job::MatchCounts { query, result } => {
+                let (counts, error) = match result {
+                    Ok(counts) => (counts, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                self.emit(EngineEvent::HistoryMatchCounts {
+                    query,
+                    counts,
+                    error,
+                });
             }
             Job::Spend(readings) => {
                 for (account, spend) in readings {

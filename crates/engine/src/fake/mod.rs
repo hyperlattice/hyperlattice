@@ -974,6 +974,38 @@ impl World {
                 let hits = search_fake_histories(&self.sessions, &self.histories, &query, limit);
                 self.emit(EngineEvent::HistorySearch { query, hits });
             }
+            EngineCommand::CountHistoryMatches {
+                query,
+                sessions,
+                jobs: _,
+            } => {
+                let counts = sessions
+                    .into_iter()
+                    .map(|session| {
+                        let count = self
+                            .histories
+                            .get(&session)
+                            .into_iter()
+                            .flatten()
+                            .filter(|event| event.matches_search(&query))
+                            .count();
+                        (session, count)
+                    })
+                    .collect();
+                self.emit(EngineEvent::HistoryMatchCounts {
+                    query,
+                    counts,
+                    error: None,
+                });
+            }
+            EngineCommand::HistoryStamps { sessions } => {
+                self.emit(EngineEvent::HistoryStamps {
+                    stamps: sessions
+                        .into_iter()
+                        .map(|session| (session, None))
+                        .collect(),
+                });
+            }
             EngineCommand::LoadHistory { session } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();

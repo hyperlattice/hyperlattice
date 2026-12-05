@@ -29,6 +29,7 @@ const LOAD_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 const LOAD_TAIL_BYTES: u64 = 512 * 1024;
 const LOAD_TAIL_RECORDS: usize = MAX_EVENTS + MAX_EVENTS / 2;
 const MAX_HISTORY_LINE_BYTES: usize = 16 * 1024 * 1024;
+const FORWARD_LOAD_BYTES: u64 = 4 * TAIL_CHUNK as u64;
 #[cfg(not(test))]
 const TAIL_CHUNK: usize = 256 * 1024;
 #[cfg(test)]
@@ -501,13 +502,32 @@ fn scan_with_cache(stores: &Stores, cache: Option<&HeaderScanCache>) -> Vec<Foun
     found
 }
 
+pub fn source_stamp(source: &Source) -> Option<String> {
+    let (kind, path, detail) = match source {
+        Source::Codex(path) => ("codex-file", path, String::new()),
+        Source::Claude(path) => ("claude-file", path, String::new()),
+        Source::Devin { db, id } => ("sqlite", db, id.clone()),
+    };
+    let fingerprint = FileFingerprint::at(path)?;
+    let digest = sha2::Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let path_key = u128::from_le_bytes(digest[..16].try_into().unwrap_or_default());
+    Some(format!(
+        "{kind}:{path_key:032x}:{detail}:{}:{}:{}",
+        fingerprint.len, fingerprint.modified_secs, fingerprint.modified_nanos
+    ))
+}
+
 pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
+    Ok(load_with_truncation(source)?.0)
+}
+
+pub(crate) fn load_with_truncation(source: &Source) -> Result<(Vec<AgentEvent>, bool), String> {
     let builder = match source {
         Source::Codex(path) => codex::load(path)?,
         Source::Claude(path) => claude::load(path)?,
         Source::Devin { db, id } => devin::load(db, id)?,
     };
-    Ok(builder.finish())
+    Ok(builder.finish_with_truncation())
 }
 
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
@@ -557,7 +577,7 @@ fn lines<T: DeserializeOwned>(
     markers: &'static [&'static str],
 ) -> Result<impl Iterator<Item = T>, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut bytes = Vec::new();
     Ok(std::iter::from_fn(move || {
         loop {
@@ -570,11 +590,10 @@ fn lines<T: DeserializeOwned>(
             if bytes.len() > MAX_HISTORY_LINE_BYTES {
                 continue;
             }
-            let Ok(line) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            if markers.iter().any(|marker| line.contains(marker))
-                && let Ok(entry) = serde_json::from_str(line)
+            if markers
+                .iter()
+                .any(|marker| memchr::memmem::find(&bytes, marker.as_bytes()).is_some())
+                && let Ok(entry) = sonic_rs::from_slice(&bytes)
             {
                 return Some(entry);
             }
@@ -583,33 +602,34 @@ fn lines<T: DeserializeOwned>(
 }
 
 fn tail_record<T: DeserializeOwned>(bytes: &[u8], markers: &'static [&'static str]) -> Option<T> {
-    if markers
-        .iter()
-        .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
+    if bytes.len() > MAX_HISTORY_LINE_BYTES
+        || !markers
+            .iter()
+            .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
     {
-        serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()
-    } else {
-        None
+        return None;
     }
+    sonic_rs::from_slice(bytes).ok()
 }
 
 fn tail_values<T: DeserializeOwned>(
     path: &Path,
     markers: &'static [&'static str],
-) -> Result<Option<Vec<T>>, String> {
+) -> Result<Option<(Vec<T>, bool)>, String> {
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let length = file
         .metadata()
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    if length <= TAIL_CHUNK as u64 {
+    if length <= FORWARD_LOAD_BYTES {
         return Ok(None);
     }
     let mut position = length;
     let mut fragments: Vec<Vec<u8>> = Vec::new();
     let mut records = Vec::new();
     let mut scanned = 0u64;
+    let mut stopped_at_record_limit = false;
     let mut buffer = vec![0; length.min(TAIL_CHUNK as u64) as usize];
     'chunks: while position > 0 && scanned < LOAD_TAIL_BYTES && records.len() < LOAD_TAIL_RECORDS {
         let size = position.min(TAIL_CHUNK as u64) as usize;
@@ -623,9 +643,10 @@ fn tail_values<T: DeserializeOwned>(
         while let Some(newline) = memchr::memrchr(b'\n', &chunk[..cursor]) {
             let suffix = &chunk[newline + 1..cursor];
             if !suffix.is_empty() || !fragments.is_empty() {
-                let line;
-                let bytes = if fragments.is_empty() {
-                    suffix
+                if fragments.is_empty() {
+                    if let Some(value) = tail_record(&chunk[newline + 1..cursor], markers) {
+                        records.push(value);
+                    }
                 } else {
                     let mut assembled = Vec::with_capacity(
                         suffix.len() + fragments.iter().map(Vec::len).sum::<usize>(),
@@ -634,14 +655,13 @@ fn tail_values<T: DeserializeOwned>(
                     for fragment in &fragments {
                         assembled.extend_from_slice(fragment);
                     }
-                    line = assembled;
-                    &line
-                };
-                if let Some(value) = tail_record(bytes, markers) {
-                    records.push(value);
+                    if let Some(value) = tail_record(&assembled, markers) {
+                        records.push(value);
+                    }
                 }
                 fragments.clear();
                 if records.len() >= LOAD_TAIL_RECORDS {
+                    stopped_at_record_limit = true;
                     break 'chunks;
                 }
             }
@@ -663,25 +683,56 @@ fn tail_values<T: DeserializeOwned>(
             records.push(value);
         }
     }
+    let complete = position == 0 && !stopped_at_record_limit;
     if records.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((Vec::new(), complete)));
     }
     records.reverse();
-    Ok(Some(records))
+    Ok(Some((records, complete)))
 }
 
 fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
     };
-    let mut reader = BufReader::new(file.take(HEADER_BYTES));
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(HEADER_BYTES));
+    let mut bytes = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) if inspect(&line) => {}
-            Ok(_) => break,
+        if bytes.is_empty() {
+            let fast = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(buffer) => memchr::memchr(b'\n', buffer).map(|newline| {
+                    let end = newline + 1;
+                    let line = &buffer[..end];
+                    let next = match std::str::from_utf8(line) {
+                        Ok(line) => inspect(line),
+                        Err(_) => false,
+                    };
+                    (end, next)
+                }),
+                Err(_) => break,
+            };
+            if let Some((consumed, next)) = fast {
+                reader.consume(consumed);
+                if !next {
+                    break;
+                }
+                continue;
+            }
+        }
+        let Ok((_, complete)) = capped_line(&mut reader, &mut bytes) else {
+            break;
+        };
+        if !complete && bytes.is_empty() {
+            break;
+        }
+        let next = match std::str::from_utf8(&bytes) {
+            Ok(line) => inspect(line),
+            Err(_) => false,
+        };
+        bytes.clear();
+        if !next {
+            break;
         }
     }
 }
@@ -697,6 +748,10 @@ fn clip(text: &str, limit: usize) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
+}
+
+fn clipped_output(text: &str) -> String {
+    clip(text.trim(), MAX_OUTPUT)
 }
 
 fn user_text(text: &str) -> Option<String> {
@@ -970,7 +1025,7 @@ impl Builder {
     }
 
     fn output(&mut self, id: &str, output: &str) {
-        let output = output.trim();
+        let output = clipped_output(output);
         if output.is_empty() {
             return;
         }
@@ -978,15 +1033,33 @@ impl Builder {
             id: ToolCallId::new(id),
             status: None,
             title: None,
-            content: Some(vec![ToolContent::Text(clip(output, MAX_OUTPUT))]),
+            content: Some(vec![ToolContent::Text(output)]),
         }));
     }
 
-    fn finish(mut self) -> Vec<AgentEvent> {
+    fn output_prepared(&mut self, id: &str, output: String) {
+        if output.is_empty() {
+            return;
+        }
+        self.events.push(AgentEvent::ToolUpdate(ToolUpdate {
+            id: ToolCallId::new(id),
+            status: None,
+            title: None,
+            content: Some(vec![ToolContent::Text(output)]),
+        }));
+    }
+
+    fn finish(self) -> Vec<AgentEvent> {
+        self.finish_with_truncation().0
+    }
+
+    fn finish_with_truncation(mut self) -> (Vec<AgentEvent>, bool) {
         if self.open_turn {
             self.events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
         }
+        let mut truncated = false;
         if self.events.len() > MAX_EVENTS {
+            truncated = true;
             let from = self.events.len() - MAX_EVENTS;
             let start = self.events[from..]
                 .iter()
@@ -994,7 +1067,7 @@ impl Builder {
                 .map_or(from, |offset| from + offset);
             self.events.drain(..start);
         }
-        self.events
+        (self.events, truncated)
     }
 }
 
@@ -1207,9 +1280,45 @@ mod tests {
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
         let values = tail_values::<Value>(&path, &["\"marker\""])
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .0;
         let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
         assert_eq!(indexes, (0..30).map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tail_values_report_whether_they_reached_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let complete_text = format!(
+            "{}
+",
+            (0..30)
+                .map(|index| format!("{{\"marker\":\"yes\",\"index\":{index}}}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        std::fs::write(&path, &complete_text).unwrap();
+        let (_, complete) = tail_values::<Value>(&path, &["\"marker\""])
+            .unwrap()
+            .unwrap();
+        assert!(complete);
+
+        let padding = "x".repeat(LOAD_TAIL_BYTES as usize + 1024);
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"marker\":\"yes\"}}
+{padding}
+{{\"marker\":\"yes\"}}
+"
+            ),
+        )
+        .unwrap();
+        let (_, complete) = tail_values::<Value>(&path, &["\"marker\""])
+            .unwrap()
+            .unwrap();
+        assert!(!complete);
     }
 
     #[test]
@@ -1223,7 +1332,8 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let values = tail_values::<Value>(&path, &["\"marker\""])
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .0;
         let indexes: Vec<_> = values.iter().map(|value| value["index"].as_u64()).collect();
         assert_eq!(indexes, [Some(1), Some(2)]);
     }
