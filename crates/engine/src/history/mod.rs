@@ -606,8 +606,9 @@ pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>,
     Ok(events)
 }
 
-const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH01";
-const SEARCH_CACHE_HEADER: usize = 8 + 8 + 8 + 4 + 8;
+const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH02";
+const SEARCH_FILTER_BYTES: usize = 8192;
+const SEARCH_CACHE_HEADER: usize = 8 + 8 + 8 + 4 + 8 + SEARCH_FILTER_BYTES;
 
 fn search_cache_key(kind: &str, path: &Path) -> String {
     let mut hash = Sha256::new();
@@ -621,15 +622,45 @@ fn search_cache_key(kind: &str, path: &Path) -> String {
         .collect()
 }
 
-fn count_search_cache(bytes: &[u8], fingerprint: FileFingerprint, needle: &[u8]) -> Option<usize> {
-    if bytes.len() < SEARCH_CACHE_HEADER || &bytes[..8] != SEARCH_CACHE_MAGIC {
+fn search_filter_set(filter: &mut [u8; SEARCH_FILTER_BYTES], pair: &[u8]) {
+    let bit = ((pair[0] as usize) << 8) | pair[1] as usize;
+    filter[bit / 8] |= 1 << (bit % 8);
+}
+
+fn search_filter_has(filter: &[u8; SEARCH_FILTER_BYTES], pair: &[u8]) -> bool {
+    let bit = ((pair[0] as usize) << 8) | pair[1] as usize;
+    filter[bit / 8] & (1 << (bit % 8)) != 0
+}
+
+fn search_filter_add(filter: &mut [u8; SEARCH_FILTER_BYTES], text: &[u8]) {
+    for pair in text.windows(2) {
+        search_filter_set(filter, pair);
+    }
+}
+
+fn search_filter_rules_out(filter: &[u8; SEARCH_FILTER_BYTES], needle: &[u8]) -> bool {
+    needle.len() >= 2
+        && needle
+            .windows(2)
+            .any(|pair| !search_filter_has(filter, pair))
+}
+
+fn count_search_cache(
+    mut file: std::fs::File,
+    fingerprint: FileFingerprint,
+    needle: &[u8],
+) -> Option<usize> {
+    use std::io::Read;
+    let mut header = [0; SEARCH_CACHE_HEADER];
+    file.read_exact(&mut header).ok()?;
+    if &header[..8] != SEARCH_CACHE_MAGIC {
         return None;
     }
     let read_u64 =
-        |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        |offset: usize| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
     let len = read_u64(8);
-    let secs = i64::from_le_bytes(bytes[16..24].try_into().ok()?);
-    let nanos = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
+    let secs = i64::from_le_bytes(header[16..24].try_into().unwrap());
+    let nanos = u32::from_le_bytes(header[24..28].try_into().unwrap());
     let events = read_u64(28) as usize;
     if len != fingerprint.len
         || secs != fingerprint.modified_secs
@@ -637,7 +668,13 @@ fn count_search_cache(bytes: &[u8], fingerprint: FileFingerprint, needle: &[u8])
     {
         return None;
     }
-    let mut position = SEARCH_CACHE_HEADER;
+    let filter: &[u8; SEARCH_FILTER_BYTES] = header[36..SEARCH_CACHE_HEADER].try_into().ok()?;
+    if search_filter_rules_out(filter, needle) {
+        return Some(0);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let mut position = 0;
     let mut matches = 0;
     for _ in 0..events {
         if position + 4 > bytes.len() {
@@ -658,12 +695,18 @@ fn count_search_cache(bytes: &[u8], fingerprint: FileFingerprint, needle: &[u8])
 }
 
 fn write_search_cache(path: &Path, dir: &Path, fingerprint: FileFingerprint, texts: &[String]) {
-    if std::fs::create_dir_all(dir).is_err() {
+    if texts.iter().any(|text| text.len() > u32::MAX as usize)
+        || std::fs::create_dir_all(dir).is_err()
+    {
         return;
     }
     let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) else {
         return;
     };
+    let mut filter = [0; SEARCH_FILTER_BYTES];
+    for text in texts {
+        search_filter_add(&mut filter, text.as_bytes());
+    }
     use std::io::Write;
     let ok = file
         .write_all(SEARCH_CACHE_MAGIC)
@@ -671,6 +714,7 @@ fn write_search_cache(path: &Path, dir: &Path, fingerprint: FileFingerprint, tex
         .and_then(|()| file.write_all(&fingerprint.modified_secs.to_le_bytes()))
         .and_then(|()| file.write_all(&fingerprint.modified_nanos.to_le_bytes()))
         .and_then(|()| file.write_all(&(texts.len() as u64).to_le_bytes()))
+        .and_then(|()| file.write_all(&filter))
         .is_ok()
         && texts.iter().all(|text| {
             file.write_all(&(text.len() as u32).to_le_bytes())
@@ -716,8 +760,8 @@ pub fn count_matches_cached(
     };
     let search_dir = cache_root.join("history-search-events");
     let cache = search_dir.join(search_cache_key(kind, path));
-    if let Ok(bytes) = std::fs::read(&cache)
-        && let Some(matches) = count_search_cache(&bytes, fingerprint, &needle)
+    if let Ok(file) = std::fs::File::open(&cache)
+        && let Some(matches) = count_search_cache(file, fingerprint, &needle)
     {
         return Ok(matches);
     }
@@ -1591,6 +1635,21 @@ mod tests {
                 "{query} cached"
             );
         }
+    }
+
+    #[test]
+    fn search_filter_never_rules_out_present_ngrams() {
+        let mut filter = [0; SEARCH_FILTER_BYTES];
+        search_filter_add(&mut filter, b"unicode \xc3\xa9 parser");
+        for needle in [
+            b"u".as_slice(),
+            b"pa".as_slice(),
+            b"parser".as_slice(),
+            b"\xc3\xa9".as_slice(),
+        ] {
+            assert!(!search_filter_rules_out(&filter, needle));
+        }
+        assert!(search_filter_rules_out(&filter, b"definitely absent"));
     }
 
     #[test]
