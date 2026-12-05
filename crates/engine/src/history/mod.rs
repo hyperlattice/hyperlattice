@@ -31,7 +31,7 @@ const LOAD_TAIL_BYTES: u64 = 512 * 1024;
 const LOAD_TAIL_RECORDS: usize = MAX_EVENTS + MAX_EVENTS / 2;
 const MAX_HISTORY_LINE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(test))]
-const TAIL_CHUNK: usize = 256 * 1024;
+const TAIL_CHUNK: usize = 128 * 1024;
 #[cfg(test)]
 const TAIL_CHUNK: usize = 64;
 
