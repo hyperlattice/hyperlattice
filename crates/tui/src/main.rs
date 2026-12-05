@@ -13,6 +13,7 @@ use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
@@ -1071,15 +1072,26 @@ async fn run_cli(args: Args) -> Result<()> {
             let format = format.unwrap_or(export::ExportFormat::Markdown);
             let mut results = std::collections::HashMap::new();
             let mut queue = std::collections::VecDeque::new();
-            for meta in selected.iter().cloned() {
-                let key = export_cache_key(&meta, format.name());
-                if let Some(content) = read_export_cache(&paths.data, &key) {
+            let cached: Vec<_> = selected
+                .par_iter()
+                .map(|meta| {
+                    let key = export_cache_key(meta, format.name());
+                    let Some(content) = read_export_cache(&paths.data, &key) else {
+                        return (meta.clone(), None);
+                    };
                     let bytes = content.len();
                     let path = output_dir.join(export::filename(&meta.title, meta.id, format));
-                    std::fs::write(&path, content)?;
-                    results.insert(meta.id, (path, bytes));
-                } else {
-                    queue.push_back(meta);
+                    let result = std::fs::write(&path, content).map(|()| (path, bytes));
+                    (meta.clone(), Some(result))
+                })
+                .collect();
+            for (meta, result) in cached {
+                match result {
+                    Some(Ok((path, bytes))) => {
+                        results.insert(meta.id, (path, bytes));
+                    }
+                    Some(Err(error)) => return Err(error.into()),
+                    None => queue.push_back(meta),
                 }
             }
             let mut pending = std::collections::HashMap::new();
