@@ -1203,6 +1203,22 @@ fn tail_values<T: DeserializeOwned>(
     Ok(Some(records))
 }
 
+fn contains_any_marker(line: &str, markers: &[&str]) -> bool {
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while let Some(found) = memchr::memchr(b'"', &bytes[offset..]) {
+        let start = offset + found;
+        if markers
+            .iter()
+            .any(|marker| bytes[start..].starts_with(marker.as_bytes()))
+        {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 fn scan_header(path: &Path, mut inspect: impl FnMut(&str) -> bool) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
