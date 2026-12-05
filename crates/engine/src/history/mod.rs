@@ -972,9 +972,11 @@ fn parse_history_line<T: DeserializeOwned>(bytes: &[u8], markers: &[&str]) -> Op
     if bytes.len() > MAX_HISTORY_LINE_BYTES {
         return None;
     }
-    let line = std::str::from_utf8(bytes).ok()?;
-    if markers.iter().any(|marker| line.contains(marker)) {
-        sonic_rs::from_str(line).ok()
+    if markers
+        .iter()
+        .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
+    {
+        sonic_rs::from_slice(bytes).ok()
     } else {
         None
     }
