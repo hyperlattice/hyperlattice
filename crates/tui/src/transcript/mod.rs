@@ -23,6 +23,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -142,6 +143,22 @@ fn review_export_text(result: &ReviewResult) -> String {
         }
     }
     out
+}
+
+fn push_html_escaped(out: &mut String, text: &str) {
+    let mut copied = 0;
+    for (index, character) in text.char_indices() {
+        let escaped = match character {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&text[copied..index]);
+        out.push_str(escaped);
+        copied = index + character.len_utf8();
+    }
+    out.push_str(&text[copied..]);
 }
 
 impl Transcript {
@@ -480,52 +497,44 @@ impl Transcript {
     }
 
     pub fn to_html(&self, title: &str) -> String {
-        let escape = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        };
+        let mut escaped_title = String::new();
+        push_html_escaped(&mut escaped_title, title);
         let mut out = format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title>\
 <style>body{{font-family:ui-sans-serif,system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee}} \
 pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
 .user{{background:#1c2430;padding:0.8rem 1rem;border-radius:8px;margin:1rem 0}} \
 .thought{{color:#9aa;font-style:italic}} .tool{{color:#aab;font-size:0.9rem}}</style></head><body><h1>{}</h1>\n",
-            escape(title),
-            escape(title),
+            escaped_title, escaped_title,
         );
         for item in &self.items {
             match item {
                 Item::User(text) => {
-                    out.push_str(&format!(
-                        "<div class=\"user\"><strong>User</strong><pre>{}</pre></div>\n",
-                        escape(text)
-                    ));
+                    out.push_str("<div class=\"user\"><strong>User</strong><pre>");
+                    push_html_escaped(&mut out, text);
+                    out.push_str("</pre></div>\n");
                 }
                 Item::Assistant(text) => {
-                    out.push_str(&format!(
-                        "<div class=\"assistant\"><pre>{}</pre></div>\n",
-                        escape(text)
-                    ));
+                    out.push_str("<div class=\"assistant\"><pre>");
+                    push_html_escaped(&mut out, text);
+                    out.push_str("</pre></div>\n");
                 }
                 Item::Thought(text) => {
-                    out.push_str(&format!(
-                        "<p class=\"thought\">Thinking: {}</p>\n",
-                        escape(text)
-                    ));
+                    out.push_str("<p class=\"thought\">Thinking: ");
+                    push_html_escaped(&mut out, text);
+                    out.push_str("</p>\n");
                 }
                 Item::Review(result) => {
-                    out.push_str(&format!(
-                        "<div class=\"review\"><h2>Review</h2><pre>{}</pre></div>\n",
-                        escape(&review_export_text(result))
-                    ));
+                    out.push_str("<div class=\"review\"><h2>Review</h2><pre>");
+                    push_html_escaped(&mut out, &review_export_text(result));
+                    out.push_str("</pre></div>\n");
                 }
                 Item::Tool(call) => {
-                    out.push_str(&format!(
-                        "<p class=\"tool\">Tool: {} ({:?})</p>\n",
-                        escape(&call.title),
-                        call.status
-                    ));
+                    out.push_str("<p class=\"tool\">Tool: ");
+                    push_html_escaped(&mut out, &call.title);
+                    write!(out, " ({:?})</p>", call.status)
+                        .expect("writing to a string cannot fail");
+                    out.push('\n');
                 }
                 Item::Shell {
                     command,
@@ -541,24 +550,25 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     } else {
                         "!"
                     };
-                    out.push_str(&format!(
-                        "<pre>{prefix} {}\n{}\n[exit {:?}]</pre>\n",
-                        escape(command),
-                        escape(output),
-                        exit_code
-                    ));
+                    out.push_str("<pre>");
+                    out.push_str(prefix);
+                    out.push(' ');
+                    push_html_escaped(&mut out, command);
+                    out.push('\n');
+                    push_html_escaped(&mut out, output);
+                    out.push_str("\n[exit ");
+                    write!(out, "{exit_code:?}").expect("writing to a string cannot fail");
+                    out.push_str("]</pre>\n");
                 }
                 Item::Compacted { summary, .. } => {
-                    out.push_str(&format!(
-                        "<hr><p><em>Compacted: {}</em></p><hr>\n",
-                        escape(summary)
-                    ));
+                    out.push_str("<hr><p><em>Compacted: ");
+                    push_html_escaped(&mut out, summary);
+                    out.push_str("</em></p><hr>\n");
                 }
                 Item::Error(err) => {
-                    out.push_str(&format!(
-                        "<p><strong>Error:</strong> {}</p>\n",
-                        escape(&err.message)
-                    ));
+                    out.push_str("<p><strong>Error:</strong> ");
+                    push_html_escaped(&mut out, &err.message);
+                    out.push_str("</p>\n");
                 }
                 _ => {}
             }
@@ -802,7 +812,25 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
     }
 
     pub fn to_markdown(&self, title: &str) -> String {
-        let mut out = format!("# {title}\n\n");
+        let text_bytes: usize = self
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::User(text) | Item::Assistant(text) | Item::Thought(text) => text.len() + 24,
+                Item::Shell {
+                    command, output, ..
+                } => command.len() + output.len() + 48,
+                Item::Compacted { summary, .. } => summary.len() + 32,
+                Item::StatusNote(note) => note.len() + 8,
+                Item::Error(error) => error.message.len() + 24,
+                _ => 64,
+            })
+            .sum();
+        let mut out = String::with_capacity(title.len() + text_bytes + 4);
+        out.push('#');
+        out.push(' ');
+        out.push_str(title);
+        out.push_str("\n\n");
         for item in &self.items {
             match item {
                 Item::User(text) => {
@@ -837,10 +865,13 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     exit_code,
                     ..
                 } => {
-                    out.push_str(&format!(
-                        "```sh\n$ {command}\n{output}\n```\nExit: {:?}\n\n",
-                        exit_code
-                    ));
+                    out.push_str("```sh\n$ ");
+                    out.push_str(command);
+                    out.push('\n');
+                    out.push_str(output);
+                    out.push_str("\n```\nExit: ");
+                    write!(out, "{exit_code:?}").expect("writing to a string cannot fail");
+                    out.push_str("\n\n");
                 }
                 Item::Compacted { summary, .. } => {
                     out.push_str(&format!("---\n*Compacted: {summary}*\n---\n\n"));

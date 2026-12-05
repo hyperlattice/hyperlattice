@@ -1084,6 +1084,8 @@ async fn run_cli(args: Args) -> Result<()> {
                     None => queue.push_back(meta),
                 }
             }
+            // Export renderers do not display tool payload contents.
+            let tool_content = false;
             let mut pending = std::collections::HashMap::new();
             let (rendered_tx, rendered_rx) = std::sync::mpsc::channel::<(
                 SessionId,
@@ -1094,7 +1096,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 let Some(meta) = queue.pop_front() else { break };
                 engine.commands.send(EngineCommand::LoadHistoryUncached {
                     session: meta.id,
-                    tool_content: matches!(format, export::ExportFormat::Jsonl),
+                    tool_content,
                 })?;
                 pending.insert(meta.id, meta);
             }
@@ -1148,7 +1150,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         if let Some(next) = queue.pop_front() {
                             engine.commands.send(EngineCommand::LoadHistoryUncached {
                                 session: next.id,
-                                tool_content: matches!(format, export::ExportFormat::Jsonl),
+                                tool_content,
                             })?;
                             pending.insert(next.id, next);
                         }
@@ -1249,9 +1251,10 @@ async fn run_cli(args: Args) -> Result<()> {
             let content = if let Some(content) = read_export_cache(&paths.data, &key) {
                 content
             } else {
-                engine
-                    .commands
-                    .send(EngineCommand::LoadHistory { session: meta.id })?;
+                engine.commands.send(EngineCommand::LoadHistoryUncached {
+                    session: meta.id,
+                    tool_content: false,
+                })?;
                 let events = loop {
                     let next = timeout(Duration::from_secs(30), engine.events.recv()).await;
                     match next {
