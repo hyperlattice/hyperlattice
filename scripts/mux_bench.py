@@ -375,7 +375,7 @@ def main():
             first, second = ('baseline', 'candidate') if index % 2 == 0 else ('candidate', 'baseline')
             for side in (first, second):
                 binary = args.baseline if side == 'baseline' else args.candidate
-                results[side].append(one_iteration(binary, args.panes, args.bytes_per_pane, args.scrollback))
+                results[side].append(one_iteration(binary, args.panes, args.bytes_per_pane, args.scrollback, args.workload))
         result = {
             'workload': args.workload,
             'baseline': {'binary': os.path.abspath(args.baseline), 'rows': results['baseline'], 'summary': summarize(results['baseline'])},
