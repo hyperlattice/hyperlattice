@@ -130,6 +130,7 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, u64, Result<Vec<AgentEvent>, String>),
+    HistoryCount(SessionId, Result<usize, String>),
     PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
         found: Vec<Found>,
@@ -1194,6 +1195,7 @@ impl Live {
             EngineCommand::LoadHistoryPrefilter { session, query } => {
                 self.load_history_prefilter(session, query);
             }
+            EngineCommand::CountHistory { session, query } => self.count_history(session, query),
             EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
@@ -1589,6 +1591,31 @@ impl Live {
             Some((None, _)) => self.emit(EngineEvent::History {
                 session,
                 events: Vec::new(),
+            }),
+            None => {}
+        }
+    }
+
+    fn count_history(&mut self, session: SessionId, query: String) {
+        match self
+            .sessions
+            .get(&session)
+            .map(|entry| entry.source.clone())
+        {
+            Some(Some(source)) => {
+                let cache_root = self.data.clone();
+                self.tasks.spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        history::count_matches_cached(&source, &cache_root, &query)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Could not read the session".into()));
+                    Job::HistoryCount(session, result)
+                });
+            }
+            Some(None) => self.emit(EngineEvent::HistoryMatchCount {
+                session,
+                matches: 0,
             }),
             None => {}
         }
@@ -2419,6 +2446,10 @@ impl Live {
                     Err(error) => self.notice(NoticeLevel::Warning, error),
                 }
             }
+            Job::HistoryCount(session, result) => match result {
+                Ok(matches) => self.emit(EngineEvent::HistoryMatchCount { session, matches }),
+                Err(error) => self.emit(EngineEvent::HistoryError { session, error }),
+            },
             Job::PromptCommands(session, commands) => {
                 if self.sessions.contains_key(&session) {
                     self.emit(EngineEvent::PromptCommands { session, commands });

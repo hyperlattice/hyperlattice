@@ -10,7 +10,7 @@ use hl_core::{
     AccountId, AgentEvent, Capabilities, EngineCommand, EngineEvent, HistorySearchHit,
     McpServerStatus, McpState, Notice, NoticeLevel, PlanDecision, Project, SessionConfig,
     SessionGoal, SessionId, SessionMeta, SessionSetting, SessionStatus, StopReason, SubagentInfo,
-    TokenUsage, ToolStatus, UsageState,
+    TokenUsage, ToolStatus, UsageState, event_matches_search,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -984,6 +984,18 @@ impl World {
                 if self.sessions.iter().any(|meta| meta.id == session) {
                     let events = self.histories.get(&session).cloned().unwrap_or_default();
                     self.emit(EngineEvent::History { session, events });
+                }
+            }
+            EngineCommand::CountHistory { session, query } => {
+                if self.sessions.iter().any(|meta| meta.id == session) {
+                    let matches = self
+                        .histories
+                        .get(&session)
+                        .into_iter()
+                        .flatten()
+                        .filter(|event| event_matches_search(event, &query))
+                        .count();
+                    self.emit(EngineEvent::HistoryMatchCount { session, matches });
                 }
             }
             EngineCommand::RefreshPromptCommands { .. }

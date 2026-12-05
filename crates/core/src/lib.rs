@@ -12,7 +12,7 @@ pub use agent::{
     PermissionOption, PlanDecision, PlanItem, PlanProposal, PlanStatus, ProviderError,
     QuestionOption, RevertScope, ReviewFinding, ReviewResult, ReviewTarget, SessionGoal,
     StopReason, SubagentInfo, TerminalOutput, TokenUsage, ToolCall, ToolContent, ToolKind,
-    ToolStatus, ToolUpdate,
+    ToolStatus, ToolUpdate, event_matches_search, event_search_text,
 };
 pub use capabilities::{Capabilities, ModeInfo, ModelInfo, SlashCommand};
 pub use ids::{AccountId, ProjectId, RequestId, SessionId, ToolCallId};

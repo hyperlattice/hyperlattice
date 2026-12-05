@@ -6,7 +6,8 @@ pub mod search;
 use chrono::{DateTime, Utc};
 use hl_core::{
     AccountId, AccountSlot, AgentEvent, ProjectId, ProviderId, SessionId, StopReason, ToolCall,
-    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate,
+    ToolCallId, ToolContent, ToolKind, ToolStatus, ToolUpdate, event_matches_search,
+    event_search_text,
 };
 use rayon::prelude::*;
 use serde::de::value::MapAccessDeserializer;
@@ -603,6 +604,130 @@ pub fn load_cached(source: &Source, cache_dir: &Path) -> Result<Vec<AgentEvent>,
         }
     }
     Ok(events)
+}
+
+const SEARCH_CACHE_MAGIC: &[u8; 8] = b"HLSRCH01";
+const SEARCH_CACHE_HEADER: usize = 8 + 8 + 8 + 4 + 8;
+
+fn search_cache_key(kind: &str, path: &Path) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"hyperlattice-history-search-v1\0");
+    hash.update(kind.as_bytes());
+    hash.update([0]);
+    hash.update(path.as_os_str().as_encoded_bytes());
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn count_search_cache(bytes: &[u8], fingerprint: FileFingerprint, needle: &[u8]) -> Option<usize> {
+    if bytes.len() < SEARCH_CACHE_HEADER || &bytes[..8] != SEARCH_CACHE_MAGIC {
+        return None;
+    }
+    let read_u64 =
+        |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let len = read_u64(8);
+    let secs = i64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let nanos = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
+    let events = read_u64(28) as usize;
+    if len != fingerprint.len
+        || secs != fingerprint.modified_secs
+        || nanos != fingerprint.modified_nanos
+    {
+        return None;
+    }
+    let mut position = SEARCH_CACHE_HEADER;
+    let mut matches = 0;
+    for _ in 0..events {
+        if position + 4 > bytes.len() {
+            return None;
+        }
+        let text_len = u32::from_le_bytes(bytes[position..position + 4].try_into().ok()?) as usize;
+        position += 4;
+        let end = position.checked_add(text_len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if memchr::memmem::find(&bytes[position..end], needle).is_some() {
+            matches += 1;
+        }
+        position = end;
+    }
+    (position == bytes.len()).then_some(matches)
+}
+
+fn write_search_cache(path: &Path, dir: &Path, fingerprint: FileFingerprint, texts: &[String]) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) else {
+        return;
+    };
+    use std::io::Write;
+    let ok = file
+        .write_all(SEARCH_CACHE_MAGIC)
+        .and_then(|()| file.write_all(&fingerprint.len.to_le_bytes()))
+        .and_then(|()| file.write_all(&fingerprint.modified_secs.to_le_bytes()))
+        .and_then(|()| file.write_all(&fingerprint.modified_nanos.to_le_bytes()))
+        .and_then(|()| file.write_all(&(texts.len() as u64).to_le_bytes()))
+        .is_ok()
+        && texts.iter().all(|text| {
+            file.write_all(&(text.len() as u32).to_le_bytes())
+                .and_then(|()| file.write_all(text.as_bytes()))
+                .is_ok()
+        })
+        && file.flush().is_ok();
+    if ok {
+        let _ = file.persist(path);
+    }
+}
+
+pub fn count_matches_cached(
+    source: &Source,
+    cache_root: &Path,
+    query: &str,
+) -> Result<usize, String> {
+    let needle = query.to_lowercase().into_bytes();
+    let (kind, path) = match source {
+        Source::Codex(path) => ("codex", path),
+        Source::Claude(path) => ("claude", path),
+        Source::Devin { .. } => {
+            return Ok(load(source)?
+                .iter()
+                .filter(|event| event_matches_search(event, query))
+                .count());
+        }
+    };
+    let Some(fingerprint) = FileFingerprint::at(path) else {
+        return Ok(load(source)?
+            .iter()
+            .filter(|event| event_matches_search(event, query))
+            .count());
+    };
+    let search_dir = cache_root.join("history-search-events");
+    let cache = search_dir.join(search_cache_key(kind, path));
+    if let Ok(bytes) = std::fs::read(&cache)
+        && let Some(matches) = count_search_cache(&bytes, fingerprint, &needle)
+    {
+        return Ok(matches);
+    }
+    let event_cache_dir = cache_root.join("history-events");
+    let events = if cached_events_fresh(source, &event_cache_dir) {
+        load_cached(source, &event_cache_dir)?
+    } else {
+        load(source)?
+    };
+    let texts: Vec<String> = events
+        .iter()
+        .map(|event| event_search_text(event).to_lowercase())
+        .collect();
+    let matches = texts
+        .iter()
+        .filter(|text| memchr::memmem::find(text.as_bytes(), &needle).is_some())
+        .count();
+    write_search_cache(&cache, &search_dir, fingerprint, &texts);
+    Ok(matches)
 }
 
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
@@ -1368,6 +1493,45 @@ mod tests {
         assert!(cached_events_fresh(&source, &cache_dir));
         std::fs::write(&transcript, "first and second").unwrap();
         assert!(!cached_events_fresh(&source, &cache_dir));
+    }
+
+    #[test]
+    fn folded_count_cache_matches_direct_event_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("chat.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"s0","cwd":"/code/api"}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Résumé parser retry"}]}}
+"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixed the parser"}]}}
+"#
+            ),
+        )
+        .unwrap();
+        let source = Source::Codex(transcript);
+        let events = load(&source).unwrap();
+        assert!(!events.is_empty());
+        for query in ["PARSER", "résumé parser", "missing token"] {
+            assert_eq!(
+                count_matches_cached(&source, dir.path(), query).unwrap(),
+                events
+                    .iter()
+                    .filter(|event| event_matches_search(event, query))
+                    .count(),
+                "{query}"
+            );
+            assert_eq!(
+                count_matches_cached(&source, dir.path(), query).unwrap(),
+                events
+                    .iter()
+                    .filter(|event| event_matches_search(event, query))
+                    .count(),
+                "{query} cached"
+            );
+        }
     }
 
     #[test]

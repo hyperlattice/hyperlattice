@@ -158,6 +158,10 @@ pub enum EngineCommand {
         session: SessionId,
         query: String,
     },
+    CountHistory {
+        session: SessionId,
+        query: String,
+    },
     SearchHistory {
         query: String,
         limit: usize,
@@ -267,6 +271,10 @@ pub enum EngineEvent {
     HistoryError {
         session: SessionId,
         error: String,
+    },
+    HistoryMatchCount {
+        session: SessionId,
+        matches: usize,
     },
     HistorySearch {
         query: String,
