@@ -1097,7 +1097,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 Result<(std::path::PathBuf, usize), String>,
             )>();
             let mut rendered_pending = 0usize;
-            let batch_len = jobs.max(1) * 4;
+            let batch_len = jobs.max(1) * 2;
             let mut sessions = Vec::new();
             for _ in 0..batch_len {
                 let Some(meta) = queue.pop_front() else { break };
