@@ -450,6 +450,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         }
     }
     drop(outgoing);
+    writer_task.abort();
     let _ = writer_task.await;
     state.event_for(
         "client_disconnected",
@@ -1789,6 +1790,9 @@ pub async fn render_attached(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = None;
     loop {
+        if outgoing.is_closed() {
+            break;
+        }
         interval.tick().await;
         let snapshot = build_snapshot(&state, &session_id);
         match snapshot {
@@ -1836,16 +1840,6 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             },
         )
     };
-    let mut sizes = Vec::new();
-    {
-        let inner = state.inner.read().unwrap();
-        for pane in layout.pane_ids() {
-            if let Some(handle) = inner.panes.get(&pane) {
-                let core = handle.core.lock().unwrap();
-                sizes.push((pane, core.rows, core.cols));
-            }
-        }
-    }
     let rects = layout_rects(&layout, area);
     let mut panes = Vec::new();
     let mut dirty_version = revision;
