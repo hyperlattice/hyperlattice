@@ -418,7 +418,7 @@ fn index_line(source: &Source, line: &[u8], out: &mut Text) {
             codex::build(std::iter::once(entry))
         }
         Source::Claude(_) => {
-            let Ok(entry): Result<serde_json::Value, _> = serde_json::from_str(line) else {
+            let Ok(entry): Result<claude::Record, _> = serde_json::from_str(line) else {
                 return;
             };
             claude::build(std::iter::once(entry))

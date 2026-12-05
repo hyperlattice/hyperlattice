@@ -98,6 +98,19 @@ pub fn content_as(
     transcript_content_as(&transcript, title, cwd, format)
 }
 
+pub fn content_as_owned(
+    events: Vec<AgentEvent>,
+    title: &str,
+    cwd: Option<&Path>,
+    format: ExportFormat,
+) -> String {
+    let mut transcript = Transcript::default();
+    for event in events {
+        transcript.apply_owned(event);
+    }
+    transcript_content_as(&transcript, title, cwd, format)
+}
+
 pub fn content(events: &[AgentEvent], title: &str, cwd: Option<&Path>, path: &Path) -> String {
     content_as(events, title, cwd, ExportFormat::from_path(path))
 }
@@ -121,6 +134,21 @@ mod tests {
         let jsonl = content(&events, "Demo", None, Path::new("out.jsonl"));
         assert!(jsonl.lines().all(|line| line.starts_with('{')));
     }
+    #[test]
+    fn export_renderers_omit_tool_payload_contents() {
+        let events = [AgentEvent::ToolCall(hl_core::ToolCall {
+            id: hl_core::ToolCallId::new("tool"),
+            kind: hl_core::ToolKind::Execute,
+            title: "command".into(),
+            status: hl_core::ToolStatus::Completed,
+            content: vec![hl_core::ToolContent::Text("payload".into())],
+        })];
+        for path in ["out.md", "out.html", "out.jsonl"] {
+            let rendered = content(&events, "Demo", None, std::path::Path::new(path));
+            assert!(!rendered.contains("payload"), "{path}");
+        }
+    }
+
     #[test]
     fn export_filenames_stay_within_filesystem_component_limits() {
         let session: SessionId = "00000000-0000-0000-0000-000000000c01".parse().unwrap();
