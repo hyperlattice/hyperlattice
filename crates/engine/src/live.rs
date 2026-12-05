@@ -483,9 +483,15 @@ async fn run(
     let found = if options.scan_history {
         let stores = live.stores(None);
         let cache = options.data.join("history-scan");
-        tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
+        let (cache_path, hit) = history::scan_cache_lookup(&stores, &cache);
+        match hit {
+            Some(found) => found,
+            None => tokio::task::spawn_blocking(move || {
+                history::scan_cached_with_path(&stores, &cache, cache_path)
+            })
             .await
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        }
     } else {
         Vec::new()
     };

@@ -342,6 +342,18 @@ def sequence(binary, home, export_dir):
     add("export-cold", ["export-all", str(export_dir), "--format", "markdown", "--jobs", "8"], True)
     shutil.rmtree(export_dir, ignore_errors=True)
     add("export-warm", ["export-all", str(export_dir), "--format", "markdown", "--jobs", "8"], True)
+
+    clear_derived(home)
+    shutil.rmtree(export_dir, ignore_errors=True)
+    add("export-html-cold", ["export-all", str(export_dir), "--format", "html", "--jobs", "8"], True)
+    shutil.rmtree(export_dir, ignore_errors=True)
+    add("export-html-warm", ["export-all", str(export_dir), "--format", "html", "--jobs", "8"], True)
+
+    clear_derived(home)
+    shutil.rmtree(export_dir, ignore_errors=True)
+    add("export-jsonl-cold", ["export-all", str(export_dir), "--format", "jsonl", "--jobs", "8"], True)
+    shutil.rmtree(export_dir, ignore_errors=True)
+    add("export-jsonl-warm", ["export-all", str(export_dir), "--format", "jsonl", "--jobs", "8"], True)
     return rows
 
 

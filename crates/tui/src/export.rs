@@ -135,6 +135,21 @@ mod tests {
         assert!(jsonl.lines().all(|line| line.starts_with('{')));
     }
     #[test]
+    fn export_renderers_omit_tool_payload_contents() {
+        let events = [AgentEvent::ToolCall(hl_core::ToolCall {
+            id: hl_core::ToolCallId::new("tool"),
+            kind: hl_core::ToolKind::Execute,
+            title: "command".into(),
+            status: hl_core::ToolStatus::Completed,
+            content: vec![hl_core::ToolContent::Text("payload".into())],
+        })];
+        for path in ["out.md", "out.html", "out.jsonl"] {
+            let rendered = content(&events, "Demo", None, std::path::Path::new(path));
+            assert!(!rendered.contains("payload"), "{path}");
+        }
+    }
+
+    #[test]
     fn export_filenames_stay_within_filesystem_component_limits() {
         let session: SessionId = "00000000-0000-0000-0000-000000000c01".parse().unwrap();
         let name = super::filename(

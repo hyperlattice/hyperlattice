@@ -146,13 +146,28 @@ where
     })
 }
 
-pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
-    let key = scan_key(stores);
-    let cache = cache_dir.join(format!("{key}.json"));
-    if let Some(found) = std::fs::read_to_string(&cache)
+fn scan_cache_read(cache: &Path) -> Option<Vec<Found>> {
+    std::fs::read_to_string(cache)
         .ok()
         .and_then(|text| serde_json::from_str::<Vec<Found>>(&text).ok())
-    {
+}
+
+pub(crate) fn scan_cache_lookup(
+    stores: &Stores,
+    cache_dir: &Path,
+) -> (PathBuf, Option<Vec<Found>>) {
+    let key = scan_key(stores);
+    let cache = cache_dir.join(format!("{key}.json"));
+    let found = scan_cache_read(&cache);
+    (cache, found)
+}
+
+pub(crate) fn scan_cached_with_path(
+    stores: &Stores,
+    cache_dir: &Path,
+    cache: PathBuf,
+) -> Vec<Found> {
+    if let Some(found) = scan_cache_read(&cache) {
         return found;
     }
 
@@ -174,6 +189,14 @@ pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
     }
     prune_scan_cache(cache_dir);
     found
+}
+
+pub fn scan_cached(stores: &Stores, cache_dir: &Path) -> Vec<Found> {
+    let (cache, found) = scan_cache_lookup(stores, cache_dir);
+    if let Some(found) = found {
+        return found;
+    }
+    scan_cached_with_path(stores, cache_dir, cache)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1979,6 +2002,21 @@ mod tests {
         assert!(strip_light_outputs(sibling).is_none());
         let assistant = br#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_result","content":"output"}]}}"#;
         assert!(strip_light_outputs(assistant).is_none());
+
+        let multiple = br#"{"type":"user","message":{"content":[{"type":"tool_result","content":"one"},{"type":"tool_result","content":"two"}]}}"#;
+        let stripped = strip_light_outputs(multiple).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(parsed["message"]["content"][0]["content"], "");
+        assert_eq!(parsed["message"]["content"][1]["content"], "");
+
+        let reordered =
+            br#"{"message":{"content":[{"type":"tool_result","content":"output"}]},"type":"user"}"#;
+        assert!(strip_light_outputs(reordered).is_some());
+        let content_before_type =
+            br#"{"type":"user","message":{"content":[{"content":"output","type":"tool_result"}]}}"#;
+        assert!(strip_light_outputs(content_before_type).is_none());
+        let escaped_key = br#"{"type":"user","message":{"content":[{"\u0074ype":"tool_result","content":"output"}]}}"#;
+        assert!(strip_light_outputs(escaped_key).is_none());
     }
 
     use super::*;
