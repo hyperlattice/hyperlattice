@@ -7,11 +7,22 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::thread;
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const QUERY_CACHE_LIMIT: usize = 8;
 const BLOOM_BYTES: usize = 8 * 1024;
 const BLOOM_BITS: usize = BLOOM_BYTES * 8;
-const BLOOM_HASHES: u64 = 4;
+const BLOOM_HASHES: u64 = 2;
+const ASCII_LOWER: [u8; 256] = ascii_lower_table();
+
+const fn ascii_lower_table() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut index = 0;
+    while index < 256 {
+        table[index] = (index as u8).to_ascii_lowercase();
+        index += 1;
+    }
+    table
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RefreshStats {
@@ -282,7 +293,7 @@ impl BloomWriter {
     fn push_text(&mut self, text: &str) {
         if text.is_ascii() {
             for byte in text.bytes() {
-                self.push_byte(byte.to_ascii_lowercase());
+                self.push_byte(ASCII_LOWER[byte as usize]);
             }
         }
     }
@@ -295,8 +306,8 @@ impl BloomWriter {
             self.first = (self.first >> 8) | (u64::from(byte) << 16);
         }
         if self.len >= 3 {
-            let first = mix_trigram(self.first);
-            insert_positions(&mut self.bits, first, secondary_hash(first));
+            let (first, step) = trigram_positions(self.first);
+            insert_positions(&mut self.bits, first, step);
         }
     }
 
@@ -342,13 +353,11 @@ fn build_entry(source: &Source, updated_at: DateTime<Utc>) -> Entry {
 }
 
 fn bloom_insert(bits: &mut [u64], gram: &[u8]) {
-    let (first, second) = gram_hashes(gram);
-    insert_positions(bits, first, second);
+    let (first, step) = gram_positions(gram);
+    insert_positions(bits, first, step);
 }
 
-fn insert_positions(bits: &mut [u64], first: u64, second: u64) {
-    let mut position = mixed_position(first);
-    let step = mixed_position(second) | 1;
+fn insert_positions(bits: &mut [u64], mut position: usize, step: usize) {
     for _ in 0..BLOOM_HASHES {
         bits[position / 64] |= 1u64 << (position % 64);
         position = position.wrapping_add(step) & (BLOOM_BITS - 1);
@@ -356,9 +365,7 @@ fn insert_positions(bits: &mut [u64], first: u64, second: u64) {
 }
 
 fn bloom_contains(bits: &[u16], gram: &[u8]) -> bool {
-    let (first, second) = gram_hashes(gram);
-    let mut position = mixed_position(first);
-    let step = mixed_position(second) | 1;
+    let (mut position, step) = gram_positions(gram);
     for _ in 0..BLOOM_HASHES {
         if bits.binary_search(&(position as u16)).is_err() {
             return false;
@@ -368,26 +375,19 @@ fn bloom_contains(bits: &[u16], gram: &[u8]) -> bool {
     true
 }
 
-fn gram_hashes(gram: &[u8]) -> (u64, u64) {
+fn gram_positions(gram: &[u8]) -> (usize, usize) {
     let mut packed = 0;
     for (index, byte) in gram.iter().enumerate() {
         packed |= u64::from(*byte) << (index * 8);
     }
-    let first = mix_trigram(packed);
-    (first, secondary_hash(first))
+    trigram_positions(packed)
 }
 
-fn mix_trigram(packed: u64) -> u64 {
+fn trigram_positions(packed: u64) -> (usize, usize) {
     let mixed = packed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    mixed ^ (mixed >> 32)
-}
-
-fn secondary_hash(first: u64) -> u64 {
-    first.rotate_left(27) ^ (first >> 7)
-}
-
-fn mixed_position(hash: u64) -> usize {
-    ((hash ^ (hash >> 32)) as usize) & (BLOOM_BITS - 1)
+    let first = ((mixed >> 48) as usize) & (BLOOM_BITS - 1);
+    let step = (((mixed >> 32) as usize) & (BLOOM_BITS - 1)) | 1;
+    (first, step)
 }
 
 #[cfg(test)]
@@ -482,12 +482,13 @@ mod tests {
     fn unicode_lowercase_trigrams_are_indexed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("unicode-test.jsonl");
-        std::fs::write(&path, codex_message("\u{212a}ab probe")).unwrap();
+        std::fs::write(&path, codex_message("\u{212a}ab probe ΟΣ")).unwrap();
         let source = Source::Codex(path);
         let session = SessionId::from_u128(42);
         let mut index = RecentIndex::default();
         index.refresh(&[(session, source, Utc::now())]);
         assert!(index.candidates("kab").contains(&session));
+        assert!(index.candidates("ος").contains(&session));
     }
 
     #[test]
