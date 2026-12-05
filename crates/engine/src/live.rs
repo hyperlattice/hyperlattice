@@ -1202,7 +1202,7 @@ impl Live {
                 session,
                 tool_content,
             } => {
-                self.load_history_inner(session, None, None, false, tool_content);
+                self.load_history_inner(session, None, None, false, tool_content, false);
             }
             EngineCommand::LoadHistoryPrefilter { session, query } => {
                 self.load_history_prefilter(session, query);
@@ -1551,11 +1551,11 @@ impl Live {
     }
 
     fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
-        self.load_history_inner(session, truncate_turn, None, true, true);
+        self.load_history_inner(session, truncate_turn, None, true, true, true);
     }
 
     fn load_history_prefilter(&mut self, session: SessionId, query: String) {
-        self.load_history_inner(session, None, Some(query), true, true);
+        self.load_history_inner(session, None, Some(query), true, true, true);
     }
 
     fn load_history_inner(
@@ -1565,8 +1565,11 @@ impl Live {
         query: Option<String>,
         cache_events: bool,
         tool_content: bool,
+        prompt_commands: bool,
     ) {
-        self.emit_prompt_commands(session);
+        if prompt_commands {
+            self.emit_prompt_commands(session);
+        }
         let generation = self.history_generation.entry(session).or_insert(0);
         *generation += 1;
         let generation = *generation;
