@@ -961,6 +961,14 @@ fn lines<T: DeserializeOwned>(
     path: &Path,
     markers: &'static [&'static str],
 ) -> Result<impl Iterator<Item = T>, String> {
+    lines_transformed(path, markers, |_| None)
+}
+
+fn lines_transformed<'a, T: DeserializeOwned>(
+    path: &Path,
+    markers: &'static [&'static str],
+    transform: impl Fn(&[u8]) -> Option<Vec<u8>> + 'a,
+) -> Result<impl Iterator<Item = T> + 'a, String> {
     let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut fragment = Vec::new();
@@ -974,21 +982,25 @@ fn lines<T: DeserializeOwned>(
                     Ok(buffer) => buffer,
                     Err(_) => return None,
                 };
+                let parse = |line: &[u8]| {
+                    let transformed = transform(line);
+                    parse_history_line(transformed.as_deref().unwrap_or(line), markers)
+                };
                 if buffer.is_empty() {
                     if fragment.is_empty() {
                         return None;
                     }
-                    parsed = parse_history_line(&fragment, markers);
+                    parsed = parse(&fragment);
                     fragment.clear();
                     end = true;
                 } else if let Some(newline) = memchr::memchr(b'\n', buffer) {
                     consume = newline + 1;
                     let chunk = &buffer[..consume];
                     if fragment.is_empty() {
-                        parsed = parse_history_line(chunk, markers);
+                        parsed = parse(chunk);
                     } else {
                         append_capped(&mut fragment, chunk);
-                        parsed = parse_history_line(&fragment, markers);
+                        parsed = parse(&fragment);
                         fragment.clear();
                     }
                 } else {

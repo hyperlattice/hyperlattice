@@ -1085,6 +1085,11 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
             }
             let mut pending = std::collections::HashMap::new();
+            let (rendered_tx, rendered_rx) = std::sync::mpsc::channel::<(
+                SessionId,
+                Result<(std::path::PathBuf, usize), String>,
+            )>();
+            let mut rendered_pending = 0usize;
             for _ in 0..jobs {
                 let Some(meta) = queue.pop_front() else { break };
                 engine.commands.send(EngineCommand::LoadHistoryUncached {
@@ -1099,14 +1104,40 @@ async fn run_cli(args: Args) -> Result<()> {
                         let Some(meta) = pending.remove(&session) else {
                             continue;
                         };
-                        let content =
-                            export::content_as_owned(events, &meta.title, Some(&meta.cwd), format);
-                        let key = export_cache_key(&meta, format.name());
-                        write_export_cache(&paths.data, &key, &content);
-                        let bytes = content.len();
-                        let path = output_dir.join(export::filename(&meta.title, session, format));
-                        std::fs::write(&path, content)?;
-                        results.insert(session, (path, bytes));
+                        while let Ok((session, result)) = rendered_rx.try_recv() {
+                            let (path, bytes) = result.map_err(|error| eyre!(error))?;
+                            results.insert(session, (path, bytes));
+                            rendered_pending -= 1;
+                        }
+                        if rendered_pending >= jobs.min(4) {
+                            let (session, result) = rendered_rx
+                                .recv()
+                                .map_err(|_| eyre!("export rendering stopped"))?;
+                            let (path, bytes) = result.map_err(|error| eyre!(error))?;
+                            results.insert(session, (path, bytes));
+                            rendered_pending -= 1;
+                        }
+                        let rendered_tx = rendered_tx.clone();
+                        let data = paths.data.clone();
+                        let output_dir = output_dir.clone();
+                        rayon::spawn(move || {
+                            let content = export::content_as_owned(
+                                events,
+                                &meta.title,
+                                Some(&meta.cwd),
+                                format,
+                            );
+                            let key = export_cache_key(&meta, format.name());
+                            write_export_cache(&data, &key, &content);
+                            let bytes = content.len();
+                            let path =
+                                output_dir.join(export::filename(&meta.title, session, format));
+                            let result = std::fs::write(&path, content)
+                                .map(|()| (path, bytes))
+                                .map_err(|error| error.to_string());
+                            let _ = rendered_tx.send((session, result));
+                        });
+                        rendered_pending += 1;
                         if let Some(next) = queue.pop_front() {
                             engine.commands.send(EngineCommand::LoadHistoryUncached {
                                 session: next.id,
@@ -1119,6 +1150,15 @@ async fn run_cli(args: Args) -> Result<()> {
                     Ok(None) => bail!("engine stopped while exporting sessions"),
                     Err(_) => bail!("exporting sessions timed out"),
                 }
+            }
+            drop(rendered_tx);
+            while rendered_pending > 0 {
+                let (session, result) = rendered_rx
+                    .recv()
+                    .map_err(|_| eyre!("export rendering stopped"))?;
+                let (path, bytes) = result.map_err(|error| eyre!(error))?;
+                results.insert(session, (path, bytes));
+                rendered_pending -= 1;
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
             prune_cache_files(&paths.data.join("export-cache"), 256);
