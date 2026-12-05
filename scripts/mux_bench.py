@@ -284,8 +284,13 @@ def one_iteration(binary, panes, bytes_per_pane, scrollback):
     with tempfile.TemporaryDirectory(prefix='hlmux-bench-') as home:
         root = os.path.join(home, 'mux')
         os.makedirs(root, exist_ok=True)
+        companion = os.path.join(os.path.dirname(binary), 'hyperlattice-mux-server')
+        if os.path.exists(companion) and os.access(companion, os.X_OK):
+            server_cmd = [companion, '--root', root, '--scrollback', str(scrollback)]
+        else:
+            server_cmd = [binary, '--home', home, 'mux', 'server', 'run', '--root', root, '--scrollback', str(scrollback)]
         server = subprocess.Popen(
-            [binary, '--home', home, 'mux', 'server', 'run', '--root', root, '--scrollback', str(scrollback)],
+            server_cmd,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
