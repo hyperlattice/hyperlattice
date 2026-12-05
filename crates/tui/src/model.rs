@@ -407,7 +407,6 @@ impl Model {
             }
             EngineEvent::TokenSpendComplete
             | EngineEvent::Notice(_)
-            | EngineEvent::HistoryBatch { .. }
             | EngineEvent::HistoryMatchCounts { .. } => {}
         }
     }

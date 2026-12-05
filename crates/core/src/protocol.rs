@@ -277,9 +277,6 @@ pub enum EngineEvent {
         session: SessionId,
         events: Vec<AgentEvent>,
     },
-    HistoryBatch {
-        results: Vec<(SessionId, Result<Vec<AgentEvent>, String>)>,
-    },
     HistoryError {
         session: SessionId,
         error: String,

@@ -982,15 +982,12 @@ impl World {
                 }
             }
             EngineCommand::LoadHistoryBatch { sessions, .. } => {
-                let results = sessions
-                    .into_iter()
-                    .filter(|session| self.sessions.iter().any(|meta| meta.id == *session))
-                    .map(|session| {
+                for session in sessions {
+                    if self.sessions.iter().any(|meta| meta.id == session) {
                         let events = self.histories.get(&session).cloned().unwrap_or_default();
-                        (session, Ok(events))
-                    })
-                    .collect();
-                self.emit(EngineEvent::HistoryBatch { results });
+                        self.emit(EngineEvent::History { session, events });
+                    }
+                }
             }
             EngineCommand::LoadHistoryPrefilter { session, .. } => {
                 if self.sessions.iter().any(|meta| meta.id == session) {

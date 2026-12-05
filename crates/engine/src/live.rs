@@ -130,7 +130,7 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, u64, Result<Vec<AgentEvent>, String>),
-    HistoryBatch(Vec<(SessionId, Result<Vec<AgentEvent>, String>)>),
+    HistoryBatchComplete,
     HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
@@ -1636,10 +1636,11 @@ impl Live {
             })
             .collect();
         let cache_dir = self.data.join("history-events");
+        let events = self.events.clone();
         self.tasks.spawn(async move {
-            let results = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 use rayon::prelude::*;
-                let load =
+                items.into_par_iter().for_each(
                     |(session, source, cutoff): (SessionId, Option<Source>, Option<usize>)| {
                         let result = source.map_or_else(
                             || Ok(Vec::new()),
@@ -1658,13 +1659,17 @@ impl Live {
                                 .map(|turn| history::truncate(&events, turn))
                                 .unwrap_or(events)
                         });
-                        (session, result)
-                    };
-                items.into_par_iter().map(load).collect()
+                        let event = match result {
+                            Ok(events) => EngineEvent::History { session, events },
+                            Err(error) => EngineEvent::HistoryError { session, error },
+                        };
+                        let _ = events.send(event);
+                    },
+                );
             })
             .await
             .unwrap_or_default();
-            Job::HistoryBatch(results)
+            Job::HistoryBatchComplete
         });
     }
 
@@ -2531,9 +2536,7 @@ impl Live {
                     Err(error) => self.notice(NoticeLevel::Warning, error),
                 }
             }
-            Job::HistoryBatch(results) => {
-                self.emit(EngineEvent::HistoryBatch { results });
-            }
+            Job::HistoryBatchComplete => {}
             Job::HistoryCounts(results) => {
                 let mut counts = Vec::new();
                 let mut errors = Vec::new();
