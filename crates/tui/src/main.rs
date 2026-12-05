@@ -388,7 +388,8 @@ async fn run_cli(args: Args) -> Result<()> {
                 Ok(None) => bail!("engine stopped before startup completed"),
                 Err(_) => bail!("engine startup timed out"),
             };
-            let mut out = std::io::stdout().lock();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
             let wanted = account
                 .as_deref()
@@ -596,7 +597,8 @@ async fn run_cli(args: Args) -> Result<()> {
             let _ = engine.commands.send(EngineCommand::Shutdown);
             let mut projects = snapshot.projects;
             projects.sort_by_key(|project| (project.name.to_lowercase(), project.id));
-            let mut out = std::io::stdout().lock();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
             for project in projects {
                 let sessions = snapshot
@@ -679,7 +681,8 @@ async fn run_cli(args: Args) -> Result<()> {
             {
                 bail!("no account matches {}", account.as_deref().unwrap());
             }
-            let mut out = std::io::stdout().lock();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
             for account in snapshot.accounts.iter().filter(|account| {
                 wanted
@@ -829,7 +832,8 @@ async fn run_cli(args: Args) -> Result<()> {
             if spend_timed_out {
                 bail!("token spend scan timed out after 10 seconds");
             }
-            let mut out = std::io::stdout().lock();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
             for account in accounts {
                 let state = usage
@@ -1116,7 +1120,8 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
             prune_cache_files(&paths.data.join("export-cache"), 256);
-            let mut out = std::io::stdout().lock();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
             for meta in &selected {
                 let Some((path, bytes)) = results.get(&meta.id) else {
