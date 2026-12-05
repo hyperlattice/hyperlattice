@@ -185,6 +185,35 @@ impl Cell {
         }
     }
 
+    pub(crate) fn archive_len(&self) -> u8 {
+        self.len
+    }
+
+    pub(crate) fn archive_bytes(&self) -> &[u8] {
+        self.bytes()
+    }
+
+    pub(crate) fn from_archive(len: u8, bytes: &[u8], attrs: crate::attrs::Attrs) -> Option<Self> {
+        let content_len = usize::from(len & LEN_BITS);
+        if content_len != bytes.len() || content_len > CONTENT_BYTES {
+            return None;
+        }
+        let mut cell = Self {
+            attrs,
+            contents: [0; INLINE_CONTENT_BYTES],
+            len,
+            overflow: None,
+        };
+        if content_len <= INLINE_CONTENT_BYTES {
+            cell.contents[..content_len].copy_from_slice(bytes);
+        } else {
+            let mut overflow = Box::new([0; CONTENT_BYTES]);
+            overflow[..content_len].copy_from_slice(bytes);
+            cell.overflow = Some(overflow);
+        }
+        Some(cell)
+    }
+
     pub(crate) fn attrs(&self) -> &crate::attrs::Attrs {
         &self.attrs
     }

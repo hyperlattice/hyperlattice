@@ -2062,6 +2062,27 @@ mod tests {
     }
 
     #[test]
+    fn compressed_scrollback_preserves_text_attributes_and_search() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 1040, 400, Replies::default());
+        let mut output =
+            String::from("\x1b[32mline000 colored\x1b[0m\r\nline001 wide e\u{301}\r\n");
+        for index in 2..260 {
+            output.push_str(&format!("line{index:03} filler\r\n"));
+        }
+        parser.process(output.as_bytes());
+        parser.screen_mut().set_scrollback(usize::MAX);
+        let rows = parser.screen().rows(0, 1040).collect::<Vec<_>>();
+        assert!(rows[0].contains("line000 colored"), "{rows:?}");
+        assert!(rows[1].contains("line001 wide "), "{rows:?}");
+        assert_eq!(
+            parser.screen().cell(0, 0).unwrap().fgcolor(),
+            vt100::Color::Idx(2)
+        );
+        parser.screen_mut().set_scrollback(0);
+        assert!(search_scrollback(&mut parser, "line142"));
+    }
+
+    #[test]
     fn scrollback_search_matches_wrapped_text() {
         let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
         parser.process(b"12345678needle\r\n");

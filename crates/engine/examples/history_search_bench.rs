@@ -1,9 +1,9 @@
 use hl_core::{AccountSlot, AgentEvent, ToolContent};
 use hl_engine::history::search::{SearchIndex, search_uncached};
-use hl_engine::history::{AccountRef, Found, Source, Stores, load, scan};
+use hl_engine::history::{AccountRef, Found, Source, Stores, load, scan, scan_cached};
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const QUERIES: [&str; 4] = [
@@ -22,18 +22,52 @@ fn main() {
         .nth(2)
         .and_then(|value| value.parse().ok())
         .unwrap_or(60);
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path();
-    let codex = root.join("codex");
-    let codex_day = codex.join("sessions/2026/01/01");
-    let claude = root.join("claude");
-    let claude_project = claude.join("projects/project");
-    fs::create_dir_all(&codex_day).unwrap();
-    fs::create_dir_all(&claude_project).unwrap();
-    for index in 0..count {
-        write_codex(&codex_day, index, turns);
-        write_claude(&claude_project, index, turns);
+    let mode = std::env::args().nth(3).unwrap_or_else(|| "all".into());
+    assert!(
+        matches!(mode.as_str(), "all" | "index" | "query"),
+        "mode must be all, index, or query"
+    );
+    let temporary;
+    let root: PathBuf = if let Some(root) = std::env::var_os("HL_SEARCH_BENCH_DIR") {
+        temporary = None;
+        root.into()
+    } else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        temporary = Some(dir);
+        root
+    };
+    let _temporary = temporary;
+    fs::create_dir_all(&root).unwrap();
+    let fixture = root.join("fixture");
+    let fixture_len = || walkdir_len(&fixture.join("codex")) + walkdir_len(&fixture.join("claude"));
+    let manifest_valid = fs::read_to_string(fixture.join("manifest"))
+        .ok()
+        .is_some_and(|manifest| {
+            let mut lines = manifest.lines();
+            lines.next() == Some(format!("{count}x{turns}").as_str())
+                && lines.next().and_then(|len| len.parse::<u64>().ok()) == Some(fixture_len())
+        });
+    if !manifest_valid {
+        if fixture.exists() {
+            fs::remove_dir_all(&fixture).unwrap();
+        }
+        let codex_day = fixture.join("codex/sessions/2026/01/01");
+        let claude_project = fixture.join("claude/projects/project");
+        fs::create_dir_all(&codex_day).unwrap();
+        fs::create_dir_all(&claude_project).unwrap();
+        for index in 0..count {
+            write_codex(&codex_day, index, turns);
+            write_claude(&claude_project, index, turns);
+        }
+        fs::write(
+            fixture.join("manifest"),
+            format!("{count}x{turns}\n{}\n", fixture_len()),
+        )
+        .unwrap();
     }
+    let codex = fixture.join("codex");
+    let claude = fixture.join("claude");
     let stores = Stores {
         codex: vec![(AccountRef::from_slot(AccountSlot::CodexMain), codex.clone())],
         claude: vec![(
@@ -58,26 +92,55 @@ fn main() {
         QUERIES.len()
     );
 
-    report("before load_each_history_per_query", 3, || {
-        for query in QUERIES {
-            std::hint::black_box(naive(&found, query));
-        }
-    });
-    report("before uncached_scan_per_query", 3, || {
-        for query in QUERIES {
-            std::hint::black_box(search_uncached(&found, query, 200));
-        }
-    });
+    if mode == "all" {
+        report("before load_each_history_per_query", 3, || {
+            for query in QUERIES {
+                std::hint::black_box(naive(&found, query));
+            }
+        });
+        report("before uncached_scan_per_query", 3, || {
+            for query in QUERIES {
+                std::hint::black_box(search_uncached(&found, query, 200));
+            }
+        });
+    }
 
-    let mut index = SearchIndex::new();
-    let start = Instant::now();
-    let stats = index.refresh(&found);
-    println!(
-        "after cold_index_build elapsed_ms={:.3} rebuilt={} read_mb={:.1}",
-        ms(start),
-        stats.rebuilt,
-        stats.bytes_read as f64 / 1_048_576.0
-    );
+    let index_cache = root.join("search-index-v1.bin");
+    let mut index = if mode == "query" {
+        SearchIndex::load_cached(&index_cache).expect("run index mode once before query mode")
+    } else {
+        let mut index = SearchIndex::new();
+        let start = Instant::now();
+        let stats = index.refresh(&found);
+        println!(
+            "after cold_index_build elapsed_ms={:.3} rebuilt={} read_mb={:.1}",
+            ms(start),
+            stats.rebuilt,
+            stats.bytes_read as f64 / 1_048_576.0
+        );
+        index.save_cached(&index_cache);
+        println!(
+            "after persisted_index_mb={:.3}",
+            fs::metadata(&index_cache).unwrap().len() as f64 / 1_048_576.0
+        );
+        index
+    };
+    if mode == "index" {
+        return;
+    }
+    if mode == "query" {
+        let scan_cache = root.join("history-scan");
+        report("after persistent_cli_scan_load_plus_queries", 10, || {
+            let found = scan_cached(&stores, &scan_cache);
+            let mut loaded = SearchIndex::load_cached(&index_cache).unwrap();
+            let stats = loaded.refresh(&found);
+            assert_eq!(stats.bytes_read, 0);
+            for query in QUERIES {
+                std::hint::black_box(loaded.search(query, 200));
+            }
+        });
+        return;
+    }
     report("after warm_refresh_plus_queries", 10, || {
         let stats = index.refresh(&found);
         assert_eq!(stats.bytes_read, 0);
@@ -88,6 +151,29 @@ fn main() {
     report("after queries_only", 10, || {
         for query in QUERIES {
             std::hint::black_box(index.search(query, 200));
+        }
+    });
+
+    report("after common_query_limit_10", 10, || {
+        std::hint::black_box(index.search("session", 10));
+    });
+
+    let typed = "session 0042 handled";
+    report("after progressive_typing_22_keys", 10, || {
+        for len in 1..=typed.len() {
+            std::hint::black_box(index.search(&typed[..len], 200));
+        }
+    });
+
+    report("after persisted_load_only", 10, || {
+        std::hint::black_box(SearchIndex::load_cached(&index_cache).unwrap());
+    });
+    report("after persisted_load_plus_queries", 10, || {
+        let mut loaded = SearchIndex::load_cached(&index_cache).unwrap();
+        let stats = loaded.refresh(&found);
+        assert_eq!(stats.bytes_read, 0);
+        for query in QUERIES {
+            std::hint::black_box(loaded.search(query, 200));
         }
     });
 
@@ -133,6 +219,24 @@ fn main() {
         &format!("after append_{targets}_sessions_refresh_plus_queries"),
         &mut samples,
     );
+}
+
+fn walkdir_len(root: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(metadata) = entry.metadata() {
+                    total += metadata.len();
+                }
+            }
+        }
+    }
+    total
 }
 
 fn naive(found: &[Found], query: &str) -> usize {

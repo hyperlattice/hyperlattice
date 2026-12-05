@@ -1185,7 +1185,9 @@ impl Live {
             }
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
-            EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
+            EngineCommand::SearchHistory { query, limit, jobs } => {
+                self.search_history(query, limit, jobs)
+            }
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
                 let ids: Vec<AccountId> = self
@@ -1963,7 +1965,7 @@ impl Live {
         self.tally();
     }
 
-    fn search_history(&mut self, query: String, limit: usize) {
+    fn search_history(&mut self, query: String, limit: usize, jobs: Option<usize>) {
         let stores = self.stores(None);
         let cache = self.data.join("history-scan");
         let mut index = std::mem::take(&mut self.search_index);
@@ -1971,11 +1973,31 @@ impl Live {
         self.tasks.spawn(async move {
             let search_query = query.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let found = history::scan_cached(&stores, &cache);
-                index.refresh(&found);
-                let mut hits = index.search(&search_query, limit.min(500));
-                hits.retain(|hit| allowed.contains(&hit.session));
-                (index, hits)
+                let run = move || {
+                    let index_cache = cache.join("search-index-v1.bin");
+                    if index.is_empty()
+                        && let Some(cached) =
+                            history::search::SearchIndex::load_cached(&index_cache)
+                    {
+                        index = cached;
+                    }
+                    let found = history::scan_cached(&stores, &cache);
+                    let stats = index.refresh(&found);
+                    if stats.appended + stats.rebuilt + stats.removed + stats.retitled > 0
+                        || !index_cache.exists()
+                    {
+                        index.save_cached(&index_cache);
+                    }
+                    let mut hits = index.search(&search_query, limit);
+                    hits.retain(|hit| allowed.contains(&hit.session));
+                    (index, hits)
+                };
+                if let Some(jobs) = jobs.filter(|jobs| *jobs > 0)
+                    && let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(jobs).build()
+                {
+                    return pool.install(run);
+                }
+                run()
             })
             .await;
             let (index, hits) =

@@ -9,6 +9,112 @@ pub struct Row {
     plain: bool,
 }
 
+fn write_archive_len(out: &mut Vec<u8>, mut len: usize) {
+    while len >= 0x80 {
+        out.push((len as u8 & 0x7f) | 0x80);
+        len >>= 7;
+    }
+    out.push(len as u8);
+}
+
+fn read_archive_len(input: &mut &[u8]) -> Option<usize> {
+    let mut len = 0usize;
+    let mut shift = 0;
+    loop {
+        let byte = read_archive_byte(input)?;
+        len |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(len);
+        }
+        shift += 7;
+        if shift >= usize::BITS as usize {
+            return None;
+        }
+    }
+}
+
+fn read_archive_byte(input: &mut &[u8]) -> Option<u8> {
+    let (&byte, rest) = input.split_first()?;
+    *input = rest;
+    Some(byte)
+}
+
+fn read_archive_u16(input: &mut &[u8]) -> Option<u16> {
+    if input.len() < 2 {
+        return None;
+    }
+    let (bytes, rest) = input.split_at(2);
+    *input = rest;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn write_archive_attrs(out: &mut Vec<u8>, attrs: &crate::attrs::Attrs) {
+    if attrs == &crate::attrs::Attrs::default() {
+        out.push(0);
+        return;
+    }
+    let mut flags = 0u8;
+    match attrs.fgcolor {
+        crate::Color::Default => {}
+        crate::Color::Idx(_) => flags |= 1,
+        crate::Color::Rgb(_, _, _) => flags |= 2,
+    }
+    match attrs.bgcolor {
+        crate::Color::Default => {}
+        crate::Color::Idx(_) => flags |= 4,
+        crate::Color::Rgb(_, _, _) => flags |= 8,
+    }
+    if attrs.mode != 0 {
+        flags |= 16;
+    }
+    out.push(flags);
+    if attrs.mode != 0 {
+        out.push(attrs.mode);
+    }
+    write_archive_color(out, attrs.fgcolor);
+    write_archive_color(out, attrs.bgcolor);
+}
+
+fn write_archive_color(out: &mut Vec<u8>, color: crate::Color) {
+    match color {
+        crate::Color::Default => {}
+        crate::Color::Idx(index) => out.push(index),
+        crate::Color::Rgb(red, green, blue) => out.extend_from_slice(&[red, green, blue]),
+    }
+}
+
+fn read_archive_color(input: &mut &[u8], indexed: u8, rgb: u8, flags: u8) -> Option<crate::Color> {
+    if flags & indexed != 0 {
+        return Some(crate::Color::Idx(read_archive_byte(input)?));
+    }
+    if flags & rgb != 0 {
+        let red = read_archive_byte(input)?;
+        let green = read_archive_byte(input)?;
+        let blue = read_archive_byte(input)?;
+        return Some(crate::Color::Rgb(red, green, blue));
+    }
+    Some(crate::Color::Default)
+}
+
+fn read_archive_attrs(input: &mut &[u8]) -> Option<crate::attrs::Attrs> {
+    let flags = read_archive_byte(input)?;
+    if flags == 0 {
+        return Some(crate::attrs::Attrs::default());
+    }
+    let mode = if flags & 16 != 0 {
+        read_archive_byte(input)?
+    } else {
+        0
+    };
+    let fgcolor = read_archive_color(input, 1, 2, flags)?;
+    let bgcolor = read_archive_color(input, 4, 8, flags)?;
+    Some(crate::attrs::Attrs {
+        fgcolor,
+        bgcolor,
+        mode,
+    })
+}
+
 static EMPTY_CELL: crate::Cell = crate::Cell::empty();
 
 impl Row {
@@ -53,6 +159,89 @@ impl Row {
             self.dirty = false;
             self.fresh_len = self.cols();
         }
+    }
+
+
+    pub(crate) fn archive(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.cols().to_le_bytes());
+        out.extend_from_slice(&self.fresh_len.to_le_bytes());
+        out.push(
+            u8::from(self.wrapped) | (u8::from(self.dirty) << 1) | (u8::from(self.plain) << 2),
+        );
+        let mut empty = 0usize;
+        for cell in self.cells() {
+            if cell.archive_len() == 0 && cell.attrs() == &crate::attrs::Attrs::default() {
+                empty += 1;
+                continue;
+            }
+            if empty > 0 {
+                out.push(0);
+                write_archive_len(out, empty);
+                empty = 0;
+            }
+            if cell.archive_len() == 1 && cell.attrs() == &crate::attrs::Attrs::default() {
+                out.push(1);
+                out.push(cell.archive_bytes()[0]);
+            } else {
+                out.push(2);
+                out.push(cell.archive_len());
+                out.extend_from_slice(cell.archive_bytes());
+                write_archive_attrs(out, cell.attrs());
+            }
+        }
+        if empty > 0 {
+            out.push(0);
+            write_archive_len(out, empty);
+        }
+    }
+
+    pub(crate) fn restore_archive(input: &mut &[u8]) -> Option<Self> {
+        let cols = read_archive_u16(input)?;
+        let fresh_len = read_archive_u16(input)?;
+        let flags = read_archive_byte(input)?;
+        let mut cells = Vec::with_capacity(usize::from(cols));
+        while cells.len() < usize::from(cols) {
+            match read_archive_byte(input)? {
+                0 => {
+                    let count = read_archive_len(input)?;
+                    if count == 0 || cells.len() + count > usize::from(cols) {
+                        return None;
+                    }
+                    cells.resize(cells.len() + count, crate::Cell::new());
+                }
+                1 => {
+                    let byte = read_archive_byte(input)?;
+                    cells.push(crate::Cell::from_archive(
+                        1,
+                        &[byte],
+                        crate::attrs::Attrs::default(),
+                    )?);
+                }
+                2 => {
+                    let len = read_archive_byte(input)?;
+                    let content_len = usize::from(len & 0b0001_1111);
+                    if input.len() < content_len {
+                        return None;
+                    }
+                    let (bytes, rest) = input.split_at(content_len);
+                    let bytes = bytes.to_vec();
+                    *input = rest;
+                    let attrs = read_archive_attrs(input)?;
+                    cells.push(crate::Cell::from_archive(len, &bytes, attrs)?);
+                }
+                _ => return None,
+            }
+        }
+        if fresh_len > cols {
+            return None;
+        }
+        Some(Self {
+            cells,
+            wrapped: flags & 1 != 0,
+            dirty: flags & 2 != 0,
+            fresh_len,
+            plain: flags & 4 != 0,
+        })
     }
 
     pub(crate) fn cells(&self) -> impl Iterator<Item = &crate::Cell> {

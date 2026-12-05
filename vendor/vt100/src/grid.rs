@@ -1,5 +1,98 @@
 use crate::term::BufWrite as _;
 
+const SCROLLBACK_PAGE_ROWS: usize = 32;
+const SCROLLBACK_HOT_ROWS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct ArchivedPage {
+    bytes: Vec<u8>,
+    rows: usize,
+    skipped: usize,
+}
+
+// Scrollback rows are immutable once they leave the screen. Keep the newest rows directly
+// addressable, but archive older rows in compact compressed pages. This combines tmux's
+// compact-cell tradeoff with Ghostty's compressed inactive terminal pages.
+#[derive(Clone, Debug, Default)]
+struct Scrollback {
+    plain: std::collections::VecDeque<crate::row::Row>,
+    pages: std::collections::VecDeque<ArchivedPage>,
+    recycle: Vec<crate::row::Row>,
+    len: usize,
+}
+
+impl Scrollback {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.plain.iter()
+    }
+
+    fn push(&mut self, row: crate::row::Row, archive: bool) {
+        self.plain.push_back(row);
+        self.len += 1;
+        if archive {
+            self.compress_pages();
+        }
+    }
+
+    fn pop_oldest_for_reuse(&mut self) -> Option<crate::row::Row> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        if let Some(page) = self.pages.front_mut() {
+            page.skipped += 1;
+            if page.skipped == page.rows {
+                self.pages.pop_front();
+            }
+            return self.recycle.pop();
+        }
+        self.plain.pop_front()
+    }
+
+    fn compress_pages(&mut self) {
+        while self.plain.len() >= SCROLLBACK_HOT_ROWS + SCROLLBACK_PAGE_ROWS {
+            let mut raw = Vec::new();
+            for row in self.plain.drain(..SCROLLBACK_PAGE_ROWS) {
+                row.archive(&mut raw);
+                if self.recycle.len() < SCROLLBACK_PAGE_ROWS {
+                    self.recycle.push(row);
+                }
+            }
+            self.pages.push_back(ArchivedPage {
+                bytes: lz4_flex::compress_prepend_size(&raw),
+                rows: SCROLLBACK_PAGE_ROWS,
+                skipped: 0,
+            });
+        }
+    }
+
+    fn decompress_all(&mut self) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let mut rows = std::collections::VecDeque::with_capacity(self.len);
+        for (page_index, page) in std::mem::take(&mut self.pages).into_iter().enumerate() {
+            let raw = lz4_flex::decompress_size_prepended(&page.bytes)
+                .expect("archived scrollback page should decompress");
+            let mut input = raw.as_slice();
+            for row_index in 0..page.rows {
+                let row = crate::row::Row::restore_archive(&mut input)
+                    .expect("archived scrollback row should decode");
+                if page_index != 0 || row_index >= page.skipped {
+                    rows.push_back(row);
+                }
+            }
+        }
+        rows.extend(self.plain.drain(..));
+        self.plain = rows;
+        self.len = self.plain.len();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Grid {
     size: Size,
@@ -10,7 +103,7 @@ pub struct Grid {
     scroll_bottom: u16,
     origin_mode: bool,
     saved_origin_mode: bool,
-    scrollback: std::collections::VecDeque<crate::row::Row>,
+    scrollback: Scrollback,
     scrollback_len: usize,
     scrollback_offset: usize,
 }
@@ -26,7 +119,7 @@ impl Grid {
             scroll_bottom: size.rows - 1,
             origin_mode: false,
             saved_origin_mode: false,
-            scrollback: std::collections::VecDeque::new(),
+            scrollback: Scrollback::default(),
             scrollback_len,
             scrollback_offset: 0,
         }
@@ -45,6 +138,13 @@ impl Grid {
 
     fn new_row(&self) -> crate::row::Row {
         crate::row::Row::new(self.size.cols)
+    }
+
+    fn archive_scrollback(&self) -> bool {
+        self.scrollback_len
+            .saturating_mul(usize::from(self.size.cols))
+            .saturating_mul(std::mem::size_of::<crate::Cell>())
+            >= 8 * 1024 * 1024
     }
 
     pub fn clear(&mut self) {
@@ -192,6 +292,13 @@ impl Grid {
     }
 
     pub fn set_scrollback(&mut self, rows: usize) {
+        if rows == 0 {
+            if self.archive_scrollback() {
+                self.scrollback.compress_pages();
+            }
+        } else {
+            self.scrollback.decompress_all();
+        }
         self.scrollback_offset = rows.min(self.scrollback.len());
     }
 
@@ -570,15 +677,14 @@ impl Grid {
         let first_removed = bottom + 1 - count;
         if keep_scrollback {
             for index in first_removed..=bottom {
-                let mut blank = if self.scrollback.len() == self.scrollback_len {
-                    self.scrollback.pop_front().unwrap_or_else(|| self.new_row())
-                } else {
-                    self.new_row()
-                };
+                let reused = (self.scrollback.len() == self.scrollback_len)
+                    .then(|| self.scrollback.pop_oldest_for_reuse())
+                    .flatten();
+                let mut blank = reused.unwrap_or_else(|| self.new_row());
                 blank.resize(self.size.cols, crate::Cell::new());
                 blank.clear(crate::attrs::Attrs::default());
                 let removed = std::mem::replace(&mut self.rows[index], blank);
-                self.scrollback.push_back(removed);
+                self.scrollback.push(removed, self.archive_scrollback());
             }
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
