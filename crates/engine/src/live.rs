@@ -79,6 +79,7 @@ pub struct LiveOptions {
     pub adopt: bool,
     pub workspace: Option<PathBuf>,
     pub scan_history: bool,
+    pub maintenance: bool,
 }
 
 pub fn spawn(options: LiveOptions) -> EngineHandle {
@@ -103,6 +104,7 @@ struct Entry {
     account: AccountId,
     native: Option<String>,
     source: Option<Source>,
+    source_len: Option<u64>,
     fork: Option<ForkLaunch>,
     history_cutoff: Option<usize>,
 }
@@ -138,6 +140,11 @@ enum Job {
         query: String,
         index: history::search::SearchIndex,
         hits: Vec<HistorySearchHit>,
+    },
+    RecentSearch {
+        query: String,
+        matches: Vec<(SessionId, usize)>,
+        error: Option<String>,
     },
 }
 
@@ -426,25 +433,24 @@ fn first_line_title(text: &str) -> Option<String> {
     })
 }
 
-async fn run(
-    options: LiveOptions,
+fn build_live(
+    options: &LiveOptions,
     connector: Connector,
-    mut commands: mpsc::UnboundedReceiver<EngineCommand>,
     events: mpsc::UnboundedSender<EngineEvent>,
-) {
+) -> (Live, mpsc::UnboundedReceiver<SessionNotice>) {
     let profiles = Profiles::load(options.data.clone(), options.adopt);
     let owners = std::fs::read_to_string(options.data.join(OWNERS_FILE))
         .ok()
         .and_then(|text| toml::from_str(&text).ok())
         .unwrap_or_default();
-    let (agent_notices, mut agent_rx) = mpsc::unbounded_channel();
+    let (agent_notices, agent_rx) = mpsc::unbounded_channel();
     let mut initial_capabilities: HashMap<AccountId, Capabilities> = profiles
         .accounts()
         .iter()
         .map(|record| (record.id, capabilities(record.provider)))
         .collect();
     load_options(&options.data, &mut initial_capabilities);
-    let mut live = Live {
+    let live = Live {
         data: options.data.clone(),
         profiles,
         usage: HashMap::new(),
@@ -464,9 +470,11 @@ async fn run(
         superseded: HashMap::new(),
         agent_notices,
         connector,
-        ledger: std::sync::Arc::new(std::sync::Mutex::new(spend::Ledger::load(
-            &options.data.join("token-spend.json"),
-        ))),
+        ledger: std::sync::Arc::new(std::sync::Mutex::new(if options.maintenance {
+            spend::Ledger::load(&options.data.join("token-spend.json"))
+        } else {
+            spend::Ledger::default()
+        })),
         spend: HashMap::new(),
         search_index: history::search::SearchIndex::new(),
         tasks: JoinSet::new(),
@@ -474,15 +482,108 @@ async fn run(
         signing_in: None,
         events,
     };
+    (live, agent_rx)
+}
+
+pub struct HeadlessSnapshot {
+    pub snapshot: Snapshot,
+    recent: RecentSearch,
+}
+
+impl HeadlessSnapshot {
+    pub fn into_parts(self) -> (Snapshot, RecentSearch) {
+        (self.snapshot, self.recent)
+    }
+}
+
+pub struct RecentSearch {
+    recent_cache: PathBuf,
+    allowed: HashSet<SessionId>,
+    found: Vec<(SessionId, Source, DateTime<Utc>, Option<u64>)>,
+    cutoffs: HashMap<SessionId, usize>,
+}
+
+impl RecentSearch {
+    fn from_live(live: &Live) -> Self {
+        Self {
+            recent_cache: live.data.join("recent-search-v1.bin"),
+            allowed: live.sessions.keys().copied().collect(),
+            found: live
+                .sessions
+                .values()
+                .filter_map(|entry| {
+                    Some((
+                        entry.meta.id,
+                        entry.source.clone()?,
+                        entry.meta.updated_at,
+                        entry.source_len,
+                    ))
+                })
+                .collect(),
+            cutoffs: live
+                .sessions
+                .values()
+                .filter_map(|entry| entry.history_cutoff.map(|cutoff| (entry.meta.id, cutoff)))
+                .collect(),
+        }
+    }
+
+    pub fn search(&self, query: &str, jobs: usize) -> Result<Vec<(SessionId, usize)>, String> {
+        let mut index = history::recent::RecentIndex::load(&self.recent_cache);
+        let stats = index.refresh(&self.found);
+        let mut candidates: HashSet<_> = index
+            .candidates(query)
+            .into_iter()
+            .filter(|session| self.allowed.contains(session))
+            .collect();
+        let cutoff_candidates: Vec<_> = self
+            .found
+            .iter()
+            .filter_map(|(session, source, _, _)| {
+                self.cutoffs.get(session).and_then(|cutoff| {
+                    candidates
+                        .contains(session)
+                        .then_some((*session, source.clone(), *cutoff))
+                })
+            })
+            .collect();
+        for (session, _, _) in &cutoff_candidates {
+            candidates.remove(session);
+        }
+        let counted =
+            index
+                .count_matches(query, &candidates, jobs)
+                .and_then(|(mut matches, updated)| {
+                    let folded = query.to_lowercase();
+                    for (session, source, cutoff) in cutoff_candidates {
+                        let events = history::load(&source)?;
+                        let events = history::truncate(&events, cutoff);
+                        let count = history::recent::count_events(&events, &folded);
+                        if count > 0 {
+                            matches.push((session, count));
+                        }
+                    }
+                    matches.sort_unstable();
+                    Ok((matches, updated))
+                });
+        let updated = counted.as_ref().is_ok_and(|(_, updated)| *updated);
+        if stats.rebuilt > 0 || stats.removed > 0 || updated {
+            let _ = index.save(&self.recent_cache);
+        }
+        counted.map(|(matches, _)| matches)
+    }
+}
+
+pub fn load_headless(options: LiveOptions) -> HeadlessSnapshot {
+    let (events, _) = mpsc::unbounded_channel();
+    let (mut live, _agent_rx) = build_live(&options, agent::process_connector(), events);
     if options.adopt {
         live.recover_devin_swap();
     }
     let found = if options.scan_history {
         let stores = live.stores(None);
         let cache = options.data.join("history-scan");
-        tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
-            .await
-            .unwrap_or_default()
+        history::scan_cached(&stores, &cache)
     } else {
         Vec::new()
     };
@@ -495,31 +596,51 @@ async fn run(
             live.insert(item, true);
         }
     }
-    let mut sessions: Vec<SessionMeta> = live
-        .sessions
-        .values()
-        .map(|entry| entry.meta.clone())
-        .collect();
-    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-    let account_ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
-    live.emit(EngineEvent::Snapshot(Snapshot {
-        accounts: account_ids
-            .iter()
-            .filter_map(|&id| live.profiles.account(id, None))
-            .collect(),
-        projects: live.projects.values().cloned().collect(),
-        sessions,
-        usage: account_ids.iter().map(|&id| (id, checking())).collect(),
-        capabilities: account_ids
-            .iter()
-            .filter_map(|&id| live.capabilities.get(&id).map(|c| (id, c.clone())))
-            .collect(),
-        workspace,
-    }));
-    for id in account_ids {
-        live.refresh(id);
+    let snapshot = live.initial_snapshot(workspace);
+    let recent = RecentSearch::from_live(&live);
+    HeadlessSnapshot { snapshot, recent }
+}
+
+async fn run(
+    options: LiveOptions,
+    connector: Connector,
+    mut commands: mpsc::UnboundedReceiver<EngineCommand>,
+    events: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let (mut live, mut agent_rx) = build_live(&options, connector, events);
+    if options.adopt {
+        live.recover_devin_swap();
     }
-    live.tally();
+    let found = if options.scan_history {
+        let stores = live.stores(None);
+        let cache = options.data.join("history-scan");
+        if options.maintenance {
+            tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
+                .await
+                .unwrap_or_default()
+        } else {
+            history::scan_cached(&stores, &cache)
+        }
+    } else {
+        Vec::new()
+    };
+    let workspace = options
+        .workspace
+        .as_deref()
+        .map(|dir| live.project_for(dir));
+    for item in found {
+        if !live.cleared_native.contains(&item.native_id) {
+            live.insert(item, true);
+        }
+    }
+    live.emit(EngineEvent::Snapshot(live.initial_snapshot(workspace)));
+    if options.maintenance {
+        let account_ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
+        for id in account_ids {
+            live.refresh(id);
+        }
+        live.tally();
+    }
     let mut interval = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
     loop {
         tokio::select! {
@@ -540,7 +661,7 @@ async fn run(
                     live.complete(job);
                 }
             }
-            _ = interval.tick() => {
+            _ = interval.tick(), if options.maintenance => {
                 let ids: Vec<AccountId> = live.profiles.accounts().iter().map(|r| r.id).collect();
                 for id in ids {
                     live.refresh(id);
@@ -552,6 +673,30 @@ async fn run(
 }
 
 impl Live {
+    fn initial_snapshot(&self, workspace: Option<ProjectId>) -> Snapshot {
+        let mut sessions: Vec<SessionMeta> = self
+            .sessions
+            .values()
+            .map(|entry| entry.meta.clone())
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        let account_ids: Vec<AccountId> = self.profiles.accounts().iter().map(|r| r.id).collect();
+        Snapshot {
+            accounts: account_ids
+                .iter()
+                .filter_map(|&id| self.profiles.account(id, None))
+                .collect(),
+            projects: self.projects.values().cloned().collect(),
+            sessions,
+            usage: account_ids.iter().map(|&id| (id, checking())).collect(),
+            capabilities: account_ids
+                .iter()
+                .filter_map(|&id| self.capabilities.get(&id).map(|c| (id, c.clone())))
+                .collect(),
+            workspace,
+        }
+    }
+
     fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
     }
@@ -710,6 +855,7 @@ impl Live {
                 account: found.account.id,
                 native: Some(found.native_id),
                 source: Some(found.source),
+                source_len: found.source_len,
                 fork: None,
                 history_cutoff: None,
             },
@@ -832,6 +978,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        source_len: None,
                         fork: None,
                         history_cutoff: None,
                     },
@@ -884,6 +1031,7 @@ impl Live {
                                 account,
                                 native: None,
                                 source: None,
+                                source_len: None,
                                 fork: None,
                                 history_cutoff: None,
                             },
@@ -933,6 +1081,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        source_len: None,
                         fork: None,
                         history_cutoff: None,
                     },
@@ -1007,6 +1156,7 @@ impl Live {
                             account,
                             native: None,
                             source: None,
+                            source_len: None,
                             fork: None,
                             history_cutoff: None,
                         },
@@ -1073,6 +1223,7 @@ impl Live {
                         account,
                         native: None,
                         source: None,
+                        source_len: None,
                         fork: None,
                         history_cutoff: None,
                     },
@@ -1186,6 +1337,9 @@ impl Live {
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
             EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
+            EngineCommand::SearchRecentHistory { query, jobs } => {
+                self.search_recent_history(query, jobs)
+            }
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
                 let ids: Vec<AccountId> = self
@@ -1402,6 +1556,7 @@ impl Live {
         let native = entry.native.clone();
         let pending_fork = entry.fork.clone();
         let mut source = entry.source.clone();
+        let mut source_len = entry.source_len;
         let provider = self.provider_of(account);
         if provider == Some(ProviderId::Devin) {
             return self.notice(
@@ -1417,14 +1572,16 @@ impl Live {
         }
         if provider == Some(ProviderId::Codex)
             && let Some(native_id) = native.as_deref()
-            && let Some(refreshed) = history::scan(&self.stores(Some(account)))
+            && let Some((refreshed, refreshed_len)) = history::scan(&self.stores(Some(account)))
                 .into_iter()
                 .find(|found| found.native_id == native_id)
-                .map(|found| found.source)
+                .map(|found| (found.source, found.source_len))
         {
             source = Some(refreshed);
+            source_len = refreshed_len;
             if let Some(entry) = self.sessions.get_mut(&session) {
                 entry.source = source.clone();
+                entry.source_len = source_len;
             }
         }
         let before_turn_id = match (provider, at_turn, native.as_deref()) {
@@ -1485,6 +1642,7 @@ impl Live {
                 account,
                 native: None,
                 source,
+                source_len,
                 fork: fork.clone(),
                 history_cutoff: at_turn,
             },
@@ -1963,6 +2121,28 @@ impl Live {
         self.tally();
     }
 
+    fn search_recent_history(&mut self, query: String, jobs: usize) {
+        let state = RecentSearch::from_live(self);
+        let search_query = query.clone();
+        self.tasks.spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || state.search(&search_query, jobs)).await;
+            let (matches, error) = match result {
+                Ok(Ok(matches)) => (matches, None),
+                Ok(Err(error)) => (Vec::new(), Some(error)),
+                Err(_) => (
+                    Vec::new(),
+                    Some("recent history indexing failed".to_owned()),
+                ),
+            };
+            Job::RecentSearch {
+                query,
+                matches,
+                error,
+            }
+        });
+    }
+
     fn search_history(&mut self, query: String, limit: usize) {
         let stores = self.stores(None);
         let cache = self.data.join("history-scan");
@@ -2388,6 +2568,17 @@ impl Live {
             Job::Search { query, index, hits } => {
                 self.search_index = index;
                 self.emit(EngineEvent::HistorySearch { query, hits });
+            }
+            Job::RecentSearch {
+                query,
+                matches,
+                error,
+            } => {
+                self.emit(EngineEvent::RecentHistorySearch {
+                    query,
+                    matches,
+                    error,
+                });
             }
             Job::Spend(readings) => {
                 for (account, spend) in readings {
@@ -2934,6 +3125,7 @@ mod tests {
                 account,
                 native: Some("native-1".into()),
                 source: Some(Source::Codex(rollout.clone())),
+                source_len: None,
                 fork: None,
                 history_cutoff: None,
             },
@@ -2965,6 +3157,7 @@ mod tests {
             title: "old".into(),
             cwd: cwd.as_ref().clone(),
             updated_at: Utc::now(),
+            source_len: None,
             source: Source::Codex(rollout),
         };
         let rediscovered = found.session_id();
@@ -3202,6 +3395,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3255,6 +3449,7 @@ mod tests {
                 adopt: false,
                 workspace: None,
                 scan_history: true,
+                maintenance: true,
             },
             pending_connector(),
         );
@@ -3507,6 +3702,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3558,6 +3754,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3688,6 +3885,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3842,6 +4040,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -3958,6 +4157,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );
@@ -4032,6 +4232,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                maintenance: true,
             },
             connector,
         );

@@ -41,6 +41,7 @@ pub(super) fn scan(account: &AccountRef, db: &Path, limit: usize) -> Vec<Found> 
                         .unwrap_or_else(|| id.clone()),
                     cwd: PathBuf::from(cwd),
                     updated_at: DateTime::from_timestamp(updated, 0)?,
+                    source_len: None,
                     source: Source::Devin {
                         db: db.to_owned(),
                         id: id.clone(),

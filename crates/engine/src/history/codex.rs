@@ -1,6 +1,7 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, lines,
-    parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, MAX_EVENTS, MAX_OUTPUT, Source,
+    clip, lines, parallel_filter_map, scan_header, tail_values, text_of, title_from, tool_title,
+    user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -46,6 +47,7 @@ pub(super) fn scan(
             native_id: id,
             cwd,
             updated_at: fingerprint.time(),
+            source_len: Some(fingerprint.len),
             source: Source::Codex(path.clone()),
         })
     })
@@ -167,6 +169,105 @@ pub(super) fn load(path: &Path) -> Result<Builder, String> {
         }
     }
     Ok(build(lines(path, markers)?))
+}
+
+fn emit_record_search_text(
+    record: Record,
+    text: &mut String,
+    emit: &mut impl FnMut(&str),
+) -> (bool, bool) {
+    let Some(item) = record.payload else {
+        return (false, false);
+    };
+    if record.kind.as_deref() != Some("response_item") {
+        return (false, false);
+    }
+    text.clear();
+    let mut user = false;
+    let mut relevant = true;
+    match item.kind.as_deref().unwrap_or_default() {
+        "message" => match item.role.as_deref() {
+            Some("user") => {
+                user = user_text(&item.content.text).is_some() || item.content.attachment;
+                relevant = user;
+                if item.content.attachment && user_text(&item.content.text).is_none() {
+                    text.push_str("[attachment]");
+                } else {
+                    text.push_str(&item.content.text);
+                }
+                text.push('\n');
+            }
+            Some("assistant") => {
+                relevant = !item.content.text.trim().is_empty();
+                text.push_str("\n\n");
+                text.push_str(&item.content.text);
+                text.push('\n');
+            }
+            _ => relevant = false,
+        },
+        "reasoning" => {
+            let summary = item.summary.text.replace("**", "");
+            relevant = !summary.trim().is_empty();
+            text.push_str(&summary);
+            text.push('\n');
+        }
+        "function_call" => {
+            text.push_str(&tool_title(
+                item.name.as_deref().unwrap_or("tool"),
+                &item.arguments,
+            ));
+            text.push('\n');
+        }
+        "custom_tool_call" => {
+            text.push_str(&tool_title(
+                item.name.as_deref().unwrap_or("tool"),
+                &item.input,
+            ));
+            text.push('\n');
+        }
+        "local_shell_call" => {
+            text.push_str(&tool_title("shell", &item.action));
+            text.push('\n');
+        }
+        "web_search_call" => {
+            text.push_str(&tool_title("web search", &item.action));
+            text.push('\n');
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            relevant = !item.output.text.trim().is_empty();
+            text.push_str(&item.output.text);
+            text.push('\n');
+        }
+        _ => relevant = false,
+    }
+    if !text.is_empty() {
+        emit(text);
+    }
+    (user, relevant)
+}
+
+pub(super) fn emit_search_text(path: &Path, emit: &mut impl FnMut(&str)) -> Result<(), String> {
+    let markers = &["\"response_item\""];
+    let mut text = String::new();
+    let mut saw_user = false;
+    let mut relevant = 0usize;
+    let tail = super::scan_tail_lines(path, markers, |bytes| {
+        if let Some(record) = super::tail_record::<Record>(bytes, markers) {
+            let (user, counted) = emit_record_search_text(record, &mut text, emit);
+            saw_user |= user;
+            relevant += usize::from(counted);
+            true
+        } else {
+            false
+        }
+    })?;
+    if tail.is_some() && saw_user && relevant > MAX_EVENTS {
+        return Ok(());
+    }
+    super::for_each_line(path, markers, |record: Record| {
+        emit_record_search_text(record, &mut text, emit);
+    })?;
+    Ok(())
 }
 
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
@@ -407,6 +508,48 @@ impl<'de> Deserialize<'de> for Part {
     }
 }
 
+struct OutputContentVisitor;
+
+impl<'de> Visitor<'de> for OutputContentVisitor {
+    type Value = Content;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    lenient!(Content);
+
+    fn visit_str<E>(self, text: &str) -> Result<Content, E> {
+        Ok(Content {
+            text: clip(text.trim(), MAX_OUTPUT),
+            attachment: false,
+        })
+    }
+
+    fn visit_string<E>(self, text: String) -> Result<Content, E> {
+        Ok(Content {
+            text: clip(text.trim(), MAX_OUTPUT),
+            attachment: false,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Content, A::Error> {
+        ContentVisitor.visit_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Content, A::Error> {
+        ContentVisitor.visit_map(map)
+    }
+}
+
+impl<'de> Deserialize<'de> for OutputContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(OutputContentVisitor).map(Self)
+    }
+}
+
+struct OutputContent(Content);
+
 struct ContentVisitor;
 
 impl<'de> Visitor<'de> for ContentVisitor {
@@ -488,7 +631,7 @@ impl<'de> Visitor<'de> for PayloadVisitor {
                 Some("name") => payload.name = map.next_value::<Text>()?.0,
                 Some("content") => payload.content = map.next_value()?,
                 Some("summary") => payload.summary = map.next_value()?,
-                Some("output") => payload.output = map.next_value()?,
+                Some("output") => payload.output = map.next_value::<OutputContent>()?.0,
                 Some("arguments") => payload.arguments = map.next_value()?,
                 Some("input") => payload.input = map.next_value()?,
                 Some("action") => payload.action = map.next_value()?,
@@ -669,6 +812,32 @@ mod tests {
             expected
         );
         assert_eq!(load(&path).unwrap().finish(), expected);
+    }
+
+    #[test]
+    fn large_output_strings_match_the_json_value_interpretation() {
+        let output = format!("  {} tail  ", "x".repeat(MAX_OUTPUT + 128));
+        let line = serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": output,
+            }
+        })
+        .to_string();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let record: Record = serde_json::from_str(&line).unwrap();
+        let expected = value_build([value]).finish();
+        assert_eq!(build([record]).finish(), expected);
+        let Some(AgentEvent::ToolUpdate(update)) = expected.first() else {
+            panic!("expected tool output");
+        };
+        let content = update.content.as_ref().unwrap();
+        match &content[0] {
+            hl_core::ToolContent::Text(text) => assert_eq!(text.chars().count(), MAX_OUTPUT + 1),
+            other => panic!("unexpected content: {other:?}"),
+        }
     }
 
     #[test]

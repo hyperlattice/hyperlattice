@@ -158,6 +158,10 @@ pub enum EngineCommand {
         query: String,
         limit: usize,
     },
+    SearchRecentHistory {
+        query: String,
+        jobs: usize,
+    },
     OpenInCli {
         session: SessionId,
     },
@@ -267,6 +271,11 @@ pub enum EngineEvent {
     HistorySearch {
         query: String,
         hits: Vec<HistorySearchHit>,
+    },
+    RecentHistorySearch {
+        query: String,
+        matches: Vec<(SessionId, usize)>,
+        error: Option<String>,
     },
     Agent {
         session: SessionId,

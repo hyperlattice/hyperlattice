@@ -204,6 +204,30 @@ fn search_snippet(text: &str, query: &str) -> Option<String> {
     )
 }
 
+fn search_recent_fake_histories(
+    sessions: &[SessionMeta],
+    histories: &HashMap<SessionId, Vec<AgentEvent>>,
+    query: &str,
+) -> Vec<(SessionId, usize)> {
+    let folded = query.to_lowercase();
+    sessions
+        .iter()
+        .filter_map(|session| {
+            let count = histories
+                .get(&session.id)
+                .into_iter()
+                .flatten()
+                .filter(|event| {
+                    crate::history::event_search_text(event)
+                        .to_lowercase()
+                        .contains(&folded)
+                })
+                .count();
+            (count > 0).then_some((session.id, count))
+        })
+        .collect()
+}
+
 fn search_fake_histories(
     sessions: &[SessionMeta],
     histories: &HashMap<SessionId, Vec<AgentEvent>>,
@@ -969,6 +993,14 @@ impl World {
                     level: NoticeLevel::Success,
                     text: format!("{name} connected via {}.", method.short_label()),
                 }));
+            }
+            EngineCommand::SearchRecentHistory { query, .. } => {
+                let matches = search_recent_fake_histories(&self.sessions, &self.histories, &query);
+                self.emit(EngineEvent::RecentHistorySearch {
+                    query,
+                    matches,
+                    error: None,
+                });
             }
             EngineCommand::SearchHistory { query, limit } => {
                 let hits = search_fake_histories(&self.sessions, &self.histories, &query, limit);
