@@ -1096,7 +1096,19 @@ async fn run_cli(args: Args) -> Result<()> {
                     .send(EngineCommand::LoadHistory { session: meta.id })?;
                 pending.insert(meta.id, (meta, key));
             }
-            let mut wrote_cache = false;
+            let (cache_tx, mut cache_rx) = tokio::sync::mpsc::channel::<(String, String)>(jobs * 2);
+            let cache_writer_dir = cache_dir.clone();
+            let cache_writer = tokio::task::spawn_blocking(move || {
+                let mut wrote = false;
+                while let Some((key, content)) = cache_rx.blocking_recv() {
+                    wrote |= export_cache::write_cached_content(
+                        &cache_writer_dir,
+                        &key,
+                        content.as_bytes(),
+                    );
+                }
+                wrote
+            });
             while !pending.is_empty() {
                 match timeout(Duration::from_secs(30), engine.events.recv()).await {
                     Ok(Some(EngineEvent::History { session, events })) => {
@@ -1109,11 +1121,10 @@ async fn run_cli(args: Args) -> Result<()> {
                         let path = output_dir.join(export::filename(&meta.title, session, format));
                         std::fs::write(&path, &content)?;
                         if let Some(key) = key {
-                            wrote_cache |= export_cache::write_cached_content(
-                                &cache_dir,
-                                &key,
-                                content.as_bytes(),
-                            );
+                            cache_tx
+                                .send((key, content))
+                                .await
+                                .map_err(|_| eyre!("export cache writer stopped"))?;
                         }
                         results.insert(session, (path, bytes));
                         if let Some((next, next_key)) = queue.pop_front() {
@@ -1128,6 +1139,8 @@ async fn run_cli(args: Args) -> Result<()> {
                     Err(_) => bail!("exporting sessions timed out"),
                 }
             }
+            drop(cache_tx);
+            let wrote_cache = cache_writer.await.unwrap_or(false);
             if wrote_cache {
                 export_cache::prune_cache(&cache_dir);
             }
