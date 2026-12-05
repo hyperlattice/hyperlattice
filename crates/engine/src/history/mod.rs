@@ -720,6 +720,10 @@ fn clip(text: &str, limit: usize) -> String {
     }
 }
 
+fn clipped_output(text: &str) -> String {
+    clip(text.trim(), MAX_OUTPUT)
+}
+
 fn user_text(text: &str) -> Option<String> {
     if let Some(start) = text.find("<user_request>") {
         let inner = &text[start + "<user_request>".len()..];
@@ -991,7 +995,7 @@ impl Builder {
     }
 
     fn output(&mut self, id: &str, output: &str) {
-        let output = output.trim();
+        let output = clipped_output(output);
         if output.is_empty() {
             return;
         }
@@ -999,7 +1003,19 @@ impl Builder {
             id: ToolCallId::new(id),
             status: None,
             title: None,
-            content: Some(vec![ToolContent::Text(clip(output, MAX_OUTPUT))]),
+            content: Some(vec![ToolContent::Text(output)]),
+        }));
+    }
+
+    fn output_prepared(&mut self, id: &str, output: String) {
+        if output.is_empty() {
+            return;
+        }
+        self.events.push(AgentEvent::ToolUpdate(ToolUpdate {
+            id: ToolCallId::new(id),
+            status: None,
+            title: None,
+            content: Some(vec![ToolContent::Text(output)]),
         }));
     }
 

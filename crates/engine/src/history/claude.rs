@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, lines,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, clipped_output, lines,
     parallel_filter_map, scan_header, tail_values, text_of, title_from,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -124,11 +124,11 @@ pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
                     MessageContent::Text(text) => user_text = text,
                     MessageContent::Blocks(blocks) => {
                         let mut first = true;
-                        for block in &blocks {
+                        for block in blocks {
                             if block.kind.as_deref() == Some("tool_result") {
-                                builder.output(
+                                builder.output_prepared(
                                     block.tool_use_id.as_deref().unwrap_or_default(),
-                                    &block.content.text,
+                                    block.content.text,
                                 );
                             }
                             if block.kind.as_deref() == Some("text")
@@ -381,12 +381,14 @@ impl<'de> Deserialize<'de> for TextValue {
 
             fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
                 Ok(TextValue {
-                    text: text.to_owned(),
+                    text: clipped_output(text),
                 })
             }
 
             fn visit_string<E>(self, text: String) -> Result<Self::Value, E> {
-                Ok(TextValue { text })
+                Ok(TextValue {
+                    text: clipped_output(&text),
+                })
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -401,6 +403,7 @@ impl<'de> Deserialize<'de> for TextValue {
                         out.text.push_str(&text);
                     }
                 }
+                out.text = clipped_output(&out.text);
                 Ok(out)
             }
 

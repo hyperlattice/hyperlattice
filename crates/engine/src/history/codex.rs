@@ -1,5 +1,5 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, lines,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, Source, clipped_output, lines,
     parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
 };
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -204,7 +204,7 @@ pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
             "local_shell_call" => builder.tool(call, "shell", &item.action),
             "web_search_call" => builder.tool(call, "web search", &item.action),
             "function_call_output" | "custom_tool_call_output" => {
-                builder.output(call, &item.output.text);
+                builder.output_prepared(call, item.output.text);
             }
             _ => {}
         }
@@ -226,7 +226,7 @@ struct Payload {
     name: Option<String>,
     content: Content,
     summary: Content,
-    output: Content,
+    output: OutputContent,
     arguments: Value,
     input: Value,
     action: Value,
@@ -236,6 +236,11 @@ struct Payload {
 struct Content {
     text: String,
     attachment: bool,
+}
+
+#[derive(Default)]
+struct OutputContent {
+    text: String,
 }
 
 #[derive(Default)]
@@ -456,6 +461,57 @@ impl<'de> Visitor<'de> for ContentVisitor {
 impl<'de> Deserialize<'de> for Content {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+struct OutputContentVisitor;
+
+impl<'de> Visitor<'de> for OutputContentVisitor {
+    type Value = OutputContent;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    lenient!(OutputContent);
+
+    fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(OutputContent {
+            text: clipped_output(text),
+        })
+    }
+
+    fn visit_string<E>(self, text: String) -> Result<Self::Value, E> {
+        Ok(OutputContent {
+            text: clipped_output(&text),
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut text = String::new();
+        let mut first = true;
+        while let Some(part) = seq.next_element::<Part>()? {
+            if let Some(part) = part.text {
+                if !first {
+                    text.push('\n');
+                }
+                first = false;
+                text.push_str(&part);
+            }
+        }
+        Ok(OutputContent {
+            text: clipped_output(&text),
+        })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        drain_map(map).map(|()| OutputContent::default())
+    }
+}
+
+impl<'de> Deserialize<'de> for OutputContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(OutputContentVisitor)
     }
 }
 
