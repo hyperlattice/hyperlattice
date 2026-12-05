@@ -240,12 +240,12 @@ impl Default for Signature {
 impl Signature {
     fn add(&mut self, text: &str) {
         let bytes = text.as_bytes();
-        for byte in bytes {
+        for (index, byte) in bytes.iter().enumerate() {
             self.bytes[usize::from(byte / 64)] |= 1_u64 << (byte % 64);
-        }
-        for pair in bytes.windows(2) {
-            let bigram = (usize::from(pair[0]) << 8) | usize::from(pair[1]);
-            self.bigrams[bigram / 64] |= 1_u64 << (bigram % 64);
+            if let Some(next) = bytes.get(index + 1) {
+                let bigram = (usize::from(*byte) << 8) | usize::from(*next);
+                self.bigrams[bigram / 64] |= 1_u64 << (bigram % 64);
+            }
         }
     }
 
@@ -539,13 +539,13 @@ impl Default for SearchDocument {
 }
 
 impl SearchDocument {
-    fn add(&mut self, text: &str) {
-        self.lengths.push(text.len() as u64);
-        self.text.push_str(text);
-    }
-
-    fn push_event(&mut self, event: &AgentEvent) -> std::ops::Range<usize> {
+    fn push_event_with_prefix(
+        &mut self,
+        event: &AgentEvent,
+        prefix: &str,
+    ) -> std::ops::Range<usize> {
         let start = self.text.len();
+        self.text.push_str(prefix);
         event.write_search_text_lowercase(&mut self.text);
         let end = self.text.len();
         self.lengths.push((end - start) as u64);
@@ -553,6 +553,15 @@ impl SearchDocument {
             self.ends_text = matches!(event, AgentEvent::TextDelta(_));
         }
         start..end
+    }
+
+    fn push_event(&mut self, event: &AgentEvent) -> std::ops::Range<usize> {
+        self.push_event_with_prefix(event, "")
+    }
+
+    fn add(&mut self, text: &str) {
+        self.lengths.push(text.len() as u64);
+        self.text.push_str(text);
     }
 
     #[cfg(test)]
@@ -809,15 +818,12 @@ fn append_document(
     let mut event_slots = document.lengths.len();
     for event in events {
         event_slots += 1 + usize::from(matches!(event, AgentEvent::UserMessage(_)));
-        let is_text = matches!(event, AgentEvent::TextDelta(_));
-        let mut text = event.search_text_lowercase();
-        if is_text && document.ends_text {
-            text.insert_str(0, "\n\n");
-        }
-        document.add(&text);
-        if !matches!(event, AgentEvent::TurnEnded(_)) {
-            document.ends_text = is_text;
-        }
+        let prefix = if matches!(event, AgentEvent::TextDelta(_)) && document.ends_text {
+            "\n\n"
+        } else {
+            ""
+        };
+        document.push_event_with_prefix(&event, prefix);
     }
     if had_open_tail {
         document.add("");

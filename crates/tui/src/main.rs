@@ -1076,11 +1076,9 @@ async fn run_cli(args: Args) -> Result<()> {
                 cached_tasks
                     .par_iter()
                     .map(|(session, cache_path, output_path)| {
-                        let content =
-                            std::fs::read(cache_path).map_err(|error| error.to_string())?;
-                        export_cache::write_if_changed(output_path, &content)
+                        let bytes = export_cache::copy_if_changed(cache_path, output_path)
                             .map_err(|error| error.to_string())?;
-                        Ok((*session, output_path.clone(), content.len()))
+                        Ok((*session, output_path.clone(), bytes))
                     })
                     .collect();
             for result in cached_results {
@@ -1408,28 +1406,35 @@ mod export_cache {
         std::fs::metadata(cache_dir.join(key)).is_ok_and(|metadata| metadata.is_file())
     }
 
-    pub fn write_if_changed(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    pub fn copy_if_changed(cache_path: &Path, path: &Path) -> std::io::Result<usize> {
+        let cache_metadata = std::fs::metadata(cache_path)?;
         let unchanged = (|| {
-            let mut file = std::fs::File::open(path).ok()?;
-            let mut offset = 0;
-            let mut buffer = [0; 64 * 1024];
+            if std::fs::metadata(path).ok()?.len() != cache_metadata.len() {
+                return Some(false);
+            }
+            let mut cached = std::fs::File::open(cache_path).ok()?;
+            let mut output = std::fs::File::open(path).ok()?;
+            let mut cached_buffer = [0; 16 * 1024];
+            let mut output_buffer = [0; 16 * 1024];
             loop {
-                let read = file.read(&mut buffer).ok()?;
+                let read = cached.read(&mut cached_buffer).ok()?;
                 if read == 0 {
-                    return Some(offset == content.len());
+                    return Some(true);
                 }
-                let end = offset.checked_add(read)?;
-                if end > content.len() || buffer[..read] != content[offset..end] {
+                if output.read_exact(&mut output_buffer[..read]).is_err()
+                    || cached_buffer[..read] != output_buffer[..read]
+                {
                     return Some(false);
                 }
-                offset = end;
             }
         })()
         .unwrap_or(false);
-        if !unchanged {
-            std::fs::write(path, content)?;
+        if unchanged {
+            return Ok(cache_metadata.len() as usize);
         }
-        Ok(())
+        let mut input = std::fs::File::open(cache_path)?;
+        let mut output = std::fs::File::create(path)?;
+        std::io::copy(&mut input, &mut output).map(|bytes| bytes as usize)
     }
 
     pub fn write_cached_content(cache_dir: &Path, key: &str, content: &[u8]) -> bool {

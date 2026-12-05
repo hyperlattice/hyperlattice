@@ -90,12 +90,15 @@ def main():
         for _ in range(args.reps):
             sample = run_once(args.binary, args.corpus, workload)
             samples.append(sample)
-        walls = [x['wall'] for x in samples]
+        walls = [x['python_wall'] for x in samples]
+        process_walls = [x['wall'] for x in samples]
         rss = [x['rss_kb'] for x in samples]
         results[workload] = {
             'ok': all(x['ok'] for x in samples),
             'median_wall_s': statistics.median(walls),
             'min_wall_s': min(walls),
+            'median_process_wall_s': statistics.median(process_walls),
+            'min_process_wall_s': min(process_walls),
             'median_peak_rss_kb': statistics.median(rss),
             'max_peak_rss_kb': max(rss),
             'samples': samples,
