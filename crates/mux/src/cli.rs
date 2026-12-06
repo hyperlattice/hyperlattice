@@ -653,6 +653,13 @@ async fn run_or_split(
     Ok(())
 }
 
+const DIRECT_INPUT_MIN_BYTES: usize = 64 * 1024;
+
+fn full_pane_id(value: &str) -> Option<crate::model::PaneId> {
+    value.strip_prefix("pane:")?;
+    value.parse().ok()
+}
+
 async fn input(
     client: &Arc<MuxClient>,
     block: Option<String>,
@@ -663,6 +670,23 @@ async fn input(
         Some(block) => block,
         None => focused_pane(client, session.clone()).await?,
     };
+    if let Some(pane_id) = full_pane_id(&pane) {
+        client.input(&pane_id, bytes).await?;
+        return Ok(());
+    }
+    if bytes.len() >= DIRECT_INPUT_MIN_BYTES {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: pane,
+                session,
+            })
+            .await?
+        else {
+            bail!("unexpected mux response");
+        };
+        client.input(&info.id, bytes).await?;
+        return Ok(());
+    }
     client
         .request(Request::Input {
             pane,
@@ -962,4 +986,79 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::run_server;
+    use crate::wire::SpawnRequest;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn large_labelled_input_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        tokio::spawn(run_server(root.clone(), 100));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break Arc::new(client);
+            }
+            assert!(Instant::now() < deadline, "server did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some("large-input".into()),
+                window_label: None,
+                spawn: SpawnRequest {
+                    argv: vec!["/bin/bash".into()],
+                    cwd: None,
+                    keep_open: false,
+                    shell: None,
+                    shell_none: true,
+                    interactive: false,
+                    env: Vec::new(),
+                    label: Some("shell".into()),
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let session = created.session_id.to_string();
+        let mut bytes = vec![b'#'; DIRECT_INPUT_MIN_BYTES];
+        bytes.extend_from_slice(b"\necho large-direct-ok\n");
+        input(&client, Some("shell".into()), Some(session.clone()), &bytes)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let Response::Capture(capture) = client
+                .request(Request::Capture {
+                    pane: Some("shell".into()),
+                    session: Some(session.clone()),
+                    window: None,
+                    format: crate::model::CaptureFormat::Text,
+                    trim: true,
+                    unwrap: false,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected response");
+            };
+            let text = base64::engine::general_purpose::STANDARD
+                .decode(&capture.bytes_base64)
+                .unwrap();
+            let text = String::from_utf8_lossy(&text);
+            if text.contains("large-direct-ok") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "capture missing output: {text}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
