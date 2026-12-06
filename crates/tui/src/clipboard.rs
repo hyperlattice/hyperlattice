@@ -70,6 +70,29 @@ pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, St
     Ok(Some(entry))
 }
 
+#[cfg(unix)]
+fn private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
 fn append_history(path: &Path, entry: &ClipboardEntry) -> Result<(), String> {
     let parent = path
         .parent()
@@ -77,11 +100,7 @@ fn append_history(path: &Path, entry: &ClipboardEntry) -> Result<(), String> {
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let mut bytes = serde_json::to_vec(entry).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| error.to_string())?;
+    let mut file = private_append(path).map_err(|error| error.to_string())?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_data())
         .map_err(|error| error.to_string())
@@ -118,6 +137,66 @@ fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String
         write_history(&path, entries)?;
     }
     Ok(())
+}
+
+pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
+    let entries = load_history(&history_path(data));
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("could not create {}: {error}", output.display()))?;
+    for entry in &entries {
+        serde_json::to_writer(&mut temporary, entry).map_err(|error| error.to_string())?;
+        temporary
+            .write_all(b"\n")
+            .map_err(|error| error.to_string())?;
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    let persisted = if force {
+        temporary.persist(output)
+    } else {
+        temporary.persist_noclobber(output)
+    };
+    persisted.map_err(|error| format!("could not create {}: {error}", output.display()))?;
+    Ok(entries.len())
+}
+
+pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), String> {
+    if !input.is_file() {
+        return Err(format!("{} is not a clipboard export", input.display()));
+    }
+    let imported = load_history(input);
+    let existing = load_history(&history_path(data));
+    let mut by_id = std::collections::BTreeMap::new();
+    for entry in existing {
+        by_id.insert(entry.id.clone(), entry);
+    }
+    let imported_count = imported.len();
+    let mut added = 0;
+    for entry in imported {
+        if !by_id.contains_key(&entry.id) {
+            added += 1;
+            by_id.insert(entry.id.clone(), entry);
+        }
+    }
+    let mut entries: Vec<_> = by_id.into_values().collect();
+    entries.sort_by_key(|entry| entry.created_at);
+    let mut total_bytes = entries.iter().map(|entry| entry.text.len()).sum::<usize>();
+    let mut remove = 0;
+    while remove < entries.len()
+        && (entries.len() - remove > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES)
+    {
+        total_bytes -= entries[remove].text.len();
+        remove += 1;
+    }
+    entries.drain(..remove);
+    replace_history(data, &entries)?;
+    Ok((added, imported_count.saturating_sub(added)))
 }
 
 pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>, String> {
@@ -458,6 +537,24 @@ mod tests {
             1
         );
         assert_eq!(load_history(&history_path(data)).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_and_export_files_are_owner_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        record_text(data, "private clipboard text").unwrap();
+        let mode = std::fs::metadata(history_path(data))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let export = dir.path().join("export.jsonl");
+        export_history(data, &export, false).unwrap();
+        let mode = std::fs::metadata(export).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

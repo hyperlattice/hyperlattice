@@ -375,3 +375,39 @@ fn clipboard_clear_rejects_invalid_age_values() {
             .contains("invalid --older-than")
     );
 }
+
+#[test]
+fn clipboard_history_exports_and_imports_portably() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "portable entry"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let backup = dir.path().join("clipboard.jsonl");
+    let output = clipboard(dir.path(), &["export", backup.to_str().unwrap()], None);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        clipboard(dir.path(), &["clear"], None).status.code(),
+        Some(0)
+    );
+    assert_eq!(clipboard(dir.path(), &["list"], None).stdout, b"");
+    let output = clipboard(dir.path(), &["import", backup.to_str().unwrap()], None);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Imported 1 clipboard history entries; skipped 0 duplicates.\n"
+    );
+    assert_eq!(
+        clipboard(dir.path(), &["paste"], None).stdout,
+        b"portable entry"
+    );
+    let output = clipboard(dir.path(), &["import", backup.to_str().unwrap()], None);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Imported 0")
+    );
+}
