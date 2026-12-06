@@ -369,6 +369,32 @@ pub fn stop(name: &str) -> Result<()> {
     multipass_status(&["stop", name], "stop VM")
 }
 
+pub fn restart(name: &str) -> Result<()> {
+    validate_name(name)?;
+    multipass_status(&["restart", name], "restart VM")
+}
+
+pub fn suspend(name: &str) -> Result<()> {
+    validate_name(name)?;
+    multipass_status(&["suspend", name], "suspend VM")
+}
+
+pub fn wait(config: &Path, name: &str, timeout_seconds: u64, cloud_init: bool) -> Result<VmInfo> {
+    validate_name(name)?;
+    if timeout_seconds == 0 {
+        bail!("--timeout must be at least 1 second");
+    }
+    let registered = remote::load(config)?.remotes.get(name).cloned();
+    let user = registered
+        .as_ref()
+        .and_then(|remote| remote.user.as_deref())
+        .unwrap_or(VM_USER);
+    let identity = registered
+        .as_ref()
+        .and_then(|remote| remote.identity.as_deref());
+    wait_ready(name, identity, user, timeout_seconds, cloud_init)
+}
+
 pub fn mount(name: &str, source: &Path, target: Option<&Path>) -> Result<()> {
     let args = mount_args(name, source, target)?;
     multipass_status(
@@ -963,6 +989,12 @@ forward_agent = true
         assert!(resolve_forward_agent(true, Some(true)).unwrap());
         assert!(resolve_forward_agent(false, Some(true)).is_err());
         assert!(!resolve_forward_agent(false, Some(false)).unwrap());
+    }
+
+    #[test]
+    fn wait_validation_rejects_zero_timeouts() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(wait(dir.path(), "builder", 0, false).is_err());
     }
 
     #[test]

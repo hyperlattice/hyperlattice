@@ -535,6 +535,20 @@ enum RemoteVmCommand {
     Start { name: String },
     #[command(about = "Stop a Multipass VM")]
     Stop { name: String },
+    #[command(about = "Restart a Multipass VM")]
+    Restart { name: String },
+    #[command(about = "Suspend a Multipass VM without stopping its workload")]
+    Suspend { name: String },
+    #[command(about = "Wait for a Multipass VM to become reachable over SSH")]
+    Wait {
+        name: String,
+        #[arg(long, default_value_t = 90, help = "Seconds to wait for SSH readiness")]
+        timeout: u64,
+        #[arg(long, help = "Only wait for SSH, not first-boot cloud-init completion")]
+        skip_cloud_init: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Mount a host directory inside a Multipass VM")]
     Mount {
         name: String,
@@ -768,6 +782,30 @@ async fn run_cli(args: Args) -> Result<()> {
                         RemoteVmCommand::Stop { name } => {
                             remote_vm::stop(&name)?;
                             println!("Stopped VM {name}.");
+                        }
+                        RemoteVmCommand::Restart { name } => {
+                            remote_vm::restart(&name)?;
+                            println!("Restarted VM {name}.");
+                        }
+                        RemoteVmCommand::Suspend { name } => {
+                            remote_vm::suspend(&name)?;
+                            println!("Suspended VM {name}.");
+                        }
+                        RemoteVmCommand::Wait {
+                            name,
+                            timeout,
+                            skip_cloud_init,
+                            json,
+                        } => {
+                            let info =
+                                remote_vm::wait(&paths.config, &name, timeout, !skip_cloud_init)?;
+                            if json {
+                                println!("{}", serde_json::to_string(&info)?);
+                            } else {
+                                println!("name\t{}", info.name);
+                                println!("state\t{}", info.state);
+                                println!("ipv4\t{}", info.ipv4.join(","));
+                            }
                         }
                         RemoteVmCommand::Mount {
                             name,
