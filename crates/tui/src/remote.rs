@@ -685,7 +685,7 @@ fn env_assignment(value: &str) -> Result<String> {
     Ok(format!("{name}={}", shell_quote(&text)))
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct RunOptions<'a> {
     pub local: Option<&'a Path>,
     pub sync_first: bool,

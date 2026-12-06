@@ -524,6 +524,10 @@ enum RemoteVmCommand {
         path: Option<String>,
         #[arg(long, help = "Seconds to wait for VM SSH readiness")]
         create_timeout: Option<u64>,
+        #[arg(long, help = "Number of disposable VMs to run across")]
+        count: Option<u8>,
+        #[arg(long, help = "Maximum number of VMs to provision or use at once")]
+        jobs: Option<u8>,
         #[arg(long, help = "Install Hyperlattice in the VM before running")]
         bootstrap: bool,
         #[arg(long, help = "Run a local setup script after bootstrapping")]
@@ -764,6 +768,8 @@ async fn run_cli(args: Args) -> Result<()> {
                             identity,
                             path,
                             create_timeout,
+                            count,
+                            jobs,
                             bootstrap,
                             script,
                             forward_agent,
@@ -793,9 +799,6 @@ async fn run_cli(args: Args) -> Result<()> {
                                 .map(remote_vm::load_spec)
                                 .transpose()?
                                 .unwrap_or_default();
-                            if spec.count.unwrap_or(1) != 1 {
-                                bail!("remote vm run uses one ephemeral VM; spec count must be 1");
-                            }
                             let mut packages = spec.packages;
                             packages.extend(package);
                             let mut networks = spec.networks;
@@ -831,6 +834,19 @@ async fn run_cli(args: Args) -> Result<()> {
                                     .or(spec.timeout_seconds)
                                     .unwrap_or(90),
                             };
+                            let count = count.or(spec.count).unwrap_or(1);
+                            let jobs = jobs.or(spec.jobs).unwrap_or(4);
+                            if count == 0 {
+                                bail!("--count must be at least 1");
+                            }
+                            if jobs == 0 {
+                                bail!("--jobs must be at least 1");
+                            }
+                            if count > 1 && download {
+                                bail!(
+                                    "--download is not supported when running across multiple VMs"
+                                );
+                            }
                             let env = load_remote_env(&env_file, env)?;
                             let run_options = remote::RunOptions {
                                 local: Some(&local),
@@ -841,7 +857,26 @@ async fn run_cli(args: Args) -> Result<()> {
                                 env: &env,
                                 timeout_seconds: timeout,
                             };
-                            let code = if let Some(prompt) = agent.as_deref() {
+                            let code = if count > 1 {
+                                if let Some(prompt) = agent.as_deref() {
+                                    remote_vm::agent_ephemeral_fleet(
+                                        &paths.config,
+                                        &options,
+                                        remote_vm::EphemeralFleetConfig { count, jobs, purge },
+                                        run_options,
+                                        prompt,
+                                        &command,
+                                    )?
+                                } else {
+                                    remote_vm::run_ephemeral_fleet(
+                                        &paths.config,
+                                        &options,
+                                        remote_vm::EphemeralFleetConfig { count, jobs, purge },
+                                        run_options,
+                                        &command,
+                                    )?
+                                }
+                            } else if let Some(prompt) = agent.as_deref() {
                                 remote_vm::agent_ephemeral(
                                     &paths.config,
                                     &options,
@@ -3216,6 +3251,10 @@ mod tests {
             "--agent",
             "repair the test failure",
             "--sync",
+            "--count",
+            "2",
+            "--jobs",
+            "2",
             "--",
             "--permission",
             "auto",
@@ -3229,10 +3268,19 @@ mod tests {
         else {
             panic!("expected remote vm command");
         };
-        let RemoteVmCommand::Run { agent, command, .. } = *vm_command else {
+        let RemoteVmCommand::Run {
+            agent,
+            count,
+            jobs,
+            command,
+            ..
+        } = *vm_command
+        else {
             panic!("expected remote vm run command");
         };
         assert_eq!(agent.as_deref(), Some("repair the test failure"));
+        assert_eq!(count, Some(2));
+        assert_eq!(jobs, Some(2));
         assert_eq!(command, ["--permission", "auto"]);
     }
 
