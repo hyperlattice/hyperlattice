@@ -1,6 +1,6 @@
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
-use hl_mux::wire::{Request, Response, SpawnRequest};
+use hl_mux::wire::{MAX_CLIPBOARD_BYTES, Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -275,4 +275,31 @@ async fn osc52_and_requests_share_one_clipboard() {
         panic!("unexpected response");
     };
     assert!(encoded.is_empty());
+}
+
+#[tokio::test]
+async fn clipboard_rejects_oversized_payloads_and_accepts_the_cap() {
+    let (_temp, client) = server_client().await;
+    let oversized = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vec![b'x'; MAX_CLIPBOARD_BYTES + 1],
+    );
+    let error = client
+        .request(Request::ClipboardSet {
+            data_base64: oversized,
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("clipboard payload exceeds"));
+
+    let at_cap = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vec![b'x'; MAX_CLIPBOARD_BYTES],
+    );
+    client
+        .request(Request::ClipboardSet {
+            data_base64: at_cap,
+        })
+        .await
+        .unwrap();
 }
