@@ -175,11 +175,34 @@ struct Window {
     zoomed: Option<PaneId>,
 }
 
-#[derive(Default)]
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
 struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    clipboard: Arc<Mutex<Vec<u8>>>,
+    clipboard_changed: Option<usize>,
+}
+
+impl PaneCallbacks {
+    fn new(clipboard: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self {
+            replies: Vec::new(),
+            title: None,
+            resize: None,
+            clipboard,
+            clipboard_changed: None,
+        }
+    }
+}
+
+fn clipboard_selection(ty: &[u8]) -> &[u8] {
+    if ty.iter().all(|byte| byte.is_ascii_alphanumeric()) && !ty.is_empty() {
+        ty
+    } else {
+        b"c"
+    }
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -210,6 +233,28 @@ impl vt100::Callbacks for PaneCallbacks {
 
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            return;
+        };
+        if decoded.len() > MAX_CLIPBOARD_BYTES {
+            return;
+        }
+        let len = decoded.len();
+        *self.clipboard.lock().unwrap() = decoded;
+        self.clipboard_changed = Some(len);
+    }
+
+    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8]) {
+        let clipboard = self.clipboard.lock().unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&*clipboard);
+        self.replies.extend_from_slice(b"\x1b]52;");
+        self.replies.extend_from_slice(clipboard_selection(ty));
+        self.replies.push(b';');
+        self.replies.extend_from_slice(encoded.as_bytes());
+        self.replies.push(7);
     }
 }
 
@@ -317,6 +362,7 @@ pub struct ServerState {
     endpoint: String,
     token: String,
     scrollback: usize,
+    clipboard: Arc<Mutex<Vec<u8>>>,
     started: chrono::DateTime<chrono::Utc>,
 }
 
@@ -339,6 +385,7 @@ impl ServerState {
             endpoint,
             token,
             scrollback,
+            clipboard: Arc::new(Mutex::new(Vec::new())),
             started,
         }
     }
@@ -605,6 +652,39 @@ async fn handle_request(
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
         }
+        Request::ClipboardSet { data_base64 } => {
+            let decoded = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
+            if decoded.len() > MAX_CLIPBOARD_BYTES {
+                bail!("clipboard payload exceeds {MAX_CLIPBOARD_BYTES} bytes");
+            }
+            let len = decoded.len();
+            *state.clipboard.lock().unwrap() = decoded;
+            state.event_for(
+                "clipboard_changed",
+                None,
+                None,
+                None,
+                serde_json::json!({"len": len}),
+            );
+            Ok(Response::Done)
+        }
+        Request::ClipboardGet => {
+            let clipboard = state.clipboard.lock().unwrap();
+            Ok(Response::Clipboard(
+                base64::engine::general_purpose::STANDARD.encode(&*clipboard),
+            ))
+        }
+        Request::ClipboardClear => {
+            state.clipboard.lock().unwrap().clear();
+            state.event_for(
+                "clipboard_changed",
+                None,
+                None,
+                None,
+                serde_json::json!({"len": 0}),
+            );
+            Ok(Response::Done)
+        }
     }
 }
 
@@ -668,7 +748,7 @@ fn spawn_process(
                 rows,
                 cols,
                 state.scrollback,
-                PaneCallbacks::default(),
+                PaneCallbacks::new(Arc::clone(&state.clipboard)),
             ),
             status: PaneStatus::Running,
             rows,
@@ -695,7 +775,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title, resize, clipboard_changed) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -703,10 +783,11 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                let clipboard_changed = callbacks.clipboard_changed.take();
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                (replies, title, resize, clipboard_changed)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -725,6 +806,15 @@ fn spawn_process(
                     None,
                     Some(&pane_for_read),
                     serde_json::json!({"title": String::from_utf8_lossy(&title)}),
+                );
+            }
+            if let Some(len) = clipboard_changed {
+                state_for_read.event_for(
+                    "clipboard_changed",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    serde_json::json!({"len": len}),
                 );
             }
         }
@@ -1901,4 +1991,48 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_CLIPBOARD_BYTES, PaneCallbacks};
+    use base64::Engine as _;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn osc52_paste_replies_with_the_shared_clipboard() {
+        let clipboard = Arc::new(Mutex::new(b"shared text".to_vec()));
+        let mut parser = vt100::Parser::new_with_callbacks(
+            4,
+            12,
+            20,
+            PaneCallbacks::new(Arc::clone(&clipboard)),
+        );
+
+        parser.process(b"\x1b]52;c;?\x07");
+
+        let expected = format!(
+            "\x1b]52;c;{}\x07",
+            base64::engine::general_purpose::STANDARD.encode(b"shared text")
+        );
+        assert_eq!(parser.callbacks_mut().replies, expected.as_bytes());
+    }
+
+    #[test]
+    fn osc52_copy_rejects_oversized_payloads() {
+        let clipboard = Arc::new(Mutex::new(Vec::new()));
+        let mut parser = vt100::Parser::new_with_callbacks(
+            4,
+            12,
+            20,
+            PaneCallbacks::new(Arc::clone(&clipboard)),
+        );
+        let oversized =
+            base64::engine::general_purpose::STANDARD.encode(vec![b'x'; MAX_CLIPBOARD_BYTES + 1]);
+        let sequence = format!("\x1b]52;c;{oversized}\x07");
+
+        parser.process(sequence.as_bytes());
+
+        assert!(clipboard.lock().unwrap().is_empty());
+    }
 }

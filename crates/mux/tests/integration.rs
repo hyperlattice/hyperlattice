@@ -205,3 +205,74 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn osc52_and_requests_share_one_clipboard() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("clipboard".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+
+    client
+        .request(Request::ClipboardSet {
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"direct",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::Clipboard(encoded) = client.request(Request::ClipboardGet).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).unwrap(),
+        b"direct"
+    );
+
+    let command = "printf '\\033]52;c;cGFuZS1jb3BpZWQ=\\007'\n";
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                command.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Clipboard(encoded) = client.request(Request::ClipboardGet).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).unwrap();
+        if bytes == b"pane-copied" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "OSC52 copy did not update the shared clipboard"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    client.request(Request::ClipboardClear).await.unwrap();
+    let Response::Clipboard(encoded) = client.request(Request::ClipboardGet).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert!(encoded.is_empty());
+}

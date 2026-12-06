@@ -158,6 +158,11 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    ClipboardSet {
+        data_base64: String,
+    },
+    ClipboardGet,
+    ClipboardClear,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -247,6 +252,7 @@ pub enum Response {
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,
+    Clipboard(String),
     Done,
 }
 
