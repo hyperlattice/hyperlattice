@@ -1,7 +1,7 @@
-use super::{Fold, Item, State, Transcript, math};
+use super::{Fold, Item, State, StoredToolContent, Transcript, math};
 use crate::theme::{Role, Theme};
 use hashbrown::HashMap;
-use hl_core::{FileDiff, PlanStatus, ToolContent, ToolKind, ToolStatus};
+use hl_core::{FileDiff, PlanStatus, ToolKind, ToolStatus};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -1039,13 +1039,17 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
         Item::Tool(call) => {
             for part in &call.content {
                 match part {
-                    ToolContent::Text(text) => body.extend(
-                        text.lines()
-                            .map(|line| Line::styled(format!("    {line}"), theme.fg(Role::Text))),
-                    ),
-                    ToolContent::Diff(diff) => body.extend(diff_lines(diff, theme)),
-                    ToolContent::Terminal(terminal) => {
-                        let hl_core::TerminalOutput {
+                    StoredToolContent::Text(text) => {
+                        let text = text.text();
+                        body.extend(
+                            text.lines().map(|line| {
+                                Line::styled(format!("    {line}"), theme.fg(Role::Text))
+                            }),
+                        );
+                    }
+                    StoredToolContent::Diff(diff) => body.extend(diff_lines(diff, theme)),
+                    StoredToolContent::Terminal(terminal) => {
+                        let crate::transcript::StoredTerminalOutput {
                             command,
                             output,
                             exit_code,
@@ -1055,7 +1059,7 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                             theme.fg(Role::MarkdownCode),
                         ));
                         body.extend(
-                            output.lines().map(|line| {
+                            output.text().lines().map(|line| {
                                 Line::styled(format!("    {line}"), theme.fg(Role::Text))
                             }),
                         );

@@ -14,7 +14,7 @@ use hashbrown::HashMap;
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
     PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -205,11 +205,67 @@ impl From<&str> for CompressedText {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StoredTerminalOutput {
+    pub command: String,
+    pub output: CompressedText,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoredToolContent {
+    Text(CompressedText),
+    Diff(Box<FileDiff>),
+    Terminal(Box<StoredTerminalOutput>),
+}
+
+impl From<ToolContent> for StoredToolContent {
+    fn from(content: ToolContent) -> Self {
+        match content {
+            ToolContent::Text(text) => Self::Text(CompressedText::new(text)),
+            ToolContent::Diff(diff) => Self::Diff(diff),
+            ToolContent::Terminal(terminal) => {
+                let hl_core::TerminalOutput {
+                    command,
+                    output,
+                    exit_code,
+                } = *terminal;
+                Self::Terminal(Box::new(StoredTerminalOutput {
+                    command,
+                    output: CompressedText::new(output),
+                    exit_code,
+                }))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredToolCall {
+    pub id: ToolCallId,
+    pub kind: ToolKind,
+    pub title: String,
+    pub status: ToolStatus,
+    pub content: Vec<StoredToolContent>,
+}
+
+impl From<ToolCall> for StoredToolCall {
+    fn from(call: ToolCall) -> Self {
+        Self {
+            id: call.id,
+            kind: call.kind,
+            title: call.title,
+            status: call.status,
+            content: call.content.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User(String),
     Assistant(CompressedText),
     Thought(CompressedText),
-    Tool(ToolCall),
+    Tool(StoredToolCall),
     Diff(FileDiff),
     Plan(Vec<PlanItem>),
     PlanProposal(PlanProposalItem),
@@ -336,8 +392,8 @@ impl Transcript {
                     .push(Item::Thought(CompressedText::new(text.clone()))),
             },
             AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
-                Some(existing) => *existing = call.clone(),
-                None => self.items.push(Item::Tool(call.clone())),
+                Some(existing) => *existing = call.clone().into(),
+                None => self.items.push(Item::Tool(call.clone().into())),
             },
             AgentEvent::ToolUpdate(update) => {
                 if let Some(call) = self.tool_mut(&update.id) {
@@ -348,7 +404,7 @@ impl Transcript {
                         call.title = title.clone();
                     }
                     if let Some(content) = &update.content {
-                        call.content = content.clone();
+                        call.content = content.iter().cloned().map(Into::into).collect();
                     }
                 }
             }
@@ -454,8 +510,8 @@ impl Transcript {
             AgentEvent::ToolCall(call) => {
                 self.revision += 1;
                 match self.tool_mut(&call.id) {
-                    Some(existing) => *existing = call,
-                    None => self.items.push(Item::Tool(call)),
+                    Some(existing) => *existing = call.into(),
+                    None => self.items.push(Item::Tool(call.into())),
                 }
             }
             AgentEvent::ToolUpdate(update) => {
@@ -468,7 +524,7 @@ impl Transcript {
                         call.title = title;
                     }
                     if let Some(content) = update.content {
-                        call.content = content;
+                        call.content = content.into_iter().map(Into::into).collect();
                     }
                 }
             }
@@ -906,7 +962,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 Item::Diff(diff) => out.push(diff),
                 Item::Tool(call) => {
                     for part in &call.content {
-                        if let ToolContent::Diff(diff) = part {
+                        if let StoredToolContent::Diff(diff) = part {
                             out.push(diff);
                         }
                     }
@@ -944,7 +1000,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                         && call
                             .content
                             .iter()
-                            .any(|part| matches!(part, ToolContent::Diff(_)))
+                            .any(|part| matches!(part, StoredToolContent::Diff(_)))
                 }
                 _ => false,
             };
@@ -1163,7 +1219,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         }
     }
 
-    fn tool_mut(&mut self, id: &ToolCallId) -> Option<&mut ToolCall> {
+    fn tool_mut(&mut self, id: &ToolCallId) -> Option<&mut StoredToolCall> {
         self.items.iter_mut().rev().find_map(|item| match item {
             Item::Tool(call) if call.id == *id => Some(call),
             _ => None,
@@ -2606,6 +2662,75 @@ mod tests {
     }
 
     #[test]
+    fn large_tool_outputs_are_compressed_and_rendered() {
+        let output = format!(
+            "{}UNIQUE_TOOL_OUTPUT",
+            "compiler diagnostic context repeated\n".repeat(180)
+        );
+        let terminal_output = format!(
+            "{}UNIQUE_TERMINAL_OUTPUT",
+            "build log line with repeated context\n".repeat(180)
+        );
+        let id = hl_core::ToolCallId::new("tool");
+        let transcript = replay(&[
+            AgentEvent::ToolCall(hl_core::ToolCall {
+                id: id.clone(),
+                kind: hl_core::ToolKind::Execute,
+                title: "build".into(),
+                status: hl_core::ToolStatus::InProgress,
+                content: Vec::new(),
+            }),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id,
+                status: Some(hl_core::ToolStatus::Completed),
+                title: None,
+                content: Some(vec![
+                    hl_core::ToolContent::Text(output.clone()),
+                    hl_core::ToolContent::Terminal(Box::new(hl_core::TerminalOutput {
+                        command: "cargo build".into(),
+                        output: terminal_output.clone(),
+                        exit_code: Some(0),
+                    })),
+                ]),
+            }),
+        ]);
+        let Some(Item::Tool(call)) = transcript.items.first() else {
+            panic!("missing tool call");
+        };
+        let Some(StoredToolContent::Text(text)) = call.content.first() else {
+            panic!("missing text output");
+        };
+        let Some(StoredToolContent::Terminal(terminal)) = call.content.get(1) else {
+            panic!("missing terminal output");
+        };
+        assert!(text.compressed_len().is_some());
+        assert!(terminal.output.compressed_len().is_some());
+        assert!(text.compressed_len().unwrap() < output.len() / 2);
+        assert!(terminal.output.compressed_len().unwrap() < terminal_output.len() / 2);
+
+        let state = State {
+            verbose: true,
+            ..State::default()
+        };
+        let (rows, _) = render::rows(
+            &state,
+            &transcript,
+            &crate::theme::Theme::dark(),
+            100,
+            0,
+            Vec::new(),
+            0,
+        );
+        let rendered = rows
+            .iter()
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("UNIQUE_TOOL_OUTPUT"));
+        assert!(rendered.contains("UNIQUE_TERMINAL_OUTPUT"));
+    }
+
+    #[test]
     fn text_deltas_join_into_one_assistant_item() {
         let transcript = replay(&[
             AgentEvent::TextDelta("Hello ".into()),
@@ -2693,7 +2818,7 @@ mod tests {
         let mut events = turn_events("add retry", 1);
         events.extend(after_permission(true, 1));
         let transcript = replay(&events);
-        let tools: Vec<&ToolCall> = transcript
+        let tools: Vec<&StoredToolCall> = transcript
             .items
             .iter()
             .filter_map(|item| match item {
