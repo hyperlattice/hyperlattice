@@ -210,6 +210,8 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                     .decsel(canonicalize_params_1(params, 0), unhandled),
                 'h' => self.screen.decset(params, unhandled),
                 'l' => self.screen.decrst(params, unhandled),
+                'r' => self.screen.xtrestore(params),
+                's' => self.screen.xtsave(params),
                 _ => {
                     self.callbacks.unhandled_csi(
                         &mut self.screen,

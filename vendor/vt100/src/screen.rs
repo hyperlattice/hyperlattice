@@ -50,6 +50,14 @@ pub enum MouseProtocolEncoding {
     // Urxvt,
 }
 
+const XT_SAVED_MODES: [u16; 13] = [
+    1, 6, 9, 25, 47, 66, 1000, 1002, 1003, 1005, 1006, 1049, 2004,
+];
+
+fn xt_saved_mode_index(mode: u16) -> Option<usize> {
+    XT_SAVED_MODES.iter().position(|candidate| *candidate == mode)
+}
+
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
 pub struct Screen {
@@ -62,6 +70,7 @@ pub struct Screen {
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
+    xt_saved_modes: [Option<bool>; XT_SAVED_MODES.len()],
 }
 
 impl Screen {
@@ -81,6 +90,7 @@ impl Screen {
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
+            xt_saved_modes: [None; XT_SAVED_MODES.len()],
         }
     }
 
@@ -1273,6 +1283,87 @@ impl Screen {
     // CSI d
     pub(crate) fn vpa(&mut self, row: u16) {
         self.grid_mut().row_set(row - 1);
+    }
+
+    fn dec_private_mode_enabled(&self, mode: u16) -> Option<bool> {
+        match mode {
+            1 => Some(self.mode(MODE_APPLICATION_CURSOR)),
+            6 => Some(self.grid().origin_mode()),
+            9 => Some(self.mouse_protocol_mode == MouseProtocolMode::Press),
+            25 => Some(!self.mode(MODE_HIDE_CURSOR)),
+            47 | 1049 => Some(self.mode(MODE_ALTERNATE_SCREEN)),
+            66 => Some(self.mode(MODE_APPLICATION_KEYPAD)),
+            1000 => Some(self.mouse_protocol_mode == MouseProtocolMode::PressRelease),
+            1002 => Some(self.mouse_protocol_mode == MouseProtocolMode::ButtonMotion),
+            1003 => Some(self.mouse_protocol_mode == MouseProtocolMode::AnyMotion),
+            1005 => Some(self.mouse_protocol_encoding == MouseProtocolEncoding::Utf8),
+            1006 => Some(self.mouse_protocol_encoding == MouseProtocolEncoding::Sgr),
+            2004 => Some(self.mode(MODE_BRACKETED_PASTE)),
+            _ => None,
+        }
+    }
+
+    fn set_dec_private_mode(&mut self, mode: u16, enabled: bool) {
+        match (mode, enabled) {
+            (1, true) => self.set_mode(MODE_APPLICATION_CURSOR),
+            (1, false) => self.clear_mode(MODE_APPLICATION_CURSOR),
+            (6, true) => self.grid_mut().set_origin_mode(true),
+            (6, false) => self.grid_mut().set_origin_mode(false),
+            (9, true) => self.set_mouse_mode(MouseProtocolMode::Press),
+            (9, false) => self.clear_mouse_mode(MouseProtocolMode::Press),
+            (25, true) => self.clear_mode(MODE_HIDE_CURSOR),
+            (25, false) => self.set_mode(MODE_HIDE_CURSOR),
+            (47, true) => self.enter_alternate_grid(),
+            (47, false) => self.exit_alternate_grid(),
+            (66, true) => self.set_mode(MODE_APPLICATION_KEYPAD),
+            (66, false) => self.clear_mode(MODE_APPLICATION_KEYPAD),
+            (1000, true) => self.set_mouse_mode(MouseProtocolMode::PressRelease),
+            (1000, false) => self.clear_mouse_mode(MouseProtocolMode::PressRelease),
+            (1002, true) => self.set_mouse_mode(MouseProtocolMode::ButtonMotion),
+            (1002, false) => self.clear_mouse_mode(MouseProtocolMode::ButtonMotion),
+            (1003, true) => self.set_mouse_mode(MouseProtocolMode::AnyMotion),
+            (1003, false) => self.clear_mouse_mode(MouseProtocolMode::AnyMotion),
+            (1005, true) => self.set_mouse_encoding(MouseProtocolEncoding::Utf8),
+            (1005, false) => self.clear_mouse_encoding(MouseProtocolEncoding::Utf8),
+            (1006, true) => self.set_mouse_encoding(MouseProtocolEncoding::Sgr),
+            (1006, false) => self.clear_mouse_encoding(MouseProtocolEncoding::Sgr),
+            (1049, true) => {
+                self.decsc();
+                self.alternate_grid.clear();
+                self.enter_alternate_grid();
+            }
+            (1049, false) => {
+                self.exit_alternate_grid();
+                self.decrc();
+            }
+            (2004, true) => self.set_mode(MODE_BRACKETED_PASTE),
+            (2004, false) => self.clear_mode(MODE_BRACKETED_PASTE),
+            _ => {}
+        }
+    }
+
+    // CSI ? s
+    pub(crate) fn xtsave(&mut self, params: &vte::Params) {
+        for param in params.iter() {
+            if let [mode] = param {
+                if let Some(index) = xt_saved_mode_index(*mode) {
+                    self.xt_saved_modes[index] = self.dec_private_mode_enabled(*mode);
+                }
+            }
+        }
+    }
+
+    // CSI ? r
+    pub(crate) fn xtrestore(&mut self, params: &vte::Params) {
+        for param in params.iter() {
+            if let [mode] = param {
+                if let Some(index) = xt_saved_mode_index(*mode) {
+                    if let Some(enabled) = self.xt_saved_modes[index] {
+                        self.set_dec_private_mode(*mode, enabled);
+                    }
+                }
+            }
+        }
     }
 
     // CSI ? h

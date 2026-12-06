@@ -755,6 +755,10 @@ impl Grid {
         self.set_pos(Pos { row: 0, col: 0 });
     }
 
+    pub fn origin_mode(&self) -> bool {
+        self.origin_mode
+    }
+
     pub fn row_inc_clamp(&mut self, count: u16) {
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
