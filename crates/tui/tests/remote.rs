@@ -1235,7 +1235,7 @@ fn remote_job_list_reports_single_and_fleet_workspaces() {
     std::fs::write(
         bin.join("ssh"),
         format!(
-            "#!/bin/sh\necho ssh \"$@\" >> {}\nprintf 'build-one\\tfinished\\t0\\nbuild-two\\trunning\\t-\\n'\n",
+            "#!/bin/sh\necho ssh \"$@\" >> {}\nprintf '/home/ubuntu/cloud/project\\nbuild-one\\tfinished\\t0\\nbuild-two\\trunning\\t-\\n'\n",
             log.display()
         ),
     )
@@ -1295,6 +1295,10 @@ fn remote_job_list_reports_single_and_fleet_workspaces() {
     let ssh_log = std::fs::read_to_string(&log).unwrap();
     assert!(ssh_log.contains(".hyperlattice/jobs"), "{ssh_log}");
     assert!(ssh_log.matches("kill -0").count() >= 2, "{ssh_log}");
+    assert!(ssh_log.contains("CDPATH="), "{ssh_log}");
+    let status = ssh_log.find("test -f \"$statusfile\"").unwrap();
+    let probe = ssh_log.find("kill -0").unwrap();
+    assert!(status < probe, "{ssh_log}");
 
     let invalid = run(&["job-list", "--all", "one"]);
     assert_eq!(invalid.status.code(), Some(1));

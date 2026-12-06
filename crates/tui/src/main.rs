@@ -956,8 +956,15 @@ async fn run_cli(args: Args) -> Result<()> {
                             let Some(job) = columns.next() else {
                                 continue;
                             };
-                            let state = columns.next().unwrap_or("unknown");
-                            let exit_status = columns.next().unwrap_or("unknown");
+                            let Some(state) = columns.next() else {
+                                continue;
+                            };
+                            let Some(exit_status) = columns.next() else {
+                                continue;
+                            };
+                            if columns.next().is_some() {
+                                continue;
+                            }
                             if json {
                                 serde_json::to_writer(
                                     &mut out,
