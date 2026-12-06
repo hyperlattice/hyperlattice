@@ -298,17 +298,13 @@ fn run_script_status_with_timeout(
 }
 
 fn environment_script(remote: &Remote, env: &[String], command: &str) -> Result<Option<String>> {
-    let assignments = env
-        .iter()
-        .map(|value| env_assignment(value))
-        .collect::<Result<Vec<_>>>()?;
-    if assignments.is_empty() {
+    if env.is_empty() {
         return Ok(None);
     }
     let mut script = format!("cd {} || exit 1\n", remote_path(&remote.path));
-    for assignment in assignments {
+    for value in env {
         script.push_str("export ");
-        script.push_str(&assignment);
+        script.push_str(&env_assignment(value)?);
         script.push('\n');
     }
     script.push_str("exec ");
