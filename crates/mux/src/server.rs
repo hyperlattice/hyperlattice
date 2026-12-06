@@ -181,6 +181,7 @@ struct PaneCallbacks {
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
     cwd: Option<Vec<u8>>,
+    shell: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -215,6 +216,11 @@ impl vt100::Callbacks for PaneCallbacks {
 
     fn set_current_working_directory(&mut self, _: &mut vt100::Screen, uri: &[u8]) {
         self.cwd = Some(uri.to_vec());
+    }
+
+    fn shell_integration(&mut self, _: &mut vt100::Screen, mark: &[u8], args: &[&[u8]]) {
+        self.shell
+            .push((mark.to_vec(), args.iter().map(|arg| arg.to_vec()).collect()));
     }
 }
 
@@ -786,7 +792,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize, cwd) = {
+            let (replies, title, resize, cwd, shell) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -795,10 +801,11 @@ fn spawn_process(
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
                 let cwd = callbacks.cwd.take();
+                let shell = std::mem::take(&mut callbacks.shell);
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize, cwd)
+                (replies, title, resize, cwd, shell)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -826,6 +833,30 @@ fn spawn_process(
                     None,
                     Some(&pane_for_read),
                     serde_json::json!({"cwd": path}),
+                );
+            }
+            for (mark, args) in shell {
+                let (kind, data) = match (mark.as_slice(), args.first().map(Vec::as_slice)) {
+                    (b"A", _) => ("pane_shell_prompt_started", serde_json::json!({})),
+                    (b"B", _) => ("pane_shell_input_started", serde_json::json!({})),
+                    (b"C", _) => ("pane_shell_command_started", serde_json::json!({})),
+                    (b"D", status) => {
+                        let status = status
+                            .and_then(|status| std::str::from_utf8(status).ok())
+                            .and_then(|status| status.parse::<i32>().ok());
+                        (
+                            "pane_shell_command_finished",
+                            serde_json::json!({"exit_status": status}),
+                        )
+                    }
+                    _ => continue,
+                };
+                state_for_read.event_for(
+                    kind,
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    data,
                 );
             }
             if let Some(title) = title {

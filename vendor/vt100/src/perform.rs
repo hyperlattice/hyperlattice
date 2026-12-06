@@ -249,6 +249,10 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 self.callbacks
                     .set_current_working_directory(&mut self.screen, uri);
             }
+            [b"133", mark, args @ ..] => {
+                self.callbacks
+                    .shell_integration(&mut self.screen, mark, args);
+            }
             [b"52", ty, data] => {
                 match (
                     ty.iter().all(|c| CLIPBOARD_SELECTOR.contains(c)),
