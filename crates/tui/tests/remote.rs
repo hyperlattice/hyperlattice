@@ -123,11 +123,55 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
-    let log = std::fs::read_to_string(log).unwrap();
-    assert!(log.contains("mkdir -p 'cloud/project'"), "{log}");
-    assert!(log.contains("rsync -az"), "{log}");
+    let sync_log = std::fs::read_to_string(&log).unwrap();
+    assert!(sync_log.contains("mkdir -p 'cloud/project'"), "{sync_log}");
+    assert!(sync_log.contains("rsync -az"), "{sync_log}");
     assert!(
-        log.contains("cd 'cloud/project' && 'cargo' 'test' '--workspace'"),
-        "{log}"
+        sync_log.contains("cd 'cloud/project' && 'cargo' 'test' '--workspace'"),
+        "{sync_log}"
+    );
+
+    let mut shell_cmd = Command::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    let output = shell_cmd
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "shell", "builder"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+
+    let mut doctor_cmd = Command::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    let output = doctor_cmd
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "doctor", "builder", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["local_ssh"], true);
+    assert_eq!(report["local_rsync"], true);
+    assert_eq!(report["connect"], true);
+    assert_eq!(report["workspace"], true);
+    assert_eq!(report["remote_rsync"], true);
+
+    let access_log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        access_log.contains("cd 'cloud/project' && exec ${SHELL:-/bin/sh} -l"),
+        "{access_log}"
     );
 }

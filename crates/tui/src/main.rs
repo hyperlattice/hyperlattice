@@ -299,6 +299,14 @@ enum RemoteCommand {
         #[arg(long, help = "Delete remote files missing locally")]
         delete: bool,
     },
+    #[command(about = "Open an interactive shell in an SSH workspace")]
+    Shell { name: String },
+    #[command(about = "Check local and remote SSH workspace requirements")]
+    Doctor {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Run a command in an SSH workspace")]
     Run {
         name: String,
@@ -449,6 +457,25 @@ async fn run_cli(args: Args) -> Result<()> {
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::sync(&item, &local, delete)?;
                     std::process::exit(code);
+                }
+                RemoteCommand::Shell { name } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::shell(&item)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::Doctor { name, json } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let report = remote::doctor(&item)?;
+                    if json {
+                        println!("{}", serde_json::to_string(&report)?);
+                    } else {
+                        println!("local-ssh\t{}", report.local_ssh);
+                        println!("local-rsync\t{}", report.local_rsync);
+                        println!("connect\t{}", report.connect);
+                        println!("workspace\t{}", report.workspace);
+                        println!("remote-rsync\t{}", report.remote_rsync);
+                    }
+                    std::process::exit(if report.healthy() { 0 } else { 1 });
                 }
                 RemoteCommand::Run {
                     name,
