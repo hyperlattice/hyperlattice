@@ -1093,6 +1093,7 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                 format!("    $ {command}"),
                 theme.fg(Role::MarkdownCode),
             ));
+            let output = output.text();
             body.extend(
                 output
                     .lines()

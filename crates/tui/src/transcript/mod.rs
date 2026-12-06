@@ -21,6 +21,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -55,6 +56,109 @@ impl PartialEq for Transcript {
     }
 }
 
+const SHELL_OUTPUT_COMPRESSION_THRESHOLD: usize = 4096;
+
+#[derive(Clone, Debug)]
+pub enum CompressedText {
+    Inline(String),
+    Compressed {
+        data: Arc<Vec<u8>>,
+        uncompressed_len: usize,
+    },
+}
+
+impl CompressedText {
+    pub fn new(mut text: String) -> Self {
+        fn inline(text: &mut String) {
+            if text.capacity() > text.len() + text.len() / 4 + 256 {
+                text.shrink_to_fit();
+            }
+        }
+
+        if text.len() < SHELL_OUTPUT_COMPRESSION_THRESHOLD {
+            inline(&mut text);
+            return Self::Inline(text);
+        }
+        let mut compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        if compressed.len() >= text.len() / 2 {
+            inline(&mut text);
+            return Self::Inline(text);
+        }
+        compressed.shrink_to_fit();
+        Self::Compressed {
+            data: Arc::new(compressed),
+            uncompressed_len: text.len(),
+        }
+    }
+
+    pub fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Inline(text) => Cow::Borrowed(text),
+            Self::Compressed {
+                data,
+                uncompressed_len,
+            } => {
+                let text = miniz_oxide::inflate::decompress_to_vec_with_limit(
+                    data,
+                    uncompressed_len.saturating_add(1),
+                )
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default();
+                Cow::Owned(text)
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline(text) => text.len(),
+            Self::Compressed {
+                uncompressed_len, ..
+            } => *uncompressed_len,
+        }
+    }
+
+    #[cfg(test)]
+    fn compressed_len(&self) -> Option<usize> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Compressed { data, .. } => Some(data.len()),
+        }
+    }
+}
+
+impl PartialEq for CompressedText {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inline(left), Self::Inline(right)) => left == right,
+            (
+                Self::Compressed {
+                    data: left_data,
+                    uncompressed_len: left_len,
+                },
+                Self::Compressed {
+                    data: right_data,
+                    uncompressed_len: right_len,
+                },
+            ) => left_len == right_len && left_data == right_data,
+            _ => self.text() == other.text(),
+        }
+    }
+}
+
+impl From<String> for CompressedText {
+    fn from(text: String) -> Self {
+        Self::new(text)
+    }
+}
+
+impl From<&str> for CompressedText {
+    fn from(text: &str) -> Self {
+        Self::new(text.to_owned())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User(String),
@@ -75,7 +179,7 @@ pub enum Item {
     },
     Shell {
         command: String,
-        output: String,
+        output: CompressedText,
         exit_code: Option<i32>,
         local_only: bool,
         verification: bool,
@@ -269,7 +373,7 @@ impl Transcript {
                 }
                 self.items.push(Item::Shell {
                     command: command.clone(),
-                    output: output.clone(),
+                    output: CompressedText::new(output.clone()),
                     exit_code: *exit_code,
                     local_only: *local_only,
                     verification: *verification,
@@ -409,7 +513,7 @@ impl Transcript {
                 }
                 self.items.push(Item::Shell {
                     command,
-                    output,
+                    output: CompressedText::new(output),
                     exit_code,
                     local_only,
                     verification,
@@ -577,7 +681,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     out.push(' ');
                     push_html_escaped(&mut out, command);
                     out.push('\n');
-                    push_html_escaped(&mut out, output);
+                    push_html_escaped(&mut out, output.text().as_ref());
                     out.push_str("\n[exit ");
                     write!(out, "{exit_code:?}").expect("writing to a string cannot fail");
                     out.push_str("]</pre>\n");
@@ -626,7 +730,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 } => serde_json::json!({
                     "role": "shell",
                     "command": command,
-                    "output": output,
+                    "output": output.text(),
                     "exit_code": exit_code,
                     "local_only": local_only,
                     "verification": verification,
@@ -799,7 +903,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         self.verification_status
     }
 
-    pub fn latest_verification_failure(&self) -> Option<(&str, &str)> {
+    pub fn latest_verification_failure(&self) -> Option<(&str, Cow<'_, str>)> {
         self.items
             .iter()
             .rev()
@@ -818,7 +922,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     output,
                     exit_code,
                     ..
-                } => (!matches!(exit_code, Some(0))).then_some((command.as_str(), output.as_str())),
+                } => (!matches!(exit_code, Some(0))).then_some((command.as_str(), output.text())),
                 _ => None,
             })
     }
@@ -890,7 +994,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     out.push_str("```sh\n$ ");
                     out.push_str(command);
                     out.push('\n');
-                    out.push_str(output);
+                    out.push_str(output.text().as_ref());
                     out.push_str("\n```\nExit: ");
                     write!(out, "{exit_code:?}").expect("writing to a string cannot fail");
                     out.push_str("\n\n");
@@ -2863,6 +2967,45 @@ mod tests {
     }
 
     #[test]
+    fn large_shell_outputs_are_compressed_and_round_trip() {
+        let expected = "compiler warning: detailed diagnostic output\n".repeat(400);
+        let stored = CompressedText::new(expected.clone());
+        let compressed_len = stored.compressed_len().expect("output should compress");
+        assert!(compressed_len < expected.len() / 2);
+        assert_eq!(stored.len(), expected.len());
+        assert_eq!(stored.text(), expected);
+
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::ShellOutput {
+            command: "cargo check".into(),
+            output: expected.clone(),
+            exit_code: Some(1),
+            local_only: false,
+            verification: true,
+        });
+        let failure = transcript.latest_verification_failure().unwrap();
+        assert_eq!(failure.1, expected);
+        assert!(transcript.to_markdown("Demo").contains(&expected));
+    }
+
+    #[test]
+    fn incompressible_shell_outputs_stay_inline() {
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut state = 0x9e3779b97f4a7c15_u64;
+        let expected: String = (0..5000)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                alphabet[(state >> 32) as usize % alphabet.len()] as char
+            })
+            .collect();
+        let stored = CompressedText::new(expected.clone());
+        assert_eq!(stored.compressed_len(), None);
+        assert_eq!(stored.text(), expected);
+    }
+
+    #[test]
     fn verification_failures_round_trip_and_are_repairable() {
         let mut transcript = Transcript::default();
         transcript.apply(&AgentEvent::ShellOutput {
@@ -2872,10 +3015,9 @@ mod tests {
             local_only: false,
             verification: true,
         });
-        assert_eq!(
-            transcript.latest_verification_failure(),
-            Some(("cargo test --workspace", "test failed"))
-        );
+        let failure = transcript.latest_verification_failure().unwrap();
+        assert_eq!(failure.0, "cargo test --workspace");
+        assert_eq!(failure.1, "test failed");
         transcript.apply(&AgentEvent::ShellOutput {
             command: "cargo test --workspace".into(),
             output: "timed out".into(),
@@ -2883,10 +3025,9 @@ mod tests {
             local_only: false,
             verification: true,
         });
-        assert_eq!(
-            transcript.latest_verification_failure(),
-            Some(("cargo test --workspace", "timed out"))
-        );
+        let failure = transcript.latest_verification_failure().unwrap();
+        assert_eq!(failure.0, "cargo test --workspace");
+        assert_eq!(failure.1, "timed out");
         transcript.apply(&AgentEvent::ShellOutput {
             command: "cargo test --workspace".into(),
             output: "passed".into(),
