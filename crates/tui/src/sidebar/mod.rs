@@ -138,21 +138,21 @@ pub fn all_sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::Sessi
     sessions_in_order_filtered(state, model, false)
 }
 
-pub fn sessions_in_order(state: &State, model: &Model) -> Vec<hl_core::SessionId> {
+pub fn sessions_in_order(state: &State, model: &Model) -> Rc<Vec<hl_core::SessionId>> {
     let model_revision = model.sidebar_revisions();
     if let Some(cache) = state.order_cache.borrow().as_ref()
         && cache.model_revision == model_revision
         && cache.shape_revision == state.shape_revision
         && cache.by_account == state.by_account
     {
-        return cache.sessions.as_ref().clone();
+        return Rc::clone(&cache.sessions);
     }
-    let ordered = uncached_sessions_in_order(state, model);
+    let ordered = Rc::new(uncached_sessions_in_order(state, model));
     *state.order_cache.borrow_mut() = Some(OrderCache {
         model_revision,
         shape_revision: state.shape_revision,
         by_account: state.by_account,
-        sessions: Rc::new(ordered.clone()),
+        sessions: Rc::clone(&ordered),
     });
     ordered
 }
@@ -1888,7 +1888,8 @@ mod tests {
         state.model.unread.clear();
         state.model.attention_pending.clear();
         let others: Vec<_> = sessions_in_order(&state.sidebar, &state.model)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&session| session != active)
             .collect();
         let [running, waiting, failed, unread, pinned, archived] = others[..6] else {
@@ -2076,8 +2077,8 @@ mod tests {
         assert!(filtered.contains("tui-plan"), "{filtered}");
         assert!(!filtered.contains("pricing-table"), "{filtered}");
         assert_eq!(
-            sessions_in_order(&state.sidebar, &state.model),
-            vec![target]
+            sessions_in_order(&state.sidebar, &state.model).as_ref(),
+            &vec![target]
         );
 
         let filter_row = filtered

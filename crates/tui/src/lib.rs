@@ -1,7 +1,7 @@
 pub mod app;
 #[cfg(test)]
 mod architecture_tests;
-pub(crate) mod clipboard;
+pub mod clipboard;
 pub(crate) mod commands;
 pub(crate) mod composer;
 pub(crate) mod dialog;
@@ -32,3 +32,4 @@ pub mod theme;
 pub(crate) mod transcript;
 pub(crate) mod tree;
 pub(crate) mod ui;
+pub mod watch;
