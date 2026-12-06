@@ -1,6 +1,7 @@
 use crate::model::{
-    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
-    SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
+    CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, MuxSnapshot, PaneId, PaneInfo,
+    PaneSnapshot, PaneStatus, Rect, SessionId, SessionInfo, SessionInspection, SessionSnapshot,
+    SplitDirection, WindowId, WindowInfo, WindowSnapshot, layout_rects,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
@@ -13,7 +14,7 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -228,6 +229,7 @@ struct PaneHandle {
     label: RwLock<Option<String>>,
     cwd: Option<String>,
     argv: Vec<String>,
+    spawn: crate::model::SpawnSpec,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -605,6 +607,11 @@ async fn handle_request(
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
         }
+        Request::Snapshot => Ok(Response::Snapshot(mux_snapshot(&state))),
+        Request::Restore { snapshot } => {
+            restore_mux(&state, snapshot)?;
+            Ok(Response::Done)
+        }
     }
 }
 
@@ -614,8 +621,9 @@ fn spawn_process(
     spawn: &crate::wire::SpawnRequest,
     rows: u16,
     cols: u16,
+    pane_id: Option<PaneId>,
 ) -> Result<Arc<PaneHandle>> {
-    let id = PaneId::new();
+    let id = pane_id.unwrap_or_default();
     let pty = native_pty_system()
         .openpty(PtySize {
             rows,
@@ -663,6 +671,12 @@ fn spawn_process(
         label: RwLock::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
         argv: spawn.argv.clone(),
+        spawn: crate::model::SpawnSpec {
+            command: spawn.command_spec(),
+            cwd: spawn.cwd.clone(),
+            keep_open: spawn.keep_open,
+            label: spawn.label.clone(),
+        },
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
@@ -828,7 +842,7 @@ fn new_session(
 ) -> Result<CreatedSession> {
     let session_id = SessionId::new();
     let window_id = WindowId::new();
-    let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
+    let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS, None)?;
     let pane_id = pane.id.clone();
     let window = Window {
         id: window_id.clone(),
@@ -888,6 +902,200 @@ fn list_sessions(state: &Arc<ServerState>) -> Vec<SessionInfo> {
                 .sum(),
         })
         .collect()
+}
+
+fn mux_snapshot(state: &Arc<ServerState>) -> MuxSnapshot {
+    let inner = state.inner.read().unwrap();
+    let mut sessions: Vec<_> = inner.sessions.values().collect();
+    sessions.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+    MuxSnapshot {
+        version: 1,
+        created_at: chrono::Utc::now(),
+        sessions: sessions
+            .into_iter()
+            .map(|session| SessionSnapshot {
+                id: session.id.clone(),
+                label: session.label.clone(),
+                rows: session.rows,
+                cols: session.cols,
+                active_window: session.active_window,
+                windows: session
+                    .windows
+                    .iter()
+                    .map(|window| WindowSnapshot {
+                        id: window.id.clone(),
+                        label: window.label.clone(),
+                        layout: window.layout.clone(),
+                        focused: window.focused.clone(),
+                        zoomed: window.zoomed.clone(),
+                        panes: window
+                            .layout
+                            .pane_ids()
+                            .into_iter()
+                            .filter_map(|pane_id| {
+                                inner.panes.get(&pane_id).map(|pane| {
+                                    let core = pane.core.lock().unwrap();
+                                    PaneSnapshot {
+                                        id: pane.id.clone(),
+                                        spawn: pane.spawn.clone(),
+                                        rows: core.rows,
+                                        cols: core.cols,
+                                    }
+                                })
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn spawn_request_from_spec(spec: &crate::model::SpawnSpec) -> wire::SpawnRequest {
+    wire::SpawnRequest {
+        argv: spec.command.argv.clone(),
+        cwd: spec.cwd.clone(),
+        keep_open: spec.keep_open,
+        shell: spec.command.shell.clone(),
+        shell_none: spec.command.shell_none,
+        interactive: spec.command.interactive,
+        env: spec.command.env.clone(),
+        label: spec.label.clone(),
+    }
+}
+
+fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
+    if snapshot.version != 1 {
+        bail!("unsupported mux snapshot version: {}", snapshot.version);
+    }
+    let mut pane_ids = HashSet::new();
+    {
+        let inner = state.inner.read().unwrap();
+        for session in &snapshot.sessions {
+            if inner.sessions.contains_key(&session.id) {
+                bail!("session already exists: {}", session.id.as_str());
+            }
+            if session.windows.is_empty() {
+                bail!("snapshot session {} has no windows", session.id.as_str());
+            }
+            if session.active_window >= session.windows.len() {
+                bail!(
+                    "snapshot session {} has an invalid active window",
+                    session.id.as_str()
+                );
+            }
+            for window in &session.windows {
+                let layout_ids: HashSet<_> = window.layout.pane_ids().into_iter().collect();
+                let snapshot_ids: HashSet<_> =
+                    window.panes.iter().map(|pane| pane.id.clone()).collect();
+                if layout_ids != snapshot_ids {
+                    bail!(
+                        "snapshot window {} has mismatched pane records",
+                        window.id.as_str()
+                    );
+                }
+                if !layout_ids.contains(&window.focused) {
+                    bail!(
+                        "snapshot window {} has an invalid focused pane",
+                        window.id.as_str()
+                    );
+                }
+                if window
+                    .zoomed
+                    .as_ref()
+                    .is_some_and(|pane| !layout_ids.contains(pane))
+                {
+                    bail!(
+                        "snapshot window {} has an invalid zoomed pane",
+                        window.id.as_str()
+                    );
+                }
+                for pane in &window.panes {
+                    if !pane_ids.insert(pane.id.clone()) || inner.panes.contains_key(&pane.id) {
+                        bail!(
+                            "snapshot pane is duplicated or already exists: {}",
+                            pane.id.as_str()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for session_snapshot in snapshot.sessions {
+        let session_id = session_snapshot.id.clone();
+        let mut spawned = Vec::new();
+        for window in &session_snapshot.windows {
+            for pane in &window.panes {
+                let request = spawn_request_from_spec(&pane.spawn);
+                match spawn_process(
+                    state,
+                    &session_id,
+                    &request,
+                    pane.rows.max(1),
+                    pane.cols.max(1),
+                    Some(pane.id.clone()),
+                ) {
+                    Ok(handle) => spawned.push(handle),
+                    Err(error) => {
+                        for handle in spawned {
+                            handle.close();
+                        }
+                        return Err(error).with_context(|| {
+                            format!("could not restore pane {}", pane.id.as_str())
+                        });
+                    }
+                }
+            }
+        }
+        let windows: Vec<_> = session_snapshot
+            .windows
+            .iter()
+            .map(|window| Window {
+                id: window.id.clone(),
+                label: window.label.clone(),
+                layout: window.layout.clone(),
+                focused: window.focused.clone(),
+                zoomed: window.zoomed.clone(),
+            })
+            .collect();
+        {
+            let mut inner = state.inner.write().unwrap();
+            if inner.sessions.contains_key(&session_id) {
+                drop(inner);
+                for handle in spawned {
+                    handle.close();
+                }
+                bail!("session already exists: {}", session_id.as_str());
+            }
+            for handle in spawned {
+                inner.panes.insert(handle.id.clone(), handle);
+            }
+            inner.sessions.insert(
+                session_id.clone(),
+                Session {
+                    id: session_id.clone(),
+                    label: session_snapshot.label,
+                    windows,
+                    active_window: session_snapshot.active_window,
+                    revision: 1,
+                    rows: session_snapshot.rows.max(1),
+                    cols: session_snapshot.cols.max(1),
+                },
+            );
+        }
+        for window in &session_snapshot.windows {
+            resize_window_panes(state, &session_id, &window.id);
+        }
+        state.event_for(
+            "session_created",
+            Some(&session_id),
+            None,
+            None,
+            serde_json::json!({"restored": true}),
+        );
+    }
+    Ok(())
 }
 
 fn matches_id(id: &str, target: &str) -> bool {
@@ -1102,7 +1310,7 @@ fn create_pane(
         bail!("--ratio must be between 1 and 99");
     }
     let session_id = resolve_session(state, session_target.as_deref())?;
-    let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
+    let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS, None)?;
     let pane_id = pane.id.clone();
     let (window_id, revision) = {
         let mut inner = state.inner.write().unwrap();

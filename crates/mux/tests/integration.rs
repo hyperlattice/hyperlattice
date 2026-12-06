@@ -205,3 +205,103 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn snapshot_restores_layouts_and_restarts_shells() {
+    let (_source_temp, source) = server_client().await;
+    let Response::CreatedSession(created) = source
+        .request(Request::NewSession {
+            label: Some("snapshot-source".into()),
+            window_label: Some("main".into()),
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    source
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 40,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let Response::Snapshot(snapshot) = source.request(Request::Snapshot).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(snapshot.version, 1);
+    assert_eq!(snapshot.sessions.len(), 1);
+    assert_eq!(snapshot.sessions[0].windows[0].panes.len(), 2);
+
+    let (_target_temp, target) = server_client().await;
+    target
+        .request(Request::Restore {
+            snapshot: snapshot.clone(),
+        })
+        .await
+        .unwrap();
+    let Response::Session(inspection) = target
+        .request(Request::InspectSession {
+            target: session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspection.session.label.as_deref(), Some("snapshot-source"));
+    assert_eq!(inspection.windows.len(), 1);
+    assert_eq!(inspection.panes.len(), 2);
+
+    let pane = created.pane_ids[0].to_string();
+    target
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo snapshot-restored\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = target
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("snapshot-restored") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restored shell did not answer: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

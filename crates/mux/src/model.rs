@@ -450,6 +450,41 @@ pub struct PaneInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MuxSnapshot {
+    pub version: u16,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub sessions: Vec<SessionSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub id: SessionId,
+    pub label: Option<String>,
+    pub rows: u16,
+    pub cols: u16,
+    pub active_window: usize,
+    pub windows: Vec<WindowSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowSnapshot {
+    pub id: WindowId,
+    pub label: Option<String>,
+    pub layout: Layout,
+    pub focused: PaneId,
+    pub zoomed: Option<PaneId>,
+    pub panes: Vec<PaneSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneSnapshot {
+    pub id: PaneId,
+    pub spawn: SpawnSpec,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInspection {
     pub session: SessionInfo,
     pub active_window: Option<WindowId>,

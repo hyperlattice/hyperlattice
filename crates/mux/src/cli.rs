@@ -93,6 +93,10 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    #[command(about = "Write a portable JSON snapshot of mux sessions and layouts")]
+    Snapshot { output: Option<PathBuf> },
+    #[command(about = "Restore mux sessions and layouts from a JSON snapshot")]
+    Restore { input: PathBuf },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
@@ -492,6 +496,25 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::Snapshot { output } => {
+            let Response::Snapshot(snapshot) = client.request(Request::Snapshot).await? else {
+                bail!("unexpected mux response");
+            };
+            let bytes = serde_json::to_vec_pretty(&snapshot)?;
+            if let Some(output) = output {
+                std::fs::write(output, bytes)?;
+            } else {
+                std::io::stdout().write_all(&bytes)?;
+                std::io::stdout().write_all(b"\n")?;
+            }
+        }
+        MuxCommand::Restore { input } => {
+            let snapshot = serde_json::from_slice(
+                &std::fs::read(&input)
+                    .map_err(|error| eyre!("could not read {}: {error}", input.display()))?,
+            )?;
+            client.request(Request::Restore { snapshot }).await?;
         }
         MuxCommand::Kill { sessions } => {
             client
