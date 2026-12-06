@@ -528,7 +528,12 @@ pub fn capture_json(screen: &vt100::Screen, trim: bool, unwrap: bool) -> serde_j
 
     let mut logical = Vec::<(String, bool, bool)>::new();
     for ((text, wrapped), scrollback) in all {
-        let append = unwrap && logical.last().is_some_and(|(_, wrapped, _)| *wrapped);
+        let append = unwrap
+            && logical
+                .last()
+                .is_some_and(|(_, wrapped, previous_scrollback)| {
+                    *wrapped && *previous_scrollback == scrollback
+                });
         if append {
             let (current, current_wrapped, _) = logical.last_mut().unwrap();
             current.push_str(&text);
@@ -594,6 +599,17 @@ mod tests {
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+    }
+
+    #[test]
+    fn json_unwrap_preserves_scrollback_boundaries() {
+        let mut parser = vt100::Parser::new(1, 3, 10);
+        parser.process(b"abcde");
+        let json = capture_json(parser.screen(), false, true);
+        let rows = json["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{json}");
+        assert_eq!(rows[0]["scrollback"], true);
+        assert_eq!(rows[1]["scrollback"], false);
     }
 
     #[test]
