@@ -583,19 +583,38 @@ async fn transferring_a_window_moves_its_whole_live_layout() {
         panic!("unexpected response");
     };
     let second = split.pane_ids[0].to_string();
+    for _ in 0..2 {
+        client
+            .request(Request::CreatePane {
+                session: Some(source_session.clone()),
+                window: None,
+                anchor: None,
+                direction: None,
+                ratio: 50,
+                new_window: true,
+                focus: true,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap();
+    }
     client
-        .request(Request::CreatePane {
+        .request(Request::Focus {
             session: Some(source_session.clone()),
-            window: None,
-            anchor: None,
-            direction: None,
-            ratio: 50,
-            new_window: true,
-            focus: true,
-            spawn: shell_spawn(),
+            target: "2".into(),
         })
         .await
         .unwrap();
+    let Response::Session(before_transfer) = client
+        .request(Request::InspectSession {
+            target: source_session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let focused_window_id = before_transfer.windows[1].id.to_string();
     client
         .request(Request::Input {
             pane: first.clone(),
@@ -631,7 +650,15 @@ async fn transferring_a_window_moves_its_whole_live_layout() {
     else {
         panic!("unexpected response");
     };
-    assert_eq!(source_inspection.windows.len(), 1);
+    assert_eq!(source_inspection.windows.len(), 2);
+    assert_eq!(
+        source_inspection
+            .windows
+            .iter()
+            .find(|window| window.active)
+            .map(|window| window.id.to_string()),
+        Some(focused_window_id)
+    );
     assert!(
         !source_inspection
             .panes

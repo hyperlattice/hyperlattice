@@ -1592,7 +1592,9 @@ fn transfer_window_to_session(
                 .get_mut(&source_id)
                 .ok_or_else(|| eyre!("source session not found"))?;
             let window = source.windows.remove(index);
-            if source.active_window >= source.windows.len() {
+            if index < source.active_window {
+                source.active_window -= 1;
+            } else if source.active_window >= source.windows.len() {
                 source.active_window = source.windows.len().saturating_sub(1);
             }
             source.revision += 1;
