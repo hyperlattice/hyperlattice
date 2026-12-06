@@ -567,6 +567,31 @@ command = "true"
         events.last().unwrap()["report"].as_str().unwrap(),
         report_path.to_str().unwrap()
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&report_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let workflow_report = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--json",
+            "--report",
+            spec.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(workflow_report.status.code(), Some(1));
+    assert!(std::fs::read_to_string(&spec).unwrap().contains("[[step]]"));
 }
 
 #[test]

@@ -2,6 +2,7 @@ use chrono::Utc;
 use eyre::{Context as _, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -699,14 +700,24 @@ fn skipped_step(step: &Step) -> StepResult {
     }
 }
 
+fn write_report_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("could not replace report {}", path.display()))?;
+    Ok(())
+}
+
 fn save_report(data: &Path, report: &RunReport, output: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = output {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(report)?)?;
+        write_report_file(path, &serde_json::to_vec_pretty(report)?)?;
         return Ok(path.to_owned());
     }
     let dir = data.join("automation-runs");
@@ -726,9 +737,20 @@ fn save_report(data: &Path, report: &RunReport, output: Option<&Path>) -> Result
         "{}-{slug}.json",
         Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
     ));
-    let bytes = serde_json::to_vec_pretty(report)?;
-    std::fs::write(&path, bytes)?;
+    write_report_file(&path, &serde_json::to_vec_pretty(report)?)?;
     Ok(path)
+}
+
+fn normalized_existing_or_input_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = parent.canonicalize()
+    {
+        return parent.join(file_name);
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
 }
 
 pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
@@ -751,6 +773,11 @@ pub async fn run_file_with_variables(
     report_output: Option<&Path>,
 ) -> Result<i32> {
     let started = Instant::now();
+    if let Some(output) = report_output
+        && normalized_existing_or_input_path(output) == normalized_existing_or_input_path(path)
+    {
+        bail!("automation report path cannot replace the workflow file");
+    }
     let (automation, name) = plan_file(path, variables)?;
     let (step_start, step_end) = selected_step_range(&automation.steps, step_range)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
