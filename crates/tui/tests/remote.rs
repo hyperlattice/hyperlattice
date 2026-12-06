@@ -1130,7 +1130,7 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     std::fs::write(
         bin.join("ssh"),
         format!(
-            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *'nohup sh -c'*) printf '12345\\n' ;;\n  *'kill -0'*) printf 'running\\n' ;;\nesac\n",
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *'nohup sh'*) printf '12345\\n' ;;\n  *'kill -0'*) printf 'running\\n' ;;\nesac\n",
             log.display()
         ),
     )
@@ -1197,10 +1197,19 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "running\n");
     assert_eq!(run(&["job-log", "builder", &job]).status.code(), Some(0));
     assert_eq!(run(&["job-wait", "builder", &job]).status.code(), Some(0));
+    let rerun = run(&["job-rerun", "builder", &job]);
+    assert_eq!(rerun.status.code(), Some(0));
+    assert!(
+        String::from_utf8(rerun.stdout)
+            .unwrap()
+            .contains("Started remote job")
+    );
     assert_eq!(run(&["job-stop", "builder", &job]).status.code(), Some(0));
 
     let ssh_log = std::fs::read_to_string(&log).unwrap();
-    assert!(ssh_log.contains("nohup sh -c"), "{ssh_log}");
+    assert!(ssh_log.contains("nohup sh"), "{ssh_log}");
+    assert!(ssh_log.contains("run.sh"), "{ssh_log}");
+    assert!(ssh_log.contains("cp "), "{ssh_log}");
     assert!(ssh_log.contains(".hyperlattice/jobs/"), "{ssh_log}");
     assert!(ssh_log.contains("output.log"), "{ssh_log}");
     assert!(ssh_log.contains("kill -0"), "{ssh_log}");

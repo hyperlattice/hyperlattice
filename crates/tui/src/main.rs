@@ -480,6 +480,8 @@ enum RemoteCommand {
     JobStatus { name: String, job: String },
     #[command(about = "Wait for a detached remote job and return its exit status")]
     JobWait { name: String, job: String },
+    #[command(about = "Start another copy of a detached remote job")]
+    JobRerun { name: String, job: String },
     #[command(about = "Stop a detached remote job")]
     JobStop { name: String, job: String },
 }
@@ -1052,6 +1054,14 @@ async fn run_cli(args: Args) -> Result<()> {
                 RemoteCommand::JobWait { name, job } => {
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::job_wait(&item, &job)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::JobRerun { name, job } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let (code, new_job) = remote::job_rerun(&item, &job)?;
+                    if code == 0 {
+                        println!("Started remote job {new_job} from {job}");
+                    }
                     std::process::exit(code);
                 }
                 RemoteCommand::JobStop { name, job } => {

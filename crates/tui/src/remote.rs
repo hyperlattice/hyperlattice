@@ -771,6 +771,30 @@ pub fn job_wait(remote: &Remote, job: &str) -> Result<i32> {
     run_status(&mut command, "ssh")
 }
 
+pub fn job_rerun(remote: &Remote, job: &str) -> Result<(i32, String)> {
+    validate_job_id(job)?;
+    let new_job = new_job_id();
+    let workspace = remote_path(&remote.path);
+    let source = shell_quote(&job_relative_path(job, "run.sh"));
+    let job_dir = shell_quote(&format!(".hyperlattice/jobs/{new_job}"));
+    let runner = shell_quote(&job_relative_path(&new_job, "run.sh"));
+    let source_command = shell_quote(&job_relative_path(job, "command"));
+    let command_file = shell_quote(&job_relative_path(&new_job, "command"));
+    let log = shell_quote(&job_relative_path(&new_job, "output.log"));
+    let status = shell_quote(&job_relative_path(&new_job, "status"));
+    let pid_file = shell_quote(&job_relative_path(&new_job, "pid"));
+    let script = format!(
+        "cd {workspace} || exit 1\ntest -f {source} || {{ echo 'remote job has no reusable command' >&2; exit 1; }}\nmkdir -p {job_dir} || exit 1\ncp {source} {runner} || exit 1\ncp {source_command} {command_file} 2>/dev/null || true\nrm -f {log} {status} {pid_file}\nnohup sh {runner} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" > {pid_file}\n"
+    );
+    let mut command = ssh_command(remote);
+    command.arg(script);
+    let output = command.output().with_context(|| "could not start ssh")?;
+    if !output.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    Ok((output.status.code().unwrap_or(1), new_job))
+}
+
 pub fn job_stop(remote: &Remote, job: &str) -> Result<i32> {
     validate_job_id(job)?;
     let pid = job_remote_path(remote, job, "pid");
@@ -827,15 +851,17 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
         let job_dir = shell_quote(&format!(".hyperlattice/jobs/{job}"));
         let log = shell_quote(&job_relative_path(&job, "output.log"));
         let pid_file = shell_quote(&job_relative_path(&job, "pid"));
+        let command_file = shell_quote(&job_relative_path(&job, "command"));
+        let runner = shell_quote(&job_relative_path(&job, "run.sh"));
         let shell_command = format!("{env}{joined}");
-        let status_file = shell_quote(&job_relative_path(&job, "status"));
-        let job_command = format!(
-            "{shell_command}\ncode=$?\nprintf '%s\\n' \"$code\" > {status_file}\nexit \"$code\""
+        let runner_content = format!(
+            "#!/bin/sh\n{shell_command}\ncode=$?\nprintf '%s\\n' \"$code\" > \"$(dirname \"$0\")/status\"\nexit \"$code\"\n"
         );
         let script = format!(
-            "cd {workspace} || exit 1\nmkdir -p {job_dir} || exit 1\nnohup sh -c {job_command} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
+            "cd {workspace} || exit 1\nmkdir -p {job_dir} || exit 1\nprintf '%s' {runner_content} > {runner} || exit 1\nprintf '%s\\n' {shell_command} > {command_file} || exit 1\nnohup sh {runner} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
             workspace = remote_path(&remote.path),
-            job_command = shell_quote(&job_command),
+            runner_content = shell_quote(&runner_content),
+            shell_command = shell_quote(&shell_command),
         );
         let mut command = ssh_command(remote);
         command.arg(script);
