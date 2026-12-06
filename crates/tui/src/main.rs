@@ -662,28 +662,7 @@ async fn run_cli(args: Args) -> Result<()> {
         }
         Some(CliCommand::Accounts { json, account }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            let workspace = std::env::current_dir().ok();
-            let mut engine = match args.engine {
-                EngineKind::Live => live::spawn(LiveOptions {
-                    data: paths.data.clone(),
-                    adopt: adopt_defaults,
-                    workspace,
-                    scan_history: false,
-                    startup_usage: false,
-                    startup_spend: false,
-                }),
-                EngineKind::Fake => fake::spawn(FakeOptions {
-                    fixture_root: workspace,
-                    ..FakeOptions::default()
-                }),
-            };
-            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
-                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
-                Ok(None) => bail!("engine stopped before startup completed"),
-                Err(_) => bail!("engine startup timed out"),
-            };
-            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let profiles = accounts::Profiles::load(paths.data.clone(), adopt_defaults);
             let wanted = account
                 .as_deref()
                 .map(str::trim)
@@ -694,22 +673,73 @@ async fn run_cli(args: Args) -> Result<()> {
                     || account.display_name().eq_ignore_ascii_case(wanted)
                     || account.provider.slug() == wanted
             };
-            if let Some(wanted) = &wanted
-                && !snapshot
+            let mut rows: Vec<(usize, hl_core::Account)> = Vec::new();
+            if matches!(args.engine, EngineKind::Fake) {
+                let workspace = std::env::current_dir().ok();
+                let mut engine = fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                });
+                let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                    Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                    Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                    Ok(None) => bail!("engine stopped before startup completed"),
+                    Err(_) => bail!("engine startup timed out"),
+                };
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                rows = snapshot
                     .accounts
+                    .into_iter()
+                    .filter(|account| account.identity.is_some())
+                    .filter(|account| {
+                        wanted
+                            .as_ref()
+                            .is_none_or(|wanted| matches(account, wanted))
+                    })
+                    .enumerate()
+                    .collect();
+            } else {
+                let candidates: Vec<_> = profiles
+                    .accounts()
                     .iter()
-                    .any(|account| matches(account, wanted))
-            {
-                bail!("no account matches {}", account.as_deref().unwrap());
+                    .filter_map(|record| profiles.account(record.id, None))
+                    .filter(|account| profiles.credentials_present(account.id))
+                    .filter(|account| {
+                        wanted
+                            .as_ref()
+                            .is_none_or(|wanted| matches(account, wanted))
+                    })
+                    .collect();
+                let mut inspections = tokio::task::JoinSet::new();
+                for (index, account) in candidates.into_iter().enumerate() {
+                    let profiles = profiles.clone();
+                    inspections.spawn(async move {
+                        let inspection = accounts::inspect(&profiles, account.id).await;
+                        (index, account, inspection)
+                    });
+                }
+                while let Some(result) = inspections.join_next().await {
+                    let (index, mut account, inspection) = result?;
+                    match inspection {
+                        accounts::AccountInspection::SignedIn { identity } => {
+                            account.identity = identity;
+                            rows.push((index, account));
+                        }
+                        accounts::AccountInspection::SignedOut => {}
+                        accounts::AccountInspection::Unavailable(_) => rows.push((index, account)),
+                    }
+                }
             }
+            if let Some(wanted) = &wanted
+                && rows.is_empty()
+            {
+                bail!("no connected account matches {}", wanted);
+            }
+            rows.sort_by_key(|(index, _)| *index);
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
-            for account in snapshot.accounts.iter().filter(|account| {
-                wanted
-                    .as_ref()
-                    .is_none_or(|wanted| matches(account, wanted))
-            }) {
+            for (_, account) in rows {
                 let login: Vec<_> = if account.login.is_empty() {
                     account.provider.login_methods()
                 } else {

@@ -412,6 +412,22 @@ pub fn devin_cli_credentials() -> Option<PathBuf> {
     devin::default_credentials().ok()
 }
 
+pub enum AccountInspection {
+    SignedIn { identity: Option<Identity> },
+    SignedOut,
+    Unavailable(&'static str),
+}
+
+pub async fn inspect(profiles: &Profiles, id: AccountId) -> AccountInspection {
+    match read(profiles, id).await {
+        Ok(reading) => AccountInspection::SignedIn {
+            identity: reading.identity,
+        },
+        Err(Failure::SignedOut) => AccountInspection::SignedOut,
+        Err(Failure::Unavailable(reason)) => AccountInspection::Unavailable(reason),
+    }
+}
+
 pub(crate) async fn read(profiles: &Profiles, id: AccountId) -> Result<Reading, Failure> {
     let Some(record) = profiles.get(id) else {
         return Err(Failure::Unavailable("Account not found"));
