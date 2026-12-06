@@ -151,7 +151,9 @@ pub fn export_history_writer_since(
         newest = Some(newest.map_or(entry.created_at, |newest: DateTime<Utc>| {
             newest.max(entry.created_at)
         }));
-        serde_json::to_writer(&mut writer, &entry).map_err(|error| error.to_string())?;
+        writer
+            .write_all(line.as_bytes())
+            .map_err(|error| error.to_string())?;
         writer.write_all(b"\n").map_err(|error| error.to_string())?;
         count += 1;
     }
@@ -295,10 +297,14 @@ fn merge_imported_entries(
     }
     let mut entries: Vec<_> = by_id.into_values().collect();
     entries.sort_by_key(|entry| entry.created_at);
-    while entries.len() > HISTORY_LIMIT
-        || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
-    {
-        entries.remove(0);
+    let mut total_bytes: usize = entries.iter().map(|entry| entry.text.len()).sum();
+    let mut remove = 0usize;
+    while entries.len() - remove > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+        total_bytes = total_bytes.saturating_sub(entries[remove].text.len());
+        remove += 1;
+    }
+    if remove > 0 {
+        entries.drain(..remove);
     }
     let added = entries.len().saturating_sub(before);
     replace_history(data, &entries)?;
