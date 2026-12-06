@@ -242,6 +242,8 @@ enum CliCommand {
             help = "Override the format inferred from the output extension"
         )]
         format: Option<export::ExportFormat>,
+        #[arg(long, help = "Write gzip-compressed output")]
+        compress: bool,
     },
     #[command(about = "Export imported session transcripts to a folder")]
     ExportAll {
@@ -277,6 +279,8 @@ enum CliCommand {
         pinned: bool,
         #[arg(long, help = "Write a JSON manifest describing the exported sessions")]
         manifest: Option<PathBuf>,
+        #[arg(long, help = "Write gzip-compressed export files")]
+        compress: bool,
     },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
@@ -1184,6 +1188,7 @@ async fn run_cli(args: Args) -> Result<()> {
             tag,
             pinned,
             manifest,
+            compress,
         }) => {
             if tag
                 .iter()
@@ -1332,9 +1337,15 @@ async fn run_cli(args: Args) -> Result<()> {
                     let Some(content) = read_export_cache(&paths.data, &key) else {
                         return (meta.clone(), None);
                     };
-                    let bytes = content.len();
-                    let path = output_dir.join(export::filename(&meta.title, meta.id, format));
-                    let result = std::fs::write(&path, content).map(|()| (path, bytes));
+                    let path = output_dir.join(export::filename_compressed(
+                        &meta.title,
+                        meta.id,
+                        format,
+                        compress,
+                    ));
+                    let result = std::fs::File::create(&path)
+                        .and_then(|file| write_maybe_compressed(file, &content, compress))
+                        .map(|bytes| (path, bytes));
                     (meta.clone(), Some(result))
                 })
                 .collect();
@@ -1401,14 +1412,17 @@ async fn run_cli(args: Args) -> Result<()> {
                                     );
                                     let key = export_cache_key(&meta, format.name());
                                     write_export_cache(&data, &key, &content);
-                                    let bytes = content.len();
-                                    let path = output_dir.join(export::filename(
+                                    let path = output_dir.join(export::filename_compressed(
                                         &meta.title,
                                         session,
                                         format,
+                                        compress,
                                     ));
-                                    std::fs::write(&path, content)
-                                        .map(|()| (path, bytes))
+                                    std::fs::File::create(&path)
+                                        .and_then(|file| {
+                                            write_maybe_compressed(file, &content, compress)
+                                        })
+                                        .map(|bytes| (path, bytes))
                                         .map_err(|error| error.to_string())
                                 }))
                                 .unwrap_or_else(|_| Err("export rendering panicked".into()));
@@ -1461,6 +1475,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     "title": meta.title,
                     "path": path,
                     "format": format.name(),
+                    "compressed": compress,
                     "bytes": bytes,
                 });
                 if manifest.is_some() {
@@ -1500,6 +1515,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     "generated_at": Utc::now(),
                     "output_dir": output_dir,
                     "format": format.name(),
+                    "compressed": compress,
                     "sessions": manifest_sessions,
                 });
                 std::fs::write(&manifest, serde_json::to_vec_pretty(&document)?)?;
@@ -1510,6 +1526,7 @@ async fn run_cli(args: Args) -> Result<()> {
             session,
             output,
             format,
+            compress,
         }) => {
             let last = session == "@last";
             let session = (!last)
@@ -1591,14 +1608,16 @@ async fn run_cli(args: Args) -> Result<()> {
             };
             let _ = engine.commands.send(EngineCommand::Shutdown);
             if output.as_os_str() == "-" {
-                print!("{content}");
+                let stdout = std::io::stdout();
+                write_maybe_compressed(stdout.lock(), &content, compress)?;
             } else {
                 if let Some(parent) = output.parent()
                     && !parent.as_os_str().is_empty()
                 {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&output, content)?;
+                let file = std::fs::File::create(&output)?;
+                write_maybe_compressed(file, &content, compress)?;
                 println!("Exported {} to {}", meta.title, output.display());
             }
             return Ok(());
@@ -1852,6 +1871,25 @@ fn write_session_search_cache(
     entries.sort_unstable();
     for (_, path) in entries.iter().take(entries.len().saturating_sub(32)) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+fn write_maybe_compressed(
+    mut writer: impl std::io::Write,
+    content: &str,
+    compressed: bool,
+) -> std::io::Result<usize> {
+    if compressed {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, content.as_bytes())?;
+        let bytes = encoder.finish()?;
+        std::io::Write::write_all(&mut writer, &bytes)?;
+        std::io::Write::flush(&mut writer)?;
+        Ok(bytes.len())
+    } else {
+        std::io::Write::write_all(&mut writer, content.as_bytes())?;
+        std::io::Write::flush(&mut writer)?;
+        Ok(content.len())
     }
 }
 
