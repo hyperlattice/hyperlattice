@@ -1148,8 +1148,19 @@ impl Screen {
 
     // CSI b
     pub(crate) fn rep(&mut self, count: u16, c: char) {
-        for _ in 0..count {
-            self.text(c);
+        if c.is_ascii() && c >= ' ' && c != '\x7f' {
+            let byte = c as u8;
+            let chunk = [byte; 256];
+            let mut remaining = usize::from(count);
+            while remaining > 0 {
+                let len = remaining.min(chunk.len());
+                self.text_ascii_batch(&chunk[..len]);
+                remaining -= len;
+            }
+        } else {
+            for _ in 0..count {
+                self.text(c);
+            }
         }
     }
 
