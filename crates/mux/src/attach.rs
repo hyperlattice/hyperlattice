@@ -49,6 +49,18 @@ struct MouseTarget {
     terminal_rows: u16,
 }
 
+fn mouse_target(pane: &crate::render::SnapshotPane) -> MouseTarget {
+    MouseTarget {
+        id: pane.id.clone(),
+        rect: pane.rect,
+        focused: pane.focused,
+        mode: pane.mouse_mode,
+        encoding: pane.mouse_encoding,
+        terminal_cols: pane.terminal_cols,
+        terminal_rows: pane.terminal_rows,
+    }
+}
+
 fn pane_at(snapshot: &Snapshot, column: u16, row: u16) -> Option<MouseTarget> {
     snapshot
         .panes
@@ -60,15 +72,16 @@ fn pane_at(snapshot: &Snapshot, column: u16, row: u16) -> Option<MouseTarget> {
                 && row >= pane.rect.y
                 && u32::from(row) < u32::from(pane.rect.y) + u32::from(pane.rect.rows)
         })
-        .map(|pane| MouseTarget {
-            id: pane.id.clone(),
-            rect: pane.rect,
-            focused: pane.focused,
-            mode: pane.mouse_mode,
-            encoding: pane.mouse_encoding,
-            terminal_cols: pane.terminal_cols,
-            terminal_rows: pane.terminal_rows,
-        })
+        .map(mouse_target)
+}
+
+fn refresh_mouse_target(snapshot: &Snapshot, target: &MouseTarget) -> Option<MouseTarget> {
+    snapshot
+        .panes
+        .iter()
+        .find(|pane| pane.id == target.id)
+        .map(mouse_target)
+        .filter(|pane| pane.mode != vt100::MouseProtocolMode::None)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,11 +225,18 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             MouseEventKind::Drag(_) | MouseEventKind::Up(_)
                         );
                         let target = if dragging {
-                            mouse_drag.clone().or(direct)
+                            mouse_drag.clone().and_then(|active| {
+                                latest
+                                    .as_ref()
+                                    .and_then(|snapshot| refresh_mouse_target(snapshot, &active))
+                            })
                         } else {
                             direct
                         };
                         if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                            mouse_drag = None;
+                        }
+                        if dragging && mouse_drag.is_some() && target.is_none() {
                             mouse_drag = None;
                         }
                         if let Some(target) = target {
