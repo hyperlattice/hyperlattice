@@ -1165,15 +1165,17 @@ async fn run_cli(args: Args) -> Result<()> {
                                     } else {
                                         meta.title.clone()
                                     };
-                                    let mut content = export::content_as_owned(
+                                    let events = if redact {
+                                        export::redact_events(events)
+                                    } else {
+                                        events
+                                    };
+                                    let content = export::content_as_owned(
                                         events,
                                         &title,
                                         Some(&meta.cwd),
                                         format,
                                     );
-                                    if redact {
-                                        content = export::redact_secrets(&content);
-                                    }
                                     let key = export_cache_key(&meta, &cache_format);
                                     write_export_cache(&data, &key, &content);
                                     let bytes = content.len();
@@ -1337,10 +1339,12 @@ async fn run_cli(args: Args) -> Result<()> {
                 } else {
                     meta.title.clone()
                 };
-                let mut content = export::content_as_owned(events, &title, Some(&meta.cwd), format);
-                if redact {
-                    content = export::redact_secrets(&content);
-                }
+                let events = if redact {
+                    export::redact_events(events)
+                } else {
+                    events
+                };
+                let content = export::content_as_owned(events, &title, Some(&meta.cwd), format);
                 write_export_cache(&paths.data, &key, &content);
                 prune_cache_files(&paths.data.join("export-cache"), 256);
                 content
