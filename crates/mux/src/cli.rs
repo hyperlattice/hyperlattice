@@ -1,9 +1,9 @@
 use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
-use crate::server::{
-    read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
-};
+use crate::server::{read_server_file, run_server, start_detached};
+#[cfg(unix)]
+use crate::server::{server_executable, server_executable_is_companion};
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
@@ -156,6 +156,13 @@ pub enum MuxCommand {
         #[command(subcommand)]
         command: PaneCommand,
     },
+    #[command(about = "Measure mux server round-trip latency")]
+    Ping {
+        #[arg(long, short, default_value_t = 1)]
+        count: usize,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Manage the multiplexor server")]
     Server {
         #[command(subcommand)]
@@ -188,6 +195,8 @@ pub struct SpawnArgs {
         help = "Label the pane"
     )]
     pub pane_label: Option<String>,
+    #[arg(long, help = "Override this pane's scrollback row limit")]
+    pub scrollback: Option<usize>,
     #[arg(long, help = "Start COMMAND directly instead of through a shell", num_args = 0..=1, require_equals = true, default_missing_value = "none")]
     pub shell_none: Option<String>,
 }
@@ -208,6 +217,7 @@ impl SpawnArgs {
             interactive: self.interactive,
             env: self.env.clone(),
             label: self.pane_label.clone(),
+            scrollback: self.scrollback,
         }
     }
 }
@@ -361,6 +371,19 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         }
     );
     let client = Arc::new(MuxClient::connect_root(&root, autostart).await?);
+    let custom_scrollback = match &command {
+        MuxCommand::New { spawn, .. } => spawn.scrollback.is_some(),
+        MuxCommand::Run { pane, .. } | MuxCommand::Split { pane, .. } => {
+            pane.spawn.scrollback.is_some()
+        }
+        MuxCommand::Window {
+            command: WindowCommand::New { spawn, .. },
+        } => spawn.scrollback.is_some(),
+        _ => false,
+    };
+    if custom_scrollback {
+        require_capability(&client, "pane_scrollback").await?;
+    }
     match command {
         MuxCommand::New {
             label,
@@ -470,9 +493,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             window,
         } => {
             let _ = window;
+            let mut bytes = Vec::new();
             for key in keys {
-                let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
-                input(&client, block.clone(), session.clone(), &bytes).await?;
+                bytes.extend(key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?);
+            }
+            if !bytes.is_empty() {
+                input(&client, block, session, &bytes).await?;
             }
         }
         MuxCommand::Capture {
@@ -601,6 +627,24 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         }
         MuxCommand::Window { command } => window_command(&client, command).await?,
         MuxCommand::Pane { command } => pane_command(&client, command).await?,
+        MuxCommand::Ping { count, json } => {
+            let mut samples = Vec::new();
+            for _ in 0..count {
+                let started = std::time::Instant::now();
+                client.request(Request::Ping).await?;
+                samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"latency_ms": samples}))?
+                );
+            } else {
+                for sample in samples {
+                    println!("mux server rtt: {sample:.3} ms");
+                }
+            }
+        }
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
     }
     Ok(())
@@ -660,6 +704,13 @@ async fn run_or_split(
     Ok(())
 }
 
+const DIRECT_INPUT_MIN_BYTES: usize = 64 * 1024;
+
+fn full_pane_id(value: &str) -> Option<crate::model::PaneId> {
+    value.strip_prefix("pane:")?;
+    value.parse().ok()
+}
+
 async fn input(
     client: &Arc<MuxClient>,
     block: Option<String>,
@@ -670,6 +721,23 @@ async fn input(
         Some(block) => block,
         None => focused_pane(client, session.clone()).await?,
     };
+    if let Some(pane_id) = full_pane_id(&pane) {
+        client.input(&pane_id, bytes).await?;
+        return Ok(());
+    }
+    if bytes.len() >= DIRECT_INPUT_MIN_BYTES {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: pane,
+                session,
+            })
+            .await?
+        else {
+            bail!("unexpected mux response");
+        };
+        client.input(&info.id, bytes).await?;
+        return Ok(());
+    }
     client
         .request(Request::Input {
             pane,
@@ -925,6 +993,27 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
     Ok(())
 }
 
+async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result<()> {
+    let supported = client
+        .request(Request::ServerStatus)
+        .await
+        .ok()
+        .and_then(|response| match response {
+            Response::ServerStatus(status) => Some(status),
+            _ => None,
+        })
+        .is_some_and(|status| {
+            status
+                .capabilities
+                .iter()
+                .any(|available| available == capability)
+        });
+    if !supported {
+        bail!("mux server does not support {capability}; restart the mux server");
+    }
+    Ok(())
+}
+
 fn status_text(status: &PaneStatus) -> String {
     match status {
         PaneStatus::Running => "running".into(),
@@ -982,4 +1071,80 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::run_server;
+    use crate::wire::SpawnRequest;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn large_labelled_input_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        tokio::spawn(run_server(root.clone(), 100));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break Arc::new(client);
+            }
+            assert!(Instant::now() < deadline, "server did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some("large-input".into()),
+                window_label: None,
+                spawn: SpawnRequest {
+                    argv: vec!["/bin/bash".into()],
+                    cwd: None,
+                    keep_open: false,
+                    shell: None,
+                    shell_none: true,
+                    interactive: false,
+                    env: Vec::new(),
+                    label: Some("shell".into()),
+                    scrollback: None,
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let session = created.session_id.to_string();
+        let mut bytes = vec![b'#'; DIRECT_INPUT_MIN_BYTES];
+        bytes.extend_from_slice(b"\necho large-direct-ok\n");
+        input(&client, Some("shell".into()), Some(session.clone()), &bytes)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let Response::Capture(capture) = client
+                .request(Request::Capture {
+                    pane: Some("shell".into()),
+                    session: Some(session.clone()),
+                    window: None,
+                    format: crate::model::CaptureFormat::Text,
+                    trim: true,
+                    unwrap: false,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected response");
+            };
+            let text = base64::engine::general_purpose::STANDARD
+                .decode(&capture.bytes_base64)
+                .unwrap();
+            let text = String::from_utf8_lossy(&text);
+            if text.contains("large-direct-ok") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "capture missing output: {text}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
