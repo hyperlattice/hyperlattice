@@ -115,6 +115,8 @@ pub enum MuxCommand {
         session: Option<String>,
         #[arg(long)]
         all: bool,
+        #[arg(long, help = "Replay recent events before streaming new ones")]
+        replay: bool,
         #[arg(long)]
         json: bool,
     },
@@ -523,11 +525,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             }
             std::process::exit((wait.exit_status.unwrap() % 256 + 256) % 256);
         }
-        MuxCommand::Events { session, all, json } => {
-            client
-                .request(Request::SubscribeEvents { session, all })
-                .await?;
-            let mut events = client.events();
+        MuxCommand::Events {
+            session,
+            all,
+            replay,
+            json,
+        } => {
+            let mut events = client.subscribe_events(session, all, replay).await?;
             while let Ok(event) = events.recv().await {
                 if json {
                     println!("{}", serde_json::to_string(&event)?);

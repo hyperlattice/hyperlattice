@@ -137,6 +137,22 @@ impl MuxClient {
         Ok(())
     }
 
+    pub async fn subscribe_events(
+        &self,
+        session: Option<String>,
+        all: bool,
+        replay: bool,
+    ) -> Result<broadcast::Receiver<Event>> {
+        let receiver = self.events();
+        let request = if replay {
+            crate::wire::Request::SubscribeEventsReplay { session, all }
+        } else {
+            crate::wire::Request::SubscribeEvents { session, all }
+        };
+        self.request(request).await?;
+        Ok(receiver)
+    }
+
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
     }

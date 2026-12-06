@@ -158,6 +158,10 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    SubscribeEventsReplay {
+        session: Option<String>,
+        all: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

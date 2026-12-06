@@ -13,7 +13,7 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -313,6 +313,7 @@ struct Inner {
 pub struct ServerState {
     inner: RwLock<Inner>,
     events: broadcast::Sender<Event>,
+    recent_events: Mutex<VecDeque<Event>>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -335,6 +336,7 @@ impl ServerState {
                 tombstones: HashMap::new(),
             }),
             events,
+            recent_events: Mutex::new(VecDeque::new()),
             shutdown: Arc::new(Notify::new()),
             endpoint,
             token,
@@ -356,7 +358,14 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
-        let _ = self.events.send(event);
+        {
+            let mut recent = self.recent_events.lock().unwrap();
+            if recent.len() == 256 {
+                recent.pop_front();
+            }
+            recent.push_back(event.clone());
+            let _ = self.events.send(event);
+        }
     }
 
     fn status(&self) -> ServerStatus {
@@ -602,7 +611,11 @@ async fn handle_request(
             .await
             .map(Response::Wait),
         Request::SubscribeEvents { session, all } => {
-            subscribe_events(state, session, all, outgoing);
+            subscribe_events(state, session, all, false, outgoing);
+            Ok(Response::EventsSubscribed)
+        }
+        Request::SubscribeEventsReplay { session, all } => {
+            subscribe_events(state, session, all, true, outgoing);
             Ok(Response::EventsSubscribed)
         }
     }
@@ -1755,25 +1768,50 @@ fn target_state(
     None
 }
 
+fn event_matches_subscription(
+    event: &Event,
+    session_filter: Option<&SessionId>,
+    all: bool,
+) -> bool {
+    (all || !event.kind.starts_with("client_"))
+        && session_filter.is_none_or(|session| event.session.as_ref() == Some(session))
+}
+
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
     all: bool,
+    replay: bool,
     outgoing: mpsc::Sender<Frame>,
 ) {
     let session_filter = session.and_then(|target| resolve_session(&state, Some(&target)).ok());
-    let mut events = state.events.subscribe();
+    let (mut events, replayed) = {
+        let recent = state.recent_events.lock().unwrap();
+        let events = state.events.subscribe();
+        let replayed = replay.then(|| {
+            recent
+                .iter()
+                .filter(|event| event_matches_subscription(event, session_filter.as_ref(), all))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        (events, replayed)
+    };
     tokio::spawn(async move {
+        if let Some(replayed) = replayed {
+            for event in replayed {
+                let Ok(frame) = wire::encode_event(&event) else {
+                    continue;
+                };
+                if outgoing.try_send(frame).is_err() {
+                    return;
+                }
+            }
+        }
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    if !all && event.kind.starts_with("client_") {
-                        continue;
-                    }
-                    if session_filter
-                        .as_ref()
-                        .is_some_and(|session| event.session.as_ref() != Some(session))
-                    {
+                    if !event_matches_subscription(&event, session_filter.as_ref(), all) {
                         continue;
                     }
                     let Ok(frame) = wire::encode_event(&event) else {
