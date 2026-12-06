@@ -550,12 +550,12 @@ impl ScrollbackView {
                 continue;
             };
             let from = if line_index == start.line {
-                byte_index_at_display(line, start.col)
+                byte_index_including_display_cell(line, start.col)
             } else {
                 0
             };
             let to = if line_index == end.line {
-                byte_index_at_display(line, end.col.saturating_add(1))
+                byte_index_after_display_cell(line, end.col)
             } else {
                 line.len()
             };
@@ -663,18 +663,39 @@ fn find_forward(view: &ScrollbackView, query: &str, start: usize) -> Option<usiz
         })
 }
 
-fn byte_index_at_display(line: &str, column: usize) -> usize {
+fn byte_index_including_display_cell(line: &str, column: usize) -> usize {
     let mut used = 0;
     for (index, ch) in line.char_indices() {
         let width = display_width(ch);
-        if used >= column && width > 0 {
+        if width == 0 {
+            continue;
+        }
+        if column < used + width {
             return index;
         }
-        if used + width > column {
-            if width > 1 && used < column {
-                return index + ch.len_utf8();
+        used += width;
+    }
+    line.len()
+}
+
+fn byte_index_after_display_cell(line: &str, column: usize) -> usize {
+    let mut chars = line.char_indices().peekable();
+    let mut used = 0;
+    while let Some((index, ch)) = chars.next() {
+        let width = display_width(ch);
+        if width == 0 {
+            continue;
+        }
+        if column < used + width {
+            let mut end = index + ch.len_utf8();
+            while let Some((_, next)) = chars.peek().copied() {
+                if display_width(next) != 0 {
+                    break;
+                }
+                chars.next();
+                end += next.len_utf8();
             }
-            return index;
+            return end;
         }
         used += width;
     }
@@ -819,8 +840,12 @@ fn write_scrollback_line(
         out.write_all(truncate_display(line, cols).as_bytes())?;
         return Ok(());
     };
-    let start = byte_index_at_display(line, start_col);
-    let end = byte_index_at_display(line, end_col).max(start);
+    let start = byte_index_including_display_cell(line, start_col);
+    let end = end_col
+        .checked_sub(1)
+        .map(|last| byte_index_after_display_cell(line, last))
+        .unwrap_or(start)
+        .max(start);
     let prefix = truncate_display(&line[..start], cols);
     out.write_all(prefix.as_bytes())?;
     let used = prefix.chars().map(display_width).sum::<usize>();
@@ -1445,6 +1470,14 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_selection_starting_in_wide_character_includes_it() {
+        let mut view = ScrollbackView::new("a🙂z\n".into());
+        view.begin_selection(TextPosition { line: 0, col: 2 });
+        view.extend_selection(TextPosition { line: 0, col: 3 });
+        assert_eq!(view.selected_text().as_deref(), Some("🙂z"));
+    }
+
+    #[test]
     fn scrollback_selection_includes_wide_characters() {
         let mut view = ScrollbackView::new("a🙂z\n".into());
         view.begin_selection(TextPosition { line: 0, col: 0 });
@@ -1462,7 +1495,7 @@ mod tests {
 
     #[test]
     fn scrollback_display_boundaries_include_combining_marks() {
-        assert_eq!(byte_index_at_display("e\u{301}x", 1), 3);
+        assert_eq!(byte_index_after_display_cell("e\u{301}x", 0), 3);
         assert_eq!(&"e\u{301}x"[..3], "e\u{301}");
     }
 
