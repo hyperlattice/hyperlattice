@@ -273,7 +273,15 @@ async fn synchronized_window_input_reaches_all_panes() {
             else {
                 panic!("unexpected response");
             };
-            if capture.bytes_base64.contains("bXV4LXN5bmMtb2s") {
+            let bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                &capture.bytes_base64,
+            )
+            .unwrap();
+            if bytes
+                .windows(b"mux-sync-ok".len())
+                .any(|window| window == b"mux-sync-ok")
+            {
                 break;
             }
             assert!(Instant::now() < deadline, "synchronized input missing");
