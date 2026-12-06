@@ -4,6 +4,19 @@ use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+fn command_spawn(command: &str) -> SpawnRequest {
+    SpawnRequest {
+        argv: vec!["/bin/bash".into(), "-c".into(), command.into()],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    }
+}
+
 fn shell_spawn() -> SpawnRequest {
     SpawnRequest {
         argv: vec!["/bin/bash".into()],
@@ -211,6 +224,46 @@ async fn wait_any_returns_the_first_finished_target() {
     assert_eq!(result.exit_status, Some(9));
     assert!(!result.timed_out);
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn wait_any_window_targets_ignore_unrelated_pane_events() {
+    let (_temp, client) = server_client().await;
+    let mut windows = Vec::new();
+    for label in ["left", "right"] {
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(label.into()),
+                window_label: None,
+                spawn: command_spawn("sleep 5"),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        windows.push(created.window_id.to_string());
+    }
+    client
+        .request(Request::NewSession {
+            label: Some("unrelated".into()),
+            window_label: None,
+            spawn: command_spawn("exit 3"),
+        })
+        .await
+        .unwrap();
+    let Response::Wait(result) = client
+        .request(Request::WaitAny {
+            targets: windows,
+            session: None,
+            timeout_ms: Some(250),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(result.timed_out);
 }
 
 #[tokio::test]

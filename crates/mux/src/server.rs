@@ -1665,55 +1665,53 @@ async fn wait_targets(
         pending[0].0.clone()
     };
     let timeout_target = targets.join(",");
-    let wait =
-        async {
-            loop {
-                match events.recv().await {
-                    Ok(event) => {
-                        for (kind, status, canonical_target) in &pending {
-                            let matches =
-                                match kind.as_str() {
-                                    "pane" => event.pane.as_ref().is_some_and(|id| {
-                                        matches_id(id.as_str(), canonical_target)
-                                    }),
-                                    "window" => event.window.as_ref().is_some_and(|id| {
-                                        matches_id(id.as_str(), canonical_target)
-                                    }),
-                                    _ => event.session.as_ref().is_some_and(|id| {
-                                        matches_id(id.as_str(), canonical_target)
-                                    }),
-                                };
-                            if matches
-                                && matches!(
-                                    event.kind.as_str(),
-                                    "pane_exited"
-                                        | "pane_closed"
-                                        | "window_closed"
-                                        | "session_destroyed"
-                                )
-                            {
-                                let exit_status = event
-                                    .data
-                                    .get("exit_status")
-                                    .and_then(serde_json::Value::as_i64)
-                                    .map(|code| code as i32)
-                                    .or(*status);
-                                return Ok(WaitResult {
-                                    target: canonical_target.clone(),
-                                    kind: kind.clone(),
-                                    exit_status,
-                                    timed_out: false,
-                                });
-                            }
+    let wait = async {
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    for (kind, status, canonical_target) in &pending {
+                        let matches = match kind.as_str() {
+                            "pane" => event
+                                .pane
+                                .as_ref()
+                                .is_some_and(|id| matches_id(id.as_str(), canonical_target)),
+                            "window" => event
+                                .window
+                                .as_ref()
+                                .is_some_and(|id| matches_id(id.as_str(), canonical_target)),
+                            _ => event
+                                .session
+                                .as_ref()
+                                .is_some_and(|id| matches_id(id.as_str(), canonical_target)),
+                        };
+                        let completion = match kind.as_str() {
+                            "pane" => matches!(event.kind.as_str(), "pane_exited" | "pane_closed"),
+                            "window" => event.kind == "window_closed",
+                            _ => event.kind == "session_destroyed",
+                        };
+                        if matches && completion {
+                            let exit_status = event
+                                .data
+                                .get("exit_status")
+                                .and_then(serde_json::Value::as_i64)
+                                .map(|code| code as i32)
+                                .or(*status);
+                            return Ok(WaitResult {
+                                target: canonical_target.clone(),
+                                kind: kind.clone(),
+                                exit_status,
+                                timed_out: false,
+                            });
                         }
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return Err(eyre!("server event stream closed"));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
                 }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(eyre!("server event stream closed"));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
             }
-        };
+        }
+    };
     if let Some(timeout_ms) = timeout_ms {
         match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait).await {
             Ok(result) => result,
