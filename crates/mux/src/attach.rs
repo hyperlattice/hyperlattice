@@ -240,14 +240,18 @@ async fn cycle_session(client: &Arc<MuxClient>, session: &mut String) -> Result<
     let Response::Sessions(mut sessions) = client.request(Request::ListSessions).await? else {
         bail!("unexpected mux response");
     };
-    if sessions.len() < 2 {
+    if sessions.is_empty() {
         return Ok(());
     }
     sessions.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.as_str().cmp(b.id.as_str())));
     let current = sessions.iter().position(|info| {
         info.id.as_str() == session || info.label.as_deref() == Some(session.as_str())
     });
-    let index = current.map_or(0, |index| (index + 1) % sessions.len());
+    let index = match current {
+        Some(index) if sessions.len() > 1 => (index + 1) % sessions.len(),
+        Some(_) => return Ok(()),
+        None => 0,
+    };
     let target = sessions[index].id.to_string();
     let (cols, rows) = terminal::size()?;
     let Response::Attach(accepted) = client
