@@ -444,6 +444,8 @@ pub struct PaneInfo {
     pub rows: u16,
     pub cols: u16,
     pub output_bytes: u64,
+    pub last_input_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_output_at: Option<chrono::DateTime<chrono::Utc>>,
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub title: Option<String>,

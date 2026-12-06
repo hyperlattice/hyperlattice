@@ -219,6 +219,8 @@ struct PaneCore {
     rows: u16,
     cols: u16,
     output_bytes: u64,
+    last_input_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_output_at: Option<chrono::DateTime<chrono::Utc>>,
     title: Option<String>,
 }
 
@@ -247,6 +249,8 @@ impl PaneHandle {
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
+            last_input_at: core.last_input_at,
+            last_output_at: core.last_output_at,
             cwd: self.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
@@ -260,7 +264,9 @@ impl PaneHandle {
         };
         input
             .send(bytes.to_vec())
-            .map_err(|_| eyre!("pane {} input is closed", self.id))
+            .map_err(|_| eyre!("pane {} input is closed", self.id))?;
+        self.core.lock().unwrap().last_input_at = Some(chrono::Utc::now());
+        Ok(())
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -674,6 +680,8 @@ fn spawn_process(
             rows,
             cols,
             output_bytes: 0,
+            last_input_at: None,
+            last_output_at: None,
             title: None,
         })),
         input: Mutex::new(Some(input.clone())),
@@ -699,6 +707,7 @@ fn spawn_process(
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
+                core.last_output_at = Some(chrono::Utc::now());
                 let callbacks = core.parser.callbacks_mut();
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();

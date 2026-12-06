@@ -119,6 +119,12 @@ async fn session_split_input_capture_resize_and_close() {
     };
     assert_eq!(panes.len(), 2);
     assert!(panes.iter().all(|pane| pane.cols <= 40));
+    let active = panes
+        .iter()
+        .find(|pane| pane.id == created.pane_ids[0])
+        .unwrap();
+    assert!(active.last_input_at.is_some());
+    assert!(active.last_output_at.is_some());
 
     client
         .request(Request::AttachResize {

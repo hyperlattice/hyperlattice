@@ -849,10 +849,10 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             if json {
                 println!("{}", serde_json::to_string_pretty(&panes)?);
             } else {
-                println!("ID\tLABEL\tSTATUS\tSIZE\tWINDOW");
+                println!("ID\tLABEL\tSTATUS\tSIZE\tWINDOW\tOUTPUT-IDLE");
                 for pane in panes {
                     println!(
-                        "{}\t{}\t{}\t{}x{}\t{}",
+                        "{}\t{}\t{}\t{}x{}\t{}\t{}",
                         pane.id.short(),
                         pane.label.unwrap_or_else(|| "-".into()),
                         status_text(&pane.status),
@@ -860,7 +860,8 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                         pane.rows,
                         pane.window
                             .map(|id| id.short().to_owned())
-                            .unwrap_or_else(|| "-".into())
+                            .unwrap_or_else(|| "-".into()),
+                        compact_age(pane.last_output_at)
                     );
                 }
             }
@@ -891,6 +892,18 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("status: {}", status_text(&pane.status));
                 println!("size: {}x{}", pane.cols, pane.rows);
                 println!("output-bytes: {}", pane.output_bytes);
+                println!(
+                    "last-input: {}",
+                    pane.last_input_at
+                        .map(|time| time.to_rfc3339())
+                        .unwrap_or_else(|| "-".into())
+                );
+                println!(
+                    "last-output: {}",
+                    pane.last_output_at
+                        .map(|time| time.to_rfc3339())
+                        .unwrap_or_else(|| "-".into())
+                );
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
                 println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
                 println!("command: {}", pane.command.join(" "));
@@ -903,6 +916,25 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
         }
     }
     Ok(())
+}
+
+fn compact_age(timestamp: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    let Some(timestamp) = timestamp else {
+        return "-".into();
+    };
+    let seconds = chrono::Utc::now()
+        .signed_duration_since(timestamp)
+        .num_seconds()
+        .max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3_600)
+    } else {
+        format!("{}d", seconds / 86_400)
+    }
 }
 
 fn status_text(status: &PaneStatus) -> String {
@@ -962,4 +994,19 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_age;
+
+    #[test]
+    fn compact_age_is_human_readable() {
+        let now = chrono::Utc::now();
+        assert_eq!(compact_age(None), "-");
+        assert_eq!(compact_age(Some(now - chrono::Duration::seconds(4))), "4s");
+        assert_eq!(compact_age(Some(now - chrono::Duration::minutes(3))), "3m");
+        assert_eq!(compact_age(Some(now - chrono::Duration::hours(2))), "2h");
+        assert_eq!(compact_age(Some(now - chrono::Duration::days(5))), "5d");
+    }
 }
