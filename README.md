@@ -1,6 +1,6 @@
 # Hyperlattice
 
-Hyperlattice is a terminal hub for coding agents. It lists your real Codex, Claude Code and Devin chats in one sidebar, shows each chat's history, and tracks usage for every signed-in account, including Alt accounts.
+Hyperlattice is a terminal hub for coding agents. Interactive frames use synchronized terminal output where supported, reducing tearing during rapid updates. It lists your real Codex, Claude Code and Devin chats in one sidebar, shows each chat's history, and tracks usage for every signed-in account, including Alt accounts.
 
 When you send a message, Hyperlattice runs that account's agent in the background and streams the reply into the chat. Type `/cli` to open the chat in the agent's own CLI instead. When you exit the CLI, you come back and the chat shows the new turns.
 

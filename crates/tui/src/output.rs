@@ -12,6 +12,9 @@ use ratatui::layout::{Position, Size};
 use ratatui::style::Modifier;
 use std::io::{self, Write};
 
+const SYNC_START: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
 pub struct BatchBackend<W> {
     writer: W,
     output: Vec<u8>,
@@ -214,6 +217,7 @@ impl<W: Write> Backend for BatchBackend<W> {
     {
         self.output.clear();
         self.text.clear();
+        self.output.extend_from_slice(SYNC_START);
         let output = &mut self.output;
         let text = &mut self.text;
         let mut fg = ratatui::style::Color::Reset;
@@ -267,6 +271,7 @@ impl<W: Write> Backend for BatchBackend<W> {
             SetUnderlineColor(ratatui::crossterm::style::Color::Reset),
             SetAttribute(CrosstermAttribute::Reset),
         )?;
+        output.extend_from_slice(SYNC_END);
         self.writer.write_all(&self.output)
     }
 
@@ -403,8 +408,11 @@ mod tests {
         let mut batch = BatchBackend::new(batch_writer.clone());
         batch.draw(content()).unwrap();
 
+        let batch_bytes = batch_writer.0.lock().unwrap().clone();
+        assert!(batch_bytes.starts_with(SYNC_START));
+        assert!(batch_bytes.ends_with(SYNC_END));
         assert_eq!(
-            batch_writer.0.lock().unwrap().as_slice(),
+            &batch_bytes[SYNC_START.len()..batch_bytes.len() - SYNC_END.len()],
             crossterm_writer.0.lock().unwrap().as_slice()
         );
     }
