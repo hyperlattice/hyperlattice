@@ -228,12 +228,18 @@ enum CliCommand {
             help = "Include recent context from another session (repeatable, up to 4)"
         )]
         context: Vec<String>,
+        #[arg(long, help = "Only include context entries matching this text")]
+        context_query: Option<String>,
         #[arg(
             long,
-            requires = "context",
-            help = "Only include context entries matching this text"
+            help = "Maximum total characters of prior-session context (100-100000)"
         )]
-        context_query: Option<String>,
+        context_chars: Option<usize>,
+        #[arg(
+            long,
+            help = "Automatically include up to N recent workspace sessions (1-4)"
+        )]
+        context_recent: Option<usize>,
         #[arg(
             long,
             conflicts_with = "session",
@@ -1336,6 +1342,8 @@ async fn run_cli(args: Args) -> Result<()> {
             session,
             context,
             context_query,
+            context_chars,
+            context_recent,
             last,
             fork,
             worktree,
@@ -1361,6 +1369,12 @@ async fn run_cli(args: Args) -> Result<()> {
                 if prompt.trim().is_empty() {
                     bail!("the prompt is empty");
                 }
+                if (context_query.is_some() || context_chars.is_some())
+                    && context.is_empty()
+                    && context_recent.is_none()
+                {
+                    bail!("--context-query and --context-chars require --context or --context-recent");
+                }
                 let parse_session = |value: String| {
                     value
                         .parse::<SessionId>()
@@ -1385,17 +1399,29 @@ async fn run_cli(args: Args) -> Result<()> {
                     bail!("{} is not a folder", cwd.display());
                 }
                 let attachments = headless::load_attachments(&image, &file)?;
-                Ok((paths, prompt, attachments, cwd, session, context, last, fork))
+                Ok((
+                    paths,
+                    prompt,
+                    attachments,
+                    cwd,
+                    session,
+                    context,
+                    context_recent,
+                    last,
+                    fork,
+                ))
             }
             .await;
-            let (paths, prompt, attachments, cwd, session, context, last, fork) = match prepared {
-                Ok(prepared) => prepared,
-                Err(report) if json => {
-                    let code = headless::emit_result(None, "", Some(&report.to_string()), None)?;
-                    std::process::exit(code);
-                }
-                Err(report) => return Err(report),
-            };
+            let (paths, prompt, attachments, cwd, session, context, context_recent, last, fork) =
+                match prepared {
+                    Ok(prepared) => prepared,
+                    Err(report) if json => {
+                        let code =
+                            headless::emit_result(None, "", Some(&report.to_string()), None)?;
+                        std::process::exit(code);
+                    }
+                    Err(report) => return Err(report),
+                };
             let engine = match args.engine {
                 EngineKind::Live => live::spawn(LiveOptions {
                     data: paths.data.clone(),
@@ -1403,6 +1429,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     workspace: Some(cwd.clone()),
                     scan_history: session.is_some()
                         || !context.is_empty()
+                        || context_recent.is_some()
                         || last
                         || fork.is_some(),
                     startup_usage: false,
@@ -1421,7 +1448,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     attachments,
                     session,
                     context_session: context,
+                    context_recent,
                     context_query,
+                    context_chars,
                     last,
                     fork,
                     worktree,
