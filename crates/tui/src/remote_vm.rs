@@ -46,6 +46,38 @@ pub struct VmSpec {
     pub count: Option<u8>,
 }
 
+pub const EXAMPLE_SPEC: &str = r##"# Hyperlattice cloud VM fleet spec
+image = "lts"
+cpus = 2
+memory = "2G"
+disk = "10G"
+workspace_path = "hyperlattice-workspace"
+count = 1
+timeout_seconds = 90
+# Installs the local Hyperlattice binary; enable only when the host OS and
+# architecture match the Ubuntu VM (or provide a matching bootstrap_script).
+# bootstrap = true
+# identity = "keys/builder"
+# bootstrap_script = "setup.sh"
+# forward_agent = true  # requires passing --forward-agent for confirmation
+packages = ["git", "ripgrep"]
+# networks = ["name=br0"]
+# bridged = true
+"##;
+
+pub fn write_spec(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!("{} exists; pass --force to replace it", path.display());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, EXAMPLE_SPEC)
+        .with_context(|| format!("could not write VM spec {}", path.display()))
+}
+
 pub fn load_spec(path: &Path) -> Result<VmSpec> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("could not read VM spec {}", path.display()))?;
@@ -176,6 +208,7 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         Some(&identity),
         VM_USER,
         options.timeout_seconds,
+        true,
     )?;
     let host = info
         .ipv4
@@ -273,7 +306,7 @@ pub fn clone(
     multipass_status(&["start", name], "start cloned VM")?;
     let user = source_remote.user.as_deref().unwrap_or(VM_USER).to_owned();
     let identity = source_remote.identity.clone();
-    let info = wait_ready(name, identity.as_deref(), &user, timeout_seconds)?;
+    let info = wait_ready(name, identity.as_deref(), &user, timeout_seconds, false)?;
     let host = info
         .ipv4
         .first()
@@ -752,16 +785,23 @@ fn wait_ready(
     identity: Option<&Path>,
     user: &str,
     timeout_seconds: u64,
+    wait_cloud_init: bool,
 ) -> Result<VmInfo> {
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut last_error = "VM is not running yet".to_owned();
+    let mut ssh_ready = false;
     while Instant::now() < deadline {
         match info(name) {
             Ok(info) if info.state == "Running" && !info.ipv4.is_empty() => {
-                if probe_ssh(&info, identity, user) {
-                    return Ok(info);
+                ssh_ready = ssh_ready || probe_ssh(&info, identity, user);
+                if ssh_ready {
+                    if !wait_cloud_init || probe_cloud_init(&info, identity, user) {
+                        return Ok(info);
+                    }
+                    last_error = "VM is running but cloud-init is not finished yet".to_owned();
+                } else {
+                    last_error = "VM is running but SSH is not ready yet".to_owned();
                 }
-                last_error = "VM is running but SSH is not ready yet".to_owned();
             }
             Ok(info) => {
                 last_error = format!("VM state is {}", info.state);
@@ -775,25 +815,49 @@ fn wait_ready(
     bail!("timed out waiting for VM {name}: {last_error}")
 }
 
+fn ssh_probe_args(
+    info: &VmInfo,
+    identity: Option<&Path>,
+    user: &str,
+    remote_command: &str,
+) -> Option<Vec<String>> {
+    let host = info.ipv4.first()?;
+    let mut args = Vec::new();
+    if let Some(identity) = identity {
+        args.push("-i".into());
+        args.push(identity.to_string_lossy().into_owned());
+    }
+    args.extend([
+        "-p".into(),
+        "22".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=3".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        format!("{user}@{host}"),
+        remote_command.into(),
+    ]);
+    Some(args)
+}
+
 fn probe_ssh(info: &VmInfo, identity: Option<&Path>, user: &str) -> bool {
-    let Some(host) = info.ipv4.first() else {
+    let Some(args) = ssh_probe_args(info, identity, user, "true") else {
         return false;
     };
-    let mut command = Command::new(SSH);
-    if let Some(identity) = identity {
-        command.arg("-i").arg(identity);
-    }
-    command
-        .arg("-p")
-        .arg("22")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=3")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg(format!("{user}@{host}"))
-        .arg("true")
+    Command::new(SSH)
+        .args(args)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn probe_cloud_init(info: &VmInfo, identity: Option<&Path>, user: &str) -> bool {
+    let Some(args) = ssh_probe_args(info, identity, user, "cloud-init status --wait") else {
+        return false;
+    };
+    Command::new(SSH)
+        .args(args)
         .output()
         .is_ok_and(|output| output.status.success())
 }
@@ -801,6 +865,25 @@ fn probe_ssh(info: &VmInfo, identity: Option<&Path>, user: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_init_probe_waits_for_completion() {
+        let info = VmInfo {
+            name: "builder".into(),
+            state: "Running".into(),
+            ipv4: vec!["192.0.2.10".into()],
+        };
+        let args = ssh_probe_args(
+            &info,
+            Some(Path::new("/tmp/id_ed25519")),
+            "ubuntu",
+            "cloud-init status --wait",
+        )
+        .unwrap();
+        assert_eq!(args.last(), Some(&"cloud-init status --wait".to_owned()));
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+        assert!(args.iter().any(|arg| arg == "ubuntu@192.0.2.10"));
+    }
 
     #[test]
     fn cloud_init_quotes_public_keys() {
@@ -1033,5 +1116,23 @@ forward_agent = true
         let info = parse_info("builder", output).unwrap();
         assert_eq!(info.state, "Stopped");
         assert!(info.ipv4.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spec_init_tests {
+    use super::*;
+
+    #[test]
+    fn initialized_specs_are_valid_and_force_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.toml");
+        write_spec(&path, false).unwrap();
+        assert!(write_spec(&path, false).is_err());
+        let spec = load_spec(&path).unwrap();
+        assert_eq!(spec.cpus, Some(2));
+        assert_eq!(spec.count, Some(1));
+        assert!(!spec.bootstrap.unwrap_or(false));
+        write_spec(&path, true).unwrap();
     }
 }

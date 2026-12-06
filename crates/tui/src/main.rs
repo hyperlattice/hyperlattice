@@ -452,6 +452,12 @@ enum RemoteCommand {
 
 #[derive(Debug, Subcommand)]
 enum RemoteVmCommand {
+    #[command(about = "Write an example cloud VM TOML spec")]
+    InitSpec {
+        path: PathBuf,
+        #[arg(long, help = "Replace an existing spec file")]
+        force: bool,
+    },
     #[command(about = "Create a Multipass VM and register it as a cloud workspace")]
     Create {
         name: String,
@@ -647,6 +653,10 @@ async fn run_cli(args: Args) -> Result<()> {
             match command {
                 RemoteCommand::Vm { command } => {
                     match command {
+                        RemoteVmCommand::InitSpec { path, force } => {
+                            remote_vm::write_spec(&path, force)?;
+                            println!("Wrote VM spec {}", path.display());
+                        }
                         RemoteVmCommand::Create {
                             name,
                             image,
