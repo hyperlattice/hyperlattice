@@ -807,24 +807,42 @@ impl Grid {
         self.pos.col = self.pos.col.saturating_sub(count);
     }
 
-    pub fn col_tab(&mut self) {
-        self.col_tabs(1);
-    }
-
-    pub fn col_tabs(&mut self, count: u16) {
+    pub fn col_tabs(&mut self, count: u16, tab_stops: &[bool]) {
         if count == 0 {
             return;
         }
-        self.pos.col = ((u32::from(self.pos.col) / 8 + u32::from(count)) * 8) as u16;
+        let mut remaining = count;
+        let start = (usize::from(self.pos.col) + 1).min(tab_stops.len());
+        for col in start..tab_stops.len() {
+            if tab_stops[col] {
+                remaining -= 1;
+                if remaining == 0 {
+                    self.pos.col = col as u16;
+                    self.col_clamp();
+                    return;
+                }
+            }
+        }
+        self.pos.col = self.size.cols.saturating_sub(1);
         self.col_clamp();
     }
 
-    pub fn col_backtabs(&mut self, count: u16) {
+    pub fn col_backtabs(&mut self, count: u16, tab_stops: &[bool]) {
         if count == 0 || self.pos.col == 0 {
             return;
         }
-        let first = u32::from(self.pos.col - 1) / 8 * 8;
-        self.pos.col = first.saturating_sub(u32::from(count - 1) * 8) as u16;
+        let mut remaining = count;
+        let end = usize::from(self.pos.col).min(tab_stops.len());
+        for col in (0..end).rev() {
+            if tab_stops[col] {
+                remaining -= 1;
+                if remaining == 0 {
+                    self.pos.col = col as u16;
+                    return;
+                }
+            }
+        }
+        self.pos.col = 0;
     }
 
     pub fn col_set(&mut self, i: u16) {
@@ -960,3 +978,4 @@ pub struct Pos {
     pub row: u16,
     pub col: u16,
 }
+
