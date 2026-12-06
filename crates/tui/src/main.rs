@@ -1078,9 +1078,7 @@ async fn run_cli(args: Args) -> Result<()> {
             let mut results = std::collections::HashMap::new();
             let mut queue = std::collections::VecDeque::new();
             let stream_sources: std::collections::HashMap<SessionId, history::Source> =
-                if matches!(format, export::ExportFormat::Jsonl)
-                    && matches!(args.engine, EngineKind::Live)
-                {
+                if matches!(args.engine, EngineKind::Live) {
                     let stores = live::history_stores(paths.data.clone(), adopt_defaults);
                     history::scan_cached(&stores, &paths.data.join("history-scan"))
                         .into_iter()
@@ -1311,9 +1309,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 println!("Exported {} to {}", meta.title, output.display());
                 return Ok(());
             }
-            let stream_source = if matches!(format, export::ExportFormat::Jsonl)
-                && matches!(args.engine, EngineKind::Live)
-            {
+            let stream_source = if matches!(args.engine, EngineKind::Live) {
                 find_history_source(&paths, adopt_defaults, meta.id).filter(|source| {
                     matches!(
                         source,
@@ -1336,14 +1332,26 @@ async fn run_cli(args: Args) -> Result<()> {
                             left: &mut out,
                             right: temporary.as_file_mut(),
                         };
-                        stream_jsonl_history(&source, &meta.title, Some(&meta.cwd), &mut tee)?;
+                        stream_transcript_history(
+                            &source,
+                            &meta.title,
+                            Some(&meta.cwd),
+                            format,
+                            &mut tee,
+                        )?;
                         tee.flush()?;
                     }
                     temporary.persist(export_cache_path(&paths.data, &key))?;
                 } else {
                     let file = std::fs::File::create(&output)?;
                     let mut writer = std::io::BufWriter::new(file);
-                    stream_jsonl_history(&source, &meta.title, Some(&meta.cwd), &mut writer)?;
+                    stream_transcript_history(
+                        &source,
+                        &meta.title,
+                        Some(&meta.cwd),
+                        format,
+                        &mut writer,
+                    )?;
                     writer.flush()?;
                     drop(writer);
                     write_export_cache_file(&paths.data, &key, &output);
@@ -1708,10 +1716,14 @@ fn spawn_export_render(
                     write_export_events(events, &meta.title, Some(&meta.cwd), format, &mut writer)
                         .map_err(|error| error.to_string())?
                 }
-                ExportInput::Stream(source) => {
-                    stream_jsonl_history(&source, &meta.title, Some(&meta.cwd), &mut writer)
-                        .map_err(|error| error.to_string())?
-                }
+                ExportInput::Stream(source) => stream_transcript_history(
+                    &source,
+                    &meta.title,
+                    Some(&meta.cwd),
+                    format,
+                    &mut writer,
+                )
+                .map_err(|error| error.to_string())?,
             }
             writer.flush().map_err(|error| error.to_string())?;
             drop(writer);
@@ -1726,13 +1738,16 @@ fn spawn_export_render(
     });
 }
 
-fn stream_jsonl_history<W: Write>(
+fn stream_transcript_history<W: Write>(
     source: &history::Source,
     title: &str,
     cwd: Option<&Path>,
+    format: export::ExportFormat,
     out: W,
 ) -> Result<()> {
-    let mut writer = export::JsonlExportWriter::new(out, title, cwd)?;
+    // Native history parsing emits final tool states, so streaming does not need a pre-pass.
+    let final_tools = std::collections::HashMap::new();
+    let mut writer = export::HistoryExportWriter::new(format, out, title, cwd, &final_tools)?;
     let streamed = history::stream_complete_without_tool_outputs(source, |event| {
         writer.event(event).map_err(history::StreamHistoryError::Io)
     })?;

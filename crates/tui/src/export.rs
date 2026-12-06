@@ -355,6 +355,48 @@ fn write_json_string_content<W: Write>(out: &mut W, text: &str) -> std::io::Resu
     out.write_all(&text.as_bytes()[copied..])
 }
 
+pub enum HistoryExportWriter<'a, W: Write> {
+    Jsonl(JsonlExportWriter<W>),
+    Markdown(MarkdownExportWriter<'a, W>),
+    Html(HtmlExportWriter<'a, W>),
+}
+
+impl<'a, W: Write> HistoryExportWriter<'a, W> {
+    pub fn new(
+        format: ExportFormat,
+        out: W,
+        title: &str,
+        cwd: Option<&Path>,
+        final_tools: &'a HashMap<hl_core::ToolCallId, (String, hl_core::ToolStatus)>,
+    ) -> std::io::Result<Self> {
+        match format {
+            ExportFormat::Jsonl => Ok(Self::Jsonl(JsonlExportWriter::new(out, title, cwd)?)),
+            ExportFormat::Markdown => Ok(Self::Markdown(MarkdownExportWriter::new(
+                out,
+                title,
+                final_tools,
+            )?)),
+            ExportFormat::Html => Ok(Self::Html(HtmlExportWriter::new(out, title, final_tools)?)),
+        }
+    }
+
+    pub fn event(&mut self, event: AgentEvent) -> std::io::Result<()> {
+        match self {
+            Self::Jsonl(writer) => writer.event(event),
+            Self::Markdown(writer) => writer.event(&event),
+            Self::Html(writer) => writer.event(&event),
+        }
+    }
+
+    pub fn finish(self) -> std::io::Result<()> {
+        match self {
+            Self::Jsonl(writer) => writer.finish(),
+            Self::Markdown(writer) => writer.finish(),
+            Self::Html(writer) => writer.finish(),
+        }
+    }
+}
+
 pub fn write_jsonl_as_owned<W: Write>(
     events: Vec<AgentEvent>,
     title: &str,
@@ -368,7 +410,7 @@ pub fn write_jsonl_as_owned<W: Write>(
     writer.finish()
 }
 
-struct MarkdownExportWriter<'a, W: Write> {
+pub struct MarkdownExportWriter<'a, W: Write> {
     out: W,
     open_text: Option<TextRole>,
     tools: HashSet<hl_core::ToolCallId>,
@@ -403,7 +445,7 @@ fn final_markdown_tools(
 }
 
 impl<'a, W: Write> MarkdownExportWriter<'a, W> {
-    fn new(
+    pub fn new(
         out: W,
         title: &str,
         final_tools: &'a HashMap<hl_core::ToolCallId, (String, hl_core::ToolStatus)>,
@@ -443,7 +485,7 @@ impl<'a, W: Write> MarkdownExportWriter<'a, W> {
         self.out.write_all(text.as_bytes())
     }
 
-    fn event(&mut self, event: &AgentEvent) -> std::io::Result<()> {
+    pub fn event(&mut self, event: &AgentEvent) -> std::io::Result<()> {
         match event {
             AgentEvent::UserMessage(text) => {
                 self.plan_in_turn = false;
@@ -522,7 +564,7 @@ impl<'a, W: Write> MarkdownExportWriter<'a, W> {
         }
     }
 
-    fn finish(mut self) -> std::io::Result<()> {
+    pub fn finish(mut self) -> std::io::Result<()> {
         self.finish_text()?;
         self.out.flush()
     }
@@ -553,7 +595,7 @@ fn push_html_escaped_writer<W: Write>(out: &mut W, text: &str) -> std::io::Resul
     out.write_all(&text.as_bytes()[copied..])
 }
 
-struct HtmlExportWriter<'a, W: Write> {
+pub struct HtmlExportWriter<'a, W: Write> {
     out: W,
     open_text: Option<TextRole>,
     tools: HashSet<hl_core::ToolCallId>,
@@ -563,7 +605,7 @@ struct HtmlExportWriter<'a, W: Write> {
 }
 
 impl<'a, W: Write> HtmlExportWriter<'a, W> {
-    fn new(
+    pub fn new(
         out: W,
         title: &str,
         final_tools: &'a HashMap<hl_core::ToolCallId, (String, hl_core::ToolStatus)>,
@@ -615,7 +657,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         push_html_escaped_writer(&mut self.out, text)
     }
 
-    fn event(&mut self, event: &AgentEvent) -> std::io::Result<()> {
+    pub fn event(&mut self, event: &AgentEvent) -> std::io::Result<()> {
         match event {
             AgentEvent::UserMessage(text) => {
                 self.plan_in_turn = false;
@@ -709,7 +751,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         }
     }
 
-    fn finish(mut self) -> std::io::Result<()> {
+    pub fn finish(mut self) -> std::io::Result<()> {
         self.finish_text()?;
         self.out.write_all(b"</body></html>\n")?;
         self.out.flush()
