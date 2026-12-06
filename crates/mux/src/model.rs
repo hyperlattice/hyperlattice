@@ -118,6 +118,21 @@ pub enum SplitAxis {
     Vertical,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutPreset {
+    EvenColumns,
+    EvenRows,
+}
+
+impl LayoutPreset {
+    pub fn axis(self) -> SplitAxis {
+        match self {
+            Self::EvenColumns => SplitAxis::Horizontal,
+            Self::EvenRows => SplitAxis::Vertical,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     Pane(PaneId),
@@ -257,6 +272,22 @@ impl Rect {
     pub fn is_empty(self) -> bool {
         self.cols == 0 || self.rows == 0
     }
+}
+
+pub fn even_layout(panes: &[PaneId], preset: LayoutPreset) -> Option<Layout> {
+    fn chain(panes: &[PaneId], axis: SplitAxis) -> Layout {
+        if panes.len() == 1 {
+            return Layout::Pane(panes[0].clone());
+        }
+        let ratio = (100 / panes.len()).clamp(1, 99) as u8;
+        Layout::Split {
+            axis,
+            ratio,
+            first: Box::new(Layout::Pane(panes[0].clone())),
+            second: Box::new(chain(&panes[1..], axis)),
+        }
+    }
+    (!panes.is_empty()).then(|| chain(panes, preset.axis()))
 }
 
 pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
@@ -532,6 +563,46 @@ mod tests {
             panic!("inner split missing")
         };
         assert_eq!(*inner_ratio, 20);
+    }
+
+    #[test]
+    fn even_column_layout_balances_three_panes() {
+        let panes = vec![PaneId::new(), PaneId::new(), PaneId::new()];
+        let layout = even_layout(&panes, LayoutPreset::EvenColumns).unwrap();
+        assert_eq!(layout.pane_ids(), panes);
+        let rects = layout_rects(
+            &layout,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        assert_eq!(rects.len(), 3);
+        let widths: Vec<_> = rects.iter().map(|(_, rect)| rect.cols).collect();
+        assert!(widths.iter().max().unwrap() - widths.iter().min().unwrap() <= 1);
+        assert!(rects.iter().all(|(_, rect)| rect.rows == 30));
+    }
+
+    #[test]
+    fn even_row_layout_balances_three_panes() {
+        let panes = vec![PaneId::new(), PaneId::new(), PaneId::new()];
+        let layout = even_layout(&panes, LayoutPreset::EvenRows).unwrap();
+        assert_eq!(layout.pane_ids(), panes);
+        let rects = layout_rects(
+            &layout,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        assert_eq!(rects.len(), 3);
+        let heights: Vec<_> = rects.iter().map(|(_, rect)| rect.rows).collect();
+        assert!(heights.iter().max().unwrap() - heights.iter().min().unwrap() <= 1);
+        assert!(rects.iter().all(|(_, rect)| rect.cols == 90));
     }
 
     #[test]
