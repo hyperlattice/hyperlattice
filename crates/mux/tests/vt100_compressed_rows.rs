@@ -80,6 +80,66 @@ fn compressed_rows_resize_without_inventing_styled_cells() {
 }
 
 #[test]
+fn sparse_styled_prefix_resets_to_default_text() {
+    let mut parser = vt100::Parser::new(4, 16, 20);
+    parser.process(b"\x1b[32mok\x1b[0m plain tail");
+
+    assert_eq!(cell(&parser, 0, 0).contents(), "o");
+    assert_eq!(cell(&parser, 0, 0).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 1).contents(), "k");
+    assert_eq!(cell(&parser, 0, 1).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 2).contents(), " ");
+    assert_eq!(cell(&parser, 0, 2).fgcolor(), Color::Default);
+    assert_eq!(cell(&parser, 0, 3).contents(), "p");
+    assert_eq!(cell(&parser, 0, 3).fgcolor(), Color::Default);
+}
+
+#[test]
+fn sparse_midrow_styled_text_survives_scrolling() {
+    let mut parser = vt100::Parser::new(3, 16, 20);
+    parser.process(b"pre \x1b[32mmid\x1b[0m post\r\nnext\r\nthird\r\nfourth");
+
+    assert!(parser.screen().scrollback_rows() >= 1);
+    let first = parser
+        .screen()
+        .scrollback_row_cells(0)
+        .unwrap()
+        .collect::<Vec<_>>();
+    assert_eq!(first[0].contents(), "p");
+    assert_eq!(first[0].fgcolor(), Color::Default);
+    assert_eq!(first[4].contents(), "m");
+    assert_eq!(first[4].fgcolor(), Color::Idx(2));
+    assert_eq!(first[6].contents(), "d");
+    assert_eq!(first[6].fgcolor(), Color::Idx(2));
+    assert_eq!(first[7].contents(), " ");
+    assert_eq!(first[7].fgcolor(), Color::Default);
+    assert_eq!(first[8].contents(), "p");
+    assert_eq!(first[8].fgcolor(), Color::Default);
+}
+
+#[test]
+fn disjoint_same_style_writes_keep_default_gap() {
+    let mut parser = vt100::Parser::new(4, 16, 20);
+    parser.process(b"\x1b[32mab\x1b[1;8Hcd\x1b[0mef");
+
+    assert_eq!(cell(&parser, 0, 0).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 1).fgcolor(), Color::Idx(2));
+    for col in 2..7 {
+        assert_eq!(
+            cell(&parser, 0, col).fgcolor(),
+            Color::Default,
+            "column {col}"
+        );
+    }
+    assert_eq!(cell(&parser, 0, 7).contents(), "c");
+    assert_eq!(cell(&parser, 0, 7).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 8).contents(), "d");
+    assert_eq!(cell(&parser, 0, 8).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 9).contents(), "e");
+    assert_eq!(cell(&parser, 0, 9).fgcolor(), Color::Default);
+}
+
+#[test]
 fn alternate_screen_and_edit_controls_retain_contents() {
     let mut parser = vt100::Parser::new(5, 12, 20);
     parser.process(b"\x1b[32mmain\x1b[?1049halt\x1b[2K\x1b[1;1Hxy\x1b[?1049l");
