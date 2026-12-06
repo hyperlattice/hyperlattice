@@ -105,6 +105,14 @@ impl Grid {
         self.pos
     }
 
+    pub fn scroll_top(&self) -> u16 {
+        self.scroll_top
+    }
+
+    pub fn origin_mode(&self) -> bool {
+        self.origin_mode
+    }
+
     pub fn set_pos(&mut self, mut pos: Pos) {
         if self.origin_mode {
             pos.row = pos.row.saturating_add(self.scroll_top);

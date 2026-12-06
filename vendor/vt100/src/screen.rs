@@ -539,6 +539,24 @@ impl Screen {
         (pos.row, pos.col)
     }
 
+    /// Returns the cursor position to report for a cursor-position report.
+    ///
+    /// The return value will be (row, col), zero-based, with a pending-wrap
+    /// column clamped to the last visible column and origin-mode rows made
+    /// relative to the scroll region.
+    #[must_use]
+    pub fn cursor_report_position(&self) -> (u16, u16) {
+        let mut pos = self.grid().pos();
+        let size = self.grid().size();
+        if pos.col >= size.cols {
+            pos.col = size.cols.saturating_sub(1);
+        }
+        if self.grid().origin_mode() {
+            pos.row = pos.row.saturating_sub(self.grid().scroll_top());
+        }
+        (pos.row, pos.col)
+    }
+
     /// Returns terminal escape sequences sufficient to set the current
     /// cursor state of the terminal.
     ///
@@ -632,6 +650,12 @@ impl Screen {
     #[must_use]
     pub fn application_cursor(&self) -> bool {
         self.mode(MODE_APPLICATION_CURSOR)
+    }
+
+    /// Returns whether origin mode is enabled.
+    #[must_use]
+    pub fn origin_mode(&self) -> bool {
+        self.grid().origin_mode()
     }
 
     /// Returns whether the terminal should be in hide cursor mode.
