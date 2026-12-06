@@ -460,7 +460,7 @@ fn prewarm_assistant_rows(
     skip: usize,
     stable_items: usize,
 ) -> HashMap<usize, super::MarkdownEntry> {
-    let jobs: Vec<(usize, &str)> = transcript.items[skip..]
+    let jobs: Vec<(usize, std::borrow::Cow<'_, str>)> = transcript.items[skip..]
         .iter()
         .enumerate()
         .filter_map(|(offset, item)| {
@@ -472,12 +472,13 @@ fn prewarm_assistant_rows(
             if streaming || text.len() < 4 * 1024 {
                 return None;
             }
+            let text = text.text();
             let cached = state
                 .markdown_cache
                 .borrow_mut()
                 .lookup((transcript.generation, index), theme, width)
-                .is_some_and(|entry| entry.source.as_ref() == text);
-            (!cached).then_some((index, text.as_str()))
+                .is_some_and(|entry| entry.source.as_ref() == text.as_ref());
+            (!cached).then_some((index, text))
         })
         .collect();
     if jobs.len() < 2 || jobs.iter().map(|(_, text)| text.len()).sum::<usize>() < 96 * 1024 {
@@ -488,7 +489,7 @@ fn prewarm_assistant_rows(
         .map(|(index, text)| {
             let worker = State::default();
             let (rows, stable_len, stable_rows) =
-                markdown_append_rows(&worker, text, theme, width, None);
+                markdown_append_rows(&worker, text.as_ref(), theme, width, None);
             (*index, rows, stable_len, stable_rows)
         })
         .collect();
@@ -498,12 +499,13 @@ fn prewarm_assistant_rows(
             let Item::Assistant(text) = &transcript.items[index] else {
                 return None;
             };
+            let text = text.text();
             Some((
                 index,
                 super::MarkdownEntry {
                     theme: theme.clone(),
                     width,
-                    source: Arc::from(text.as_str()),
+                    source: Arc::from(text.as_ref()),
                     rows: Arc::new(rows),
                     stable_len,
                     stable_rows,
@@ -588,12 +590,13 @@ pub(super) fn rows(
                     if let Some(entry) = prewarmed.get(&index) {
                         rows.extend(entry.rows.iter().cloned());
                     } else {
+                        let text = text.text();
                         rows.extend(
                             markdown_rows(
                                 state,
                                 transcript,
                                 index,
-                                text,
+                                text.as_ref(),
                                 theme,
                                 width,
                                 index + 1 == transcript.items.len() && index >= stable_items,
@@ -607,6 +610,7 @@ pub(super) fn rows(
                     if !state.show_thinking && !state.verbose {
                         continue;
                     }
+                    let text = text.text();
                     plain(
                         &mut rows,
                         &format!("thinking  {text}"),

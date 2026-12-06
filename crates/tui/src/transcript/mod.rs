@@ -56,7 +56,7 @@ impl PartialEq for Transcript {
     }
 }
 
-const SHELL_OUTPUT_COMPRESSION_THRESHOLD: usize = 4096;
+const TEXT_COMPRESSION_THRESHOLD: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub enum CompressedText {
@@ -76,7 +76,7 @@ impl CompressedText {
             }
         }
 
-        if text.len() < SHELL_OUTPUT_COMPRESSION_THRESHOLD {
+        if text.len() < TEXT_COMPRESSION_THRESHOLD {
             inline(&mut text);
             return Self::Inline(text);
         }
@@ -112,12 +112,53 @@ impl CompressedText {
         }
     }
 
+    pub fn push_str(&mut self, delta: &str) {
+        if matches!(self, Self::Compressed { .. }) {
+            let text = self.text().into_owned();
+            *self = Self::Inline(text);
+        }
+        let Self::Inline(text) = self else {
+            return;
+        };
+        text.push_str(delta);
+    }
+
+    pub fn compress(&mut self) {
+        let Self::Inline(text) = self else {
+            return;
+        };
+        if text.len() < TEXT_COMPRESSION_THRESHOLD {
+            return;
+        }
+        let compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        if compressed.len() >= text.len() / 2 {
+            shrink_completed_string(text);
+            return;
+        }
+        let uncompressed_len = text.len();
+        let mut compressed = compressed;
+        compressed.shrink_to_fit();
+        *self = Self::Compressed {
+            data: Arc::new(compressed),
+            uncompressed_len,
+            text_cache: Arc::new(std::sync::OnceLock::new()),
+        };
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Inline(text) => text.len(),
             Self::Compressed {
                 uncompressed_len, ..
             } => *uncompressed_len,
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Inline(text) => text.capacity(),
+            Self::Compressed { data, .. } => data.len(),
         }
     }
 
@@ -166,8 +207,8 @@ impl From<&str> for CompressedText {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User(String),
-    Assistant(String),
-    Thought(String),
+    Assistant(CompressedText),
+    Thought(CompressedText),
     Tool(ToolCall),
     Diff(FileDiff),
     Plan(Vec<PlanItem>),
@@ -284,11 +325,15 @@ impl Transcript {
             AgentEvent::TextItemStarted => {}
             AgentEvent::TextDelta(text) => match self.items.last_mut() {
                 Some(Item::Assistant(existing)) => existing.push_str(text),
-                _ => self.items.push(Item::Assistant(text.clone())),
+                _ => self
+                    .items
+                    .push(Item::Assistant(CompressedText::new(text.clone()))),
             },
             AgentEvent::ThoughtDelta(text) => match self.items.last_mut() {
                 Some(Item::Thought(existing)) => existing.push_str(text),
-                _ => self.items.push(Item::Thought(text.clone())),
+                _ => self
+                    .items
+                    .push(Item::Thought(CompressedText::new(text.clone()))),
             },
             AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
                 Some(existing) => *existing = call.clone(),
@@ -393,7 +438,7 @@ impl Transcript {
                 for item in &mut self.items[turn_start..] {
                     match item {
                         Item::Assistant(text) | Item::Thought(text) => {
-                            shrink_completed_string(text);
+                            text.compress();
                         }
                         _ => {}
                     }
@@ -590,9 +635,12 @@ impl Transcript {
         self.revision += 1;
     }
 
-    pub fn last_assistant_message(&self) -> Option<&str> {
+    pub fn last_assistant_message(&self) -> Option<Cow<'_, str>> {
         self.items.iter().rev().find_map(|item| match item {
-            Item::Assistant(text) if !text.trim().is_empty() => Some(text.as_str()),
+            Item::Assistant(text) => {
+                let text = text.text();
+                (!text.trim().is_empty()).then_some(text)
+            }
             _ => None,
         })
     }
@@ -646,12 +694,12 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 }
                 Item::Assistant(text) => {
                     out.push_str("<div class=\"assistant\"><pre>");
-                    push_html_escaped(&mut out, text);
+                    push_html_escaped(&mut out, text.text().as_ref());
                     out.push_str("</pre></div>\n");
                 }
                 Item::Thought(text) => {
                     out.push_str("<p class=\"thought\">Thinking: ");
-                    push_html_escaped(&mut out, text);
+                    push_html_escaped(&mut out, text.text().as_ref());
                     out.push_str("</p>\n");
                 }
                 Item::Review(result) => {
@@ -720,8 +768,12 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         for item in &self.items {
             let value = match item {
                 Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
-                Item::Assistant(text) => serde_json::json!({ "role": "assistant", "text": text }),
-                Item::Thought(text) => serde_json::json!({ "role": "thought", "text": text }),
+                Item::Assistant(text) => {
+                    serde_json::json!({ "role": "assistant", "text": text.text() })
+                }
+                Item::Thought(text) => {
+                    serde_json::json!({ "role": "thought", "text": text.text() })
+                }
                 Item::Review(result) => {
                     serde_json::json!({ "role": "review", "review": result })
                 }
@@ -946,7 +998,8 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             .items
             .iter()
             .map(|item| match item {
-                Item::User(text) | Item::Assistant(text) | Item::Thought(text) => text.len() + 24,
+                Item::User(text) => text.len() + 24,
+                Item::Assistant(text) | Item::Thought(text) => text.len() + 24,
                 Item::Shell {
                     command, output, ..
                 } => command.len() + output.len() + 48,
@@ -970,12 +1023,12 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 }
                 Item::Assistant(text) => {
                     out.push_str("## Assistant\n\n");
-                    out.push_str(text);
+                    out.push_str(text.text().as_ref());
                     out.push_str("\n\n");
                 }
                 Item::Thought(text) => {
                     out.push_str("> Thinking: ");
-                    out.push_str(text);
+                    out.push_str(text.text().as_ref());
                     out.push_str("\n\n");
                 }
                 Item::Review(result) => {
@@ -2079,12 +2132,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         let preview: String = last
                             .lines()
                             .next()
-                            .unwrap_or(last)
+                            .unwrap_or(&last)
                             .chars()
                             .take(48)
                             .collect();
                         items.push(
-                            picker::Item::new(last.to_owned(), "Last assistant response")
+                            picker::Item::new(last.into_owned(), "Last assistant response")
                                 .detail(preview),
                         );
                     }
@@ -2138,7 +2191,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     })];
                 };
                 return vec![
-                    Action::Effect(Effect::CopyText(text.to_owned())),
+                    Action::Effect(Effect::CopyText(text.into_owned())),
                     Action::Notify(Notice {
                         level: NoticeLevel::Success,
                         text: "Copied last assistant response.".into(),
@@ -3061,7 +3114,7 @@ mod tests {
             .active_transcript()
             .and_then(Transcript::last_assistant_message)
             .unwrap()
-            .to_owned();
+            .into_owned();
 
         crate::testing::type_text(&mut state, "/copy-last");
         let effects = press(&mut state, "enter");
@@ -3143,6 +3196,34 @@ mod tests {
 #[cfg(test)]
 mod turn_memory_tests {
     use super::*;
+
+    #[test]
+    fn turn_end_compresses_large_completed_text_and_preserves_behavior() {
+        let expected = format!(
+            "# Investigation\n\n{}
+```rust\nfn main() {{ println!(\"done\"); }}\n```\n",
+            "Detailed compiler diagnostic with repeated context.\n".repeat(150)
+        );
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::UserMessage("investigate".into()));
+        for chunk in expected.as_bytes().chunks(113) {
+            transcript.apply(&AgentEvent::TextDelta(
+                std::str::from_utf8(chunk).unwrap().to_owned(),
+            ));
+        }
+        transcript.apply(&AgentEvent::ThoughtDelta(
+            "checking compressed transcript behavior".into(),
+        ));
+        transcript.apply(&AgentEvent::TurnEnded(StopReason::EndTurn));
+        let Some(Item::Assistant(text)) = transcript.items.get(1) else {
+            panic!("missing assistant item");
+        };
+        assert!(text.compressed_len().is_some());
+        assert!(text.compressed_len().unwrap() < expected.len() / 2);
+        assert_eq!(transcript.last_assistant_message().unwrap(), expected);
+        assert!(transcript.to_markdown("Demo").contains(&expected));
+        assert!(transcript.to_html("Demo").contains("Investigation"));
+    }
 
     #[test]
     fn turn_end_releases_excess_streaming_capacity() {

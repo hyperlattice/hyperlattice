@@ -1129,7 +1129,7 @@ mod tests {
         ]));
         let items = &model.transcripts[&id].items;
         assert!(items.iter().any(
-            |item| matches!(item, crate::transcript::Item::Assistant(text) if text == "external")
+            |item| matches!(item, crate::transcript::Item::Assistant(text) if text.text() == "external")
         ));
         assert!(items.iter().any(
             |item| matches!(item, crate::transcript::Item::Shell { command, .. } if command == "cargo test")

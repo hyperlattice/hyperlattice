@@ -136,13 +136,16 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                         true,
                     )
                 }
-                Item::Assistant(text) => (
-                    NodeKind::Assistant,
-                    first_line(text, 56),
-                    text.clone(),
-                    false,
-                    false,
-                ),
+                Item::Assistant(text) => {
+                    let text = text.text();
+                    (
+                        NodeKind::Assistant,
+                        first_line(&text, 56),
+                        text.into_owned(),
+                        false,
+                        false,
+                    )
+                }
                 Item::Tool(call) => (
                     NodeKind::Tool,
                     format!("tool: {}", call.title),
@@ -150,13 +153,16 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                     true,
                     false,
                 ),
-                Item::Thought(text) => (
-                    NodeKind::Thought,
-                    format!("thinking: {}", first_line(text, 48)),
-                    text.clone(),
-                    true,
-                    false,
-                ),
+                Item::Thought(text) => {
+                    let text = text.text();
+                    (
+                        NodeKind::Thought,
+                        format!("thinking: {}", first_line(&text, 48)),
+                        text.into_owned(),
+                        true,
+                        false,
+                    )
+                }
                 Item::Compacted { summary, .. } => (
                     NodeKind::Compacted,
                     format!("compacted: {}", first_line(summary, 46)),
