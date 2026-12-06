@@ -106,6 +106,7 @@ hyperlattice cloud run "investigate the flaky test and open a PR" --tag hyperlat
 hyperlattice cloud ls
 hyperlattice cloud status <session-id>
 hyperlattice cloud send <session-id> "use the narrower reproduction first"
+hyperlattice cloud stop <session-id>
 ```
 
 `cloud run` prints the session URL and id, or machine-readable metadata with `--json`; use `-` as the prompt to read it from standard input. `--account` selects a Devin account when more than one is connected, `--title`, `--tag`, `--max-acu`, and `--unlisted` configure the session, and `--wait` follows it until it finishes, expires, or needs attention. `cloud wait` does the same for an existing session, and `cloud send` adds follow-up instructions to a running session.

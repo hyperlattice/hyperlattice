@@ -62,6 +62,12 @@ pub enum CloudCommand {
         #[arg(long, help = "Devin account slug, label, or provider name")]
         account: Option<String>,
     },
+    #[command(about = "Terminate an active cloud session")]
+    Stop {
+        session: String,
+        #[arg(long, help = "Devin account slug, label, or provider name")]
+        account: Option<String>,
+    },
     #[command(about = "Wait for a cloud session to finish, expire, or become blocked")]
     Wait {
         session: String,
@@ -211,6 +217,20 @@ pub async fn run(paths: Paths, adopt: bool, command: CloudCommand) -> Result<()>
                 Some(json!({"message": message})),
             )
             .await?;
+        }
+        CloudCommand::Stop { session, account } => {
+            let account = cloud_account(&paths, adopt, account.as_deref())?;
+            api_request(
+                "DELETE",
+                &format!(
+                    "/v1/sessions/{}",
+                    percent_encode(normalize_session_id(&session))
+                ),
+                &account.credential,
+                None,
+            )
+            .await?;
+            println!("{}", normalize_session_id(&session));
         }
         CloudCommand::Wait {
             session,
