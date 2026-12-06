@@ -1,6 +1,7 @@
 use crate::client::MuxClient;
 use crate::render::{Snapshot, decode_snapshot};
 use crate::wire::{Request, Response, SpawnRequest};
+use base64::Engine as _;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
@@ -51,6 +52,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let Response::Attach(_) = response else {
         bail!("unexpected mux attach response");
     };
+    let mut mux_events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: None,
+            all: false,
+        })
+        .await?;
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
@@ -78,6 +86,27 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         draw(&snapshot)?;
                         latest = Some(snapshot);
                     }
+            }
+            mux_event = mux_events.recv() => {
+                match mux_event {
+                    Ok(event) if event.kind == "clipboard_changed" => {
+                        if event.data.get("len").and_then(|value| value.as_u64()) > Some(0)
+                            && let Ok(Response::Clipboard(contents)) =
+                                client.request(Request::ClipboardGet).await
+                        {
+                            let bytes = base64::Engine::decode(
+                                &base64::engine::general_purpose::STANDARD,
+                                &contents.bytes_base64,
+                            )?;
+                            let mut stdout = std::io::stdout().lock();
+                            stdout.write_all(&host_clipboard_sequence(&bytes))?;
+                            stdout.flush()?;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
             key = events.next() => {
                 match key {
@@ -123,6 +152,15 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     }
     let _ = client.detach().await;
     Ok(())
+}
+
+fn host_clipboard_sequence(bytes: &[u8]) -> Vec<u8> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut sequence = Vec::with_capacity(encoded.len() + 8);
+    sequence.extend_from_slice(b"\x1b]52;c;");
+    sequence.extend_from_slice(encoded.as_bytes());
+    sequence.push(7);
+    sequence
 }
 
 fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
@@ -337,4 +375,14 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_clipboard_sequence;
+
+    #[test]
+    fn host_clipboard_sequence_uses_base64_osc52() {
+        assert_eq!(host_clipboard_sequence(b"hello"), b"\x1b]52;c;aGVsbG8=\x07");
+    }
 }
