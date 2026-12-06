@@ -397,7 +397,7 @@ fn clipboard_history_exports_and_imports_portably() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "Imported 1 clipboard history entries; skipped 0 duplicates.\n"
+        "Imported 1 clipboard history entries; skipped 0 duplicates; replaced 0 entries.\n"
     );
     assert_eq!(
         clipboard(dir.path(), &["paste"], None).stdout,
@@ -409,5 +409,40 @@ fn clipboard_history_exports_and_imports_portably() {
         String::from_utf8(output.stdout)
             .unwrap()
             .contains("Imported 0")
+    );
+}
+
+#[test]
+fn clipboard_import_replace_overwrites_matching_entry_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "original entry"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let backup = dir.path().join("clipboard.jsonl");
+    assert_eq!(
+        clipboard(dir.path(), &["export", backup.to_str().unwrap()], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    std::fs::write(
+        &backup,
+        std::fs::read_to_string(&backup)
+            .unwrap()
+            .replace("original entry", "restored entry"),
+    )
+    .unwrap();
+    let output = clipboard(
+        dir.path(),
+        &["import", backup.to_str().unwrap(), "--replace"],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        clipboard(dir.path(), &["paste"], None).stdout,
+        b"restored entry"
     );
 }

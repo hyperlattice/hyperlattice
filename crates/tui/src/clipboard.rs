@@ -144,10 +144,46 @@ pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, 
     Ok(entries.len())
 }
 
+fn retained_entry_ids(entries: Vec<&ClipboardEntry>) -> std::collections::BTreeSet<String> {
+    let mut entries = entries;
+    entries.sort_by_key(|entry| entry.created_at);
+    let mut bytes = 0usize;
+    let mut keep_start = entries.len();
+    for index in (0..entries.len()).rev() {
+        let next_bytes = bytes.saturating_add(entries[index].text.len());
+        if entries.len() - keep_start + 1 > HISTORY_LIMIT || next_bytes > MAX_HISTORY_BYTES {
+            break;
+        }
+        bytes = next_bytes;
+        keep_start = index;
+    }
+    entries[keep_start..]
+        .iter()
+        .map(|entry| entry.id.as_str().to_owned())
+        .collect()
+}
+
+fn retain_history(mut entries: Vec<ClipboardEntry>) -> Vec<ClipboardEntry> {
+    entries.sort_by_key(|entry| entry.created_at);
+    let mut bytes = 0usize;
+    let mut keep_start = entries.len();
+    for index in (0..entries.len()).rev() {
+        let next_bytes = bytes.saturating_add(entries[index].text.len());
+        if entries.len() - keep_start + 1 > HISTORY_LIMIT || next_bytes > MAX_HISTORY_BYTES {
+            break;
+        }
+        bytes = next_bytes;
+        keep_start = index;
+    }
+    entries.drain(..keep_start);
+    entries
+}
+
 fn plan_import(
     existing: Vec<ClipboardEntry>,
     imported: Vec<ClipboardEntry>,
-) -> (Vec<ClipboardEntry>, usize, usize) {
+    replace: bool,
+) -> (Vec<ClipboardEntry>, usize, usize, usize) {
     let imported_count = imported.len();
     let existing_ids: std::collections::BTreeSet<_> =
         existing.iter().map(|entry| entry.id.clone()).collect();
@@ -155,44 +191,85 @@ fn plan_import(
     for entry in existing {
         by_id.insert(entry.id.clone(), entry);
     }
+    let mut replacement_originals = std::collections::BTreeMap::new();
+    let mut replacement_ids = std::collections::BTreeSet::new();
     for entry in imported {
-        by_id.entry(entry.id.clone()).or_insert(entry);
+        if replace {
+            if let Some(original) = by_id.get(&entry.id) {
+                if *original != entry {
+                    replacement_originals
+                        .entry(entry.id.clone())
+                        .or_insert_with(|| original.clone());
+                    replacement_ids.insert(entry.id.clone());
+                    by_id.insert(entry.id.clone(), entry);
+                }
+            } else {
+                by_id.insert(entry.id.clone(), entry);
+            }
+        } else {
+            by_id.entry(entry.id.clone()).or_insert(entry);
+        }
     }
-    let mut entries: Vec<_> = by_id.into_values().collect();
-    entries.sort_by_key(|entry| entry.created_at);
-    while entries.len() > HISTORY_LIMIT
-        || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
-    {
-        entries.remove(0);
+
+    let first_ids = retained_entry_ids(by_id.values().collect());
+    for id in replacement_ids.clone() {
+        if !first_ids.contains(id.as_str())
+            && let Some(original) = replacement_originals.get(&id)
+        {
+            by_id.insert(id.clone(), original.clone());
+            replacement_ids.remove(&id);
+        }
     }
+
+    let entries = retain_history(by_id.into_values().collect());
+    let final_ids: std::collections::BTreeSet<_> =
+        entries.iter().map(|entry| entry.id.as_str()).collect();
     let added = entries
         .iter()
         .filter(|entry| !existing_ids.contains(&entry.id))
         .count();
-    (entries, added, imported_count.saturating_sub(added))
+    let replaced = replacement_ids
+        .iter()
+        .filter(|id| final_ids.contains(id.as_str()))
+        .count();
+    (
+        entries,
+        added,
+        imported_count.saturating_sub(added + replaced),
+        replaced,
+    )
 }
 
 fn load_import_plan(
     data: &Path,
     input: &Path,
-) -> Result<(Vec<ClipboardEntry>, usize, usize), String> {
+    replace: bool,
+) -> Result<(Vec<ClipboardEntry>, usize, usize, usize), String> {
     if !input.is_file() {
         return Err(format!("{} is not a clipboard export", input.display()));
     }
     let imported = load_history(input);
     let existing = load_history(&history_path(data));
-    Ok(plan_import(existing, imported))
+    Ok(plan_import(existing, imported, replace))
 }
 
-pub fn import_counts(data: &Path, input: &Path) -> Result<(usize, usize), String> {
-    let (_, added, skipped) = load_import_plan(data, input)?;
-    Ok((added, skipped))
+pub fn import_counts(
+    data: &Path,
+    input: &Path,
+    replace: bool,
+) -> Result<(usize, usize, usize), String> {
+    let (_, added, skipped, replaced) = load_import_plan(data, input, replace)?;
+    Ok((added, skipped, replaced))
 }
 
-pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), String> {
-    let (entries, added, skipped) = load_import_plan(data, input)?;
+pub fn import_history(
+    data: &Path,
+    input: &Path,
+    replace: bool,
+) -> Result<(usize, usize, usize), String> {
+    let (entries, added, skipped, replaced) = load_import_plan(data, input, replace)?;
     replace_history(data, &entries)?;
-    Ok((added, skipped))
+    Ok((added, skipped, replaced))
 }
 
 pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>, String> {
@@ -559,11 +636,62 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(import_counts(&data, &input).unwrap(), (0, 1));
-        assert_eq!(import_history(&data, &input).unwrap(), (0, 1));
+        assert_eq!(import_counts(&data, &input, false).unwrap(), (0, 1, 0));
+        assert_eq!(import_history(&data, &input, false).unwrap(), (0, 1, 0));
         let entries = load_history(&history_path(&data));
         assert_eq!(entries.len(), HISTORY_LIMIT);
         assert!(entries.iter().all(|entry| entry.id != "older-import"));
+    }
+
+    #[test]
+    fn oversized_replacement_preserves_the_original_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let input = dir.path().join("backup.jsonl");
+        let now = Utc::now();
+        let target = "x".repeat(512 * 1024);
+        let filler_1m = "y".repeat(1024 * 1024);
+        let filler_512k = "z".repeat(512 * 1024);
+        let mut entries = vec![ClipboardEntry {
+            id: "target".into(),
+            created_at: now,
+            text: target.clone(),
+        }];
+        for index in 0..15 {
+            entries.push(ClipboardEntry {
+                id: format!("large-{index}"),
+                created_at: now + chrono::Duration::seconds(index + 1),
+                text: filler_1m.clone(),
+            });
+        }
+        entries.push(ClipboardEntry {
+            id: "small".into(),
+            created_at: now + chrono::Duration::seconds(16),
+            text: filler_512k,
+        });
+        assert_eq!(
+            entries.iter().map(|entry| entry.text.len()).sum::<usize>(),
+            MAX_HISTORY_BYTES
+        );
+        write_history(&history_path(&data), &entries).unwrap();
+        write_history(
+            &input,
+            &[ClipboardEntry {
+                id: "target".into(),
+                created_at: now,
+                text: "r".repeat(768 * 1024),
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(import_counts(&data, &input, true).unwrap(), (0, 1, 0));
+        assert_eq!(import_history(&data, &input, true).unwrap(), (0, 1, 0));
+        let entries = load_history(&history_path(&data));
+        let target_entry = entries
+            .iter()
+            .find(|entry| entry.id == "target")
+            .expect("original target entry should be retained");
+        assert_eq!(target_entry.text, target);
     }
 
     #[test]
