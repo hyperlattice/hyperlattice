@@ -1902,6 +1902,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
         dirty_version,
         Snapshot {
             revision,
+            session_id: Some(session_id.clone()),
             cols: area.cols,
             rows: area.rows,
             session_label,

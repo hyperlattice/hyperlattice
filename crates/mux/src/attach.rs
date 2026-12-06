@@ -74,6 +74,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     // session would never produce a later version for changed() to observe.
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
+        && current_session_snapshot(&snapshot, &session)
     {
         draw(&snapshot)?;
         latest = Some(snapshot);
@@ -89,7 +90,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 }
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
-                    && let Some(snapshot) = decode_snapshot(&payload) {
+                    && let Some(snapshot) = decode_snapshot(&payload)
+                    && current_session_snapshot(&snapshot, &session) {
                         draw(&snapshot)?;
                         latest = Some(snapshot);
                     }
@@ -150,6 +152,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     }
     let _ = client.detach().await;
     Ok(())
+}
+
+fn current_session_snapshot(snapshot: &Snapshot, session: &str) -> bool {
+    snapshot
+        .session_id
+        .as_ref()
+        .map_or(true, |id| id.as_str() == session)
 }
 
 fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {

@@ -1,4 +1,4 @@
-use crate::model::{PaneId, PaneStatus, Rect};
+use crate::model::{PaneId, PaneStatus, Rect, SessionId};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX1";
@@ -18,6 +18,7 @@ pub struct SnapshotPane {
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub revision: u64,
+    pub session_id: Option<SessionId>,
     pub cols: u16,
     pub rows: u16,
     pub session_label: String,
@@ -54,6 +55,9 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
             out.put_u32_le(row.len() as u32);
             out.extend_from_slice(row);
         }
+    }
+    if let Some(session_id) = &snapshot.session_id {
+        put_string(&mut out, session_id.as_str());
     }
     out.freeze()
 }
@@ -139,8 +143,14 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             rows,
         });
     }
+    let session_id = if bytes.remaining() >= 2 {
+        take_string(&mut bytes).and_then(|id| id.parse().ok())
+    } else {
+        None
+    };
     Some(Snapshot {
         revision,
+        session_id,
         cols,
         rows,
         session_label,
@@ -526,6 +536,7 @@ mod tests {
         };
         let snapshot = Snapshot {
             revision: 7,
+            session_id: Some(SessionId::new()),
             cols: 80,
             rows: 24,
             session_label: "session".into(),
@@ -534,6 +545,7 @@ mod tests {
         };
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.revision, 7);
+        assert_eq!(decoded.session_id, snapshot.session_id);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
     }
