@@ -1292,11 +1292,12 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         inner.panes.get(pane_id).cloned()
     };
     let Some(handle) = handle else { return };
-    let (session_id, window_id) = {
+    let (session_id, window_id, window_closed) = {
         let mut inner = state.inner.write().unwrap();
         let session_id = handle.session.clone();
         let mut window_id = None;
         let mut close_session = false;
+        let mut window_closed = false;
         if let Some(session) = inner.sessions.get_mut(&session_id) {
             let mut remove_window = None;
             for (window_index, window) in session.windows.iter_mut().enumerate() {
@@ -1320,6 +1321,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             if let Some(index) = remove_window {
                 let window = session.windows.remove(index);
                 window_id = Some(window.id.clone());
+                window_closed = true;
                 if session.active_window >= session.windows.len() {
                     session.active_window = session.windows.len().saturating_sub(1);
                 }
@@ -1356,7 +1358,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 serde_json::Value::Null,
             );
         }
-        (session_id, window_id)
+        (session_id, window_id, window_closed)
     };
     if let Some(window_id) = window_id.as_ref() {
         resize_window_panes(state, &session_id, window_id);
@@ -1373,6 +1375,15 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         Some(pane_id),
         serde_json::Value::Null,
     );
+    if window_closed {
+        state.event_for(
+            "window_closed",
+            Some(&session_id),
+            window_id.as_ref(),
+            None,
+            serde_json::Value::Null,
+        );
+    }
 }
 
 fn capture(
@@ -1656,12 +1667,12 @@ async fn wait_target(
                             .as_ref()
                             .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
                     };
-                    if matches
-                        && matches!(
-                            event.kind.as_str(),
-                            "pane_exited" | "pane_closed" | "window_closed" | "session_destroyed"
-                        )
-                    {
+                    let completes = match wait_kind.as_str() {
+                        "pane" => matches!(event.kind.as_str(), "pane_exited" | "pane_closed"),
+                        "window" => event.kind == "window_closed",
+                        _ => event.kind == "session_destroyed",
+                    };
+                    if matches && completes {
                         let exit_status = event
                             .data
                             .get("exit_status")

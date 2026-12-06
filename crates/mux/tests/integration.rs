@@ -268,3 +268,93 @@ async fn pane_exit_events_include_window_and_status() {
         assert!(Instant::now() < deadline, "pane exit event was not emitted");
     }
 }
+
+#[tokio::test]
+async fn keep_open_pane_exit_does_not_finish_window_wait() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.keep_open = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let window = created.window_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"exit 7\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::Wait(wait) = client
+        .request(Request::Wait {
+            target: window,
+            session: Some(session),
+            timeout_ms: Some(300),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(wait.timed_out);
+}
+
+#[tokio::test]
+async fn closing_last_pane_emits_window_closed() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    client
+        .request(Request::CloseWindow {
+            target: created.window_id.to_string(),
+            session: Some(session),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+        if let Ok(Ok(event)) = event
+            && event.kind == "window_closed"
+        {
+            assert_eq!(event.window, Some(created.window_id.clone()));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "window close event was not emitted"
+        );
+    }
+}

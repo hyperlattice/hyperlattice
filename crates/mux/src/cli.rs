@@ -554,6 +554,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                if event.kind == "mux_disconnected" {
+                    bail!("mux server disconnected");
+                }
                 if json {
                     println!("{}", serde_json::to_string(&event)?);
                 } else {
