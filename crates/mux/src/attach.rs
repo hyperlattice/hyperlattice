@@ -675,6 +675,9 @@ fn byte_index_at_display(line: &str, column: usize) -> usize {
             return index;
         }
         if used + width > column {
+            if width > 1 && used < column {
+                return index + ch.len_utf8();
+            }
             return index;
         }
         used += width;
@@ -1433,6 +1436,14 @@ mod tests {
         view.begin_selection(TextPosition { line: 0, col: 2 });
         view.extend_selection(TextPosition { line: 2, col: 4 });
         assert_eq!(view.selected_text().as_deref(), Some("pha\nbeta\ngamma"));
+    }
+
+    #[test]
+    fn scrollback_selection_includes_wide_characters() {
+        let mut view = ScrollbackView::new("a🙂z\n".into());
+        view.begin_selection(TextPosition { line: 0, col: 0 });
+        view.extend_selection(TextPosition { line: 0, col: 1 });
+        assert_eq!(view.selected_text().as_deref(), Some("a🙂"));
     }
 
     #[test]
