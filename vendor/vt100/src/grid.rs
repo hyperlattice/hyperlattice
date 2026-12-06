@@ -751,14 +751,6 @@ impl Grid {
         self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
     }
 
-    pub fn origin_mode(&self) -> bool {
-        self.origin_mode
-    }
-
-    pub fn scroll_top(&self) -> u16 {
-        self.scroll_top
-    }
-
     pub fn scroll_bottom(&self) -> u16 {
         self.scroll_bottom
     }
@@ -796,9 +788,9 @@ impl Grid {
                 let row_cols = self.size.cols;
                 let row = self.drawing_row_mut(row_index).unwrap();
                 let wrapped = row.wrapped();
-                row.erase(col, attrs);
+                row.erase_range(col, col.saturating_add(1), attrs);
                 if width == 2 {
-                    row.erase(col + 1, attrs);
+                    row.erase_range(col + 1, col.saturating_add(2), attrs);
                 }
                 if let Some(fill) = fill.filter(|_| width > 0) {
                     row.get_mut(col).unwrap().set(fill, attrs);

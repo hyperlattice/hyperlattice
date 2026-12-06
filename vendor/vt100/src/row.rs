@@ -1180,7 +1180,7 @@ impl Row {
             RowStorage::RepeatedPlain(byte, cols) => {
                 contents.resize(contents.len() + usize::from(*cols).min(width), *byte);
             }
-            RowStorage::Cells(_) => {
+            RowStorage::Cells(_) | RowStorage::SpannedPlain { .. } => {
                 let mut end = 0;
                 for (index, cell) in self.cells().take(width).enumerate() {
                     if cell.has_contents() || cell.attrs() != &crate::attrs::Attrs::default() {

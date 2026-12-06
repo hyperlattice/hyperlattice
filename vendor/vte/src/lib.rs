@@ -688,7 +688,6 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// The ground state is handled separately since it can only be left using
     /// the escape character (`\x1b`). This allows more efficient parsing by
     /// using SIMD search with [`memchr`].
-    #[inline]
     /// Enter escape state, immediately consuming the first byte for common
     /// string/control sequence introductions. These bytes do not trigger
     /// performer callbacks, so consuming them here preserves parser behavior
