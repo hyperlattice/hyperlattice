@@ -763,8 +763,13 @@ fn count_search_cache(
 
 fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8]) -> Option<bool> {
     const CHUNK: usize = 64 * 1024;
+    let can_match = needle.len() <= remaining;
     let overlap = needle.len().saturating_sub(1);
-    let mut tail = Vec::with_capacity(overlap.saturating_add(CHUNK));
+    let mut tail = if can_match {
+        Vec::with_capacity(overlap.saturating_add(CHUNK))
+    } else {
+        Vec::new()
+    };
     let mut buffer = vec![0; CHUNK.min(remaining)];
     let mut found = needle.is_empty();
     while remaining > 0 {
@@ -774,7 +779,7 @@ fn stream_contains<R: Read>(reader: &mut R, mut remaining: usize, needle: &[u8])
             return None;
         }
         remaining -= read;
-        if !found {
+        if !found && can_match {
             tail.extend_from_slice(&buffer[..read]);
             if memchr::memmem::find(&tail, needle).is_some() {
                 found = true;
@@ -2584,6 +2589,18 @@ mod tests {
 
         let mut cursor = std::io::Cursor::new(&bytes[..1024]);
         assert_eq!(stream_contains(&mut cursor, bytes.len(), needle), None);
+    }
+
+    #[test]
+    fn streamed_search_cache_skips_impossible_needles() {
+        let bytes = vec![b'x'; 128];
+        let needle = vec![b'y'; 4096];
+        let mut cursor = std::io::Cursor::new(&bytes);
+        assert_eq!(
+            stream_contains(&mut cursor, bytes.len(), &needle),
+            Some(false)
+        );
+        assert_eq!(cursor.position(), bytes.len() as u64);
     }
 
     #[test]
