@@ -303,7 +303,7 @@ impl PaneHandle {
                 .next()
                 .expect("reserved input channel capacity")
                 .send(PaneInput::Data {
-                    bytes: bytes.slice(start..end),
+                    bytes: Bytes::copy_from_slice(&bytes[start..end]),
                     _permit: user_permits.split(1).expect("reserved input capacity"),
                 });
         }
