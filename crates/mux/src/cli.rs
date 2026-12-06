@@ -1,6 +1,6 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
+use crate::model::{CaptureFormat, Event, PaneStatus, SplitDirection};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
@@ -117,6 +117,24 @@ pub enum MuxCommand {
         all: bool,
         #[arg(long)]
         json: bool,
+    },
+    #[command(about = "Run a command whenever a multiplexor event occurs")]
+    On {
+        #[arg(help = "Event kind to match; a trailing * matches a prefix")]
+        event: String,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, help = "Exit after running the command once")]
+        once: bool,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            required = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
     },
     #[command(about = "Focus a pane or window")]
     Focus {
@@ -524,10 +542,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             std::process::exit((wait.exit_status.unwrap() % 256 + 256) % 256);
         }
         MuxCommand::Events { session, all, json } => {
+            let mut events = client.events();
             client
                 .request(Request::SubscribeEvents { session, all })
                 .await?;
-            let mut events = client.events();
             while let Ok(event) = events.recv().await {
                 if json {
                     println!("{}", serde_json::to_string(&event)?);
@@ -543,6 +561,15 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
             }
+        }
+        MuxCommand::On {
+            event,
+            session,
+            all,
+            once,
+            command,
+        } => {
+            run_event_automation(&client, &event, session, all, once, &command).await?;
         }
         MuxCommand::Focus { target, session } => {
             client.request(Request::Focus { session, target }).await?;
@@ -698,6 +725,116 @@ async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Resul
         return Ok(pane);
     }
     Err(eyre!("no pane is focused"))
+}
+
+fn automation_event_matches(pattern: &str, kind: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return kind.starts_with(prefix);
+    }
+    pattern == kind
+}
+
+fn automation_shell_quote(value: &str) -> String {
+    if value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'/' | b'.' | b'_' | b'-' | b'=' | b':' | b',' | b'+' | b'%' | b'@'
+            )
+    }) {
+        return value.to_owned();
+    }
+    if cfg!(windows) {
+        format!("\"{}\"", value.replace('"', "\\\""))
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn automation_process(command: &[String], event: &Event) -> Result<tokio::process::Command> {
+    if command.is_empty() {
+        bail!("mux on requires a command");
+    }
+    let joined = command
+        .iter()
+        .map(|arg| automation_shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut process = if cfg!(windows) {
+        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+        let mut process = tokio::process::Command::new(shell);
+        process.arg("/C").arg(joined);
+        process
+    } else {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let mut process = tokio::process::Command::new(shell);
+        process.arg("-c").arg(joined);
+        process
+    };
+    process
+        .env("HL_MUX_EVENT_KIND", &event.kind)
+        .env("HL_MUX_EVENT_AT", event.at.to_rfc3339())
+        .env("HL_MUX_EVENT_DATA", serde_json::to_string(&event.data)?);
+    if let Some(session) = &event.session {
+        process.env("HL_MUX_EVENT_SESSION", session.as_str());
+    }
+    if let Some(window) = &event.window {
+        process.env("HL_MUX_EVENT_WINDOW", window.as_str());
+    }
+    if let Some(pane) = &event.pane {
+        process.env("HL_MUX_EVENT_PANE", pane.as_str());
+    }
+    Ok(process)
+}
+
+async fn run_event_automation(
+    client: &Arc<MuxClient>,
+    pattern: &str,
+    session: Option<String>,
+    all: bool,
+    once: bool,
+    command: &[String],
+) -> Result<()> {
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents { session, all })
+        .await?;
+    while let Ok(event) = events.recv().await {
+        if !automation_event_matches(pattern, &event.kind) {
+            continue;
+        }
+        let mut process = automation_process(command, &event)?;
+        if once {
+            let status = process.spawn()?.wait().await?;
+            if !status.success() {
+                bail!(
+                    "automation command for {} exited with {}",
+                    event.kind,
+                    status
+                );
+            }
+            return Ok(());
+        }
+        let kind = event.kind.clone();
+        match process.spawn() {
+            Ok(mut child) => {
+                tokio::spawn(async move {
+                    match child.wait().await {
+                        Ok(status) if !status.success() => {
+                            eprintln!("mux automation for {kind} exited with {status}");
+                        }
+                        Err(error) => eprintln!("mux automation for {kind} failed: {error}"),
+                        _ => {}
+                    }
+                });
+            }
+            Err(error) => eprintln!("mux automation for {kind} failed to start: {error}"),
+        }
+    }
+    Ok(())
 }
 
 fn key_bytes(key: &str) -> Option<Vec<u8>> {
@@ -962,4 +1099,48 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PaneId;
+
+    #[test]
+    fn automation_patterns_match_exactly_or_by_trailing_wildcard() {
+        assert!(automation_event_matches("*", "pane_exited"));
+        assert!(automation_event_matches("pane_exited", "pane_exited"));
+        assert!(automation_event_matches("pane_*", "pane_exited"));
+        assert!(!automation_event_matches("pane_*", "window_closed"));
+        assert!(!automation_event_matches("pane_exited", "pane_created"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automation_commands_receive_event_context() {
+        let pane = PaneId::new();
+        let mut event = Event::new("pane_exited");
+        event.pane = Some(pane.clone());
+        event.data = serde_json::json!({"exit_status": 7});
+        let command = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf '%s|%s|%s' \"$HL_MUX_EVENT_KIND\" \"$HL_MUX_EVENT_PANE\" \"$HL_MUX_EVENT_DATA\""
+                .to_string(),
+        ];
+        let output = automation_process(&command, &event)
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "pane_exited|{}|{}",
+                pane.as_str(),
+                serde_json::to_string(&event.data).unwrap()
+            )
+        );
+    }
 }
