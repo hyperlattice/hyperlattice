@@ -1,6 +1,7 @@
 use chrono::Utc;
 use eyre::{Context as _, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -93,6 +94,8 @@ pub struct StepResult {
 pub struct RunReport {
     pub automation: String,
     pub path: PathBuf,
+    #[serde(default)]
+    pub fingerprint: String,
     pub success: bool,
     pub duration_ms: u128,
     pub steps: Vec<StepResult>,
@@ -915,6 +918,20 @@ pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
     .await
 }
 
+fn automation_fingerprint(automation: &Automation) -> Result<String> {
+    let bytes = serde_json::to_vec(automation)?;
+    let digest = Sha256::digest(bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn same_automation_path(recorded: &Path, current: &Path) -> bool {
+    recorded == current
+        || match (recorded.canonicalize(), current.canonicalize()) {
+            (Ok(recorded), Ok(current)) => recorded == current,
+            _ => false,
+        }
+}
+
 pub fn plan_file(path: &Path, variables: &[(String, String)]) -> Result<(Automation, String)> {
     let automation = render_variables(&load(path)?, variables)?;
     let name = automation_name(&automation, path);
@@ -934,6 +951,7 @@ pub async fn run_file_with_variables(
 ) -> Result<i32> {
     let started = Instant::now();
     let (automation, name) = plan_file(path, variables)?;
+    let fingerprint = automation_fingerprint(&automation)?;
     let (mut step_start, step_end) = selected_step_range(&automation.steps, step_range)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let mut results = Vec::new();
@@ -943,12 +961,17 @@ pub async fn run_file_with_variables(
         let prior: RunReport = serde_json::from_slice(&bytes).with_context(|| {
             format!("could not parse resume report {}", resume_report.display())
         })?;
-        if prior.automation != name {
+        if prior.automation != name || !same_automation_path(&prior.path, path) {
             bail!(
-                "resume report is for automation {}, not {}",
+                "resume report is for automation {} at {}, not {} at {}",
                 prior.automation,
-                name
+                prior.path.display(),
+                name,
+                path.display()
             );
+        }
+        if prior.fingerprint.is_empty() || prior.fingerprint != fingerprint {
+            bail!("resume report does not match this automation definition");
         }
         let Some(failed_index) = prior
             .steps
@@ -957,23 +980,25 @@ pub async fn run_file_with_variables(
         else {
             bail!("resume report has no failed step to resume from");
         };
-        let failed_name = &prior.steps[failed_index].name;
-        let Some(resume_index) = automation
-            .steps
-            .iter()
-            .position(|step| step.name == *failed_name)
-        else {
-            bail!("resume report step {failed_name} is not in this automation");
-        };
-        if prior.steps.len() < resume_index
-            || !prior.steps[..resume_index]
+        let mut positions = Vec::new();
+        for prior_step in &prior.steps[..=failed_index] {
+            let Some(position) = automation
+                .steps
                 .iter()
-                .zip(&automation.steps[..resume_index])
-                .all(|(prior, current)| prior.name == current.name)
-        {
+                .position(|step| step.name == prior_step.name)
+            else {
+                bail!(
+                    "resume report step {} is not in this automation",
+                    prior_step.name
+                );
+            };
+            positions.push(position);
+        }
+        if positions.windows(2).any(|pair| pair[0] >= pair[1]) {
             bail!("resume report does not match the automation step order");
         }
-        results.extend(prior.steps[..resume_index].iter().cloned());
+        let resume_index = *positions.last().unwrap();
+        results.extend(prior.steps[..failed_index].iter().cloned());
         step_start = resume_index;
     }
     if json {
@@ -1052,6 +1077,7 @@ pub async fn run_file_with_variables(
     let report = RunReport {
         automation: name,
         path: path.to_owned(),
+        fingerprint,
         success,
         duration_ms: started.elapsed().as_millis(),
         steps: results,
