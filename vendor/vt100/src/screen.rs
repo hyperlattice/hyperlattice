@@ -1107,7 +1107,11 @@ impl Screen {
                     .unwrap();
                 next_cell.clear(crate::attrs::Attrs::default());
                 next_cell.set_wide_continuation(true);
-                self.grid_mut().col_inc(1);
+                if self.autowrap() {
+                    self.grid_mut().col_inc(1);
+                } else {
+                    self.grid_mut().col_inc_clamp(1);
+                }
             }
         }
     }
