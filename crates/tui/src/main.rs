@@ -280,6 +280,10 @@ enum AutomationCommand {
         dry_run: bool,
         #[arg(long = "env", help = "Set a step environment variable as NAME=value")]
         env: Vec<String>,
+        #[arg(long, help = "Start running at a named step")]
+        start_at: Option<String>,
+        #[arg(long, help = "Stop after a named step")]
+        until: Option<String>,
     },
     #[command(about = "Validate an automation file or installed automation name")]
     Validate { automation: String },
@@ -385,6 +389,8 @@ async fn run_cli(args: Args) -> Result<()> {
                     var,
                     dry_run,
                     env,
+                    start_at,
+                    until,
                 } => {
                     let path = automation::automation_path(&paths.config, &name)?;
                     let variables = var
@@ -395,21 +401,29 @@ async fn run_cli(args: Args) -> Result<()> {
                         .iter()
                         .map(|value| automation::parse_env(value))
                         .collect::<Result<Vec<_>>>()?;
+                    let step_range = automation::StepRange {
+                        start_at: start_at.as_deref(),
+                        until: until.as_deref(),
+                    };
                     if dry_run {
                         let (spec, name) = automation::plan_file(&path, &variables)?;
+                        let (step_start, step_end) =
+                            automation::selected_step_range(&spec.steps, step_range)?;
                         if json {
+                            let mut selected = spec.clone();
+                            selected.steps = spec.steps[step_start..step_end].to_vec();
                             println!(
                                 "{}",
                                 serde_json::to_string(&serde_json::json!({
                                     "type": "automation_plan",
                                     "name": name,
                                     "path": path,
-                                    "automation": spec,
+                                    "automation": selected,
                                 }))?
                             );
                         } else {
                             println!("automation	{name}");
-                            for step in &spec.steps {
+                            for step in &spec.steps[step_start..step_end] {
                                 let kind = if step.command.is_some() {
                                     "shell"
                                 } else {
@@ -422,9 +436,10 @@ async fn run_cli(args: Args) -> Result<()> {
                         }
                         return Ok(());
                     }
-                    let code =
-                        automation::run_file_with_variables(&runner, &path, json, &variables, &env)
-                            .await?;
+                    let code = automation::run_file_with_variables(
+                        &runner, &path, json, &variables, &env, step_range,
+                    )
+                    .await?;
                     std::process::exit(code);
                 }
                 AutomationCommand::Validate { automation: name } => {

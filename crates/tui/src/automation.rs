@@ -300,6 +300,40 @@ pub fn render_variables(
     Ok(automation)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepRange<'a> {
+    pub start_at: Option<&'a str>,
+    pub until: Option<&'a str>,
+}
+
+pub fn selected_step_range(steps: &[Step], range: StepRange<'_>) -> Result<(usize, usize)> {
+    let start = range
+        .start_at
+        .map(|name| {
+            steps
+                .iter()
+                .position(|step| step.name == name)
+                .ok_or_else(|| eyre!("no automation step named {name}"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let end = range
+        .until
+        .map(|name| {
+            steps
+                .iter()
+                .position(|step| step.name == name)
+                .map(|position| position + 1)
+                .ok_or_else(|| eyre!("no automation step named {name}"))
+        })
+        .transpose()?
+        .unwrap_or(steps.len());
+    if start >= end {
+        bail!("--start-at must not come after --until");
+    }
+    Ok((start, end))
+}
+
 fn automation_name(automation: &Automation, path: &Path) -> String {
     automation.name.clone().unwrap_or_else(|| {
         path.file_stem()
@@ -602,7 +636,7 @@ fn save_report(data: &Path, report: &RunReport) -> Result<PathBuf> {
 }
 
 pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
-    run_file_with_variables(runner, path, json, &[], &[]).await
+    run_file_with_variables(runner, path, json, &[], &[], StepRange::default()).await
 }
 
 pub fn plan_file(path: &Path, variables: &[(String, String)]) -> Result<(Automation, String)> {
@@ -617,9 +651,11 @@ pub async fn run_file_with_variables(
     json: bool,
     variables: &[(String, String)],
     env: &[(String, String)],
+    step_range: StepRange<'_>,
 ) -> Result<i32> {
     let started = Instant::now();
     let (automation, name) = plan_file(path, variables)?;
+    let (step_start, step_end) = selected_step_range(&automation.steps, step_range)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     if json {
         json_event(&serde_json::json!({
@@ -632,7 +668,10 @@ pub async fn run_file_with_variables(
     }
     let mut failed_before = false;
     let mut results = Vec::new();
-    for step in &automation.steps {
+    for (index, step) in automation.steps.iter().enumerate() {
+        if index < step_start || index >= step_end {
+            continue;
+        }
         let should_run = match step.when {
             When::Always => true,
             When::Success => !failed_before,

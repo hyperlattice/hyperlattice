@@ -175,6 +175,72 @@ prompt = "explain the token refresh"
 }
 
 #[test]
+fn run_can_start_and_stop_at_named_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("range.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "range"
+[[step]]
+name = "one"
+command = "printf one > one.txt"
+[[step]]
+name = "two"
+command = "printf two > two.txt"
+[[step]]
+name = "three"
+command = "printf three > three.txt"
+[[step]]
+name = "four"
+command = "printf four > four.txt"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--json",
+            "--start-at",
+            "two",
+            "--until",
+            "three",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(0));
+    assert!(!dir.path().join("one.txt").exists());
+    assert!(dir.path().join("two.txt").is_file());
+    assert!(dir.path().join("three.txt").is_file());
+    assert!(!dir.path().join("four.txt").exists());
+    let events = json_lines(&run);
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "step_finished")
+        .collect();
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0]["step"]["name"], "two");
+    assert_eq!(finished[1]["step"]["name"], "three");
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(events.last().unwrap()["report"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["steps"].as_array().unwrap().len(), 2);
+
+    let missing = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--start-at", "missing"],
+    );
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8(missing.stderr)
+            .unwrap()
+            .contains("no automation step named missing")
+    );
+}
+
+#[test]
 fn dry_run_prints_the_rendered_plan_without_executing_steps() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("plan.toml");
