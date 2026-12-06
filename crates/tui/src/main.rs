@@ -605,6 +605,12 @@ enum RemoteVmCommand {
         timeout: u64,
         #[arg(long, help = "Only wait for SSH, not first-boot cloud-init completion")]
         skip_cloud_init: bool,
+        #[arg(
+            long,
+            default_value_t = 4,
+            help = "Maximum number of VMs to wait for at once"
+        )]
+        jobs: u8,
         #[arg(long)]
         json: bool,
     },
@@ -959,15 +965,17 @@ async fn run_cli(args: Args) -> Result<()> {
                             names,
                             timeout,
                             skip_cloud_init,
+                            jobs,
                             json,
                         } => {
-                            for (index, name) in names.iter().enumerate() {
-                                let info = remote_vm::wait(
-                                    &paths.config,
-                                    name,
-                                    timeout,
-                                    !skip_cloud_init,
-                                )?;
+                            let infos = remote_vm::wait_many(
+                                &paths.config,
+                                &names,
+                                timeout,
+                                !skip_cloud_init,
+                                jobs,
+                            )?;
+                            for (index, info) in infos.iter().enumerate() {
                                 if json {
                                     println!("{}", serde_json::to_string(&info)?);
                                 } else {

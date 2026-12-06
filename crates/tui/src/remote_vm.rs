@@ -447,6 +447,53 @@ pub fn delete(config: &Path, name: &str, purge: bool) -> Result<bool> {
     remote::remove(config, name)
 }
 
+pub fn wait_many(
+    config: &Path,
+    names: &[String],
+    timeout_seconds: u64,
+    cloud_init: bool,
+    jobs: u8,
+) -> Result<Vec<VmInfo>> {
+    if names.is_empty() {
+        bail!("pass at least one VM name");
+    }
+    if jobs == 0 {
+        bail!("--jobs must be at least 1");
+    }
+    for name in names {
+        validate_name(name)?;
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(usize::from(jobs).min(names.len()))
+        .build()
+        .context("could not create VM wait worker pool")?;
+    let results: Vec<Result<VmInfo>> = pool.install(|| {
+        names
+            .par_iter()
+            .map(|name| wait(config, name, timeout_seconds, cloud_init))
+            .collect()
+    });
+    let mut infos = Vec::new();
+    let mut errors = Vec::new();
+    for result in results {
+        match result {
+            Ok(info) => infos.push(info),
+            Err(error) => errors.push(error),
+        }
+    }
+    if errors.len() == 1 {
+        return Err(errors.remove(0));
+    }
+    if !errors.is_empty() {
+        let first = errors.remove(0);
+        bail!(
+            "{} VMs failed to become ready; first error: {first}",
+            errors.len() + 1
+        );
+    }
+    Ok(infos)
+}
+
 fn lifecycle_names(names: &[String], action: &str) -> Result<()> {
     if names.is_empty() {
         bail!("pass at least one VM name");
@@ -1060,6 +1107,13 @@ mod tests {
     fn fleet_jobs_must_be_positive() {
         let dir = tempfile::tempdir().unwrap();
         assert!(create_fleet(dir.path(), &create_options(), 1, 0).is_err());
+    }
+
+    #[test]
+    fn parallel_vm_waits_validate_names_and_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(wait_many(dir.path(), &[], 90, true, 1).is_err());
+        assert!(wait_many(dir.path(), &["builder".into()], 90, true, 0).is_err());
     }
 
     #[test]
