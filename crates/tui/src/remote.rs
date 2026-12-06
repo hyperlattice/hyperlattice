@@ -112,6 +112,10 @@ fn remote_path(path: &str) -> String {
 }
 
 fn ssh_command(remote: &Remote) -> Command {
+    ssh_command_with_options(remote, &[])
+}
+
+fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
     let mut command = Command::new(SSH);
     if let Some(port) = remote.port {
         command.arg("-p").arg(port.to_string());
@@ -120,6 +124,7 @@ fn ssh_command(remote: &Remote) -> Command {
         command.arg("-i").arg(identity);
     }
     command.arg("-o").arg("BatchMode=yes");
+    command.args(options);
     command.arg(remote.destination());
     command
 }
@@ -185,6 +190,80 @@ pub fn sync(remote: &Remote, local: &Path, delete: bool) -> Result<i32> {
             remote_path(&remote.path)
         ));
     run_status(&mut command, "rsync")
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DoctorReport {
+    pub local_ssh: bool,
+    pub local_rsync: bool,
+    pub connect: bool,
+    pub workspace: bool,
+    pub remote_rsync: bool,
+}
+
+impl DoctorReport {
+    pub fn healthy(&self) -> bool {
+        self.local_ssh && self.local_rsync && self.connect && self.workspace && self.remote_rsync
+    }
+}
+
+fn quiet_status(command: &mut Command, what: &str) -> Result<i32> {
+    let status = command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .with_context(|| format!("could not start {what}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn local_tool(name: &str, version_arg: &str) -> bool {
+    Command::new(name)
+        .arg(version_arg)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+pub fn doctor(remote: &Remote) -> Result<DoctorReport> {
+    let local_ssh = local_tool(SSH, "-V");
+    let local_rsync = local_tool(RSYNC, "--version");
+    let mut connect = ssh_command(remote);
+    connect.arg("true");
+    let connect = quiet_status(&mut connect, "ssh")? == 0;
+    let workspace = if connect {
+        let mut command = ssh_command(remote);
+        command.arg(format!(
+            "test -d {0} && test -w {0}",
+            remote_path(&remote.path)
+        ));
+        quiet_status(&mut command, "ssh")? == 0
+    } else {
+        false
+    };
+    let remote_rsync = if connect {
+        let mut command = ssh_command(remote);
+        command.arg("command -v rsync >/dev/null 2>&1");
+        quiet_status(&mut command, "ssh")? == 0
+    } else {
+        false
+    };
+    Ok(DoctorReport {
+        local_ssh,
+        local_rsync,
+        connect,
+        workspace,
+        remote_rsync,
+    })
+}
+
+pub fn shell(remote: &Remote) -> Result<i32> {
+    let mut command = ssh_command_with_options(remote, &["-t"]);
+    command.arg(format!(
+        "cd {} && exec ${{SHELL:-/bin/sh}} -l",
+        remote_path(&remote.path)
+    ));
+    run_status(&mut command, "ssh")
 }
 
 pub fn run(
