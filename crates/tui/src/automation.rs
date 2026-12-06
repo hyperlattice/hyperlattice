@@ -508,6 +508,34 @@ fn set_enabled(paths: &Paths, names: &[String], enabled: bool) -> Result<()> {
     store.save(&path)
 }
 
+fn custom_path_args(paths: &Paths, default_paths: bool) -> Vec<(&'static str, PathBuf)> {
+    let defaults = Paths::resolve(None, None, None).ok().map(|paths| {
+        (
+            paths.config.canonicalize().unwrap_or(paths.config),
+            paths.data.canonicalize().unwrap_or(paths.data),
+        )
+    });
+    custom_path_args_for(paths, default_paths, defaults.as_ref())
+}
+
+fn custom_path_args_for(
+    paths: &Paths,
+    default_paths: bool,
+    defaults: Option<&(PathBuf, PathBuf)>,
+) -> Vec<(&'static str, PathBuf)> {
+    if default_paths {
+        return Vec::new();
+    }
+    let mut args = Vec::new();
+    if defaults.is_none_or(|(config, _)| config != &paths.config) {
+        args.push(("--config-dir", paths.config.clone()));
+    }
+    if defaults.is_none_or(|(_, data)| data != &paths.data) {
+        args.push(("--data-dir", paths.data.clone()));
+    }
+    args
+}
+
 fn start_daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> {
     if let Some(pid) = read_pid(paths)
         && pid_alive(pid)
@@ -523,12 +551,8 @@ fn start_daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> 
     let exe = std::env::current_exe()?;
     let mut command = std::process::Command::new(exe);
     command.arg("--engine").arg(engine);
-    if !default_paths {
-        command
-            .arg("--config-dir")
-            .arg(&paths.config)
-            .arg("--data-dir")
-            .arg(&paths.data);
+    for (flag, path) in custom_path_args(paths, default_paths) {
+        command.arg(flag).arg(path);
     }
     command
         .arg("automation")
@@ -737,12 +761,8 @@ async fn execute_automation(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
     );
     command.arg("--engine").arg(engine);
-    if !default_paths {
-        command
-            .arg("--config-dir")
-            .arg(&paths.config)
-            .arg("--data-dir")
-            .arg(&paths.data);
+    for (flag, path) in custom_path_args(paths, default_paths) {
+        command.arg(flag).arg(path);
     }
     command
         .arg("exec")
@@ -949,6 +969,19 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.starts_with("automation-"));
         assert!(automation_branch_name(None, started_at).starts_with("hl-automation-"));
+    }
+
+    #[test]
+    fn custom_path_args_omit_the_default_data_directory() {
+        let paths = Paths {
+            config: PathBuf::from("/tmp/custom-config"),
+            data: PathBuf::from("/tmp/default-data"),
+        };
+        let defaults = (PathBuf::from("/tmp/default-config"), paths.data.clone());
+        assert_eq!(
+            custom_path_args_for(&paths, false, Some(&defaults)),
+            vec![("--config-dir", paths.config.clone())]
+        );
     }
 
 }
