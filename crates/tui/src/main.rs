@@ -8,7 +8,9 @@ use hl_core::{
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
+use hyperlattice::commands::Registry;
 use hyperlattice::headless::{self, Permission as ExecPermission};
+use hyperlattice::keymap::Keymap;
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
@@ -87,6 +89,13 @@ enum CliCommand {
         shell: clap_complete::Shell,
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
+    },
+    #[command(about = "List command palette actions and their configured keybindings")]
+    Commands {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Include internal hidden commands")]
+        all: bool,
     },
     #[command(about = "Export machine-independent settings without credentials")]
     ExportSettings {
@@ -320,6 +329,11 @@ async fn run_cli(args: Args) -> Result<()> {
                     &mut stdout(),
                 )?;
             }
+            return Ok(());
+        }
+        Some(CliCommand::Commands { json, all }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            list_commands(&paths, json, all)?;
             return Ok(());
         }
         Some(CliCommand::ExportSettings { output, force }) => {
@@ -1742,6 +1756,67 @@ fn zsh_quote(path: &Path) -> String {
         .replace('"', "\\\"")
         .replace('$', "\\$")
         .replace('`', "\\`")
+}
+
+fn list_commands(paths: &Paths, json: bool, include_hidden: bool) -> Result<()> {
+    let registry = Registry::builtin();
+    let (keymap, warnings) = Keymap::load(&paths.keybindings());
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    let stdout = stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for spec in registry
+        .specs()
+        .iter()
+        .filter(|spec| include_hidden || spec.listed)
+    {
+        let bindings: Vec<_> = keymap
+            .bindings()
+            .iter()
+            .filter(|binding| binding.command.id == spec.id)
+            .collect();
+        if json {
+            let bindings: Vec<_> = bindings
+                .iter()
+                .map(|binding| {
+                    serde_json::json!({
+                        "key": binding.key.to_string(),
+                        "when": binding.when.as_ref().map(ToString::to_string),
+                        "arg": binding.command.arg,
+                    })
+                })
+                .collect();
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({
+                    "id": spec.id,
+                    "title": spec.title,
+                    "hidden": !spec.listed,
+                    "bindings": bindings,
+                }),
+            )?;
+            writeln!(&mut out)?;
+        } else {
+            let keys = if bindings.is_empty() {
+                "unbound".to_owned()
+            } else {
+                bindings
+                    .iter()
+                    .map(|binding| {
+                        let key = binding.key.to_string();
+                        match &binding.when {
+                            Some(when) => format!("{key} (when {when})"),
+                            None => key,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            writeln!(&mut out, "{}\t{}\t{}", spec.id, spec.title, keys)?;
+        }
+    }
+    Ok(())
 }
 
 fn zsh_completion_block(path: &Path) -> String {

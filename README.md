@@ -56,6 +56,8 @@ Use `hyperlattice setup --check` for the same diagnostics without prompts, and a
 
 Optional shell completions are available with `hyperlattice completion bash` (or `zsh`, `fish`, `powershell`, `elvish`); save the output in your shell's completion directory. Bash, fish and zsh users can install them automatically with `hyperlattice completion bash --install`, `hyperlattice completion fish --install` or `hyperlattice completion zsh --install`.
 
+Use `hyperlattice commands` to inspect palette actions and their configured keybindings without opening the interface, or `hyperlattice commands --json` from automation. Add `--all` to include internal hidden commands.
+
 Pick an earlier chat in the sidebar to read it, or type a message and press `Enter` to continue it in its CLI. Press `?` on an empty prompt to see every shortcut. Use `/quit` to leave.
 
 Hyperlattice imports the 200 most recent chats from each store:

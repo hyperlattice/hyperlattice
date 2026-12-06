@@ -2,7 +2,7 @@ pub mod app;
 #[cfg(test)]
 mod architecture_tests;
 pub(crate) mod clipboard;
-pub(crate) mod commands;
+pub mod commands;
 pub(crate) mod composer;
 pub(crate) mod dialog;
 pub mod export;
@@ -10,7 +10,7 @@ pub(crate) mod header;
 pub mod headless;
 pub(crate) mod help;
 pub(crate) mod inspector;
-pub(crate) mod keymap;
+pub mod keymap;
 pub(crate) mod layout;
 pub(crate) mod model;
 pub(crate) mod notices;

@@ -42,7 +42,7 @@ impl Command {
 pub struct CommandSpec {
     pub id: String,
     pub title: String,
-    pub(crate) listed: bool,
+    pub listed: bool,
 }
 
 impl CommandSpec {
