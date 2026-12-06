@@ -1,4 +1,4 @@
-use crate::clipboard::{Clip, ClipboardEntry};
+use crate::clipboard::{self, Clip, ClipboardEntry};
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
@@ -1344,7 +1344,7 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
 }
 
 fn clipboard_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    clipboard::single_line(text)
 }
 
 fn clipboard_preview(text: &str) -> String {

@@ -537,14 +537,25 @@ async fn event_loop(
                     None
                 }
                 Effect::CopyText(text) => {
-                    let history_error = clipboard::record_text(&paths.data, &text)
-                        .err()
-                        .map(|error| format!("Could not save clipboard history: {error}"));
-                    let clipboard_error = clipboard::copy_text(&text).err();
-                    [history_error, clipboard_error]
-                        .into_iter()
-                        .flatten()
-                        .reduce(|all, next| format!("{all} {next}"))
+                    let actions = actions.clone();
+                    let data = paths.data.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let history_error = clipboard::record_text(&data, &text)
+                            .err()
+                            .map(|error| format!("Could not save clipboard history: {error}"));
+                        let clipboard_error = clipboard::copy_text(&text).err();
+                        if let Some(text) = [history_error, clipboard_error]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|all, next| format!("{all} {next}"))
+                        {
+                            let _ = actions.send(Action::Notify(Notice {
+                                level: NoticeLevel::Error,
+                                text,
+                            }));
+                        }
+                    });
+                    None
                 }
                 Effect::ReadClipboard => match clipboard::read() {
                     Ok(clip) => {

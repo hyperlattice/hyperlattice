@@ -1983,7 +1983,7 @@ fn clipboard_entries(data: &Path) -> Vec<ClipboardEntry> {
 }
 
 fn clipboard_preview(text: &str) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let single_line = clipboard::single_line(text);
     const MAX_PREVIEW_CHARS: usize = 72;
     if single_line.chars().count() <= MAX_PREVIEW_CHARS {
         return single_line;
@@ -2002,9 +2002,17 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             let text = match text {
                 Some(text) => text,
                 None => {
-                    let mut input = String::new();
-                    stdin().read_to_string(&mut input)?;
-                    input
+                    let mut input = Vec::new();
+                    stdin()
+                        .take((clipboard::MAX_HISTORY_ENTRY_BYTES + 1) as u64)
+                        .read_to_end(&mut input)?;
+                    if input.len() > clipboard::MAX_HISTORY_ENTRY_BYTES {
+                        bail!(
+                            "clipboard text exceeds {} bytes",
+                            clipboard::MAX_HISTORY_ENTRY_BYTES
+                        );
+                    }
+                    String::from_utf8(input)?
                 }
             };
             if text.is_empty() {

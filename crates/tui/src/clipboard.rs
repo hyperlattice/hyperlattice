@@ -26,6 +26,23 @@ pub fn history_path(data: &Path) -> PathBuf {
     data.join("clipboard-history.jsonl")
 }
 
+pub fn single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn load_history(path: &Path) -> Vec<ClipboardEntry> {
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
@@ -51,14 +68,13 @@ pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, St
         created_at: Utc::now(),
         text: text.to_owned(),
     };
+    let mut total_bytes =
+        entries.iter().map(|entry| entry.text.len()).sum::<usize>() + entry.text.len();
     entries.push(entry.clone());
-    if entries.len() > HISTORY_LIMIT
-        || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
-    {
-        while entries.len() > HISTORY_LIMIT
-            || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
-        {
-            entries.remove(0);
+    if entries.len() > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+        while entries.len() > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+            let removed = entries.remove(0);
+            total_bytes -= removed.text.len();
         }
         write_history(&path, &entries)?;
     } else {
@@ -162,6 +178,15 @@ mod tests {
             entries.last().unwrap().text,
             format!("entry {}", HISTORY_LIMIT + 4)
         );
+    }
+
+    #[test]
+    fn single_line_normalizes_whitespace_without_word_vectors() {
+        assert_eq!(
+            single_line("  alpha\n\t beta   gamma  "),
+            "alpha beta gamma"
+        );
+        assert_eq!(single_line("\n\t"), "");
     }
 
     #[test]
