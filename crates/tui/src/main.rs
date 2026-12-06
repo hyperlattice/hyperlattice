@@ -410,6 +410,8 @@ enum RemoteCommand {
         timeout: Option<u64>,
         #[arg(long, help = "Stop after the first failing workspace")]
         stop_on_error: bool,
+        #[arg(long, default_value_t = 1, help = "Workspaces to run at once (1-8)")]
+        jobs: usize,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -732,8 +734,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     env_file,
                     timeout,
                     stop_on_error,
+                    jobs,
                     command,
                 } => {
+                    if !(1..=8).contains(&jobs) {
+                        bail!("--jobs must be between 1 and 8");
+                    }
                     if timeout == Some(0) {
                         bail!("--timeout must be at least 1 second");
                     }
@@ -742,12 +748,14 @@ async fn run_cli(args: Args) -> Result<()> {
                         bail!("run-all needs at least one workspace name");
                     }
                     let env = load_remote_env(&env_file, env)?;
-                    let mut result = 0;
-                    for name in names {
-                        let item = remote::get(&paths.config, name)?;
-                        eprintln!("==> {name}");
-                        let code = remote::run(
-                            &item,
+                    let remotes = names
+                        .iter()
+                        .map(|name| remote::get(&paths.config, name))
+                        .collect::<Result<Vec<_>>>()?;
+                    let run_one = |index: usize| -> Result<i32> {
+                        eprintln!("==> {}", names[index]);
+                        remote::run(
+                            &remotes[index],
                             remote::RunOptions {
                                 local: None,
                                 sync_first: false,
@@ -758,16 +766,55 @@ async fn run_cli(args: Args) -> Result<()> {
                                 timeout_seconds: timeout,
                             },
                             &command,
-                        )?;
-                        if result == 0 {
-                            result = code;
+                        )
+                    };
+                    if jobs == 1 {
+                        let mut result = 0;
+                        for index in 0..names.len() {
+                            let code = run_one(index)?;
+                            if result == 0 {
+                                result = code;
+                            }
+                            if code != 0 && stop_on_error {
+                                result = code;
+                                break;
+                            }
                         }
-                        if code != 0 && stop_on_error {
-                            result = code;
-                            break;
-                        }
+                        std::process::exit(result);
                     }
-                    std::process::exit(result);
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let stopped = std::sync::atomic::AtomicBool::new(false);
+                    let failure = std::sync::atomic::AtomicI32::new(0);
+                    std::thread::scope(|scope| -> Result<()> {
+                        for _ in 0..jobs.min(names.len()) {
+                            scope.spawn(|| {
+                                loop {
+                                    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let index =
+                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if index >= names.len() {
+                                        break;
+                                    }
+                                    let Ok(code) = run_one(index) else {
+                                        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        failure.store(1, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    };
+                                    if code != 0 {
+                                        failure.store(code, std::sync::atomic::Ordering::Relaxed);
+                                        if stop_on_error {
+                                            stopped
+                                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Ok(())
+                    })?;
+                    std::process::exit(failure.load(std::sync::atomic::Ordering::Relaxed));
                 }
                 RemoteCommand::Run {
                     name,
