@@ -1355,19 +1355,25 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
             if let Some(parser) = state.active().and_then(|pane| pane.parser.as_mut()) {
                 let (rows, cols) = parser.screen().size();
                 let (cursor_row, cursor_col) = parser.screen().cursor_position();
-                let application_cursor = parser.screen().application_cursor();
-                let bracketed_paste = parser.screen().bracketed_paste();
+                let input_modes = parser.screen().input_mode_formatted();
+                let autowrap = parser.screen().autowrap();
+                let insert_mode = parser.screen().insert_mode();
+                let newline_mode = parser.screen().newline_mode();
                 let mut cleared = vt100::Parser::new_with_callbacks(
                     rows,
                     cols,
                     scrollback_for_panes(pane_count),
                     Replies::default(),
                 );
-                if application_cursor {
-                    cleared.process(b"\x1b[?1h");
+                cleared.process(&input_modes);
+                if !autowrap {
+                    cleared.process(b"\x1b[?7l");
                 }
-                if bracketed_paste {
-                    cleared.process(b"\x1b[?2004h");
+                if insert_mode {
+                    cleared.process(b"\x1b[4h");
+                }
+                if newline_mode {
+                    cleared.process(b"\x1b[20h");
                 }
                 cleared.process(format!("\x1b[{};{}H", cursor_row + 1, cursor_col + 1).as_bytes());
                 *parser = cleared;
@@ -2515,12 +2521,13 @@ mod tests {
         else {
             panic!("splitting with a shell did not spawn one");
         };
+        let modes = b"\x1b[?1h\x1b[?2004h\x1b[?1000h\x1b[?7l\x1b[4h\x1b[20h".to_vec();
         update(
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
-                len: 14,
-                bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
+                len: modes.len(),
+                bytes: modes,
             }),
         );
         update(
@@ -2535,6 +2542,13 @@ mod tests {
             .expect("shell parser missing");
         assert!(parser.screen().application_cursor());
         assert!(parser.screen().bracketed_paste());
+        assert_eq!(
+            parser.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::PressRelease
+        );
+        assert!(!parser.screen().autowrap());
+        assert!(parser.screen().insert_mode());
+        assert!(parser.screen().newline_mode());
     }
 
     #[test]
