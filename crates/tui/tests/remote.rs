@@ -57,7 +57,11 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     for tool in ["ssh", "rsync"] {
         std::fs::write(
             bin.join(tool),
-            format!("#!/bin/sh\necho {tool} \"$@\" >> {}\n", log.display()),
+            format!(
+                "#!/bin/sh\necho {tool} \"$@\" >> {}\ncat >> {}.stdin\n",
+                log.display(),
+                log.display()
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -136,10 +140,14 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     assert!(sync_log.contains("--dry-run"), "{sync_log}");
     assert!(sync_log.contains("--itemize-changes"), "{sync_log}");
     assert!(
-        sync_log.contains(
-            r#"cd 'cloud/project' && CARGO_TERM_COLOR='always' GREETING='it'\''s here' 'cargo' 'test' '--workspace'"#
-        ),
-        "{sync_log}"
+        !sync_log.contains("GREETING="),
+        "environment values remained in local ssh arguments: {sync_log}"
+    );
+    let stdin_log = std::fs::read_to_string(format!("{}.stdin", log.display())).unwrap();
+    assert!(stdin_log.contains("cd 'cloud/project'"), "{stdin_log}");
+    assert!(
+        stdin_log.contains(r#"exec env 'CARGO_TERM_COLOR=always' 'GREETING=it'\''s here' 'cargo' 'test' '--workspace'"#),
+        "{stdin_log}"
     );
 
     let mut shell_cmd = Command::new(env!("CARGO_BIN_EXE_hyperlattice"));

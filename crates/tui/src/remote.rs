@@ -1,8 +1,9 @@
 use eyre::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const SSH: &str = "ssh";
 const RSYNC: &str = "rsync";
@@ -151,6 +152,29 @@ fn run_status(command: &mut Command, what: &str) -> Result<i32> {
         .status()
         .with_context(|| format!("could not start {what}"))?;
     Ok(status.code().unwrap_or(1))
+}
+
+fn run_status_with_input(command: &mut Command, what: &str, input: &[u8]) -> Result<i32> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not start {what}"))?;
+    let write_result = child.stdin.take().expect("piped stdin").write_all(input);
+    let status = child
+        .wait()
+        .with_context(|| format!("could not wait for {what}"))?;
+    match write_result {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => return Err(error).context("could not send remote command"),
+    }
+    Ok(status.code().unwrap_or(1))
+}
+
+fn random_hex(bytes: usize) -> Result<String> {
+    let mut entropy = vec![0_u8; bytes];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+    Ok(entropy.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 pub fn sync(
@@ -353,7 +377,7 @@ fn env_assignment(value: &str) -> Result<String> {
     {
         bail!("invalid remote environment variable name {name}");
     }
-    Ok(format!("{name}={}", shell_quote(text)))
+    Ok(format!("{name}={text}"))
 }
 
 pub fn run(
@@ -368,6 +392,10 @@ pub fn run(
     if args.is_empty() {
         bail!("remote run needs a command after --");
     }
+    let assignments = env
+        .iter()
+        .map(|value| env_assignment(value))
+        .collect::<Result<Vec<_>>>()?;
     if sync_first {
         let local = local.ok_or_else(|| eyre::eyre!("--sync needs a local workspace path"))?;
         let code = sync(remote, local, delete, excludes, false)?;
@@ -375,24 +403,32 @@ pub fn run(
             return Ok(code);
         }
     }
-    let joined = args
-        .iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let env = env
-        .iter()
-        .map(|value| env_assignment(value))
-        .collect::<Result<Vec<_>>>()?
-        .join(" ");
-    let env = if env.is_empty() {
-        env
-    } else {
-        format!("{env} ")
-    };
-    let remote_command = format!("cd {} && {env}{joined}", remote_path(&remote.path));
+    let mut command_line = String::from("exec env");
+    for assignment in &assignments {
+        command_line.push(' ');
+        command_line.push_str(&shell_quote(assignment));
+    }
+    for arg in args {
+        command_line.push(' ');
+        command_line.push_str(&shell_quote(arg));
+    }
+    let script = format!(
+        "cd {} || exit 1\n{}\n",
+        remote_path(&remote.path),
+        command_line
+    );
+    let script_path = format!("/tmp/hyperlattice-run-{}.sh", random_hex(16)?);
+    let mut upload = ssh_command(remote);
+    upload.arg(format!("umask 077 && cat > {}", shell_quote(&script_path)));
+    let code = run_status_with_input(&mut upload, "ssh", script.as_bytes())?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let quoted_path = shell_quote(&script_path);
     let mut command = ssh_command(remote);
-    command.arg(remote_command);
+    command.arg(format!(
+        "sh {quoted_path}; rc=$?; rm -f {quoted_path}; exit $rc"
+    ));
     run_status(&mut command, "ssh")
 }
 
@@ -426,10 +462,10 @@ mod tests {
         assert_eq!(remote_path("~/work/project"), "$HOME/'work/project'");
     }
     #[test]
-    fn remote_environment_assignments_validate_names_and_quote_values() {
+    fn remote_environment_assignments_validate_names() {
         assert_eq!(
             env_assignment("GREETING=it's here").unwrap(),
-            r#"GREETING='it'\''s here'"#
+            "GREETING=it's here"
         );
         assert!(env_assignment("BAD-NAME=x").is_err());
         assert!(env_assignment("MISSING").is_err());
