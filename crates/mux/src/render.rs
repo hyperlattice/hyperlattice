@@ -13,6 +13,7 @@ pub struct SnapshotPane {
     pub cursor_col: u16,
     pub cursor_visible: bool,
     pub application_cursor: bool,
+    pub cursor_shape: vt100::CursorShape,
     pub rows: Vec<Bytes>,
 }
 
@@ -61,7 +62,36 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
     for pane in &snapshot.panes {
         out.put_u8(u8::from(pane.application_cursor));
     }
+    out.extend_from_slice(b"HMXC");
+    out.put_u16_le(snapshot.panes.len() as u16);
+    for pane in &snapshot.panes {
+        out.put_u8(cursor_shape_code(pane.cursor_shape));
+    }
     out.freeze()
+}
+
+fn cursor_shape_code(shape: vt100::CursorShape) -> u8 {
+    match shape {
+        vt100::CursorShape::Default => 0,
+        vt100::CursorShape::BlinkingBlock => 1,
+        vt100::CursorShape::SteadyBlock => 2,
+        vt100::CursorShape::BlinkingUnderline => 3,
+        vt100::CursorShape::SteadyUnderline => 4,
+        vt100::CursorShape::BlinkingBar => 5,
+        vt100::CursorShape::SteadyBar => 6,
+    }
+}
+
+fn decode_cursor_shape(code: u8) -> vt100::CursorShape {
+    match code {
+        1 => vt100::CursorShape::BlinkingBlock,
+        2 => vt100::CursorShape::SteadyBlock,
+        3 => vt100::CursorShape::BlinkingUnderline,
+        4 => vt100::CursorShape::SteadyUnderline,
+        5 => vt100::CursorShape::BlinkingBar,
+        6 => vt100::CursorShape::SteadyBar,
+        _ => vt100::CursorShape::Default,
+    }
 }
 
 fn put_string(out: &mut BytesMut, value: &str) {
@@ -143,6 +173,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_col,
             cursor_visible,
             application_cursor: false,
+            cursor_shape: vt100::CursorShape::Default,
             rows,
         });
     }
@@ -155,9 +186,18 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         for pane in panes.iter_mut().take(count) {
             pane.application_cursor = bytes.get_u8() != 0;
         }
-        for _ in panes.len()..count {
-            bytes.advance(1);
+        bytes.advance(count.saturating_sub(panes.len()));
+    }
+    if bytes.remaining() >= 6 && &bytes[..4] == b"HMXC" {
+        bytes.advance(4);
+        let count = usize::from(bytes.get_u16_le());
+        if bytes.remaining() < count {
+            return None;
         }
+        for pane in panes.iter_mut().take(count) {
+            pane.cursor_shape = decode_cursor_shape(bytes.get_u8());
+        }
+        bytes.advance(count.saturating_sub(panes.len()));
     }
     Some(Snapshot {
         revision,
@@ -543,6 +583,7 @@ mod tests {
             cursor_col: 4,
             cursor_visible: true,
             application_cursor: true,
+            cursor_shape: vt100::CursorShape::SteadyBar,
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {
@@ -558,6 +599,26 @@ mod tests {
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
         assert!(decoded.panes[0].application_cursor);
+        assert_eq!(decoded.panes[0].cursor_shape, vt100::CursorShape::SteadyBar);
+    }
+
+    #[test]
+    fn cursor_shape_control_sequence_is_tracked() {
+        let mut parser = vt100::Parser::new(2, 8, 0);
+        parser.process(b"\x1b[5 q");
+        assert_eq!(
+            parser.screen().cursor_shape(),
+            vt100::CursorShape::BlinkingBar
+        );
+        assert!(
+            parser
+                .screen()
+                .cursor_state_formatted()
+                .windows(5)
+                .any(|window| window == b"\x1b[5 q")
+        );
+        parser.process(b"\x1b[0 q");
+        assert_eq!(parser.screen().cursor_shape(), vt100::CursorShape::Default);
     }
 
     #[test]

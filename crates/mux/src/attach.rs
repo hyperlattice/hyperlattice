@@ -24,6 +24,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = std::io::stdout().write_all(b"\x1b[0 q");
         let _ = execute!(
             std::io::stdout(),
             cursor::Show,
@@ -243,6 +244,16 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
         && pane.cursor_row < pane.rect.rows
         && pane.cursor_col < pane.rect.cols
     {
+        let shape = match pane.cursor_shape {
+            vt100::CursorShape::Default => 0,
+            vt100::CursorShape::BlinkingBlock => 1,
+            vt100::CursorShape::SteadyBlock => 2,
+            vt100::CursorShape::BlinkingUnderline => 3,
+            vt100::CursorShape::SteadyUnderline => 4,
+            vt100::CursorShape::BlinkingBar => 5,
+            vt100::CursorShape::SteadyBar => 6,
+        };
+        write!(out, "\x1b[{shape} q")?;
         write_move(
             &mut out,
             pane.rect.x + pane.cursor_col,
