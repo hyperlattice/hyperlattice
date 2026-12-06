@@ -395,6 +395,10 @@ pub fn agent_ephemeral(
         if prepare_code != 0 {
             return Ok(prepare_code);
         }
+        let install_code = remote::install_agents(remote)?;
+        if install_code != 0 {
+            return Ok(install_code);
+        }
         remote::agent(remote, run_options, prompt, exec_args)
     })
 }
@@ -582,6 +586,10 @@ pub fn agent_ephemeral_fleet(
         if let Some(code) = prepare_ephemeral_remote(remote)? {
             return Ok(code);
         }
+        let install_code = remote::install_agents(remote)?;
+        if install_code != 0 {
+            return Ok(install_code);
+        }
         let env = fleet_environment(run_options.env, name, index, fleet_size);
         let mut item_options = run_options;
         item_options.env = &env;
@@ -681,7 +689,7 @@ pub fn wait_many(
     timeout_seconds: u64,
     cloud_init: bool,
     jobs: u8,
-) -> Result<Vec<VmInfo>> {
+) -> Result<Vec<Result<VmInfo>>> {
     if names.is_empty() {
         bail!("pass at least one VM name");
     }
@@ -695,31 +703,12 @@ pub fn wait_many(
         .num_threads(usize::from(jobs).min(names.len()))
         .build()
         .context("could not create VM wait worker pool")?;
-    let results: Vec<Result<VmInfo>> = pool.install(|| {
+    Ok(pool.install(|| {
         names
             .par_iter()
             .map(|name| wait(config, name, timeout_seconds, cloud_init))
             .collect()
-    });
-    let mut infos = Vec::new();
-    let mut errors = Vec::new();
-    for result in results {
-        match result {
-            Ok(info) => infos.push(info),
-            Err(error) => errors.push(error),
-        }
-    }
-    if errors.len() == 1 {
-        return Err(errors.remove(0));
-    }
-    if !errors.is_empty() {
-        let first = errors.remove(0);
-        bail!(
-            "{} VMs failed to become ready; first error: {first}",
-            errors.len() + 1
-        );
-    }
-    Ok(infos)
+    }))
 }
 
 fn lifecycle_names(names: &[String], action: &str) -> Result<()> {
