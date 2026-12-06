@@ -14,6 +14,8 @@ pub struct SnapshotPane {
     pub cursor_visible: bool,
     pub mouse_mode: vt100::MouseProtocolMode,
     pub mouse_encoding: vt100::MouseProtocolEncoding,
+    pub terminal_cols: u16,
+    pub terminal_rows: u16,
     pub rows: Vec<Bytes>,
 }
 
@@ -51,6 +53,14 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
         out.put_u16_le(pane.cursor_row);
         out.put_u16_le(pane.cursor_col);
         out.put_u8(u8::from(pane.cursor_visible));
+        out.put_u16_le(pane.rows.len() as u16);
+        for row in &pane.rows {
+            out.put_u32_le(row.len() as u32);
+            out.extend_from_slice(row);
+        }
+    }
+    out.extend_from_slice(b"HMXM");
+    for pane in &snapshot.panes {
         out.put_u8(match pane.mouse_mode {
             vt100::MouseProtocolMode::None => 0,
             vt100::MouseProtocolMode::Press => 1,
@@ -63,11 +73,8 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
             vt100::MouseProtocolEncoding::Utf8 => 1,
             vt100::MouseProtocolEncoding::Sgr => 2,
         });
-        out.put_u16_le(pane.rows.len() as u16);
-        for row in &pane.rows {
-            out.put_u32_le(row.len() as u32);
-            out.extend_from_slice(row);
-        }
+        out.put_u16_le(pane.terminal_cols);
+        out.put_u16_le(pane.terminal_rows);
     }
     out.freeze()
 }
@@ -109,7 +116,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     let mut panes = Vec::with_capacity(pane_count);
     for _ in 0..pane_count {
         let id = take_string(&mut bytes)?.parse().ok()?;
-        if bytes.remaining() < 19 {
+        if bytes.remaining() < 17 {
             return None;
         }
         let rect = Rect {
@@ -127,20 +134,6 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         let cursor_row = bytes.get_u16_le();
         let cursor_col = bytes.get_u16_le();
         let cursor_visible = bytes.get_u8() != 0;
-        let mouse_mode = match bytes.get_u8() {
-            0 => vt100::MouseProtocolMode::None,
-            1 => vt100::MouseProtocolMode::Press,
-            2 => vt100::MouseProtocolMode::PressRelease,
-            3 => vt100::MouseProtocolMode::ButtonMotion,
-            4 => vt100::MouseProtocolMode::AnyMotion,
-            _ => return None,
-        };
-        let mouse_encoding = match bytes.get_u8() {
-            0 => vt100::MouseProtocolEncoding::Default,
-            1 => vt100::MouseProtocolEncoding::Utf8,
-            2 => vt100::MouseProtocolEncoding::Sgr,
-            _ => return None,
-        };
         if bytes.remaining() < 2 {
             return None;
         }
@@ -164,10 +157,36 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_row,
             cursor_col,
             cursor_visible,
-            mouse_mode,
-            mouse_encoding,
+            mouse_mode: vt100::MouseProtocolMode::None,
+            mouse_encoding: vt100::MouseProtocolEncoding::Default,
+            terminal_cols: rect.cols,
+            terminal_rows: rect.rows,
             rows,
         });
+    }
+    if bytes.remaining() >= 4 && &bytes[..4] == b"HMXM" {
+        bytes.advance(4);
+        for pane in &mut panes {
+            if bytes.remaining() < 6 {
+                return None;
+            }
+            pane.mouse_mode = match bytes.get_u8() {
+                0 => vt100::MouseProtocolMode::None,
+                1 => vt100::MouseProtocolMode::Press,
+                2 => vt100::MouseProtocolMode::PressRelease,
+                3 => vt100::MouseProtocolMode::ButtonMotion,
+                4 => vt100::MouseProtocolMode::AnyMotion,
+                _ => return None,
+            };
+            pane.mouse_encoding = match bytes.get_u8() {
+                0 => vt100::MouseProtocolEncoding::Default,
+                1 => vt100::MouseProtocolEncoding::Utf8,
+                2 => vt100::MouseProtocolEncoding::Sgr,
+                _ => return None,
+            };
+            pane.terminal_cols = bytes.get_u16_le();
+            pane.terminal_rows = bytes.get_u16_le();
+        }
     }
     Some(Snapshot {
         revision,
@@ -554,6 +573,8 @@ mod tests {
             cursor_visible: true,
             mouse_mode: vt100::MouseProtocolMode::PressRelease,
             mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
+            terminal_cols: 70,
+            terminal_rows: 20,
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {
@@ -576,6 +597,48 @@ mod tests {
             decoded.panes[0].mouse_encoding,
             vt100::MouseProtocolEncoding::Sgr
         );
+        assert_eq!(decoded.panes[0].terminal_cols, 70);
+        assert_eq!(decoded.panes[0].terminal_rows, 20);
+    }
+
+    #[test]
+    fn snapshots_without_mouse_metadata_use_defaults() {
+        let pane = SnapshotPane {
+            id: PaneId::new(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+            focused: true,
+            status: PaneStatus::Running,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            mouse_mode: vt100::MouseProtocolMode::PressRelease,
+            mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
+            terminal_cols: 70,
+            terminal_rows: 20,
+            rows: Vec::new(),
+        };
+        let snapshot = Snapshot {
+            revision: 1,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![pane],
+        };
+        let encoded = encode_snapshot(&snapshot);
+        let trailer = encoded
+            .windows(4)
+            .position(|window| window == b"HMXM")
+            .unwrap();
+        let decoded = decode_snapshot(&encoded[..trailer]).unwrap();
+        assert_eq!(decoded.panes[0].mouse_mode, vt100::MouseProtocolMode::None);
+        assert_eq!(decoded.panes[0].terminal_cols, 80);
+        assert_eq!(decoded.panes[0].terminal_rows, 24);
     }
 
     #[test]
