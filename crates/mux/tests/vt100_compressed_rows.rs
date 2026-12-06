@@ -61,6 +61,19 @@ fn styled_rows_survive_scrolling_and_scrollback_queries() {
 }
 
 #[test]
+fn scrolled_visible_rows_follow_compressed_scrollback_boundaries() {
+    let mut parser = vt100::Parser::new(3, 8, 20);
+    parser.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+    parser.screen_mut().set_scrollback(2);
+
+    let rows = parser.screen().rows(0, 8).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].starts_with("one"), "{rows:?}");
+    assert!(rows[1].starts_with("two"));
+    assert!(rows[2].starts_with("three"));
+}
+
+#[test]
 fn compressed_rows_resize_without_inventing_styled_cells() {
     let mut parser = vt100::Parser::new(3, 8, 20);
     parser.process(b"\x1b[31mabc");
