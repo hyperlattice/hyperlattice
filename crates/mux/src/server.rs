@@ -667,10 +667,50 @@ impl Drop for AutomationInflightGuard {
     }
 }
 
+struct Tombstone {
+    kind: String,
+    status: Option<i32>,
+    sequence: u64,
+}
+
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
-    tombstones: HashMap<String, (String, Option<i32>)>,
+    tombstones: HashMap<String, Tombstone>,
+    next_tombstone: u64,
+}
+
+impl Inner {
+    fn insert_tombstone(&mut self, id: String, kind: String, status: Option<i32>) {
+        let sequence = self.next_tombstone;
+        self.next_tombstone = self.next_tombstone.wrapping_add(1);
+        self.tombstones.insert(
+            id,
+            Tombstone {
+                kind,
+                status,
+                sequence,
+            },
+        );
+        if self.tombstones.len() > 1024 {
+            let mut sequences: Vec<_> = self
+                .tombstones
+                .values()
+                .map(|tombstone| tombstone.sequence)
+                .collect();
+            sequences.select_nth_unstable(255);
+            let cutoff = sequences[255];
+            let mut evicted = 0;
+            self.tombstones.retain(|_, tombstone| {
+                if evicted < 256 && tombstone.sequence <= cutoff {
+                    evicted += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
 }
 
 pub struct ServerState {
@@ -725,6 +765,7 @@ impl ServerState {
                 sessions: HashMap::new(),
                 panes: HashMap::new(),
                 tombstones: HashMap::new(),
+                next_tombstone: 0,
             }),
             automations: Arc::new(RwLock::new(automations)),
             automation_inflight: Arc::new(AtomicUsize::new(0)),
@@ -2614,15 +2655,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 PaneStatus::Exited(code) => Some(code),
                 _ => None,
             };
-            inner
-                .tombstones
-                .insert(pane_id.as_str().to_owned(), ("pane".into(), code));
-            if inner.tombstones.len() > 1024 {
-                let keys: Vec<_> = inner.tombstones.keys().take(256).cloned().collect();
-                for key in keys {
-                    inner.tombstones.remove(&key);
-                }
-            }
+            inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code);
         }
         if close_session {
             state.event_for(
@@ -3377,9 +3410,9 @@ fn target_state(
             ));
         }
     }
-    for (id, (kind, status)) in &inner.tombstones {
+    for (id, tombstone) in &inner.tombstones {
         if matches_id(id, target) {
-            return Some((kind.clone(), *status, true, id.clone()));
+            return Some((tombstone.kind.clone(), tombstone.status, true, id.clone()));
         }
     }
     if let Some(session) = inner.sessions.get(target) {
@@ -3613,6 +3646,8 @@ mod tests {
     use crate::model::{PaneId, WindowId};
     use super::matches_id;
     use super::PaneCallbacks;
+    use super::Inner;
+    use std::collections::HashMap;
 
     #[test]
     fn device_attribute_queries_receive_replies() {
@@ -3861,5 +3896,22 @@ mod tests {
         parser.process(b"d");
         assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "c");
         assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "d");
+    }
+
+    #[test]
+    fn tombstone_reclamation_evicts_oldest_entries() {
+        let mut inner = Inner {
+            sessions: HashMap::new(),
+            panes: HashMap::new(),
+            tombstones: HashMap::new(),
+            next_tombstone: 0,
+        };
+        for index in 0..1_280 {
+            inner.insert_tombstone(format!("pane:{index}"), "pane".into(), Some(0));
+        }
+        assert_eq!(inner.tombstones.len(), 1024);
+        assert!(!inner.tombstones.contains_key("pane:255"));
+        assert!(inner.tombstones.contains_key("pane:256"));
+        assert!(inner.tombstones.contains_key("pane:1279"));
     }
 }
