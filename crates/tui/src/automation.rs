@@ -689,6 +689,16 @@ fn due(automation: &Automation, now: DateTime<Utc>) -> bool {
     (now - last).num_seconds() >= automation.every_seconds as i64
 }
 
+fn automation_branch_name(branch: Option<&str>, started_at: DateTime<Utc>) -> String {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    format!(
+        "{}-{}-{}",
+        branch.unwrap_or("hl-automation"),
+        started_at.format("%Y%m%dT%H%M%SZ"),
+        &unique[..8]
+    )
+}
+
 async fn execute_automation(
     paths: &Paths,
     name: String,
@@ -757,12 +767,10 @@ async fn execute_automation(
     if automation.worktree {
         command.arg("--worktree");
     }
-    if let Some(branch) = &automation.branch {
-        command.arg("--branch").arg(format!(
-            "{}-{}",
-            branch,
-            started_at.format("%Y%m%dT%H%M%SZ")
-        ));
+    if automation.worktree {
+        command
+            .arg("--branch")
+            .arg(automation_branch_name(automation.branch.as_deref(), started_at));
     }
     command
         .stdin(std::process::Stdio::piped())
@@ -931,6 +939,16 @@ mod tests {
         let path = temp.path().join("automations.toml");
         std::fs::create_dir(&path).unwrap();
         assert!(AutomationStore::load(&path).is_err());
+    }
+
+    #[test]
+    fn automation_branch_names_are_unique() {
+        let started_at = Utc::now();
+        let first = automation_branch_name(Some("automation"), started_at);
+        let second = automation_branch_name(Some("automation"), started_at);
+        assert_ne!(first, second);
+        assert!(first.starts_with("automation-"));
+        assert!(automation_branch_name(None, started_at).starts_with("hl-automation-"));
     }
 
 }
