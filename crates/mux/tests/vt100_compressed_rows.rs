@@ -89,3 +89,46 @@ fn alternate_screen_and_edit_controls_retain_contents() {
     assert_eq!(cell(&parser, 0, 3).contents(), "n");
     assert!(!cell(&parser, 0, 4).has_contents());
 }
+
+#[test]
+fn inserting_and_deleting_compressed_plain_rows_preserves_observable_cells() {
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"abcdefgh\x1b[1;3H\x1b[2@");
+    let expected = [
+        Some("a"),
+        Some("b"),
+        None,
+        None,
+        Some("c"),
+        Some("d"),
+        Some("e"),
+        Some("f"),
+    ];
+    for (col, expected) in expected.into_iter().enumerate() {
+        let actual = cell(&parser, 0, col as u16);
+        if let Some(expected) = expected {
+            assert_eq!(actual.contents(), expected, "column {col}");
+        } else {
+            assert!(!actual.has_contents(), "column {col} should be empty");
+        }
+    }
+
+    parser.process(b"\x1b[1;3H\x1b[2P");
+    let expected = [
+        Some("a"),
+        Some("b"),
+        Some("c"),
+        Some("d"),
+        Some("e"),
+        Some("f"),
+    ];
+    for (col, expected) in expected.into_iter().enumerate() {
+        assert_eq!(
+            cell(&parser, 0, col as u16).contents(),
+            expected.unwrap(),
+            "column {col}"
+        );
+    }
+    assert!(!cell(&parser, 0, 6).has_contents());
+    assert!(!cell(&parser, 0, 7).has_contents());
+}

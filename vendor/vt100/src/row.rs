@@ -698,6 +698,29 @@ impl Row {
     }
 
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
+        if let Some(byte) = cell.compressible_ascii() {
+            let index = usize::from(i);
+            match &mut self.storage {
+                RowStorage::Fresh(cols) if index <= usize::from(*cols) => {
+                    let cols = usize::from(*cols) + 1;
+                    if byte == 0 {
+                        self.storage = RowStorage::Fresh(cols as u16);
+                    } else {
+                        let mut bytes = vec![0; cols];
+                        bytes[index] = byte;
+                        self.storage = RowStorage::Plain(bytes);
+                    }
+                    self.wrapped = false;
+                    return;
+                }
+                RowStorage::Plain(bytes) if index <= bytes.len() => {
+                    bytes.insert(index, byte);
+                    self.wrapped = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
         self.materialize();
         self.plain &= cell.is_plain();
         self.cells_vec_mut().insert(usize::from(i), cell);
@@ -705,6 +728,20 @@ impl Row {
     }
 
     pub fn remove(&mut self, i: u16) {
+        let index = usize::from(i);
+        match &mut self.storage {
+            RowStorage::Fresh(cols) if index < usize::from(*cols) => {
+                *cols -= 1;
+                self.wrapped = false;
+                return;
+            }
+            RowStorage::Plain(bytes) if index < bytes.len() => {
+                bytes.remove(index);
+                self.wrapped = false;
+                return;
+            }
+            _ => {}
+        }
         self.materialize();
         self.clear_wide(i);
         self.cells_vec_mut().remove(usize::from(i));
@@ -722,6 +759,34 @@ impl Row {
     }
 
     pub fn truncate(&mut self, len: u16) {
+        match &mut self.storage {
+            RowStorage::Fresh(cols) => {
+                *cols = len;
+                self.fresh_len = self.fresh_len.min(len);
+                self.wrapped = false;
+                return;
+            }
+            RowStorage::Plain(bytes) => {
+                bytes.truncate(usize::from(len));
+                self.wrapped = false;
+                return;
+            }
+            RowStorage::RepeatedPlain(byte, _) => {
+                let byte = *byte;
+                self.storage = RowStorage::RepeatedPlain(byte, len);
+                self.wrapped = false;
+                return;
+            }
+            RowStorage::StyledPlain { bytes, .. } => {
+                let mut truncated = std::mem::take(bytes).into_vec();
+                truncated.truncate(usize::from(len));
+                *bytes = truncated.into_boxed_slice();
+                self.fresh_len = self.fresh_len.min(len);
+                self.wrapped = false;
+                return;
+            }
+            RowStorage::Cells(_) => {}
+        }
         self.materialize();
         self.cells_vec_mut().truncate(usize::from(len));
         self.wrapped = false;
