@@ -841,24 +841,28 @@ fn copyable_text(
     if include_scrollback {
         screen.set_scrollback(0);
     }
-    let visible: Vec<_> = screen.rows_detailed(0, width).collect();
-    screen.set_scrollback(original);
-    let rows: Vec<(String, bool)> = if include_scrollback {
-        screen
-            .scrollback_rows_detailed(0, width)
-            .chain(visible)
-            .collect()
-    } else {
-        visible
-    };
     let mut text = String::new();
-    for (row, wrapped) in rows {
-        text.push_str(&row);
-        if !wrapped {
-            text.push('\n');
+    {
+        let screen = &*screen;
+        if include_scrollback {
+            for row in 0..screen.scrollback_rows() {
+                screen.write_scrollback_row_contents(&mut text, row, 0, width);
+                if !screen.scrollback_row_wrapped(row) {
+                    text.push('\n');
+                }
+            }
+        }
+        for row in 0..screen.size().0 {
+            screen.write_row_contents(&mut text, row, 0, width);
+            if !screen.row_wrapped(row) {
+                text.push('\n');
+            }
         }
     }
-    text.trim_end().to_owned()
+    screen.set_scrollback(original);
+    let trimmed = text.trim_end().len();
+    text.truncate(trimmed);
+    text
 }
 
 fn copy_terminal_text(state: &mut State, layout: &Layout, include_scrollback: bool) -> String {

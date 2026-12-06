@@ -583,10 +583,40 @@ impl Screen {
         self.grid().visible_cell(crate::grid::Pos { row, col })
     }
 
+    /// Writes the text contents of a visible row without allocating a row string.
+    pub fn write_row_contents(
+        &self,
+        out: &mut String,
+        row: u16,
+        start: u16,
+        width: u16,
+    ) -> bool {
+        let Some(row) = self.grid().visible_row(row) else {
+            return false;
+        };
+        row.write_contents(out, start, width, false);
+        true
+    }
+
     /// Returns the cells in a visible row.
     #[must_use]
     pub fn row_cells(&self, row: u16) -> Option<impl Iterator<Item = &crate::Cell> + '_> {
         self.grid().visible_row(row).map(crate::row::Row::cells)
+    }
+
+    /// Writes the text contents of a retained scrollback row without allocating a row string.
+    pub fn write_scrollback_row_contents(
+        &self,
+        out: &mut String,
+        row: usize,
+        start: u16,
+        width: u16,
+    ) -> bool {
+        let Some(row) = self.grid().scrollback_row(row) else {
+            return false;
+        };
+        row.write_contents(out, start, width, false);
+        true
     }
 
     /// Returns the cells in a retained scrollback row, oldest first.
