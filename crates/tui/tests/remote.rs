@@ -821,7 +821,7 @@ fn sync_transfer_controls_are_forwarded_to_rsync() {
         .env("RSYNC_ARGS", &rsync_args)
         .args(["remote", "sync", "builder", "--local"])
         .arg(&local)
-        .args(["--bwlimit", "512", "--checksum"])
+        .args(["--bwlimit", "512", "--checksum", "--partial"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");

@@ -313,6 +313,8 @@ enum RemoteCommand {
             help = "Compare file checksums instead of only size and timestamp"
         )]
         checksum: bool,
+        #[arg(long, help = "Keep partially transferred files for resumable syncs")]
+        partial: bool,
     },
     #[command(about = "Copy a local file or folder into an SSH workspace")]
     Push {
@@ -564,6 +566,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     download,
                     bwlimit,
                     checksum,
+                    partial,
                 } => {
                     if bwlimit == Some(0) {
                         bail!("--bwlimit must be at least 1 KiB/s");
@@ -571,6 +574,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::sync(
                         &item, &local, delete, &exclude, dry_run, download, bwlimit, checksum,
+                        partial,
                     )?;
                     std::process::exit(code);
                 }
