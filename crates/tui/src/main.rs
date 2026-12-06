@@ -288,6 +288,12 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
     })
 }
 
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '\u{fffd}' } else { ch })
+        .collect()
+}
+
 async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -559,7 +565,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         "{}\t{}\t{}",
                         session.id,
                         account.map_or_else(|| "unknown".into(), |account| account.slug()),
-                        session.title
+                        terminal_safe(&session.title)
                     )?;
                 }
             }
@@ -644,8 +650,8 @@ async fn run_cli(args: Args) -> Result<()> {
                         out,
                         "{}	{}	{}	{}",
                         project.id,
-                        project.name,
-                        project.root.display(),
+                        terminal_safe(&project.name),
+                        terminal_safe(&project.root.display().to_string()),
                         sessions
                     )?;
                 }
@@ -1316,7 +1322,11 @@ async fn run_cli(args: Args) -> Result<()> {
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::write(&output, content)?;
-                println!("Exported {} to {}", meta.title, output.display());
+                println!(
+                    "Exported {} to {}",
+                    terminal_safe(&meta.title),
+                    output.display()
+                );
             }
             return Ok(());
         }
@@ -2082,6 +2092,12 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+    }
+
+    #[test]
+    fn terminal_safe_replaces_control_characters() {
+        assert_eq!(terminal_safe("safe"), "safe");
+        assert_eq!(terminal_safe("bad\n\u{1b}title"), "bad��title");
     }
 
     #[test]
