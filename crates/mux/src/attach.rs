@@ -24,7 +24,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = std::io::stdout().write_all(b"\x1b[0 q");
+        let _ = std::io::stdout().write_all(b"\x1b[7 q");
         let _ = execute!(
             std::io::stdout(),
             cursor::Show,
@@ -55,13 +55,14 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
+    let mut host_cursor_shape = None;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
-        draw(&snapshot)?;
+        draw(&snapshot, &mut host_cursor_shape)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -76,7 +77,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot)?;
+                        draw(&snapshot, &mut host_cursor_shape)?;
                         latest = Some(snapshot);
                     }
             }
@@ -210,7 +211,7 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot) -> Result<()> {
+fn draw(snapshot: &Snapshot, host_cursor_shape: &mut Option<vt100::CursorShape>) -> Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(b"\x1b[?25l")?;
     for pane in &snapshot.panes {
@@ -244,16 +245,24 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
         && pane.cursor_row < pane.rect.rows
         && pane.cursor_col < pane.rect.cols
     {
-        let shape = match pane.cursor_shape {
-            vt100::CursorShape::Default => 0,
-            vt100::CursorShape::BlinkingBlock => 1,
-            vt100::CursorShape::SteadyBlock => 2,
-            vt100::CursorShape::BlinkingUnderline => 3,
-            vt100::CursorShape::SteadyUnderline => 4,
-            vt100::CursorShape::BlinkingBar => 5,
-            vt100::CursorShape::SteadyBar => 6,
-        };
-        write!(out, "\x1b[{shape} q")?;
+        if pane.cursor_shape == vt100::CursorShape::Unspecified {
+            if host_cursor_shape.take().is_some() {
+                out.write_all(b"\x1b[7 q")?;
+            }
+        } else if *host_cursor_shape != Some(pane.cursor_shape) {
+            let shape = match pane.cursor_shape {
+                vt100::CursorShape::Unspecified => unreachable!(),
+                vt100::CursorShape::BlinkingBlock => 1,
+                vt100::CursorShape::SteadyBlock => 2,
+                vt100::CursorShape::BlinkingUnderline => 3,
+                vt100::CursorShape::SteadyUnderline => 4,
+                vt100::CursorShape::BlinkingBar => 5,
+                vt100::CursorShape::SteadyBar => 6,
+                vt100::CursorShape::InitialResources => 7,
+            };
+            write!(out, "\x1b[{shape} q")?;
+            *host_cursor_shape = Some(pane.cursor_shape);
+        }
         write_move(
             &mut out,
             pane.rect.x + pane.cursor_col,

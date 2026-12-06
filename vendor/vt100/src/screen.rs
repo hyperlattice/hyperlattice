@@ -38,9 +38,9 @@ pub enum MouseProtocolMode {
 /// The terminal cursor shape requested by an application.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum CursorShape {
-    /// Use the host terminal's default cursor shape.
+    /// No cursor shape has been explicitly requested.
     #[default]
-    Default,
+    Unspecified,
     /// Blinking block cursor.
     BlinkingBlock,
     /// Steady block cursor.
@@ -53,30 +53,33 @@ pub enum CursorShape {
     BlinkingBar,
     /// Steady bar cursor.
     SteadyBar,
+    /// Restore the host terminal's initially configured cursor shape.
+    InitialResources,
 }
 
 impl CursorShape {
     fn param(self) -> Option<u16> {
         match self {
-            Self::Default => None,
+            Self::Unspecified => None,
             Self::BlinkingBlock => Some(1),
             Self::SteadyBlock => Some(2),
             Self::BlinkingUnderline => Some(3),
             Self::SteadyUnderline => Some(4),
             Self::BlinkingBar => Some(5),
             Self::SteadyBar => Some(6),
+            Self::InitialResources => Some(7),
         }
     }
 
     pub(crate) fn decscusr(value: u16) -> Option<Self> {
         Some(match value {
-            0 => Self::Default,
-            1 => Self::BlinkingBlock,
+            0 | 1 => Self::BlinkingBlock,
             2 => Self::SteadyBlock,
             3 => Self::BlinkingUnderline,
             4 => Self::SteadyUnderline,
             5 => Self::BlinkingBar,
             6 => Self::SteadyBar,
+            7 => Self::InitialResources,
             _ => return None,
         })
     }

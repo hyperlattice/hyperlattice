@@ -72,13 +72,14 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
 
 fn cursor_shape_code(shape: vt100::CursorShape) -> u8 {
     match shape {
-        vt100::CursorShape::Default => 0,
+        vt100::CursorShape::Unspecified => 0,
         vt100::CursorShape::BlinkingBlock => 1,
         vt100::CursorShape::SteadyBlock => 2,
         vt100::CursorShape::BlinkingUnderline => 3,
         vt100::CursorShape::SteadyUnderline => 4,
         vt100::CursorShape::BlinkingBar => 5,
         vt100::CursorShape::SteadyBar => 6,
+        vt100::CursorShape::InitialResources => 7,
     }
 }
 
@@ -90,7 +91,8 @@ fn decode_cursor_shape(code: u8) -> vt100::CursorShape {
         4 => vt100::CursorShape::SteadyUnderline,
         5 => vt100::CursorShape::BlinkingBar,
         6 => vt100::CursorShape::SteadyBar,
-        _ => vt100::CursorShape::Default,
+        7 => vt100::CursorShape::InitialResources,
+        _ => vt100::CursorShape::Unspecified,
     }
 }
 
@@ -173,7 +175,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_col,
             cursor_visible,
             application_cursor: false,
-            cursor_shape: vt100::CursorShape::Default,
+            cursor_shape: vt100::CursorShape::Unspecified,
             rows,
         });
     }
@@ -605,6 +607,10 @@ mod tests {
     #[test]
     fn cursor_shape_control_sequence_is_tracked() {
         let mut parser = vt100::Parser::new(2, 8, 0);
+        assert_eq!(
+            parser.screen().cursor_shape(),
+            vt100::CursorShape::Unspecified
+        );
         parser.process(b"\x1b[5 q");
         assert_eq!(
             parser.screen().cursor_shape(),
@@ -618,7 +624,15 @@ mod tests {
                 .any(|window| window == b"\x1b[5 q")
         );
         parser.process(b"\x1b[0 q");
-        assert_eq!(parser.screen().cursor_shape(), vt100::CursorShape::Default);
+        assert_eq!(
+            parser.screen().cursor_shape(),
+            vt100::CursorShape::BlinkingBlock
+        );
+        parser.process(b"\x1b[7 q");
+        assert_eq!(
+            parser.screen().cursor_shape(),
+            vt100::CursorShape::InitialResources
+        );
     }
 
     #[test]
