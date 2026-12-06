@@ -178,7 +178,7 @@ hyperlattice export-settings settings.json
 hyperlattice import-settings settings.json
 ```
 
-The export contains keybindings, preferences, themes and cached agent options; it never includes account profiles or credentials. Existing files are not replaced unless you pass `--force`.
+The export contains keybindings, preferences, themes, cached agent options, and reusable prompt snippets; it never includes account profiles or credentials. Existing files are not replaced unless you pass `--force`.
 
 ## Reusable prompt snippets
 

@@ -57,6 +57,11 @@ pub fn export(paths: &Paths, output: &Path, force: bool) -> io::Result<usize> {
         Path::new("config/keybindings.toml"),
         &mut files,
     )?;
+    collect_file(
+        &paths.config.join("snippets.toml"),
+        Path::new("config/snippets.toml"),
+        &mut files,
+    )?;
     collect_prefs(&paths.prefs(), &mut files)?;
     collect_file(
         &paths.data.join("agent-options.json"),
@@ -236,6 +241,8 @@ fn target_path(paths: &Paths, exported: &str) -> io::Result<PathBuf> {
     }
     let (root, rest) = if relative == Path::new("config/keybindings.toml") {
         (&paths.config, Path::new("keybindings.toml"))
+    } else if relative == Path::new("config/snippets.toml") {
+        (&paths.config, Path::new("snippets.toml"))
     } else if relative == Path::new("data/prefs.toml") {
         (&paths.data, Path::new("prefs.toml"))
     } else if relative == Path::new("data/agent-options.json") {
@@ -504,6 +511,11 @@ mod tests {
         fs::create_dir_all(source_paths.config.join("themes/nested")).unwrap();
         fs::create_dir_all(&source_paths.data).unwrap();
         fs::write(source_paths.config.join("keybindings.toml"), "binds").unwrap();
+        fs::write(
+            source_paths.config.join("snippets.toml"),
+            "[snippets]\nreview = \"review this\"\n",
+        )
+        .unwrap();
         fs::write(source_paths.config.join("themes/nested/dark.toml"), "theme").unwrap();
         fs::write(source_paths.config.join("themes/notes.txt"), "not a theme").unwrap();
         fs::write(
@@ -515,13 +527,13 @@ mod tests {
         let bundle_path = source.path().join("settings.json");
 
         let count = export(&source_paths, &bundle_path, false).unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
         let text = fs::read_to_string(&bundle_path).unwrap();
         assert!(!text.contains("accounts.toml"));
         assert!(!text.contains("notes.txt"));
 
         let target_paths = paths(target.path());
-        assert_eq!(import(&target_paths, &bundle_path, false).unwrap(), 3);
+        assert_eq!(import(&target_paths, &bundle_path, false).unwrap(), 4);
         assert_eq!(
             fs::read_to_string(target_paths.config.join("keybindings.toml")).unwrap(),
             "binds"
@@ -529,6 +541,11 @@ mod tests {
         assert_eq!(
             fs::read_to_string(target_paths.config.join("themes/nested/dark.toml")).unwrap(),
             "theme"
+        );
+        assert!(
+            fs::read_to_string(target_paths.config.join("snippets.toml"))
+                .unwrap()
+                .contains("review this")
         );
         let prefs = Prefs::load(&target_paths.data.join("prefs.toml"));
         assert_eq!(prefs.theme.as_deref(), Some("dark"));
