@@ -2599,7 +2599,6 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .transcripts
                 .get(&session)
                 .and_then(|transcript| transcript.latest_review())
-                .cloned()
             else {
                 return vec![notice(
                     NoticeLevel::Info,

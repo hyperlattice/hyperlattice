@@ -330,7 +330,7 @@ pub enum Item {
     Permission(PermissionPrompt),
     Question(QuestionPrompt),
     Subagent(StoredSubagentInfo),
-    Review(ReviewResult),
+    Review(StoredReviewResult),
     Compacted {
         summary: CompressedText,
         before_tokens: Option<u64>,
@@ -346,6 +346,100 @@ pub enum Item {
     StatusNote(String),
     Error(ProviderError),
     TurnEnd(StopReason),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredReviewFinding {
+    title: CompressedText,
+    body: CompressedText,
+    pub priority: u8,
+    pub confidence_pct: Option<u8>,
+    pub path: std::path::PathBuf,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+impl StoredReviewFinding {
+    fn title(&self) -> Cow<'_, str> {
+        self.title.text()
+    }
+
+    fn body(&self) -> Cow<'_, str> {
+        self.body.text()
+    }
+
+    fn into_core(self) -> hl_core::ReviewFinding {
+        hl_core::ReviewFinding {
+            title: self.title.text().into_owned(),
+            body: self.body.text().into_owned(),
+            priority: self.priority,
+            confidence_pct: self.confidence_pct,
+            path: self.path,
+            line_start: self.line_start,
+            line_end: self.line_end,
+        }
+    }
+}
+
+impl From<hl_core::ReviewFinding> for StoredReviewFinding {
+    fn from(finding: hl_core::ReviewFinding) -> Self {
+        Self {
+            title: CompressedText::new(finding.title),
+            body: CompressedText::new(finding.body),
+            priority: finding.priority,
+            confidence_pct: finding.confidence_pct,
+            path: finding.path,
+            line_start: finding.line_start,
+            line_end: finding.line_end,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredReviewResult {
+    findings: Vec<StoredReviewFinding>,
+    overall_correctness: CompressedText,
+    overall_explanation: CompressedText,
+    overall_confidence_pct: Option<u8>,
+}
+
+impl StoredReviewResult {
+    fn correctness(&self) -> Cow<'_, str> {
+        self.overall_correctness.text()
+    }
+
+    fn explanation(&self) -> Cow<'_, str> {
+        self.overall_explanation.text()
+    }
+
+    fn findings_len(&self) -> usize {
+        self.findings.len()
+    }
+
+    pub fn to_core(&self) -> ReviewResult {
+        ReviewResult {
+            findings: self
+                .findings
+                .iter()
+                .cloned()
+                .map(StoredReviewFinding::into_core)
+                .collect(),
+            overall_correctness: self.overall_correctness.text().into_owned(),
+            overall_explanation: self.overall_explanation.text().into_owned(),
+            overall_confidence_pct: self.overall_confidence_pct,
+        }
+    }
+}
+
+impl From<ReviewResult> for StoredReviewResult {
+    fn from(result: ReviewResult) -> Self {
+        Self {
+            findings: result.findings.into_iter().map(Into::into).collect(),
+            overall_correctness: CompressedText::new(result.overall_correctness),
+            overall_explanation: CompressedText::new(result.overall_explanation),
+            overall_confidence_pct: result.overall_confidence_pct,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -371,13 +465,15 @@ pub struct PlanProposalItem {
     pub decision: Option<PlanDecision>,
 }
 
-fn review_export_text(result: &ReviewResult) -> String {
+fn review_export_text(result: &StoredReviewResult) -> String {
     let mut out = String::new();
-    if !result.overall_correctness.is_empty() {
-        out.push_str(&format!("Correctness: {}\n", result.overall_correctness));
+    let correctness = result.correctness();
+    let explanation = result.explanation();
+    if !correctness.is_empty() {
+        out.push_str(&format!("Correctness: {}\n", correctness));
     }
-    if !result.overall_explanation.is_empty() {
-        out.push_str(result.overall_explanation.trim());
+    if !explanation.is_empty() {
+        out.push_str(explanation.trim());
         out.push('\n');
     }
     if !out.is_empty() && !result.findings.is_empty() {
@@ -397,11 +493,12 @@ fn review_export_text(result: &ReviewResult) -> String {
             "- [P{} · {}] {} — {}:{}\n",
             finding.priority,
             confidence,
-            finding.title,
+            finding.title(),
             finding.path.display(),
             lines
         ));
-        for line in finding.body.lines() {
+        let body = finding.body();
+        for line in body.lines() {
             out.push_str(&format!("  {line}\n"));
         }
     }
@@ -514,7 +611,9 @@ impl Transcript {
                 Some(existing) => *existing = info.clone().into(),
                 None => self.items.push(Item::Subagent(info.clone().into())),
             },
-            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result.clone())),
+            AgentEvent::ReviewResult(result) => {
+                self.items.push(Item::Review(result.clone().into()))
+            }
             AgentEvent::Compacted {
                 summary,
                 before_tokens,
@@ -649,7 +748,7 @@ impl Transcript {
             }
             AgentEvent::ReviewResult(result) => {
                 self.revision += 1;
-                self.items.push(Item::Review(result));
+                self.items.push(Item::Review(result.into()));
             }
             AgentEvent::Compacted {
                 summary,
@@ -889,7 +988,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     serde_json::json!({ "role": "thought", "text": text.text() })
                 }
                 Item::Review(result) => {
-                    serde_json::json!({ "role": "review", "review": result })
+                    serde_json::json!({ "role": "review", "review": result.to_core() })
                 }
                 Item::Shell {
                     command,
@@ -1031,9 +1130,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         out
     }
 
-    pub fn latest_review(&self) -> Option<&ReviewResult> {
+    pub fn latest_review(&self) -> Option<ReviewResult> {
         self.items.iter().rev().find_map(|item| match item {
-            Item::Review(result) => Some(result),
+            Item::Review(result) => Some(result.to_core()),
             _ => None,
         })
     }
@@ -2867,6 +2966,35 @@ mod tests {
                 .to_jsonl_with_cwd("Demo", None)
                 .contains("compaction context")
         );
+    }
+
+    #[test]
+    fn large_review_text_is_compressed_and_round_trips() {
+        let explanation = "review explanation repeated\n".repeat(180);
+        let body = "finding body repeated\n".repeat(240);
+        let transcript = replay(&[AgentEvent::ReviewResult(hl_core::ReviewResult {
+            findings: vec![hl_core::ReviewFinding {
+                title: "large finding".into(),
+                body: body.clone(),
+                priority: 1,
+                confidence_pct: Some(90),
+                path: "src/lib.rs".into(),
+                line_start: 1,
+                line_end: 2,
+            }],
+            overall_correctness: "incorrect".into(),
+            overall_explanation: explanation.clone(),
+            overall_confidence_pct: Some(80),
+        })]);
+        let Some(Item::Review(result)) = transcript.items.first() else {
+            panic!("missing review");
+        };
+        assert!(result.overall_explanation.compressed_len().is_some());
+        assert!(result.findings[0].body.compressed_len().is_some());
+        let core = result.to_core();
+        assert_eq!(core.overall_explanation, explanation);
+        assert_eq!(core.findings[0].body, body);
+        assert!(transcript.to_markdown("Demo").contains(&explanation));
     }
 
     #[test]
