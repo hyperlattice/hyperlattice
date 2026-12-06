@@ -848,6 +848,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "eyre",
+ "flate2",
  "futures-util",
  "hashbrown",
  "hl-core",
