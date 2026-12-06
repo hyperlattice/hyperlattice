@@ -103,7 +103,11 @@ fn styled_cells(attrs: crate::attrs::Attrs) -> Option<&'static [crate::Cell; 128
             interner.insert(attrs, cells);
             Some(cells)
         };
-        local.borrow_mut().insert(attrs, cells);
+        let mut local = local.borrow_mut();
+        if local.len() >= MAX_INTERNED_STYLES {
+            local.clear();
+        }
+        local.insert(attrs, cells);
         cells
     })
 }
@@ -147,7 +151,6 @@ fn styled_spans(spans: &[(u16, crate::attrs::Attrs)]) -> Option<&'static [Styled
             let mut styled = Vec::with_capacity(spans.len());
             for &(start, attrs) in spans {
                 let Some(cells) = styled_cells(attrs) else {
-                    local.borrow_mut().insert(spans.to_vec(), None);
                     return None;
                 };
                 styled.push(StyledSpan { start, cells });
@@ -156,7 +159,13 @@ fn styled_spans(spans: &[(u16, crate::attrs::Attrs)]) -> Option<&'static [Styled
             interner.insert(spans.to_vec(), interned);
             Some(interned)
         };
-        local.borrow_mut().insert(spans.to_vec(), interned);
+        if interned.is_some() {
+            let mut local = local.borrow_mut();
+            if local.len() >= MAX_INTERNED_SPANS {
+                local.clear();
+            }
+            local.insert(spans.to_vec(), interned);
+        }
         LAST_SPANS.with(|last| *last.borrow_mut() = Some((spans.to_vec(), interned)));
         interned
     })
@@ -426,6 +435,7 @@ impl Row {
 
     pub(crate) fn reuse_cells(&mut self, mut cells: Vec<crate::Cell>, cols: u16) {
         cells.resize(usize::from(cols), crate::Cell::new());
+        cells.fill(crate::Cell::new());
         self.storage = RowStorage::Cells(cells);
         self.wrapped = false;
         self.dirty = true;
@@ -1389,6 +1399,22 @@ mod tests {
         assert!(!row.get(4).unwrap().has_contents());
         assert_eq!(row.get(4).unwrap().contents(), "");
         assert_eq!(row.get(4).unwrap().fgcolor(), crate::Color::Default);
+    }
+
+    #[test]
+    fn reused_cell_storage_is_cleared_before_writes() {
+        let mut cells = vec![crate::Cell::empty(); 6];
+        for (index, cell) in cells.iter_mut().enumerate() {
+            cell.set_ascii(b'a' + index as u8, crate::attrs::Attrs::default());
+        }
+        let mut row = Row::new(6);
+        row.reuse_cells(cells, 6);
+        row.write_ascii_run(5, b"z", crate::attrs::Attrs::default());
+
+        for col in 0..5 {
+            assert!(!row.get(col).unwrap().has_contents(), "column {col}");
+        }
+        assert_eq!(row.get(5).unwrap().contents(), "z");
     }
 
     #[test]
