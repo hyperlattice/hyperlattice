@@ -205,3 +205,48 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn attach_wakes_for_pane_output() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::Attach {
+            session: created.session_id.to_string(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap();
+    let mut snapshots = client.snapshots();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while snapshots.borrow().is_none() {
+        assert!(Instant::now() < deadline, "initial snapshot did not arrive");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    client
+        .input(&created.pane_ids[0], b"echo attach-wake-ok\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), snapshots.changed())
+        .await
+        .expect("output snapshot did not arrive")
+        .unwrap();
+    let payload = snapshots.borrow().clone().unwrap();
+    assert!(
+        payload
+            .windows(b"attach-wake-ok".len())
+            .any(|bytes| bytes == b"attach-wake-ok"),
+        "snapshot did not contain pane output"
+    );
+}

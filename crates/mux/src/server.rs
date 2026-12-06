@@ -318,6 +318,7 @@ pub struct ServerState {
     token: String,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
+    dirty_events: tokio::sync::watch::Sender<()>,
 }
 
 impl ServerState {
@@ -328,6 +329,7 @@ impl ServerState {
         started: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
+        let (dirty_events, _) = tokio::sync::watch::channel(());
         Self {
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
@@ -340,7 +342,12 @@ impl ServerState {
             token,
             scrollback,
             started,
+            dirty_events,
         }
+    }
+
+    fn mark_dirty(&self) {
+        self.dirty_events.send_replace(());
     }
 
     fn event_for(
@@ -421,13 +428,14 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
-                    {
-                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                        Err(error) => {
-                            ResponseEnvelope::error(envelope.request_id, error.to_string())
-                        }
-                    };
+                    let response =
+                        match handle_request(state.clone(), envelope.op, outgoing.clone()).await {
+                            Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                            Err(error) => {
+                                ResponseEnvelope::error(envelope.request_id, error.to_string())
+                            }
+                        };
+                    state.mark_dirty();
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
@@ -718,6 +726,7 @@ fn spawn_process(
                 core.parser.screen_mut().set_size(rows, cols);
             }
             dirty.fetch_add(1, Ordering::Relaxed);
+            state_for_read.mark_dirty();
             if let Some(title) = title {
                 state_for_read.event_for(
                     "pane_title_changed",
@@ -745,6 +754,7 @@ fn spawn_process(
             }
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
+        exit_state.mark_dirty();
         exit_state.event_for(
             "pane_exited",
             Some(&exit_session),
@@ -1795,33 +1805,50 @@ pub async fn render_attached(
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
 ) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let frame_interval = std::time::Duration::from_millis(16);
+    let mut dirty_events = state.dirty_events.subscribe();
     let mut last = None;
+    let mut last_frame_at = std::time::Instant::now()
+        .checked_sub(frame_interval)
+        .unwrap_or_else(std::time::Instant::now);
     loop {
         if outgoing.is_closed() {
             break;
         }
-        interval.tick().await;
-        if snapshot_version(&state, &session_id).is_some_and(|version| last == Some(version)) {
-            continue;
-        }
-        let snapshot = build_snapshot(&state, &session_id);
-        match snapshot {
-            Some((version, snapshot)) => {
-                if last == Some(version) {
-                    continue;
+        if snapshot_version(&state, &session_id).is_none_or(|version| last != Some(version)) {
+            let snapshot = build_snapshot(&state, &session_id);
+            match snapshot {
+                Some((version, snapshot)) => {
+                    if last != Some(version) {
+                        let frame = Frame {
+                            kind: wire::FRAME_SNAPSHOT,
+                            payload: encode_snapshot(&snapshot),
+                        };
+                        if outgoing.try_send(frame).is_ok() {
+                            last = Some(version);
+                        }
+                        last_frame_at = std::time::Instant::now();
+                    }
                 }
-                last = Some(version);
-                let frame = Frame {
-                    kind: wire::FRAME_SNAPSHOT,
-                    payload: encode_snapshot(&snapshot),
-                };
-                if outgoing.try_send(frame).is_err() {
-                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                None => break,
+            }
+        }
+
+        let frame_deadline = last_frame_at + frame_interval;
+        if std::time::Instant::now() < frame_deadline {
+            let sleep = tokio::time::sleep_until(frame_deadline.into());
+            tokio::pin!(sleep);
+            tokio::select! {
+                () = &mut sleep => {}
+                changed = dirty_events.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    sleep.await;
                 }
             }
-            None => break,
+        } else if dirty_events.changed().await.is_err() {
+            break;
         }
     }
 }
