@@ -365,6 +365,12 @@ enum AutomationCommand {
             help = "Wait one interval before the first run"
         )]
         skip_initial: bool,
+        #[arg(
+            long,
+            conflicts_with = "once",
+            help = "Stagger first runs by a random delay up to this percent of each interval (0-100)"
+        )]
+        jitter: Option<u8>,
     },
 }
 
@@ -659,6 +665,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     once,
                     max_runs,
                     skip_initial,
+                    jitter,
                 } => {
                     if once {
                         let code = automation::serve_once(&runner, json).await?;
@@ -667,7 +674,11 @@ async fn run_cli(args: Args) -> Result<()> {
                     if max_runs == Some(0) {
                         bail!("--max-runs must be at least 1");
                     }
-                    return automation::serve(&runner, json, max_runs, skip_initial).await;
+                    let jitter = jitter.unwrap_or(0);
+                    if jitter > 100 {
+                        bail!("--jitter must be between 0 and 100");
+                    }
+                    return automation::serve(&runner, json, max_runs, skip_initial, jitter).await;
                 }
             }
         }

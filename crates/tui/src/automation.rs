@@ -1523,6 +1523,19 @@ when = "success"
     Ok(path)
 }
 
+fn jitter_delay(interval: Duration, percent: u8, seed: u64) -> Duration {
+    if percent == 0 {
+        return Duration::ZERO;
+    }
+    let scale = seed as f64 / u64::MAX as f64;
+    interval.mul_f64(f64::from(percent) / 100.0 * scale)
+}
+
+fn random_seed() -> u64 {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    u64::from_le_bytes(bytes[..8].try_into().expect("uuid has eight bytes"))
+}
+
 pub async fn serve_once(runner: &Runner, json: bool) -> Result<i32> {
     let mut automations = Vec::new();
     for path in list(&runner.config)? {
@@ -1548,6 +1561,7 @@ pub async fn serve(
     json: bool,
     max_runs: Option<u64>,
     skip_initial: bool,
+    jitter: u8,
 ) -> Result<()> {
     let mut automations = Vec::new();
     for path in list(&runner.config)? {
@@ -1566,6 +1580,10 @@ pub async fn serve(
     for (path, interval) in automations {
         let runner = runner.clone();
         tasks.spawn(async move {
+            let startup_jitter = jitter_delay(interval, jitter, random_seed());
+            if !startup_jitter.is_zero() {
+                tokio::time::sleep(startup_jitter).await;
+            }
             if skip_initial {
                 tokio::time::sleep(interval).await;
             }
@@ -1651,6 +1669,15 @@ when = "failure"
         assert_eq!(parse_interval("2h").unwrap(), Duration::from_secs(7200));
         assert!(parse_interval("1s").is_err());
         assert!(parse_interval("forever").is_err());
+    }
+
+    #[test]
+    fn calculates_bounded_startup_jitter() {
+        let interval = Duration::from_secs(20);
+        assert_eq!(jitter_delay(interval, 0, u64::MAX), Duration::ZERO);
+        assert!(jitter_delay(interval, 50, 0) <= Duration::from_secs(10));
+        assert!(jitter_delay(interval, 50, u64::MAX) <= Duration::from_secs(10));
+        assert!(jitter_delay(interval, 100, u64::MAX) <= interval);
     }
 
     #[test]
