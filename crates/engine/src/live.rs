@@ -541,7 +541,7 @@ async fn run(
         }
     }
     if options.startup_spend {
-        live.tally();
+        live.tally(None);
     }
     let mut interval = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
     loop {
@@ -568,7 +568,7 @@ async fn run(
                 for id in ids {
                     live.refresh(id);
                 }
-                live.tally();
+                live.tally(None);
             }
         }
     }
@@ -1238,6 +1238,7 @@ impl Live {
             } => self.count_history_batch(sessions, query, jobs),
             EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
+            EngineCommand::RefreshTokenSpend { account } => self.tally(account),
             EngineCommand::RefreshUsage { account } => {
                 let ids: Vec<AccountId> = self
                     .profiles
@@ -2163,7 +2164,7 @@ impl Live {
                 .unwrap_or_default();
             Job::Rescan { found, after }
         });
-        self.tally();
+        self.tally(Some(account));
     }
 
     fn search_history(&mut self, query: String, limit: usize) {
@@ -2187,8 +2188,8 @@ impl Live {
         });
     }
 
-    fn tally(&mut self) {
-        let stores = self.stores(None);
+    fn tally(&mut self, account: Option<AccountId>) {
+        let stores = self.stores(account);
         let ledger = std::sync::Arc::clone(&self.ledger);
         let cache = self.data.join("token-spend.json");
         self.tasks.spawn(async move {
@@ -2198,7 +2199,7 @@ impl Live {
                     *ledger = spend::Ledger::default();
                     ledger
                 });
-                let (spend, changed) = ledger.tally(&stores, Utc::now());
+                let (spend, changed) = ledger.tally_scoped(&stores, Utc::now(), account.is_none());
                 if changed {
                     ledger.save(&cache);
                 }

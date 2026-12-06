@@ -124,6 +124,9 @@ pub enum EngineCommand {
     RefreshUsage {
         account: Option<AccountId>,
     },
+    RefreshTokenSpend {
+        account: Option<AccountId>,
+    },
     RefreshMcp {
         account: Option<AccountId>,
     },
