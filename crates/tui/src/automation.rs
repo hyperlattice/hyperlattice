@@ -237,6 +237,16 @@ pub fn validate(automation: &Automation) -> Result<()> {
         {
             bail!("step {} has an empty session", step.name);
         }
+        if let Some(env) = &step.env {
+            for name in env.keys() {
+                validate_env_name(name).with_context(|| {
+                    format!(
+                        "step {} has an invalid environment variable name",
+                        step.name
+                    )
+                })?;
+            }
+        }
         if let Some(permission) = &step.permission {
             validate_permission(permission)?;
         }
@@ -315,10 +325,7 @@ pub fn merge_env(
     merged.into_iter().collect()
 }
 
-pub fn parse_env(value: &str) -> Result<(String, String)> {
-    let Some((name, text)) = value.split_once('=') else {
-        bail!("automation environment variables use NAME=value");
-    };
+fn validate_env_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
     if !chars
         .next()
@@ -327,6 +334,14 @@ pub fn parse_env(value: &str) -> Result<(String, String)> {
     {
         bail!("invalid automation environment variable name {name}");
     }
+    Ok(())
+}
+
+pub fn parse_env(value: &str) -> Result<(String, String)> {
+    let Some((name, text)) = value.split_once('=') else {
+        bail!("automation environment variables use NAME=value");
+    };
+    validate_env_name(name)?;
     Ok((name.to_owned(), text.to_owned()))
 }
 
@@ -659,12 +674,12 @@ async fn execute_step_once(
         }
         if let Some(step_env) = &step.env {
             for (name, value) in step_env {
-                if name.is_empty() || name.contains('=') {
-                    bail!(
-                        "step {} has invalid environment variable name {name:?}",
+                validate_env_name(name).with_context(|| {
+                    format!(
+                        "step {} has an invalid environment variable name",
                         step.name
-                    );
-                }
+                    )
+                })?;
                 command.env(name, render_text_inner(value, variables, true)?);
             }
         }
@@ -1168,6 +1183,7 @@ when = "failure"
             "[[step]]\nname = \"x\"\ncommand = \"a\"\nprompt = \"b\"\n",
             "[[step]]\nname = \"x\"\ncommand = \"a\"\npermission = \"everything\"\n",
             "[[step]]\nname = \"x\"\ncommand = \"a\"\n[[step]]\nname = \"x\"\ncommand = \"b\"\n",
+            "[[step]]\nname = \"x\"\ncommand = \"a\"\n[step.env]\n\"BAD-NAME\" = \"x\"\n",
         ] {
             let automation: Automation = toml::from_str(text).unwrap();
             assert!(validate(&automation).is_err(), "{text}");
