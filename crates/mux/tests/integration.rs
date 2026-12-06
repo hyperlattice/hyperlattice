@@ -205,3 +205,78 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn zoomed_out_panes_have_empty_snapshot_rows() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = split.pane_ids[0].to_string();
+    client
+        .request(Request::Zoom {
+            session: Some(session.clone()),
+            pane: Some(first),
+            on: Some(true),
+        })
+        .await
+        .unwrap();
+
+    let attach_client = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let mut snapshots = attach_client.snapshots();
+    attach_client
+        .request(Request::Attach {
+            session,
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if snapshots.changed().await.is_err() {
+            panic!("snapshot stream closed");
+        }
+        let payload = snapshots.borrow_and_update().clone().unwrap();
+        let snapshot = hl_mux::render::decode_snapshot(&payload).unwrap();
+        if let Some(hidden) = snapshot
+            .panes
+            .iter()
+            .find(|pane| pane.id.as_str() == second)
+        {
+            assert!(hidden.rect.is_empty());
+            assert!(hidden.rows.is_empty());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "snapshot missing zoomed-out pane"
+        );
+    }
+}
