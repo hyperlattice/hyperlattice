@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use hl_core::Attachment;
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -120,12 +120,23 @@ fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String
     Ok(())
 }
 
-pub fn export_history_writer(data: &Path, mut writer: impl Write) -> Result<usize, String> {
+pub fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+        .map_err(|_| format!("invalid RFC3339 timestamp {value:?}"))
+}
+
+pub fn export_history_writer_since(
+    data: &Path,
+    mut writer: impl Write,
+    since: Option<DateTime<Utc>>,
+) -> Result<(usize, Option<DateTime<Utc>>), String> {
     let path = history_path(data);
     let Ok(file) = std::fs::File::open(path) else {
-        return Ok(0);
+        return Ok((0, None));
     };
     let mut count = 0;
+    let mut newest = None;
     for line in BufReader::new(file).lines() {
         let line = line.map_err(|error| error.to_string())?;
         if line.trim().is_empty() {
@@ -134,12 +145,22 @@ pub fn export_history_writer(data: &Path, mut writer: impl Write) -> Result<usiz
         let Ok(entry) = serde_json::from_str::<ClipboardEntry>(&line) else {
             continue;
         };
+        if since.is_some_and(|since| entry.created_at <= since) {
+            continue;
+        }
+        newest = Some(newest.map_or(entry.created_at, |newest: DateTime<Utc>| {
+            newest.max(entry.created_at)
+        }));
         serde_json::to_writer(&mut writer, &entry).map_err(|error| error.to_string())?;
         writer.write_all(b"\n").map_err(|error| error.to_string())?;
         count += 1;
     }
     writer.flush().map_err(|error| error.to_string())?;
-    Ok(count)
+    Ok((count, newest))
+}
+
+pub fn export_history_writer(data: &Path, writer: impl Write) -> Result<usize, String> {
+    export_history_writer_since(data, writer, None).map(|(count, _)| count)
 }
 
 pub fn export_history_text(data: &Path) -> Result<(String, usize), String> {
@@ -149,7 +170,81 @@ pub fn export_history_text(data: &Path) -> Result<(String, usize), String> {
     Ok((payload, count))
 }
 
-pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
+#[derive(Default, Serialize, Deserialize)]
+struct ClipboardSyncState {
+    sent: std::collections::BTreeMap<String, DateTime<Utc>>,
+    received: std::collections::BTreeMap<String, DateTime<Utc>>,
+}
+
+fn sync_state_path(data: &Path) -> PathBuf {
+    data.join("clipboard-sync-state.json")
+}
+
+fn load_sync_state(data: &Path) -> ClipboardSyncState {
+    std::fs::read(sync_state_path(data))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_sync_state(data: &Path, state: &ClipboardSyncState) -> Result<(), String> {
+    let path = sync_state_path(data);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "clipboard sync state path has no parent".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    serde_json::to_writer(&mut temporary, state).map_err(|error| error.to_string())?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    temporary.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn sync_destination_key(destination: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) => format!("{destination}:{port}"),
+        None => destination.to_owned(),
+    }
+}
+
+pub fn sent_sync_marker(data: &Path, destination: &str) -> Option<DateTime<Utc>> {
+    load_sync_state(data).sent.get(destination).copied()
+}
+
+pub fn received_sync_marker(data: &Path, destination: &str) -> Option<DateTime<Utc>> {
+    load_sync_state(data).received.get(destination).copied()
+}
+
+pub fn update_sent_sync_marker(
+    data: &Path,
+    destination: &str,
+    marker: DateTime<Utc>,
+) -> Result<(), String> {
+    let mut state = load_sync_state(data);
+    state.sent.insert(destination.to_owned(), marker);
+    save_sync_state(data, &state)
+}
+
+pub fn update_received_sync_marker(
+    data: &Path,
+    destination: &str,
+    marker: DateTime<Utc>,
+) -> Result<(), String> {
+    let mut state = load_sync_state(data);
+    state.received.insert(destination.to_owned(), marker);
+    save_sync_state(data, &state)
+}
+
+pub fn export_history_since(
+    data: &Path,
+    output: &Path,
+    force: bool,
+    since: Option<DateTime<Utc>>,
+) -> Result<usize, String> {
     let file = if force {
         std::fs::File::create(output)
     } else {
@@ -160,7 +255,7 @@ pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, 
     }
     .map_err(|error| format!("could not create {}: {error}", output.display()))?;
     let mut writer = std::io::BufWriter::new(file);
-    let count = export_history_writer(data, &mut writer)?;
+    let (count, _) = export_history_writer_since(data, &mut writer, since)?;
     writer
         .get_ref()
         .sync_all()
@@ -168,11 +263,15 @@ pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, 
     Ok(count)
 }
 
+pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
+    export_history_since(data, output, force, None)
+}
+
 fn merge_imported_entries(
     data: &Path,
     imported: impl IntoIterator<Item = ClipboardEntry>,
     replace: bool,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, Option<DateTime<Utc>>), String> {
     let existing = load_history(&history_path(data));
     let mut by_id = std::collections::BTreeMap::new();
     for entry in existing {
@@ -180,8 +279,14 @@ fn merge_imported_entries(
     }
     let before = by_id.len();
     let mut total_before = 0usize;
+    let mut newest_imported = None;
     for entry in imported {
         total_before += 1;
+        newest_imported = Some(
+            newest_imported.map_or(entry.created_at, |newest: DateTime<Utc>| {
+                newest.max(entry.created_at)
+            }),
+        );
         if replace {
             by_id.insert(entry.id.clone(), entry);
         } else {
@@ -197,7 +302,7 @@ fn merge_imported_entries(
     }
     let added = entries.len().saturating_sub(before);
     replace_history(data, &entries)?;
-    Ok((added, total_before.saturating_sub(added)))
+    Ok((added, total_before.saturating_sub(added), newest_imported))
 }
 
 fn parse_import_lines(reader: impl BufRead) -> impl Iterator<Item = ClipboardEntry> {
@@ -235,6 +340,15 @@ pub fn import_history_reader(
     reader: impl BufRead,
     replace: bool,
 ) -> Result<(usize, usize), String> {
+    merge_imported_entries(data, parse_import_lines(reader), replace)
+        .map(|(added, skipped, _)| (added, skipped))
+}
+
+pub fn import_history_reader_with_watermark(
+    data: &Path,
+    reader: impl BufRead,
+    replace: bool,
+) -> Result<(usize, usize, Option<DateTime<Utc>>), String> {
     merge_imported_entries(data, parse_import_lines(reader), replace)
 }
 
@@ -469,7 +583,8 @@ pub fn send_history_ssh(
     port: Option<u16>,
     identity: Option<&Path>,
     data: &Path,
-) -> Result<usize, String> {
+    since: Option<DateTime<Utc>>,
+) -> Result<(usize, Option<DateTime<Utc>>), String> {
     let mut command = ssh_clipboard_command(
         destination,
         port,
@@ -478,18 +593,18 @@ pub fn send_history_ssh(
     )?;
     command.stdin(Stdio::piped());
     let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let count = {
+    let sent = {
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "could not open ssh input".to_owned())?;
-        export_history_writer(data, &mut stdin)?
+        export_history_writer_since(data, &mut stdin, since)?
     };
     let output = child
         .wait_with_output()
         .map_err(|error| error.to_string())?;
     if output.status.success() {
-        Ok(count)
+        Ok(sent)
     } else {
         Err(format!(
             "remote clipboard import failed: {}",
@@ -526,22 +641,50 @@ pub fn receive_history_ssh(
     port: Option<u16>,
     identity: Option<&Path>,
     data: &Path,
-) -> Result<(usize, usize), String> {
+    since: Option<DateTime<Utc>>,
+) -> Result<(usize, usize, Option<DateTime<Utc>>), String> {
+    let export = if let Some(since) = since {
+        format!("clipboard export - --since {}", since.to_rfc3339())
+    } else {
+        "clipboard export -".to_owned()
+    };
     let mut command = ssh_clipboard_command(
         destination,
         port,
         identity,
-        &remote_hyperlattice_command("clipboard export -"),
+        &remote_hyperlattice_command(&export),
     )?;
-    let output = command.output().map_err(|error| error.to_string())?;
-    if !output.status.success() {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "could not open ssh output".to_owned())?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "could not open ssh error output".to_owned())?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut stderr = Vec::new();
+        let result = stderr_pipe.read_to_end(&mut stderr).map(|_| stderr);
+        (result, stderr_pipe)
+    });
+    let mut spool = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+    let copy_result = std::io::copy(&mut stdout, &mut spool);
+    let status = child.wait().map_err(|error| error.to_string())?;
+    let (stderr_result, _) = stderr_reader
+        .join()
+        .map_err(|_| "could not read ssh error output".to_owned())?;
+    let stderr = stderr_result.map_err(|error| error.to_string())?;
+    copy_result.map_err(|error| error.to_string())?;
+    if !status.success() {
         return Err(format!(
             "remote clipboard export failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         ));
     }
-    let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
-    import_history_text(data, &text, true)
+    spool.rewind().map_err(|error| error.to_string())?;
+    import_history_reader_with_watermark(data, BufReader::new(spool), true)
 }
 
 pub fn read() -> Result<Clip, String> {

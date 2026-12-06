@@ -316,6 +316,8 @@ enum ClipboardCommand {
         output: PathBuf,
         #[arg(long, help = "Replace an existing export file")]
         force: bool,
+        #[arg(long, help = "Only export entries created after an RFC3339 timestamp")]
+        since: Option<String>,
     },
     #[command(about = "Merge entries from a clipboard history export")]
     Import {
@@ -343,6 +345,12 @@ enum ClipboardCommand {
         search: Option<String>,
         #[arg(long, conflicts_with_all = ["index", "search"], help = "Send the full clipboard history")]
         all: bool,
+        #[arg(
+            long,
+            requires = "all",
+            help = "Only send entries not previously sent to this destination"
+        )]
+        incremental: bool,
         #[arg(long)]
         port: Option<u16>,
         #[arg(long)]
@@ -362,6 +370,12 @@ enum ClipboardCommand {
         no_system: bool,
         #[arg(long, help = "Import the remote machine's full clipboard history")]
         all: bool,
+        #[arg(
+            long,
+            requires = "all",
+            help = "Only receive entries not previously received from this destination"
+        )]
+        incremental: bool,
     },
     #[command(about = "Record system clipboard text as it changes")]
     Watch {
@@ -2214,13 +2228,22 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             };
             println!("Removed clipboard entry {}", entry.id);
         }
-        ClipboardCommand::Export { output, force } => {
+        ClipboardCommand::Export {
+            output,
+            force,
+            since,
+        } => {
+            let since = since
+                .as_deref()
+                .map(clipboard::parse_timestamp)
+                .transpose()
+                .map_err(|error| eyre!("invalid --since value: {error}"))?;
             if output.as_os_str() == "-" {
                 let stdout = stdout();
-                clipboard::export_history_writer(&data, stdout.lock())
+                clipboard::export_history_writer_since(&data, stdout.lock(), since)
                     .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
             } else {
-                let count = clipboard::export_history(&data, &output, force)
+                let count = clipboard::export_history_since(&data, &output, force, since)
                     .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
                 println!(
                     "Exported {count} clipboard history entries to {}",
@@ -2294,15 +2317,27 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             index,
             search,
             all,
+            incremental,
             port,
             identity,
         } => {
             if all {
-                let count =
-                    clipboard::send_history_ssh(&destination, port, identity.as_deref(), &data)
-                        .map_err(|error| {
-                            eyre!("could not synchronize clipboard history: {error}")
-                        })?;
+                let sync_key = clipboard::sync_destination_key(&destination, port);
+                let since = incremental
+                    .then(|| clipboard::sent_sync_marker(&data, &sync_key))
+                    .flatten();
+                let (count, newest) = clipboard::send_history_ssh(
+                    &destination,
+                    port,
+                    identity.as_deref(),
+                    &data,
+                    since,
+                )
+                .map_err(|error| eyre!("could not synchronize clipboard history: {error}"))?;
+                if incremental && let Some(newest) = newest {
+                    clipboard::update_sent_sync_marker(&data, &sync_key, newest)
+                        .map_err(|error| eyre!("could not save clipboard sync state: {error}"))?;
+                }
                 println!("Sent {count} clipboard history entries to {destination}");
                 return Ok(());
             }
@@ -2332,13 +2367,25 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             identity,
             no_system,
             all,
+            incremental,
         } => {
             if all {
-                let (added, skipped) =
-                    clipboard::receive_history_ssh(&destination, port, identity.as_deref(), &data)
-                        .map_err(|error| {
-                            eyre!("could not synchronize clipboard history: {error}")
-                        })?;
+                let sync_key = clipboard::sync_destination_key(&destination, port);
+                let since = incremental
+                    .then(|| clipboard::received_sync_marker(&data, &sync_key))
+                    .flatten();
+                let (added, skipped, newest) = clipboard::receive_history_ssh(
+                    &destination,
+                    port,
+                    identity.as_deref(),
+                    &data,
+                    since,
+                )
+                .map_err(|error| eyre!("could not synchronize clipboard history: {error}"))?;
+                if incremental && let Some(newest) = newest {
+                    clipboard::update_received_sync_marker(&data, &sync_key, newest)
+                        .map_err(|error| eyre!("could not save clipboard sync state: {error}"))?;
+                }
                 println!(
                     "Received {added} clipboard history entries from {destination}; skipped {skipped} duplicates."
                 );

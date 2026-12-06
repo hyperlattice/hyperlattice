@@ -610,3 +610,231 @@ fn clear_dry_run_previews_without_deleting_entries() {
     let list = clipboard(dir.path(), &["list"], None);
     assert_eq!(String::from_utf8(list.stdout).unwrap().lines().count(), 2);
 }
+
+#[test]
+fn clipboard_incremental_send_only_transfers_new_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "one"], None).status.code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "two"], None).status.code(),
+        Some(0)
+    );
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let payload = dir.path().join("ssh-payload");
+    std::fs::write(
+        bin.join("ssh"),
+        format!("#!/bin/sh\ncat > {}\n", payload.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .arg("--config-dir")
+            .arg(dir.path().join("config"))
+            .arg("--data-dir")
+            .arg(dir.path().join("data"))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), path.to_string_lossy()),
+            )
+            .args(["clipboard", "send", "example.com", "--all", "--incremental"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first = std::fs::read_to_string(&payload).unwrap();
+    assert!(first.contains("one"), "{first}");
+    assert!(first.contains("two"), "{first}");
+
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "three"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let output = run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let second = std::fs::read_to_string(&payload).unwrap();
+    assert!(!second.contains("one"), "{second}");
+    assert!(!second.contains("two"), "{second}");
+    assert!(second.contains("three"), "{second}");
+    assert!(dir.path().join("data/clipboard-sync-state.json").is_file());
+}
+
+#[test]
+fn clipboard_export_since_filters_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "older"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "newer"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let all = clipboard(dir.path(), &["export", "-"], None);
+    let lines: Vec<Value> = String::from_utf8(all.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let first_timestamp = lines[0]["created_at"].as_str().unwrap();
+    let output = clipboard(
+        dir.path(),
+        &["export", "-", "--since", first_timestamp],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("older"), "{stdout}");
+    assert!(stdout.contains("newer"), "{stdout}");
+}
+
+#[test]
+fn clipboard_incremental_receive_requests_only_new_remote_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.jsonl");
+    std::fs::write(
+        &remote,
+        concat!(
+            r#"{"id":"remote-1","created_at":"2024-01-01T00:00:00Z","text":"remote one"}"#,
+            "\n",
+            r#"{"id":"remote-2","created_at":"2024-01-02T00:00:00Z","text":"remote two"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("ssh-log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {}\ncat {}\n",
+            log.display(),
+            remote.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .arg("--config-dir")
+            .arg(dir.path().join("config"))
+            .arg("--data-dir")
+            .arg(dir.path().join("data"))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), path.to_string_lossy()),
+            )
+            .args([
+                "clipboard",
+                "receive",
+                "example.com",
+                "--all",
+                "--incremental",
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Received 2")
+    );
+    let output = run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Received 0")
+    );
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("--since 2024-01-02T00:00:00+00:00"), "{log}");
+}
+
+#[test]
+fn clipboard_failed_receive_does_not_import_partial_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("ssh"),
+        concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' '{\"id\":\"partial\",\"created_at\":\"2024-01-01T00:00:00Z\",\"text\":\"partial\"}'\n",
+            "echo failed >&2\n",
+            "exit 1\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .args(["clipboard", "receive", "example.com", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let list = clipboard(dir.path(), &["list", "--json"], None);
+    assert!(
+        list.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&list.stdout)
+    );
+}
