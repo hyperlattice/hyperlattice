@@ -1617,10 +1617,37 @@ fn export_cache_path(data: &Path, key: &str) -> PathBuf {
 
 fn copy_export_cache(data: &Path, key: &str, output: &Path) -> Option<std::io::Result<u64>> {
     let source = export_cache_path(data, key);
-    source.is_file().then(|| std::fs::copy(source, output))
+    source.is_file().then(|| {
+        let mut input = std::fs::File::open(source)?;
+        let mut output_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(output)?;
+        std::io::copy(&mut input, &mut output_file)
+    })
+}
+
+fn export_source_directory_is_shared(source: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        source
+            .parent()
+            .and_then(|parent| std::fs::metadata(parent).ok())
+            .is_none_or(|metadata| metadata.permissions().mode() & 0o022 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = source;
+        false
+    }
 }
 
 fn write_export_cache_file(data: &Path, key: &str, source: &Path) {
+    if export_source_directory_is_shared(source) {
+        return;
+    }
     let dir = data.join("export-cache");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
