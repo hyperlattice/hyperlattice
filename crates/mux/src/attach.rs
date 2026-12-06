@@ -314,10 +314,14 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     if key.modifiers.contains(KeyModifiers::ALT) && !modified_navigation {
         out.push(0x1b);
     }
-    let csi = |number: u8, final_byte: u8| {
-        format!("\x1b[{number};{modifier}{}", final_byte as char).into_bytes()
-    };
-    let tilde = |number: u8| format!("\x1b[{number};{modifier}~").into_bytes();
+    fn push_csi(out: &mut Vec<u8>, number: u8, modifier: u8, final_byte: u8) {
+        use std::io::Write as _;
+        write!(out, "\x1b[{number};{modifier}{}", final_byte as char).unwrap();
+    }
+    fn push_tilde(out: &mut Vec<u8>, number: u8, modifier: u8) {
+        use std::io::Write as _;
+        write!(out, "\x1b[{number};{modifier}~").unwrap();
+    }
     match key.code {
         KeyCode::Char(ch) => {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -342,56 +346,76 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Tab => out.push(b'\t'),
         KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
         KeyCode::Esc => out.push(0x1b),
-        KeyCode::Up => out.extend_from_slice(&if modified {
-            csi(1, b'A')
-        } else {
-            b"\x1b[A".to_vec()
-        }),
-        KeyCode::Down => out.extend_from_slice(&if modified {
-            csi(1, b'B')
-        } else {
-            b"\x1b[B".to_vec()
-        }),
-        KeyCode::Right => out.extend_from_slice(&if modified {
-            csi(1, b'C')
-        } else {
-            b"\x1b[C".to_vec()
-        }),
-        KeyCode::Left => out.extend_from_slice(&if modified {
-            csi(1, b'D')
-        } else {
-            b"\x1b[D".to_vec()
-        }),
-        KeyCode::Home => out.extend_from_slice(&if modified {
-            csi(1, b'H')
-        } else {
-            b"\x1b[H".to_vec()
-        }),
-        KeyCode::End => out.extend_from_slice(&if modified {
-            csi(1, b'F')
-        } else {
-            b"\x1b[F".to_vec()
-        }),
-        KeyCode::Delete => out.extend_from_slice(&if modified {
-            tilde(3)
-        } else {
-            b"\x1b[3~".to_vec()
-        }),
-        KeyCode::Insert => out.extend_from_slice(&if modified {
-            tilde(2)
-        } else {
-            b"\x1b[2~".to_vec()
-        }),
-        KeyCode::PageUp => out.extend_from_slice(&if modified {
-            tilde(5)
-        } else {
-            b"\x1b[5~".to_vec()
-        }),
-        KeyCode::PageDown => out.extend_from_slice(&if modified {
-            tilde(6)
-        } else {
-            b"\x1b[6~".to_vec()
-        }),
+        KeyCode::Up => {
+            if modified {
+                push_csi(&mut out, 1, modifier, b'A');
+            } else {
+                out.extend_from_slice(b"\x1b[A");
+            }
+        }
+        KeyCode::Down => {
+            if modified {
+                push_csi(&mut out, 1, modifier, b'B');
+            } else {
+                out.extend_from_slice(b"\x1b[B");
+            }
+        }
+        KeyCode::Right => {
+            if modified {
+                push_csi(&mut out, 1, modifier, b'C');
+            } else {
+                out.extend_from_slice(b"\x1b[C");
+            }
+        }
+        KeyCode::Left => {
+            if modified {
+                push_csi(&mut out, 1, modifier, b'D');
+            } else {
+                out.extend_from_slice(b"\x1b[D");
+            }
+        }
+        KeyCode::Home => {
+            if modified {
+                push_csi(&mut out, 1, modifier, b'H');
+            } else {
+                out.extend_from_slice(b"\x1b[H");
+            }
+        }
+        KeyCode::End => {
+            if modified {
+                push_csi(&mut out, 1, modifier, b'F');
+            } else {
+                out.extend_from_slice(b"\x1b[F");
+            }
+        }
+        KeyCode::Delete => {
+            if modified {
+                push_tilde(&mut out, 3, modifier);
+            } else {
+                out.extend_from_slice(b"\x1b[3~");
+            }
+        }
+        KeyCode::Insert => {
+            if modified {
+                push_tilde(&mut out, 2, modifier);
+            } else {
+                out.extend_from_slice(b"\x1b[2~");
+            }
+        }
+        KeyCode::PageUp => {
+            if modified {
+                push_tilde(&mut out, 5, modifier);
+            } else {
+                out.extend_from_slice(b"\x1b[5~");
+            }
+        }
+        KeyCode::PageDown => {
+            if modified {
+                push_tilde(&mut out, 6, modifier);
+            } else {
+                out.extend_from_slice(b"\x1b[6~");
+            }
+        }
         KeyCode::F(1) => out.extend_from_slice(b"\x1bOP"),
         KeyCode::F(2) => out.extend_from_slice(b"\x1bOQ"),
         KeyCode::F(3) => out.extend_from_slice(b"\x1bOR"),
