@@ -146,6 +146,12 @@ impl AutomationStore {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutomationRunKind {
+    Manual,
+    Scheduled,
+}
+
 #[derive(Debug)]
 struct RunOutcome {
     name: String,
@@ -299,7 +305,15 @@ pub async fn run(
                 .get(&name)
                 .cloned()
                 .ok_or_else(|| eyre!("automation not found: {name}"))?;
-            let outcome = execute_automation(&paths, name, automation, engine, default_paths).await;
+            let outcome = execute_automation(
+                &paths,
+                name,
+                automation,
+                engine,
+                default_paths,
+                AutomationRunKind::Manual,
+            )
+            .await;
             if !outcome.overlapped {
                 record_outcome(&path, &outcome)?;
             }
@@ -741,7 +755,15 @@ async fn daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> 
             let paths = paths.clone();
             let engine = engine.to_owned();
             tasks.spawn(async move {
-                execute_automation(&paths, name, automation, &engine, default_paths).await
+                execute_automation(
+                    &paths,
+                    name,
+                    automation,
+                    &engine,
+                    default_paths,
+                    AutomationRunKind::Scheduled,
+                )
+                .await
             });
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -771,6 +793,7 @@ async fn execute_automation(
     automation: Automation,
     engine: &str,
     default_paths: bool,
+    kind: AutomationRunKind,
 ) -> RunOutcome {
     let started_at = Utc::now();
     let finished_at = started_at;
@@ -840,7 +863,9 @@ async fn execute_automation(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
-    command.process_group(0);
+    if kind == AutomationRunKind::Scheduled {
+        command.process_group(0);
+    }
     let output = match command.spawn() {
         Ok(mut child) => {
             if let Some(pid) = child.id()
