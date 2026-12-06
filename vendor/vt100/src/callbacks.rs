@@ -23,6 +23,10 @@ pub trait Callbacks {
     /// This callback is called when the terminal requests data to be pasted
     /// from the system clipboard (typically with `\e]52;<ty>;?\a`).
     fn paste_from_clipboard(&mut self, _: &mut crate::Screen, _ty: &[u8]) {}
+    /// This callback is called when the terminal reports task progress
+    /// with OSC 9 ; 4.
+    fn progress(&mut self, _: &mut crate::Screen, _state: u8, _progress: Option<u8>) {}
+
     /// This callback is called when the terminal receives an escape sequence
     /// which is otherwise not implemented.
     fn unhandled_char(&mut self, _: &mut crate::Screen, _c: char) {}

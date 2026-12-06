@@ -235,6 +235,33 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
         self.flush_printable();
         match params {
+            [b"9", b"4", rest @ ..] if rest.len() <= 2 => {
+                let parse_number = |bytes: &[u8]| {
+                    if bytes.is_empty() || bytes.len() > 3 || !bytes.iter().all(u8::is_ascii_digit) {
+                        None
+                    } else {
+                        u8::try_from(bytes.iter().fold(0_u16, |value, digit| value * 10 + u16::from(digit - b'0'))).ok()
+                    }
+                };
+                if let Some(state) = rest.first().and_then(|bytes| parse_number(bytes)).filter(|state| *state <= 5) {
+                    let progress = if rest.len() == 2 {
+                        let Some(progress) = parse_number(rest[1]) else {
+                            self.callbacks.unhandled_osc(&mut self.screen, params);
+                            return;
+                        };
+                        if progress > 100 {
+                            self.callbacks.unhandled_osc(&mut self.screen, params);
+                            return;
+                        }
+                        Some(progress)
+                    } else {
+                        None
+                    };
+                    self.callbacks.progress(&mut self.screen, state, progress);
+                } else {
+                    self.callbacks.unhandled_osc(&mut self.screen, params);
+                }
+            }
             [b"0", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);
                 self.callbacks.set_window_title(&mut self.screen, s);

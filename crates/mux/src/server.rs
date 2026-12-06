@@ -180,9 +180,18 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    progress_update: Option<Option<(u8, Option<u8>)>>,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
+    fn progress(&mut self, _: &mut vt100::Screen, state: u8, progress: Option<u8>) {
+        self.progress_update = Some(if state == 0 {
+            None
+        } else {
+            Some((state, progress))
+        });
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -216,6 +225,7 @@ impl vt100::Callbacks for PaneCallbacks {
 struct PaneCore {
     parser: vt100::Parser<PaneCallbacks>,
     status: PaneStatus,
+    progress: Option<(u8, Option<u8>)>,
     rows: u16,
     cols: u16,
     output_bytes: u64,
@@ -671,6 +681,7 @@ fn spawn_process(
                 PaneCallbacks::default(),
             ),
             status: PaneStatus::Running,
+            progress: None,
             rows,
             cols,
             output_bytes: 0,
@@ -703,8 +714,12 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                let progress = callbacks.progress_update.take();
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
+                }
+                if let Some(progress) = progress {
+                    core.progress = progress;
                 }
                 (replies, title, resize)
             };
@@ -1879,6 +1894,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             cursor_row,
             cursor_col,
             cursor_visible: !core.parser.screen().hide_cursor(),
+            progress: core.progress,
             rows,
         });
     }
@@ -1901,4 +1917,21 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::PaneCallbacks;
+
+    #[test]
+    fn progress_sequences_update_pane_state() {
+        let mut parser = vt100::Parser::new_with_callbacks(1, 4, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]9;4;5;40\x07");
+        assert_eq!(
+            parser.callbacks().progress_update,
+            Some(Some((5, Some(40))))
+        );
+        parser.process(b"\x1b]9;4;0;0\x07");
+        assert_eq!(parser.callbacks().progress_update, Some(None));
+    }
 }

@@ -54,12 +54,14 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
+    let mut shown_progress = None;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
+        shown_progress = sync_progress(&snapshot, shown_progress)?;
         draw(&snapshot)?;
         latest = Some(snapshot);
     }
@@ -75,6 +77,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
+                        shown_progress = sync_progress(&snapshot, shown_progress)?;
                         draw(&snapshot)?;
                         latest = Some(snapshot);
                     }
@@ -121,8 +124,47 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
             }
         }
     }
+    if shown_progress.is_some() {
+        let _ = std::io::stdout().write_all(b"\x1b]9;4;0;0\x07");
+    }
     let _ = client.detach().await;
     Ok(())
+}
+
+fn visible_progress(snapshot: &Snapshot) -> Option<(u8, Option<u8>)> {
+    snapshot
+        .panes
+        .iter()
+        .find(|pane| pane.focused && !pane.rect.is_empty())
+        .and_then(|pane| pane.progress)
+        .or_else(|| {
+            snapshot
+                .panes
+                .iter()
+                .filter(|pane| !pane.rect.is_empty())
+                .find_map(|pane| pane.progress)
+        })
+}
+
+fn sync_progress(
+    snapshot: &Snapshot,
+    current: Option<(u8, Option<u8>)>,
+) -> Result<Option<(u8, Option<u8>)>> {
+    let next = visible_progress(snapshot);
+    if next == current {
+        return Ok(current);
+    }
+    let mut out = std::io::stdout().lock();
+    if let Some((state, progress)) = next {
+        write!(out, "\x1b]9;4;{state}")?;
+        if let Some(progress) = progress {
+            write!(out, ";{progress}")?;
+        }
+        out.write_all(b"\x07")?;
+    } else {
+        out.write_all(b"\x1b]9;4;0;0\x07")?;
+    }
+    Ok(next)
 }
 
 fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
