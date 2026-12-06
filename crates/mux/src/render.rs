@@ -516,12 +516,12 @@ pub fn capture_json(screen: &vt100::Screen, trim: bool, unwrap: bool) -> serde_j
     if trim {
         while all
             .last()
-            .is_some_and(|((text, _), _)| text.trim_end().is_empty())
+            .is_some_and(|((text, _), _)| text.trim_end_matches(' ').is_empty())
         {
             all.pop();
         }
         if let Some(((text, _), _)) = all.last_mut() {
-            let trimmed = text.trim_end().len();
+            let trimmed = text.trim_end_matches(' ').len();
             text.truncate(trimmed);
         }
     }
@@ -604,6 +604,16 @@ mod tests {
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+    }
+
+    #[test]
+    fn json_trim_preserves_nonbreaking_spaces() {
+        let mut parser = vt100::Parser::new(2, 3, 10);
+        parser.process("\u{a0}".as_bytes());
+        let json = capture_json(parser.screen(), true, false);
+        let rows = json["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{json}");
+        assert_eq!(rows[0]["text"], "\u{a0}");
     }
 
     #[test]
