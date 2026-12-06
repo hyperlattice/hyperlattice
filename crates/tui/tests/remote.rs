@@ -380,7 +380,7 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     let log = dir.path().join("bootstrap-log");
     let capture = dir.path().join("setup-capture");
     let ssh_script = format!(
-        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"sh -s\"*) cat > {} ;;\nesac\n",
+        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"hyperlattice-setup\"*) cat > {} ;;\nesac\n",
         log.display(),
         capture.display()
     );
@@ -442,7 +442,9 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
         log.contains("chmod 755 $HOME/'.local/bin'/hyperlattice"),
         "{log}"
     );
-    assert!(log.contains("sh -s"), "{log}");
+    assert!(log.contains("hyperlattice-setup"), "{log}");
+    assert!(log.contains("cd \"${root}\""), "{log}");
+    assert!(log.contains("chmod 700"), "{log}");
     assert_eq!(
         std::fs::read_to_string(capture).unwrap(),
         "echo setup-complete\n"

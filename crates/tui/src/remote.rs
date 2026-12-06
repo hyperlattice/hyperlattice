@@ -453,6 +453,11 @@ fn compatible_platform(system: &str, arch: &str) -> bool {
 }
 
 pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
+    if let Some(script) = script
+        && !script.is_file()
+    {
+        bail!("bootstrap script {} does not exist", script.display());
+    }
     if !local_tool(RSYNC, "--version") {
         bail!("bootstrap needs rsync installed locally");
     }
@@ -498,12 +503,23 @@ pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
         return Ok(code);
     }
     if let Some(script) = script {
-        if !script.is_file() {
-            bail!("bootstrap script {} does not exist", script.display());
-        }
         let input = std::fs::File::open(script)?;
         let mut setup = ssh_command(remote);
-        setup.arg("sh -s");
+        let script_command = format!(
+            concat!(
+                "root={}; ",
+                "tmp=$(mktemp \"${{TMPDIR:-/tmp}}/hyperlattice-setup.XXXXXX\") || exit 1; ",
+                "cat > \"${{tmp}}\" || {{ rm -f -- \"${{tmp}}\"; exit 1; }}; ",
+                "chmod 700 \"${{tmp}}\" || {{ rm -f -- \"${{tmp}}\"; exit 1; }}; ",
+                "cd \"${{root}}\" || {{ rm -f -- \"${{tmp}}\"; exit 1; }}; ",
+                "\"${{tmp}}\"; ",
+                "code=$?; ",
+                "rm -f -- \"${{tmp}}\"; ",
+                "exit $code"
+            ),
+            remote_path(&remote.path)
+        );
+        setup.arg(script_command);
         setup.stdin(std::process::Stdio::from(input));
         return run_status(&mut setup, "ssh");
     }
