@@ -862,3 +862,63 @@ async fn rename_updates_session_window_and_pane_labels() {
     };
     assert_eq!(renamed.label, None);
 }
+
+#[tokio::test]
+async fn swap_panes_exchanges_layout_positions() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 25,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let first = created.pane_ids[0].to_string();
+    let second = split.pane_ids[0].to_string();
+    async fn pane_cols(client: &MuxClient, pane: &str) -> u16 {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: pane.into(),
+                session: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        info.cols
+    }
+    let first_before = pane_cols(&client, &first).await;
+    let second_before = pane_cols(&client, &second).await;
+    assert_ne!(first_before, second_before);
+    client
+        .request(Request::SwapPanes {
+            first: first.clone(),
+            second: second.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pane_cols(&client, &first).await, second_before);
+    assert_eq!(pane_cols(&client, &second).await, first_before);
+}
