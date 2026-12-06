@@ -61,14 +61,14 @@ fn store_entry(data: &Path, entry: ClipboardEntry) -> Result<Option<ClipboardEnt
         return Ok(None);
     }
     entries.push(entry.clone());
-    if entries.len() > HISTORY_LIMIT
-        || entries.iter().map(entry_size).sum::<usize>() > MAX_HISTORY_BYTES
-    {
-        while entries.len() > HISTORY_LIMIT
-            || entries.iter().map(entry_size).sum::<usize>() > MAX_HISTORY_BYTES
-        {
-            entries.remove(0);
+    let mut total_bytes: usize = entries.iter().map(entry_size).sum();
+    if entries.len() > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+        let mut remove = 0usize;
+        while entries.len() - remove > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+            total_bytes = total_bytes.saturating_sub(entry_size(&entries[remove]));
+            remove += 1;
         }
+        entries.drain(..remove);
         write_history(&path, &entries)?;
     } else {
         append_history(&path, &entry)?;
@@ -102,10 +102,10 @@ pub fn record_image(
     if bytes.is_empty() {
         return Ok(None);
     }
-    let encoded = STANDARD.encode(bytes);
-    if encoded.len() > MAX_HISTORY_IMAGE_BYTES {
+    if bytes.len().div_ceil(3) * 4 > MAX_HISTORY_IMAGE_BYTES {
         return Ok(None);
     }
+    let encoded = STANDARD.encode(bytes);
     let now = Utc::now();
     store_entry(
         data,
@@ -532,10 +532,19 @@ pub struct WatchReport {
 }
 
 pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
-    let text = text.to_lowercase();
-    exclusions
+    let exclusions = exclusions
         .iter()
-        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect::<Vec<_>>();
+    clipboard_text_excluded_lowercase(text, &exclusions)
+}
+
+fn clipboard_text_excluded_lowercase(text: &str, exclusions: &[String]) -> bool {
+    if exclusions.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    exclusions.iter().any(|exclusion| text.contains(exclusion))
 }
 
 pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
@@ -569,18 +578,15 @@ pub fn clear_history_before(
     cutoff: DateTime<Utc>,
     keep: usize,
 ) -> Result<usize, String> {
-    let entries = load_history(&history_path(data));
-    let mut retained: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.created_at >= cutoff)
-        .cloned()
-        .collect();
-    let keep = keep.min(retained.len());
-    if retained.len() > keep {
-        retained.drain(..retained.len() - keep);
+    let mut entries = load_history(&history_path(data));
+    let before = entries.len();
+    entries.retain(|entry| entry.created_at >= cutoff);
+    let keep = keep.min(entries.len());
+    if entries.len() > keep {
+        entries.drain(..entries.len() - keep);
     }
-    let removed = entries.len() - retained.len();
-    replace_history(data, &retained)?;
+    let removed = before - entries.len();
+    replace_history(data, &entries)?;
     Ok(removed)
 }
 
@@ -609,11 +615,15 @@ pub fn watch_system_text(
     let mut report = WatchReport::default();
     let mut last_excluded: Option<String> = None;
     let mut last_image = None;
+    let exclusions = exclusions
+        .iter()
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect::<Vec<_>>();
     loop {
         match clipboard.get_text() {
             Ok(text) => {
                 last_image = None;
-                if clipboard_text_excluded(&text, exclusions) {
+                if clipboard_text_excluded_lowercase(&text, &exclusions) {
                     if last_excluded.as_deref() != Some(text.as_str()) {
                         report.skipped += 1;
                     }
