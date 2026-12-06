@@ -15,7 +15,6 @@ use std::io::{self, Write};
 pub struct BatchBackend<W> {
     writer: W,
     output: Vec<u8>,
-    text: String,
 }
 
 fn push_u16(output: &mut Vec<u8>, value: u16) {
@@ -138,7 +137,6 @@ impl<W: Write> BatchBackend<W> {
         Self {
             writer,
             output: Vec::new(),
-            text: String::new(),
         }
     }
 
@@ -213,9 +211,7 @@ impl<W: Write> Backend for BatchBackend<W> {
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
         self.output.clear();
-        self.text.clear();
         let output = &mut self.output;
-        let text = &mut self.text;
         let mut fg = ratatui::style::Color::Reset;
         let mut bg = ratatui::style::Color::Reset;
         let mut underline_color = ratatui::style::Color::Reset;
@@ -223,42 +219,23 @@ impl<W: Write> Backend for BatchBackend<W> {
         let mut last_pos: Option<Position> = None;
         for (x, y, cell) in content {
             if !matches!(last_pos, Some(p) if x == p.x + 1 && y == p.y) {
-                if !text.is_empty() {
-                    output.extend_from_slice(text.as_bytes());
-                    text.clear();
-                }
                 push_move_to(output, x, y);
             }
             last_pos = Some(Position { x, y });
             if cell.modifier != modifier {
-                if !text.is_empty() {
-                    output.extend_from_slice(text.as_bytes());
-                    text.clear();
-                }
                 Self::queue_modifier_diff(output, modifier, cell.modifier)?;
                 modifier = cell.modifier;
             }
             if cell.fg != fg || cell.bg != bg {
-                if !text.is_empty() {
-                    output.extend_from_slice(text.as_bytes());
-                    text.clear();
-                }
                 push_colors(output, cell.fg.into_crossterm(), cell.bg.into_crossterm());
                 fg = cell.fg;
                 bg = cell.bg;
             }
             if cell.underline_color != underline_color {
-                if !text.is_empty() {
-                    output.extend_from_slice(text.as_bytes());
-                    text.clear();
-                }
                 push_underline_color(output, cell.underline_color.into_crossterm());
                 underline_color = cell.underline_color;
             }
-            text.push_str(cell.symbol());
-        }
-        if !text.is_empty() {
-            output.extend_from_slice(text.as_bytes());
+            output.extend_from_slice(cell.symbol().as_bytes());
         }
         queue!(
             output,

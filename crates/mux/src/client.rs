@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{broadcast, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
@@ -129,12 +130,23 @@ impl MuxClient {
     }
 
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {
-        let frame = Frame {
-            kind: wire::FRAME_INPUT,
-            payload: wire::encode_input(pane, bytes),
-        };
+        let id = pane.as_str().as_bytes();
+        let payload_len = 2_usize
+            .checked_add(id.len())
+            .and_then(|len| len.checked_add(bytes.len()))
+            .ok_or_else(|| eyre!("mux input frame is too large"))?;
+        if payload_len + 1 > wire::MAX_FRAME {
+            bail!("mux input frame is too large");
+        }
+        let mut header = Vec::with_capacity(7 + id.len());
+        header.extend_from_slice(&(payload_len as u32 + 1).to_le_bytes());
+        header.push(wire::FRAME_INPUT);
+        header.extend_from_slice(&(id.len() as u16).to_le_bytes());
+        header.extend_from_slice(id);
         let mut writer = self.writer.lock().await;
-        wire::write_frame(&mut *writer, &frame).await?;
+        writer.write_all(&header).await?;
+        writer.write_all(bytes).await?;
+        writer.flush().await?;
         Ok(())
     }
 

@@ -75,7 +75,9 @@ hyperlattice sessions
 hyperlattice sessions --json
 ```
 
-The plain output is tab-separated: session id, account slug, then title. `--json` prints one object per line with the id, title, account, provider, project id/name/root, folder, branch, update time, and archive state. Add `--archived` to include archived chats. Use `--account <slug-or-provider>` to list only chats owned by one account or provider, and `--project <name-id-or-folder>` to list chats in one project. `--search <text>` case-insensitively searches transcript contents concurrently (`--jobs 1..32`, default 8) and includes a match count in JSON rows. Use `--since <rfc3339-or-age>` for incremental syncs (`30m`, `24h`, or `7d`) and `--limit <count>` to cap output.
+The plain output is tab-separated: session id, account slug, then title. `--json` prints one object per line with the id, title, account, provider, project id/name/root, folder, branch, update time, and archive state. Add `--archived` to include archived chats. Use `--account <slug-or-provider>` to list only chats owned by one account or provider, and `--project <name-id-or-folder>` to list chats in one project. `--search <text>` case-insensitively searches transcript contents concurrently (`--jobs 1..32`, default 8) and includes a match count in JSON rows. Add `--snippets` to include the matching transcript context as a fourth plain-output column and as JSON `snippet`/`title_match` fields. Use `--since <rfc3339-or-age>` for incremental syncs (`30m`, `24h`, or `7d`) and `--limit <count>` to cap output.
+
+Open one imported chat directly in the interactive interface with `hyperlattice open <session-id-or-unique-title>` (or `hyperlattice resume <session-id-or-unique-title>`). Use `@last` to open the most recently updated chat; an unknown or ambiguous selector starts the interface without creating a replacement chat.
 
 Export a chat without opening the interface:
 
@@ -90,6 +92,16 @@ The output extension selects Markdown, HTML, or JSON Lines, matching the interac
 
 Export every non-archived chat into a folder with `hyperlattice export-all <folder>`, or list session ids after the folder to export only those chats (including archived chats selected explicitly). It loads up to eight transcripts at a time by default (`--jobs` adjusts the limit), names files from the title and session id, and prints tab-separated `session id`/`path` rows; add `--json` for machine-readable rows, `--format html` or `--format jsonl` for another format, `--archived` to include archived chats, `--since`/`--limit` for incremental backups, and `--account` or `--project` to filter by the same case-insensitive account/provider and project/id/folder selectors as `hyperlattice sessions`.
 
+Run a prompt automatically whenever files change:
+
+```sh
+hyperlattice watch src "Review the changed files" --once
+hyperlattice watch . "Run focused tests for these changes:
+{paths}"
+```
+
+The watcher ignores `.git`, `target`, `node_modules`, and similar generated directories unless `--include-generated` is passed, supports additional `--ignore <glob>` filters, and debounces bursts with `--debounce-ms`, and appends the changed file list to the prompt (or substitutes `{paths}`). Prompts run one at a time; changes made while a prompt is running are queued for the next run. Use `--session` to continue the same session, `--timeout` to bound each run, and `--json` for machine-readable events.
+
 Run one prompt without opening the interface, for scripts or CI-like automation:
 
 ```sh
@@ -97,7 +109,7 @@ hyperlattice exec --timeout 300 "summarize this repository"
 cat prompt.md | hyperlattice exec -
 ```
 
-The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `-` as the prompt to read it from standard input, or `--output-last-message answer.md` to save the final reply. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run. Add `--worktree` to run in a new Git worktree, optionally with `--branch <name>`. Add `--json` to print only newline-delimited JSON on standard output: a `turn_started` line with session metadata, one `agent` line per agent event, and a final `result` line with `success`, `response`, `session`, `error` and token/cost `usage` when the agent reports it. Pass that session id back with `--session <uuid>` to continue the same chat instead of creating a new one, use `--last` to continue the most recent chat, or use `--fork <uuid>` to branch a copy of an existing chat. Repeat `--image <path>` or `--file <path>` to attach inputs to the prompt. The exit code is nonzero when the run fails.
+The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `-` as the prompt to read it from standard input, or `--output-last-message answer.md` to save the final reply. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run. Add `--worktree` to run in a new Git worktree, optionally with `--branch <name>`. Add `--json` to print only newline-delimited JSON on standard output: a `turn_started` line with session metadata, one `agent` line per agent event, and a final `result` line with `success`, `response`, `session`, `error` and token/cost `usage` when the agent reports it. Pass that session id back with `--session <uuid>` to continue the same chat instead of creating a new one; repeat `--session` to run the same prompt sequentially across several existing chats, with one JSON result per target; add `--jobs <n>` with `--json` to run up to `n` targets concurrently. Use `--last` to continue the most recent chat, or use `--fork <uuid>` to branch a copy of an existing chat. Repeat `--image <path>` or `--file <path>` to attach inputs to the prompt. The exit code is nonzero when the run fails.
 
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,
@@ -135,9 +147,15 @@ hyperlattice mux attach build
 hyperlattice mux attach --create build
 ```
 
+<<<<<<< HEAD
 Use `mux attach --create <name>` to attach to an existing session or create it with a shell when missing; repeated calls reuse the same session. Sessions are independent groups of windows. Windows contain one or more terminal panes arranged with horizontal or vertical splits. `mux split` splits an existing pane, while `mux run` starts in a new window unless `--split` is given. Commands run through the login shell environment by default; use `--interactive` for interactive shell startup files, `--shell <shell>` to choose a shell, or `--shell=none` to exec the command directly. `--wait` returns the terminal child's exit status. `mux ls`, `mux window ls`, `mux pane ls`, `mux focus`, `mux zoom`, `mux resize`, `mux window close`/`mux pane close`, `mux kill`, `mux wait`, and `mux events` cover scripted control; `mux events --all` includes client connect/disconnect diagnostics. `mux capture --format html` preserves terminal styling, while `--format vt` preserves terminal control sequences. Add `--json` where shown by `--help` for machine-readable output.
+||||||| 8dd759a
+Sessions are independent groups of windows. Windows contain one or more terminal panes arranged with horizontal or vertical splits. `mux split` splits an existing pane, while `mux run` starts in a new window unless `--split` is given. Commands run through the login shell environment by default; use `--interactive` for interactive shell startup files, `--shell <shell>` to choose a shell, or `--shell=none` to exec the command directly. `--wait` returns the terminal child's exit status. `mux ls`, `mux window ls`, `mux pane ls`, `mux focus`, `mux zoom`, `mux resize`, `mux window close`/`mux pane close`, `mux kill`, `mux wait`, and `mux events` cover scripted control; `mux events --all` includes client connect/disconnect diagnostics. `mux capture --format html` preserves terminal styling, while `--format vt` preserves terminal control sequences. Add `--json` where shown by `--help` for machine-readable output.
+=======
+Sessions are independent groups of windows. Windows contain one or more terminal panes arranged with horizontal or vertical splits. `mux split` splits an existing pane, while `mux run` starts in a new window unless `--split` is given. Commands run through the login shell environment by default; use `--interactive` for interactive shell startup files, `--shell <shell>` to choose a shell, or `--shell=none` to exec the command directly. `--wait` returns the terminal child's exit status. `mux ls`, `mux window ls`, `mux pane ls`, `mux focus`, `mux zoom`, `mux resize`, `mux window close`/`mux pane close`, `mux kill`, `mux wait`, and `mux events` cover scripted control; `mux events --all` includes client connect/disconnect diagnostics. Pane spawn commands accept `--scrollback ROWS` to give output-heavy or long-running panes their own memory limit. `mux capture --format html` preserves terminal styling, while `--format vt` preserves terminal control sequences. Add `--json` where shown by `--help` for machine-readable output.
+>>>>>>> fac89ea9b6d92c9f1b40697af12c85971e56a318
 
-The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates a window, `Ctrl-B n`/`Ctrl-B p` or Right/Left switch pane focus, digits select windows, `Ctrl-B z` zooms the focused pane, and `Ctrl-B x` closes it. `Ctrl-\` also detaches. Terminal resizing is sent to the server and the pane layout is resized to fit. The server starts automatically when needed; `hyperlattice mux server status`, `run`, and `stop` manage it explicitly. Use `--scrollback` on `server run` to choose the retained scrollback rows per pane.
+The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates a window, `Ctrl-B n`/`Ctrl-B p` or Right/Left switch pane focus, digits select windows, `Ctrl-B z` zooms the focused pane, and `Ctrl-B x` closes it. `Ctrl-\` also detaches. Terminal resizing is sent to the server and the pane layout is resized to fit. The server starts automatically when needed; `hyperlattice mux server status`, `run`, and `stop` manage it explicitly, and `mux ping` measures server round-trip latency. Use `--scrollback` on `server run` to choose the retained scrollback rows per pane.
 
 ## Controls
 
@@ -153,6 +171,7 @@ The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates 
 | `Ctrl+C` | Close a menu, interrupt a turn, or clear an idle draft |
 | `Ctrl+D` or `Ctrl+Q` | Exit from an empty, idle prompt with `Ctrl+D`. Exit from any pane with `Ctrl+Q`. |
 | `/` | List commands such as `/new`, `/resume`, `/model`, and `/permissions` |
+| `/note [text]` | Attach a searchable note to the current session; submit an empty note to clear it |
 | `Alt+P` and `Shift+Tab` | Open the model or permission picker |
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
 | `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |
@@ -161,13 +180,14 @@ The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates 
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
 | `/research <topic>` | Ask for a research brief using LaTeX and diagrams where useful |
+| `/recall <text>` | Search other chats, choose a match, and insert bounded relevant context into the current prompt |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
 | `F6` and `Shift+F6` | Move focus between the chats list, the main chat and each split pane |
 | `Esc` in the chats list or history | Go back to the prompt |
 | `?` on an empty prompt | Show every shortcut |
 | Mouse | Click a pane to focus it, click a chat to open it, click the usage meter, or scroll. Drag across the conversation to select text and copy it. A selected equation or diagram copies as its LaTeX or Mermaid source |
 
-The pill at the bottom left names the focused pane, and the hints next to it list that pane's keys. The focused pane also has a highlighted edge.
+The pill at the bottom left names the focused pane, and the hints next to it list that pane's keys. The focused pane also has a highlighted edge. Background completions and permission requests ring the terminal bell and emit terminal-native desktop notification sequences in terminals that support them.
 
 Use `--config-dir` and `--data-dir` to keep a demo run separate from your usual settings. For a repeatable setup across machines, pass `--home` with one absolute folder that holds both config and data, or set `HYPERLATTICE_HOME`; `HYPERLATTICE_CONFIG_DIR` and `HYPERLATTICE_DATA_DIR` can override the two folders individually. Command-line flags take precedence over environment variables. To set your own keyboard shortcuts, edit `keybindings.toml` in the config directory.
 
@@ -180,6 +200,23 @@ hyperlattice import-settings settings.json
 ```
 
 The export contains keybindings, preferences, themes and cached agent options; it never includes account profiles or credentials. Existing files are not replaced unless you pass `--force`.
+
+## Shared clipboard history
+
+Text copied anywhere in Hyperlattice is also kept in a bounded local history shared by every Hyperlattice window, chat pane, terminal pane and CLI invocation on the machine. The history retains at most 200 entries and 16 MiB of text; individual entries over 1 MiB are not retained. Type `/clipboard` to search that history and paste an older entry into the focused composer or terminal.
+
+The same store is scriptable without opening the interface:
+
+```sh
+hyperlattice clipboard copy "text to keep"
+printf 'build output' | hyperlattice clipboard copy
+hyperlattice clipboard list
+hyperlattice clipboard list --json --limit 20
+hyperlattice clipboard paste --index 2
+hyperlattice clipboard clear
+```
+
+`clipboard copy` also mirrors text to the operating-system clipboard when one is available. `clipboard paste` prints the exact stored text, so it works in pipes and on machines without a desktop clipboard; add `--system` to mirror it back to the operating-system clipboard. Entries are numbered newest first.
 
 ## Connect usage accounts
 
@@ -196,9 +233,9 @@ Type `/accounts`, press `Ctrl+U`, or click the usage meter to open **Accounts & 
 
 For Devin Alt, the CLI method moves your Devin Main login aside while `devin auth login` runs. When it finishes, Hyperlattice moves the new login into the Alt profile and restores Main. If Hyperlattice stops in the middle, it restores Main the next time it starts.
 
-You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt` from your shell. That command prints the sign-in link. Run `hyperlattice usage` to print every account's quota windows without opening the UI; add `--json` for newline-delimited JSON, `--account <name>` to filter by account or provider, or `--spend` to include tokens used in the last 5 hours and 7 days.
+You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt` from your shell. That command prints the sign-in link. Run `hyperlattice usage` to print every account's quota windows without opening the UI; add `--json` for newline-delimited JSON, `--account <name>` to filter by account or provider, or `--spend` to include tokens used in the last 5 hours and 7 days. Run `hyperlattice mcp` to print configured MCP servers, transport, verification state, and exposed tools without opening the UI; it accepts the same `--json` and `--account` filters.
 
-List imported projects and their session counts with `hyperlattice projects`; add `--json` for newline-delimited JSON with project id, name, root, total, active, and archived session counts.
+List imported projects and their session counts with `hyperlattice projects`; add `--json` for newline-delimited JSON with project id, name, root, total, active, and archived session counts. Use `hyperlattice stats` for a compact cross-account activity summary with recent-session counts, provider totals, and project totals; add `--json` or filter with `--account` and `--project`.
 
 List the model and reasoning-effort choices each account exposes with `hyperlattice models`. Plain output is tab-separated account/provider/model/label/model-efforts; use `--json` for newline-delimited JSON and `--account <slug-or-provider>` to filter it. Each JSON model carries the effort choices known for that model. The separate account-level `efforts` array is the cached list most recently reported for the account's selected model; it can be empty until the agent reports capabilities and is not valid for every model.
 
