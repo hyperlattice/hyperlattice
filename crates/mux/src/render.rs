@@ -571,6 +571,24 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_rows_keeps_origin_cursors_inside_the_scroll_region() {
+        for save in [false, true] {
+            let mut parser = vt100::Parser::new(4, 8, 10);
+            parser.process(b"[2;4r[?6h");
+            if save {
+                parser.process(b"7");
+            }
+            parser.screen_mut().set_size(2, 8);
+            if save {
+                parser.process(b"8");
+            }
+            parser.process(b"x");
+            assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "");
+            assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "x");
+        }
+    }
+
+    #[test]
     fn capture_preserves_scrollback() {
         let mut parser = vt100::Parser::new(3, 8, 10);
         parser.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");

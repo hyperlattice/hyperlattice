@@ -108,11 +108,16 @@ impl Grid {
             self.scroll_top = 0;
         }
 
-        self.row_clamp_top(false);
-        self.row_clamp_bottom(false);
+        self.row_clamp_top(self.origin_mode);
+        self.row_clamp_bottom(self.origin_mode);
         self.col_clamp();
 
-        if self.saved_pos.row > self.size.rows - 1 {
+        if self.saved_origin_mode {
+            self.saved_pos.row = self
+                .saved_pos
+                .row
+                .clamp(self.scroll_top, self.scroll_bottom);
+        } else if self.saved_pos.row > self.size.rows - 1 {
             self.saved_pos.row = self.size.rows - 1;
         }
         if self.saved_pos.col > self.size.cols - 1 {
