@@ -1132,7 +1132,7 @@ fn create_pane(
     let session_id = resolve_session(state, session_target.as_deref())?;
     let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
     let pane_id = pane.id.clone();
-    let (window_id, revision) = {
+    let created = (|| {
         let mut inner = state.inner.write().unwrap();
         let session = inner
             .sessions
@@ -1183,8 +1183,15 @@ fn create_pane(
         };
         session.revision += 1;
         let revision = session.revision;
-        inner.panes.insert(pane_id.clone(), pane);
-        (window_id, revision)
+        inner.panes.insert(pane_id.clone(), pane.clone());
+        Ok((window_id, revision))
+    })();
+    let (window_id, revision) = match created {
+        Ok(created) => created,
+        Err(error) => {
+            pane.close();
+            return Err(error);
+        }
     };
     resize_window_panes(state, &session_id, &window_id);
     state.event_for(
