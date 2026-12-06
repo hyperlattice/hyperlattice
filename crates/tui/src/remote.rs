@@ -539,7 +539,20 @@ pub fn restore(remote: &Remote, input: &Path) -> Result<i32> {
     }
     let file = std::fs::File::open(input)?;
     let mut command = ssh_command(remote);
-    command.arg(format!("tar -xzf - -C {}", remote_path(&remote.path)));
+    let script = format!(
+        concat!(
+            "root={}; ",
+            "staging=$(mktemp -d \"${{root}}.hyperlattice-restore.XXXXXX\") || exit 1; ",
+            "cp -a \"${{root}}/.\" \"${{staging}}/\" || {{ rm -rf -- \"${{staging}}\"; exit 1; }}; ",
+            "tar -xzpf - -C \"${{staging}}\" || {{ rm -rf -- \"${{staging}}\"; exit 1; }}; ",
+            "backup=\"${{staging}}.backup\"; ",
+            "mv -- \"${{root}}\" \"${{backup}}\" || {{ rm -rf -- \"${{staging}}\"; exit 1; }}; ",
+            "mv -- \"${{staging}}\" \"${{root}}\" || {{ mv -- \"${{backup}}\" \"${{root}}\"; exit 1; }}; ",
+            "rm -rf -- \"${{backup}}\""
+        ),
+        remote_path(&remote.path)
+    );
+    command.arg(script);
     command.stdin(std::process::Stdio::from(file));
     run_status(&mut command, "ssh")
 }

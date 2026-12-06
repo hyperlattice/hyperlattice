@@ -842,7 +842,7 @@ fn restore_streams_a_local_tarball_into_the_remote_workspace() {
     std::fs::write(
         bin.join("ssh"),
         format!(
-            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in *'tar -xzf'*) cat > {};; esac\n",
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in *'tar -xzpf'*) cat > {};; esac\n",
             log.display(),
             capture.display()
         ),
@@ -883,7 +883,12 @@ fn restore_streams_a_local_tarball_into_the_remote_workspace() {
     let ssh_log = std::fs::read_to_string(log).unwrap();
     assert!(ssh_log.contains("mkdir -p 'cloud/project'"), "{ssh_log}");
     assert!(
-        ssh_log.contains("tar -xzf - -C 'cloud/project'"),
+        ssh_log.contains("tar -xzpf - -C \"${staging}\""),
+        "{ssh_log}"
+    );
+    assert!(ssh_log.contains("mktemp -d"), "{ssh_log}");
+    assert!(
+        ssh_log.contains("mv -- \"${staging}\" \"${root}\""),
         "{ssh_log}"
     );
 }
