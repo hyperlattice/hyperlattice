@@ -168,6 +168,17 @@ enum CliCommand {
         #[arg(long, help = "Only list models for an account or provider")]
         account: Option<String>,
     },
+    #[command(about = "Set or clear a session objective")]
+    Goal {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        #[arg(help = "Objective text; omit with --clear to remove the goal")]
+        objective: Option<String>,
+        #[arg(long, help = "Clear the session objective")]
+        clear: bool,
+        #[arg(long, help = "Create the objective in a paused state")]
+        paused: bool,
+    },
     #[command(about = "Print account quota usage without the UI")]
     Usage {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -743,6 +754,24 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             out.flush()?;
             return Ok(());
+        }
+        Some(CliCommand::Goal {
+            session,
+            objective,
+            clear,
+            paused,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return set_session_goal(
+                paths,
+                args.engine,
+                adopt_defaults,
+                &session,
+                objective,
+                clear,
+                paused,
+            )
+            .await;
         }
         Some(CliCommand::Usage {
             json,
@@ -1942,6 +1971,90 @@ fn cli_api_key(argument: Option<String>) -> Result<String> {
         return Ok(key);
     }
     bail!("Run interactively to enter the key, or set {API_KEY_ENV} when using --method api-key")
+}
+
+async fn set_session_goal(
+    paths: Paths,
+    engine_kind: EngineKind,
+    adopt_defaults: bool,
+    session: &str,
+    objective: Option<String>,
+    clear: bool,
+    paused: bool,
+) -> Result<()> {
+    if clear && objective.is_some() {
+        bail!("--clear cannot be used with objective text");
+    }
+    if paused && objective.is_none() {
+        bail!("--paused requires objective text");
+    }
+    if !clear && objective.as_deref().is_none_or(str::is_empty) {
+        bail!("pass objective text or --clear");
+    }
+    let goal = if clear {
+        None
+    } else {
+        Some(hl_core::SessionGoal {
+            objective: objective.unwrap(),
+            paused,
+        })
+    };
+    let workspace = std::env::current_dir().ok();
+    let mut engine = match engine_kind {
+        EngineKind::Live => live::spawn(LiveOptions {
+            data: paths.data.clone(),
+            adopt: adopt_defaults,
+            workspace,
+            scan_history: true,
+            startup_usage: false,
+            startup_spend: false,
+        }),
+        EngineKind::Fake => fake::spawn(FakeOptions::default()),
+    };
+    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+        Ok(None) => bail!("engine stopped before startup completed"),
+        Err(_) => bail!("engine startup timed out"),
+    };
+    let id = if session == "@last" {
+        snapshot
+            .sessions
+            .iter()
+            .max_by_key(|meta| meta.updated_at)
+            .map(|meta| meta.id)
+            .ok_or_else(|| eyre!("no sessions are available"))?
+    } else {
+        session
+            .parse::<SessionId>()
+            .map_err(|_| eyre!("invalid session id {session}"))?
+    };
+    if !snapshot.sessions.iter().any(|meta| meta.id == id) {
+        let _ = engine.commands.send(EngineCommand::Shutdown);
+        bail!("no session matches {id}");
+    }
+    engine
+        .commands
+        .send(EngineCommand::SetGoal { session: id, goal })?;
+    loop {
+        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+            Ok(Some(EngineEvent::SessionGoal { session, goal })) if session == id => {
+                match goal {
+                    Some(goal) => {
+                        let state = if goal.paused { "paused" } else { "active" };
+                        println!("Set {state} goal for {id}: {}", goal.objective);
+                    }
+                    None => println!("Cleared goal for {id}"),
+                }
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while updating the goal"),
+            Err(_) => bail!("updating the goal timed out"),
+        }
+    }
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+    Ok(())
 }
 
 async fn run_cli_login(
