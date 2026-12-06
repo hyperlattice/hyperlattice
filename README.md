@@ -138,6 +138,19 @@ Sessions are independent groups of windows. Windows contain one or more terminal
 
 The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates a window, `Ctrl-B n`/`Ctrl-B p` or Right/Left switch pane focus, digits select windows, `Ctrl-B z` zooms the focused pane, and `Ctrl-B x` closes it. `Ctrl-\` also detaches. Terminal resizing is sent to the server and the pane layout is resized to fit. The server starts automatically when needed; `hyperlattice mux server status`, `run`, and `stop` manage it explicitly. Use `--scrollback` on `server run` to choose the retained scrollback rows per pane.
 
+## SSH cloud workspaces
+
+`hyperlattice remote` (alias `cloud`) keeps named SSH workspace profiles in `remotes.toml` under the config directory. A profile stores the host, optional user/port/identity file, and remote workspace folder. Sync uses `rsync` and excludes common build/dependency folders; `--delete` makes the remote folder an exact mirror. Commands run in batch mode through SSH and return the remote exit status.
+
+```sh
+hyperlattice remote add builder build.example.com --user ubuntu --path work/project
+hyperlattice remote sync builder --delete
+hyperlattice remote run builder --sync -- cargo test --workspace
+hyperlattice remote list --json
+```
+
+Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice.
+
 ## Controls
 
 | Input | Action |

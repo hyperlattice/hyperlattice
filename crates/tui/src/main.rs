@@ -10,6 +10,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
+use hyperlattice::remote;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
@@ -87,6 +88,14 @@ enum CliCommand {
         shell: clap_complete::Shell,
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
+    },
+    #[command(
+        about = "Sync and run workspaces on SSH cloud machines",
+        visible_alias = "cloud"
+    )]
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
     },
     #[command(about = "Export machine-independent settings without credentials")]
     ExportSettings {
@@ -258,6 +267,52 @@ enum CliCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum RemoteCommand {
+    #[command(about = "Add or replace an SSH workspace")]
+    Add {
+        name: String,
+        host: String,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long, default_value = "hyperlattice-workspace")]
+        path: String,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    #[command(about = "List configured SSH workspaces")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Remove an SSH workspace")]
+    Remove { name: String },
+    #[command(about = "Sync the local folder to an SSH workspace")]
+    Sync {
+        name: String,
+        #[arg(long, default_value = ".")]
+        local: PathBuf,
+        #[arg(long, help = "Delete remote files missing locally")]
+        delete: bool,
+    },
+    #[command(about = "Run a command in an SSH workspace")]
+    Run {
+        name: String,
+        #[arg(long, default_value = ".")]
+        local: PathBuf,
+        #[arg(long, help = "Sync before running")]
+        sync: bool,
+        #[arg(long, help = "Delete remote files missing locally when syncing")]
+        delete: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
 fn main() -> Result<()> {
     clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
@@ -321,6 +376,92 @@ async fn run_cli(args: Args) -> Result<()> {
                 )?;
             }
             return Ok(());
+        }
+        Some(CliCommand::Remote { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            match command {
+                RemoteCommand::Add {
+                    name,
+                    host,
+                    user,
+                    port,
+                    path,
+                    identity,
+                    force,
+                } => {
+                    remote::add(
+                        &paths.config,
+                        &name,
+                        remote::Remote {
+                            host,
+                            user,
+                            port,
+                            path,
+                            identity,
+                        },
+                        force,
+                    )?;
+                    println!("Added remote {name}");
+                    return Ok(());
+                }
+                RemoteCommand::List { json } => {
+                    let remotes = remote::load(&paths.config)?.remotes;
+                    let stdout = stdout();
+                    let mut out = std::io::BufWriter::new(stdout.lock());
+                    for (name, item) in remotes {
+                        if json {
+                            serde_json::to_writer(
+                                &mut out,
+                                &serde_json::json!({
+                                    "name": name,
+                                    "host": item.host,
+                                    "user": item.user,
+                                    "port": item.port,
+                                    "path": item.path,
+                                    "identity": item.identity,
+                                    "destination": item.destination(),
+                                }),
+                            )?;
+                            out.write_all(
+                                b"
+",
+                            )?;
+                        } else {
+                            writeln!(out, "{}	{}	{}", name, item.destination(), item.path)?;
+                        }
+                    }
+                    out.flush()?;
+                    return Ok(());
+                }
+                RemoteCommand::Remove { name } => {
+                    if remote::remove(&paths.config, &name)? {
+                        println!("Removed remote {name}");
+                    } else {
+                        bail!("no remote named {name}");
+                    }
+                    return Ok(());
+                }
+                RemoteCommand::Sync {
+                    name,
+                    local,
+                    delete,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::sync(&item, &local, delete)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::Run {
+                    name,
+                    local,
+                    sync,
+                    delete,
+                    command,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::run(&item, Some(&local), sync, delete, &command)?;
+                    std::process::exit(code);
+                }
+            }
         }
         Some(CliCommand::ExportSettings { output, force }) => {
             let output = output.unwrap_or_else(|| PathBuf::from("hyperlattice-settings.json"));

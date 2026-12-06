@@ -1,0 +1,133 @@
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn remote(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir)
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("remote")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn add_list_and_remove_remotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let add = remote(
+        dir.path(),
+        &[
+            "add",
+            "builder",
+            "example.com",
+            "--user",
+            "ubuntu",
+            "--port",
+            "2222",
+            "--path",
+            "work/project",
+        ],
+    );
+    assert_eq!(add.status.code(), Some(0));
+    let list = remote(dir.path(), &["list", "--json"]);
+    assert_eq!(list.status.code(), Some(0));
+    let row: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(row["name"], "builder");
+    assert_eq!(row["destination"], "ubuntu@example.com");
+    assert_eq!(row["port"], 2222);
+    assert_eq!(
+        remote(dir.path(), &["remove", "builder"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        remote(dir.path(), &["remove", "builder"]).status.code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("log");
+    for tool in ["ssh", "rsync"] {
+        std::fs::write(
+            bin.join(tool),
+            format!("#!/bin/sh\necho {tool} \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut sync_cmd = Command::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    let output = sync_cmd
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "sync", "builder", "--local"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut run_cmd = Command::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    let output = run_cmd
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "run",
+            "builder",
+            "--",
+            "cargo",
+            "test",
+            "--workspace",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("mkdir -p 'cloud/project'"), "{log}");
+    assert!(log.contains("rsync -az"), "{log}");
+    assert!(
+        log.contains("cd 'cloud/project' && 'cargo' 'test' '--workspace'"),
+        "{log}"
+    );
+}

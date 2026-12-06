@@ -20,6 +20,7 @@ pub mod paths;
 pub(crate) mod picker;
 pub(crate) mod prefs;
 pub(crate) mod prompt_history;
+pub mod remote;
 pub(crate) mod review;
 pub mod runtime;
 pub(crate) mod settings;

@@ -1,0 +1,247 @@
+use eyre::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SSH: &str = "ssh";
+const RSYNC: &str = "rsync";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RemoteConfig {
+    #[serde(default)]
+    pub remotes: BTreeMap<String, Remote>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remote {
+    pub host: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub path: String,
+    pub identity: Option<PathBuf>,
+}
+
+impl Remote {
+    pub fn destination(&self) -> String {
+        match &self.user {
+            Some(user) => format!("{user}@{}", self.host),
+            None => self.host.clone(),
+        }
+    }
+}
+
+pub fn config_path(config: &Path) -> PathBuf {
+    config.join("remotes.toml")
+}
+
+pub fn load(config: &Path) -> Result<RemoteConfig> {
+    let path = config_path(config);
+    if !path.exists() {
+        return Ok(RemoteConfig::default());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("could not parse {}", path.display()))
+}
+
+fn save(config: &Path, remotes: &RemoteConfig) -> Result<()> {
+    std::fs::create_dir_all(config)?;
+    let text = toml::to_string_pretty(remotes)?;
+    let path = config_path(config);
+    let tmp = config.join(".remotes.toml.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub fn add(config: &Path, name: &str, remote: Remote, force: bool) -> Result<()> {
+    if !valid_name(name) {
+        bail!("remote names may contain only letters, numbers, dots, dashes, and underscores");
+    }
+    if remote.host.trim().is_empty() {
+        bail!("remote host cannot be empty");
+    }
+    if remote.path.trim().is_empty() {
+        bail!("remote path cannot be empty");
+    }
+    let mut config_file = load(config)?;
+    if config_file.remotes.contains_key(name) && !force {
+        bail!("remote {name} already exists; pass --force to replace it");
+    }
+    config_file.remotes.insert(name.to_owned(), remote);
+    save(config, &config_file)
+}
+
+pub fn remove(config: &Path, name: &str) -> Result<bool> {
+    let mut config_file = load(config)?;
+    let removed = config_file.remotes.remove(name).is_some();
+    if removed {
+        save(config, &config_file)?;
+    }
+    Ok(removed)
+}
+
+pub fn get(config: &Path, name: &str) -> Result<Remote> {
+    load(config)?
+        .remotes
+        .get(name)
+        .cloned()
+        .ok_or_else(|| eyre::eyre!("no remote named {name}"))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn remote_path(path: &str) -> String {
+    if path == "~" {
+        "$HOME".into()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        format!("$HOME/{}", shell_quote(rest))
+    } else {
+        shell_quote(path)
+    }
+}
+
+fn ssh_command(remote: &Remote) -> Command {
+    let mut command = Command::new(SSH);
+    if let Some(port) = remote.port {
+        command.arg("-p").arg(port.to_string());
+    }
+    if let Some(identity) = &remote.identity {
+        command.arg("-i").arg(identity);
+    }
+    command.arg("-o").arg("BatchMode=yes");
+    command.arg(remote.destination());
+    command
+}
+
+fn ssh_shell_string(remote: &Remote) -> String {
+    let mut parts = vec![SSH.to_owned(), "-o".into(), "BatchMode=yes".into()];
+    if let Some(port) = remote.port {
+        parts.push("-p".into());
+        parts.push(port.to_string());
+    }
+    if let Some(identity) = &remote.identity {
+        parts.push("-i".into());
+        parts.push(identity.to_string_lossy().into_owned());
+    }
+    parts
+        .into_iter()
+        .map(|part| shell_quote(&part))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn run_status(command: &mut Command, what: &str) -> Result<i32> {
+    let status = command
+        .status()
+        .with_context(|| format!("could not start {what}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub fn sync(remote: &Remote, local: &Path, delete: bool) -> Result<i32> {
+    if !local.is_dir() {
+        bail!("local workspace {} is not a folder", local.display());
+    }
+    let mut mkdir = ssh_command(remote);
+    mkdir.arg(format!("mkdir -p {}", remote_path(&remote.path)));
+    let code = run_status(&mut mkdir, "ssh")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let mut source = local.as_os_str().to_os_string();
+    source.push("/");
+    let mut command = Command::new(RSYNC);
+    command
+        .arg("-az")
+        .arg("--omit-dir-times")
+        .arg("--exclude")
+        .arg("target/")
+        .arg("--exclude")
+        .arg("node_modules/")
+        .arg("--exclude")
+        .arg(".venv/")
+        .arg("--exclude")
+        .arg(".hyperlattice/");
+    if delete {
+        command.arg("--delete");
+    }
+    command
+        .arg("-e")
+        .arg(ssh_shell_string(remote))
+        .arg(source)
+        .arg(format!(
+            "{}:{}/",
+            remote.destination(),
+            remote_path(&remote.path)
+        ));
+    run_status(&mut command, "rsync")
+}
+
+pub fn run(
+    remote: &Remote,
+    local: Option<&Path>,
+    sync_first: bool,
+    delete: bool,
+    args: &[String],
+) -> Result<i32> {
+    if args.is_empty() {
+        bail!("remote run needs a command after --");
+    }
+    if sync_first {
+        let local = local.ok_or_else(|| eyre::eyre!("--sync needs a local workspace path"))?;
+        let code = sync(remote, local, delete)?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    let joined = args
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let remote_command = format!("cd {} && {joined}", remote_path(&remote.path));
+    let mut command = ssh_command(remote);
+    command.arg(remote_command);
+    run_status(&mut command, "ssh")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remotes_round_trip_and_validate_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote {
+            host: "builder.example".into(),
+            user: Some("ubuntu".into()),
+            port: Some(2222),
+            path: "~/work/project".into(),
+            identity: Some(PathBuf::from("/home/me/.ssh/builder")),
+        };
+        add(dir.path(), "builder", remote.clone(), false).unwrap();
+        assert_eq!(get(dir.path(), "builder").unwrap(), remote);
+        assert!(add(dir.path(), "builder", remote, false).is_err());
+        assert!(valid_name("build-box.1"));
+        assert!(!valid_name("bad/name"));
+        assert!(remove(dir.path(), "builder").unwrap());
+        assert!(!remove(dir.path(), "builder").unwrap());
+    }
+
+    #[test]
+    fn shell_quoting_preserves_single_quotes() {
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(remote_path("cloud/project"), "'cloud/project'");
+        assert_eq!(remote_path("~/work/project"), "$HOME/'work/project'");
+    }
+}
