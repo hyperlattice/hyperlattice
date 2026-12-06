@@ -1,6 +1,7 @@
 pub mod app;
 #[cfg(test)]
 mod architecture_tests;
+pub mod automation;
 pub(crate) mod clipboard;
 pub(crate) mod commands;
 pub(crate) mod composer;

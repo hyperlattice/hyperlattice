@@ -8,6 +8,7 @@ use hl_core::{
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
+use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -80,6 +81,11 @@ enum CliCommand {
     Mux {
         #[command(subcommand)]
         command: hl_mux::cli::MuxCommand,
+    },
+    #[command(about = "Manage recurring prompt automations")]
+    Automation {
+        #[command(subcommand)]
+        command: AutomationCommand,
     },
     #[command(about = "Print shell completions", visible_alias = "completions")]
     Completion {
@@ -280,6 +286,13 @@ fn main() -> Result<()> {
     }
 }
 
+fn engine_name(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::Live => "live",
+        EngineKind::Fake => "fake",
+    }
+}
+
 fn is_broken_pipe(error: &eyre::Report) -> bool {
     error.chain().any(|cause| {
         cause
@@ -304,6 +317,10 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Mux { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hl_mux::cli::run_mux(paths.data.join("mux"), command).await;
+        }
+        Some(CliCommand::Automation { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return automation::run(paths, command, engine_name(args.engine)).await;
         }
         Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {
