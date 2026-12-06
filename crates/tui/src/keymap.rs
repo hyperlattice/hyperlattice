@@ -509,6 +509,7 @@ const DEFAULTS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         None,
         Some("terminalFocus"),
     ),
+    ("f3", "terminal.searchAgain", None, Some("terminalFocus")),
     ("ctrl+w", "terminal.close", None, Some("terminalFocus")),
     (
         "ctrl+pagedown",
