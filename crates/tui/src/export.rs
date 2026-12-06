@@ -1,6 +1,6 @@
 use crate::transcript::Transcript;
 use hl_core::{AgentEvent, SessionId};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -368,6 +368,175 @@ pub fn write_jsonl_as_owned<W: Write>(
     writer.finish()
 }
 
+struct MarkdownExportWriter<'a, W: Write> {
+    out: W,
+    open_text: Option<TextRole>,
+    tools: HashSet<hl_core::ToolCallId>,
+    subagents: HashSet<String>,
+    plan_in_turn: bool,
+    final_tools: &'a HashMap<hl_core::ToolCallId, (String, hl_core::ToolStatus)>,
+}
+
+fn final_markdown_tools(
+    events: &[AgentEvent],
+) -> HashMap<hl_core::ToolCallId, (String, hl_core::ToolStatus)> {
+    let mut tools = HashMap::new();
+    for event in events {
+        match event {
+            AgentEvent::ToolCall(call) => {
+                tools.insert(call.id.clone(), (call.title.clone(), call.status));
+            }
+            AgentEvent::ToolUpdate(update) => {
+                if let Some((title, status)) = tools.get_mut(&update.id) {
+                    if let Some(next) = update.status {
+                        *status = next;
+                    }
+                    if let Some(next) = &update.title {
+                        *title = next.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    tools
+}
+
+impl<'a, W: Write> MarkdownExportWriter<'a, W> {
+    fn new(
+        out: W,
+        title: &str,
+        final_tools: &'a HashMap<hl_core::ToolCallId, (String, hl_core::ToolStatus)>,
+    ) -> std::io::Result<Self> {
+        let mut writer = Self {
+            out,
+            open_text: None,
+            tools: HashSet::new(),
+            subagents: HashSet::new(),
+            plan_in_turn: false,
+            final_tools,
+        };
+        write!(writer.out, "# {title}\n\n")?;
+        Ok(writer)
+    }
+
+    fn finish_text(&mut self) -> std::io::Result<()> {
+        if self.open_text.take().is_some() {
+            self.out.write_all(b"\n\n")?;
+        }
+        Ok(())
+    }
+
+    fn break_item(&mut self) -> std::io::Result<()> {
+        self.finish_text()
+    }
+
+    fn text_delta(&mut self, role: TextRole, text: &str) -> std::io::Result<()> {
+        if self.open_text != Some(role) {
+            self.finish_text()?;
+            match role {
+                TextRole::Assistant => self.out.write_all(b"## Assistant\n\n")?,
+                TextRole::Thought => self.out.write_all(b"> Thinking: ")?,
+            }
+            self.open_text = Some(role);
+        }
+        self.out.write_all(text.as_bytes())
+    }
+
+    fn event(&mut self, event: &AgentEvent) -> std::io::Result<()> {
+        match event {
+            AgentEvent::UserMessage(text) => {
+                self.plan_in_turn = false;
+                self.break_item()?;
+                write!(self.out, "## User\n\n{text}\n\n")
+            }
+            AgentEvent::TextItemStarted => Ok(()),
+            AgentEvent::TextDelta(text) => self.text_delta(TextRole::Assistant, text),
+            AgentEvent::ThoughtDelta(text) => self.text_delta(TextRole::Thought, text),
+            AgentEvent::ToolCall(call) => {
+                if self.tools.insert(call.id.clone()) {
+                    self.break_item()?;
+                    if let Some((title, status)) = self.final_tools.get(&call.id) {
+                        writeln!(self.out, "- Tool: `{title}` ({status:?})")?;
+                    } else {
+                        writeln!(self.out, "- Tool: `{}` ({:?})", call.title, call.status)?;
+                    }
+                }
+                Ok(())
+            }
+            AgentEvent::ToolUpdate(_) => Ok(()),
+            AgentEvent::Diff(diff) => {
+                self.break_item()?;
+                writeln!(self.out, "- Diff: `{}`", diff.path.display())
+            }
+            AgentEvent::Plan(_) => {
+                if !self.plan_in_turn {
+                    self.plan_in_turn = true;
+                    self.break_item()?;
+                }
+                Ok(())
+            }
+            AgentEvent::PlanProposal(_) => self.break_item(),
+            AgentEvent::PermissionRequest { .. } => self.break_item(),
+            AgentEvent::PermissionResolved { .. } => Ok(()),
+            AgentEvent::QuestionRequest { .. } => self.break_item(),
+            AgentEvent::SubagentUpdate(info) => {
+                if self.subagents.insert(info.id.clone()) {
+                    self.break_item()?;
+                }
+                Ok(())
+            }
+            AgentEvent::ReviewResult(result) => {
+                self.break_item()?;
+                write!(
+                    self.out,
+                    "## Review\n\n{}\n",
+                    crate::transcript::review_export_text(result)
+                )
+            }
+            AgentEvent::Compacted { summary, .. } => {
+                self.break_item()?;
+                write!(self.out, "---\n*Compacted: {summary}*\n---\n\n")
+            }
+            AgentEvent::ShellOutput {
+                command,
+                output,
+                exit_code,
+                ..
+            } => {
+                self.break_item()?;
+                write!(
+                    self.out,
+                    "```sh\n$ {command}\n{output}\n```\nExit: {exit_code:?}\n\n"
+                )
+            }
+            AgentEvent::StatusNote(note) => {
+                self.break_item()?;
+                write!(self.out, "*{note}*\n\n")
+            }
+            AgentEvent::TurnEnded(_) => self.break_item(),
+            AgentEvent::Error(error) => {
+                self.break_item()?;
+                write!(self.out, "**Error:** {}\n\n", error.message)
+            }
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.finish_text()?;
+        self.out.flush()
+    }
+}
+
+pub fn write_markdown<W: Write>(events: &[AgentEvent], title: &str, out: W) -> std::io::Result<()> {
+    let final_tools = final_markdown_tools(events);
+    let mut writer = MarkdownExportWriter::new(out, title, &final_tools)?;
+    for event in events {
+        writer.event(event)?;
+    }
+    writer.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::content;
@@ -422,6 +591,58 @@ mod tests {
         let mut streamed = Vec::new();
         super::write_jsonl_as_owned(events, "Demo", Some(Path::new("/tmp/demo")), &mut streamed)
             .unwrap();
+        assert_eq!(String::from_utf8(streamed).unwrap(), expected);
+    }
+
+    #[test]
+    fn streaming_markdown_matches_transcript_markdown_exactly() {
+        let call = hl_core::ToolCall {
+            id: hl_core::ToolCallId::new("tool"),
+            kind: hl_core::ToolKind::Execute,
+            title: "run".into(),
+            status: hl_core::ToolStatus::InProgress,
+            content: Vec::new(),
+        };
+        let events = vec![
+            AgentEvent::UserMessage("user text".into()),
+            AgentEvent::TextDelta("assistant one".into()),
+            AgentEvent::TextDelta(" continues\n".into()),
+            AgentEvent::ToolCall(call.clone()),
+            AgentEvent::TextDelta("assistant after tool".into()),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id: call.id.clone(),
+                status: Some(hl_core::ToolStatus::Completed),
+                title: Some("finished run".into()),
+                content: None,
+            }),
+            AgentEvent::TextDelta(" grouped after update".into()),
+            AgentEvent::Diff(hl_core::FileDiff {
+                path: Path::new("src/lib.rs").to_path_buf(),
+                old_text: None,
+                new_text: "new".into(),
+            }),
+            AgentEvent::ThoughtDelta("thought".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            AgentEvent::ShellOutput {
+                command: "printf hi".into(),
+                output: "hi\n".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: false,
+            },
+            AgentEvent::Error(hl_core::ProviderError {
+                message: "failed".into(),
+                retryable: true,
+            }),
+        ];
+        let expected = super::content_as_owned(
+            events.clone(),
+            "Demo",
+            Some(Path::new("/tmp/demo")),
+            super::ExportFormat::Markdown,
+        );
+        let mut streamed = Vec::new();
+        super::write_markdown(&events, "Demo", &mut streamed).unwrap();
         assert_eq!(String::from_utf8(streamed).unwrap(), expected);
     }
 

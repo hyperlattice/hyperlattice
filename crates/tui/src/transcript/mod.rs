@@ -108,7 +108,7 @@ pub struct PlanProposalItem {
     pub decision: Option<PlanDecision>,
 }
 
-fn review_export_text(result: &ReviewResult) -> String {
+pub(crate) fn review_export_text(result: &ReviewResult) -> String {
     let mut out = String::new();
     if !result.overall_correctness.is_empty() {
         out.push_str(&format!("Correctness: {}\n", result.overall_correctness));
