@@ -21,6 +21,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -162,6 +163,10 @@ fn push_html_escaped(out: &mut String, text: &str) {
 }
 
 impl Transcript {
+    pub(crate) fn cache_key(&self) -> (u64, u64) {
+        (self.generation, self.revision)
+    }
+
     pub fn apply(&mut self, event: &AgentEvent) {
         self.revision += 1;
         match event {
@@ -1072,11 +1077,26 @@ pub(super) struct MarkdownEntry {
     stable_rows: usize,
 }
 
+#[derive(Clone, Debug)]
+struct MarkdownCacheEntry {
+    entry: MarkdownEntry,
+    cost: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct MarkdownCache {
-    entries: HashMap<(u64, usize), MarkdownEntry>,
+    entries: HashMap<(u64, usize), MarkdownCacheEntry>,
     order: VecDeque<(u64, usize)>,
     bytes: usize,
+}
+
+fn markdown_entry_cost(entry: &MarkdownEntry) -> usize {
+    entry
+        .source
+        .len()
+        .saturating_add(render::rows_cost(&entry.rows))
+        .saturating_add(render::theme_cost(&entry.theme))
+        .saturating_add(32)
 }
 
 impl MarkdownCache {
@@ -1087,8 +1107,8 @@ impl MarkdownCache {
         let entry = self
             .entries
             .get(&key)
-            .filter(|entry| entry.theme == *theme && entry.width == width)
-            .cloned()?;
+            .filter(|entry| entry.entry.theme == *theme && entry.entry.width == width)
+            .map(|entry| entry.entry.clone())?;
         self.touch(key);
         Some(entry)
     }
@@ -1097,7 +1117,7 @@ impl MarkdownCache {
         if !self
             .entries
             .get(&key)
-            .is_some_and(|entry| entry.theme == *theme && entry.width == width)
+            .is_some_and(|entry| entry.entry.theme == *theme && entry.entry.width == width)
         {
             return None;
         }
@@ -1105,21 +1125,31 @@ impl MarkdownCache {
             self.order.remove(position);
         }
         let entry = self.entries.remove(&key)?;
-        self.bytes = self.bytes.saturating_sub(entry.source.len());
-        Some(entry)
+        self.bytes = self.bytes.saturating_sub(entry.cost);
+        Some(entry.entry)
     }
 
     fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.source.len());
+        let cost = markdown_entry_cost(&entry);
+        if cost > Self::BYTE_LIMIT {
+            if let Some(old) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(old.cost);
+                if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+                    self.order.remove(position);
+                }
+            }
+            return;
         }
-        self.bytes += entry.source.len();
-        self.entries.insert(key, entry);
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.cost);
+        }
+        self.bytes += cost;
+        self.entries.insert(key, MarkdownCacheEntry { entry, cost });
         self.touch(key);
         while self.entries.len() > Self::LIMIT || self.bytes > Self::BYTE_LIMIT {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(entry) = self.entries.remove(&oldest) {
-                    self.bytes = self.bytes.saturating_sub(entry.source.len());
+                    self.bytes = self.bytes.saturating_sub(entry.cost);
                 }
             } else {
                 self.entries.clear();
@@ -1433,12 +1463,20 @@ fn rendered_rows(
         show_thinking: state.show_thinking,
         cleared_from: state.cleared_from,
     };
-    let stable_items = transcript
-        .items
-        .iter()
-        .rposition(|item| matches!(item, Item::TurnEnd(_)))
-        .map_or(0, |index| index + 1);
     let previous = state.rows_cache.borrow_mut().take();
+    let scan_from = previous
+        .as_ref()
+        .filter(|cache| {
+            cache.key.session == active
+                && cache.key.generation == transcript.generation
+                && cache.stable_items <= transcript.items.len()
+        })
+        .map_or(0, |cache| cache.stable_items);
+    let stable_items = scan_from
+        + transcript.items[scan_from..]
+            .iter()
+            .rposition(|item| matches!(item, Item::TurnEnd(_)))
+            .map_or(0, |index| index + 1);
     let mut start_item = 0;
     let mut initial = Vec::new();
     if let Some(cache) = previous.filter(|cache| {
@@ -1569,6 +1607,40 @@ fn work_rows(rows: &Rows) -> Vec<(usize, Fold)> {
     targets
 }
 
+fn row_text(row: &render::Row) -> Cow<'_, str> {
+    if row.line.spans.len() == 1 {
+        Cow::Borrowed(row.line.spans[0].content.as_ref())
+    } else {
+        Cow::Owned(row.line.to_string())
+    }
+}
+
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if !haystack.is_ascii() || !needle.is_ascii() {
+        return haystack.to_lowercase().contains(needle);
+    }
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let first = first.to_ascii_lowercase();
+    let first_upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while offset + needle.len() <= haystack.len() {
+        let end = haystack.len() - needle.len() + 1;
+        let Some(position) = memchr::memchr2(first, first_upper, &haystack[offset..end]) else {
+            return false;
+        };
+        let start = offset + position;
+        if haystack[start + 1..start + needle.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 fn search_matches(
     cache: &RefCell<Option<SearchMatchesCache>>,
     rows: &Rows,
@@ -1598,7 +1670,7 @@ fn search_matches(
     {
         return Arc::clone(matches);
     }
-    let matches_row = |row: &render::Row| row.line.to_string().to_lowercase().contains(&needle);
+    let matches_row = |row: &render::Row| contains_case_insensitive(&row_text(row), &needle);
     let matches = Arc::new(
         if let Some((query, previous)) = previous
             && needle.starts_with(&query)
@@ -2814,6 +2886,22 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::CopyText(t) if t.contains("retries with backoff")))
         );
+    }
+
+    #[test]
+    fn case_insensitive_search_matches_ascii_without_lowercase_allocation() {
+        assert!(contains_case_insensitive(
+            "Ordinary Needle answer",
+            "needle"
+        ));
+        assert!(contains_case_insensitive("needle answer", "NEEDLE"));
+        assert!(!contains_case_insensitive("ordinary answer", "needle"));
+    }
+
+    #[test]
+    fn case_insensitive_search_preserves_unicode_fallback() {
+        assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
+        assert!(contains_case_insensitive("Straße details", "straße"));
     }
 
     #[test]

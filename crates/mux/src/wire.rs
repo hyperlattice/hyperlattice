@@ -170,6 +170,8 @@ pub struct SpawnRequest {
     pub interactive: bool,
     pub env: Vec<String>,
     pub label: Option<String>,
+    #[serde(default)]
+    pub scrollback: Option<usize>,
 }
 
 impl SpawnRequest {
@@ -209,6 +211,8 @@ pub struct CaptureResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub pid: u32,
     pub endpoint: String,
     pub sessions: usize,
