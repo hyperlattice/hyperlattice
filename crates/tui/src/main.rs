@@ -296,6 +296,12 @@ enum AutomationCommand {
         until: Option<String>,
         #[arg(long, help = "Write the run report to this path")]
         report: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Resume from the first failure in a prior run report",
+            conflicts_with_all = ["dry_run", "start_at", "until"]
+        )]
+        resume: Option<PathBuf>,
     },
     #[command(about = "Validate an automation file or installed automation name")]
     Validate {
@@ -433,6 +439,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     start_at,
                     until,
                     report,
+                    resume,
                 } => {
                     let path = automation::automation_path(&paths.config, &name)?;
                     let cli_variables = var
@@ -500,6 +507,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         &env,
                         step_range,
                         report.as_deref(),
+                        resume.as_deref(),
                     )
                     .await?;
                     std::process::exit(code);

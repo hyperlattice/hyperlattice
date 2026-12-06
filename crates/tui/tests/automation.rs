@@ -1029,3 +1029,211 @@ command = "printf ran > delayed-output.txt"
             .exists()
     );
 }
+
+#[test]
+fn resume_restarts_from_the_first_failed_step_with_prior_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("resume.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "resume-flow"
+[[step]]
+name = "first"
+command = "printf first-output"
+[[step]]
+name = "gate"
+command = "test -f fixed"
+[[step]]
+name = "copy"
+command = "printf '{{steps.first.stdout_tail}}' > copied.txt"
+"##,
+    )
+    .unwrap();
+    let first = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(first.status.code(), Some(1));
+    let events = json_lines(&first);
+    let report = events.last().unwrap()["report"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    std::fs::write(dir.path().join("fixed"), "").unwrap();
+    let resumed = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--json", "--resume", &report],
+    );
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("copied.txt")).unwrap(),
+        "first-output"
+    );
+    let events = json_lines(&resumed);
+    let final_report = events.last().unwrap()["report"].as_str().unwrap();
+    let final_report: Value =
+        serde_json::from_slice(&std::fs::read(final_report).unwrap()).unwrap();
+    assert_eq!(final_report["success"], true);
+    assert_eq!(final_report["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(final_report["steps"][0]["name"], "first");
+    assert_eq!(final_report["steps"][1]["status"], "success");
+}
+
+#[test]
+fn resume_accepts_partial_runs_without_replaying_omitted_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("partial.toml");
+    std::fs::write(
+        &spec,
+        r#"
+name = "partial-flow"
+[[step]]
+name = "first"
+command = "printf first > first.txt"
+[[step]]
+name = "gate"
+command = "test -f fixed"
+[[step]]
+name = "done"
+command = "printf done > done.txt"
+"#,
+    )
+    .unwrap();
+    let first = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--json",
+            "--start-at",
+            "gate",
+        ],
+    );
+    assert_eq!(first.status.code(), Some(1));
+    let events = json_lines(&first);
+    let report = events.last().unwrap()["report"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    std::fs::write(dir.path().join("fixed"), "").unwrap();
+    let resumed = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--json", "--resume", &report],
+    );
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(!dir.path().join("first.txt").exists());
+    assert!(dir.path().join("done.txt").is_file());
+    let events = json_lines(&resumed);
+    let final_report = events.last().unwrap()["report"].as_str().unwrap();
+    let final_report: Value =
+        serde_json::from_slice(&std::fs::read(final_report).unwrap()).unwrap();
+    let names: Vec<_> = final_report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["gate", "done"]);
+}
+
+#[test]
+fn resume_rejects_a_report_from_another_workflow_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("one.toml");
+    let contents = r#"
+name = "shared-flow"
+[[step]]
+name = "first"
+command = "printf first"
+[[step]]
+name = "gate"
+command = "test -f fixed"
+"#;
+    std::fs::write(&spec, contents).unwrap();
+    let other = dir.path().join("two.toml");
+    std::fs::write(&other, contents).unwrap();
+    let first = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(first.status.code(), Some(1));
+    let events = json_lines(&first);
+    let report = events.last().unwrap()["report"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resumed = automation(
+        dir.path(),
+        &["run", other.to_str().unwrap(), "--resume", &report],
+    );
+    assert_eq!(resumed.status.code(), Some(1));
+    assert!(
+        String::from_utf8(resumed.stderr)
+            .unwrap()
+            .contains("not shared-flow")
+    );
+}
+
+#[test]
+fn resume_rejects_reordered_or_modified_workflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("reorder.toml");
+    std::fs::write(
+        &spec,
+        r#"
+name = "reorder-flow"
+[[step]]
+name = "prepare"
+command = "printf prepare"
+[[step]]
+name = "publish"
+command = "printf publish"
+[[step]]
+name = "verify"
+command = "test -f fixed"
+"#,
+    )
+    .unwrap();
+    let first = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(first.status.code(), Some(1));
+    let events = json_lines(&first);
+    let report = events.last().unwrap()["report"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        &spec,
+        r#"
+name = "reorder-flow"
+[[step]]
+name = "prepare"
+command = "printf prepare"
+[[step]]
+name = "verify"
+command = "test -f fixed"
+[[step]]
+name = "publish"
+command = "printf publish"
+"#,
+    )
+    .unwrap();
+
+    let resumed = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--resume", &report],
+    );
+    assert_eq!(resumed.status.code(), Some(1));
+    assert!(
+        String::from_utf8(resumed.stderr)
+            .unwrap()
+            .contains("does not match this automation definition")
+    );
+}
