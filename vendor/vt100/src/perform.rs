@@ -54,6 +54,12 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
 
 impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn print_ascii(&mut self, text: &str) {
+        if self.screen.graphics_active() {
+            for &byte in text.as_bytes() {
+                self.print(char::from(byte));
+            }
+            return;
+        }
         self.note_ascii(text);
         if self.printable.len() + text.len() > self.printable.capacity() {
             self.flush_printable();
@@ -62,6 +68,12 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     }
 
     fn print_ascii_large(&mut self, text: &str) {
+        if self.screen.graphics_active() {
+            for &byte in text.as_bytes() {
+                self.print(char::from(byte));
+            }
+            return;
+        }
         self.note_ascii(text);
         self.flush_printable();
         self.screen.text_ascii_batch(text.as_bytes());
@@ -69,6 +81,12 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
 
     fn print(&mut self, c: char) {
         if c.is_ascii() && c >= ' ' && c != '\x7f' {
+            if let Some(translated) = self.screen.translate_graphic(c as u8) {
+                self.flush_printable();
+                self.repeatable = Some(translated);
+                self.screen.text(translated);
+                return;
+            }
             if self.printable.len() == self.printable.capacity() {
                 self.flush_printable();
             }
@@ -95,9 +113,8 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             11 => self.screen.vt(),
             12 => self.screen.ff(),
             13 => self.screen.cr(),
-            // we don't implement shift in/out alternate character sets, but
-            // it shouldn't count as an "error"
-            14 | 15 => {}
+            14 => self.screen.shift_out(),
+            15 => self.screen.shift_in(),
             _ => self.callbacks.unhandled_control(&mut self.screen, b),
         }
     }
@@ -105,12 +122,16 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
         self.flush_printable();
         if let Some(i) = intermediates.first() {
-            self.callbacks.unhandled_escape(
+            if matches!(*i, b'(' | b')') && intermediates.len() == 1 {
+                self.screen.designate_charset(*i, b);
+            } else {
+                self.callbacks.unhandled_escape(
                 &mut self.screen,
                 Some(*i),
                 intermediates.get(1).copied(),
                 b,
-            );
+                );
+            }
         } else {
             match b {
                 b'7' => self.screen.decsc(),

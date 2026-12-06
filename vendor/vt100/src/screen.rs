@@ -50,6 +50,12 @@ pub enum MouseProtocolEncoding {
     // Urxvt,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Charset {
+    Ascii,
+    DecGraphics,
+}
+
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
 pub struct Screen {
@@ -62,6 +68,9 @@ pub struct Screen {
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
+    g0_charset: Charset,
+    g1_charset: Charset,
+    g1_active: bool,
 }
 
 impl Screen {
@@ -81,7 +90,78 @@ impl Screen {
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
+            g0_charset: Charset::Ascii,
+            g1_charset: Charset::Ascii,
+            g1_active: false,
         }
+    }
+
+
+    pub(crate) fn designate_charset(&mut self, target: u8, charset: u8) {
+        let charset = match charset {
+            b'0' => Charset::DecGraphics,
+            b'B' => Charset::Ascii,
+            _ => return,
+        };
+        match target {
+            b'(' => self.g0_charset = charset,
+            b')' => self.g1_charset = charset,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn shift_out(&mut self) {
+        self.g1_active = true;
+    }
+
+    pub(crate) fn shift_in(&mut self) {
+        self.g1_active = false;
+    }
+
+    pub(crate) fn graphics_active(&self) -> bool {
+        let charset = if self.g1_active { self.g1_charset } else { self.g0_charset };
+        charset == Charset::DecGraphics
+    }
+
+    pub(crate) fn translate_graphic(&self, byte: u8) -> Option<char> {
+        if !self.graphics_active() {
+            return None;
+        }
+        Some(match byte {
+            0x5f => ' ',
+            0x60 => '◆',
+            0x61 => '▒',
+            0x62 => '\u{2409}',
+            0x63 => '\u{240c}',
+            0x64 => '\u{240d}',
+            0x65 => '\u{240a}',
+            0x66 => '°',
+            0x67 => '±',
+            0x68 => '\u{2424}',
+            0x69 => '\u{240b}',
+            0x6a => '┘',
+            0x6b => '┐',
+            0x6c => '┌',
+            0x6d => '└',
+            0x6e => '┼',
+            0x6f => '⎺',
+            0x70 => '⎻',
+            0x71 => '─',
+            0x72 => '⎼',
+            0x73 => '⎿',
+            0x74 => '├',
+            0x75 => '┤',
+            0x76 => '┴',
+            0x77 => '┬',
+            0x78 => '│',
+            0x79 => '≤',
+            0x7a => '≥',
+            0x7b => 'π',
+            0x7c => '≠',
+            0x7d => '£',
+            0x7e => '·',
+            _ => char::from(byte),
+        })
     }
 
     /// Resizes the terminal.

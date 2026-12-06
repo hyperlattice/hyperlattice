@@ -1,0 +1,22 @@
+#[test]
+fn dec_graphics_translate_line_drawing_characters() {
+    let mut parser = vt100::Parser::new(2, 20, 0);
+    parser.process(b"\x1b(0jklqx\x1b(Bz");
+    assert_eq!(parser.screen().rows(0, 20).next().unwrap(), "┘┐┌─│z");
+}
+
+#[test]
+fn g1_graphics_require_shift_out() {
+    let mut parser = vt100::Parser::new(2, 20, 0);
+    parser.process(b"\x1b)0q\x0eq\x0fq");
+    assert_eq!(parser.screen().rows(0, 20).next().unwrap(), "q─q");
+}
+
+#[test]
+fn graphics_translate_long_ascii_fast_path_runs() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    let mut input = b"\x1b(0".to_vec();
+    input.extend_from_slice(&[b'q'; 12]);
+    parser.process(&input);
+    assert_eq!(parser.screen().rows(0, 20).next().unwrap(), "────────────");
+}
