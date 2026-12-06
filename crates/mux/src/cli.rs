@@ -93,6 +93,15 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    #[command(about = "Append a pane's raw output to a server-local log file")]
+    Log {
+        target: Option<String>,
+        path: Option<PathBuf>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, help = "Stop logging the target pane")]
+        stop: bool,
+    },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
@@ -492,6 +501,32 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::Log {
+            target,
+            path,
+            session,
+            stop,
+        } => {
+            if stop == path.is_some() {
+                bail!("pass exactly one log path or --stop");
+            }
+            client
+                .request(Request::SetPaneLog {
+                    pane: target,
+                    session,
+                    path: path
+                        .map(|path| {
+                            if path.is_absolute() {
+                                Ok(path)
+                            } else {
+                                std::env::current_dir().map(|cwd| cwd.join(path))
+                            }
+                        })
+                        .transpose()?
+                        .map(|path| path.display().to_string()),
+                })
+                .await?;
         }
         MuxCommand::Kill { sessions } => {
             client

@@ -232,6 +232,7 @@ struct PaneHandle {
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    log: Arc<Mutex<Option<std::fs::File>>>,
     dirty: Arc<AtomicU64>,
 }
 
@@ -542,6 +543,14 @@ async fn handle_request(
             trim,
             unwrap,
         } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        Request::SetPaneLog {
+            pane,
+            session,
+            path,
+        } => {
+            set_pane_log(&state, pane, session, path)?;
+            Ok(Response::Done)
+        }
         Request::ResizePane {
             pane,
             session,
@@ -679,9 +688,11 @@ fn spawn_process(
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
+        log: Arc::new(Mutex::new(None)),
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
+    let read_log = Arc::clone(&handle.log);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
     let pane_for_read = id.clone();
@@ -708,6 +719,26 @@ fn spawn_process(
                 }
                 (replies, title, resize)
             };
+            let log_error = {
+                let mut log = read_log.lock().unwrap();
+                if let Some(file) = log.as_mut()
+                    && let Err(error) = file.write_all(&bytes[..count])
+                {
+                    *log = None;
+                    Some(error.to_string())
+                } else {
+                    None
+                }
+            };
+            if let Some(error) = log_error {
+                state_for_read.event_for(
+                    "pane_log_stopped",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    serde_json::json!({"error": error}),
+                );
+            }
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
             }
@@ -1371,6 +1402,40 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         Some(pane_id),
         serde_json::Value::Null,
     );
+}
+
+fn set_pane_log(
+    state: &Arc<ServerState>,
+    pane_target: Option<String>,
+    session: Option<String>,
+    path: Option<String>,
+) -> Result<()> {
+    let pane = resolve_pane(state, pane_target.as_deref(), session.as_deref())?;
+    if let Some(path) = path {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("could not open pane log {path}"))?;
+        *pane.log.lock().unwrap() = Some(file);
+        state.event_for(
+            "pane_log_started",
+            Some(&pane.session),
+            None,
+            Some(&pane.id),
+            serde_json::json!({"path": path}),
+        );
+    } else {
+        pane.log.lock().unwrap().take();
+        state.event_for(
+            "pane_log_stopped",
+            Some(&pane.session),
+            None,
+            Some(&pane.id),
+            serde_json::Value::Null,
+        );
+    }
+    Ok(())
 }
 
 fn capture(

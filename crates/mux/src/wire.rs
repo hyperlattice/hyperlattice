@@ -119,6 +119,11 @@ pub enum Request {
         trim: bool,
         unwrap: bool,
     },
+    SetPaneLog {
+        pane: Option<String>,
+        session: Option<String>,
+        path: Option<String>,
+    },
     ResizePane {
         pane: String,
         session: Option<String>,

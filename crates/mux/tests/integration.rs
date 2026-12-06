@@ -205,3 +205,50 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn pane_log_appends_raw_output_until_stopped() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let path = temp.path().join("pane.log");
+    client
+        .request(Request::SetPaneLog {
+            pane: Some(pane.clone()),
+            session: None,
+            path: Some(path.display().to_string()),
+        })
+        .await
+        .unwrap();
+    client
+        .input(&created.pane_ids[0], b"echo mux-log-integration\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned();
+        if text.contains("mux-log-integration") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "log did not contain output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client
+        .request(Request::SetPaneLog {
+            pane: Some(pane),
+            session: None,
+            path: None,
+        })
+        .await
+        .unwrap();
+}
