@@ -74,6 +74,7 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
             let printable = printable_ascii_len(bytes);
             if printable >= 256 {
                 self.screen.flush_printable();
+                self.screen.note_ascii(str::from_utf8(&bytes[..printable]).unwrap());
                 self.screen.screen.text_ascii_batch(&bytes[..printable]);
                 remaining = &bytes[printable..];
             }

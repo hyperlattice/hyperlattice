@@ -25,3 +25,15 @@ fn controls_clear_the_repeatable_character() {
     parser.process(b"x\r\x1b[3by");
     assert_eq!(parser.screen().rows(0, 8).next().unwrap(), "y");
 }
+
+#[test]
+fn rep_tracks_long_ascii_fast_path_runs() {
+    let mut parser = vt100::Parser::new(1, 320, 0);
+    let mut input = vec![b'a'; 300];
+    input.extend_from_slice(b"\x1b[2b");
+    parser.process(&input);
+    assert_eq!(
+        parser.screen().rows(0, 320).next().unwrap(),
+        "a".repeat(302)
+    );
+}
