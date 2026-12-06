@@ -359,18 +359,15 @@ pub fn clear_history_before(
     cutoff: DateTime<Utc>,
     keep: usize,
 ) -> Result<usize, String> {
-    let entries = load_history(&history_path(data));
-    let mut retained: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.created_at >= cutoff)
-        .cloned()
-        .collect();
-    let keep = keep.min(retained.len());
-    if retained.len() > keep {
-        retained.drain(..retained.len() - keep);
+    let mut entries = load_history(&history_path(data));
+    let before = entries.len();
+    entries.retain(|entry| entry.created_at >= cutoff);
+    let keep = keep.min(entries.len());
+    if entries.len() > keep {
+        entries.drain(..entries.len() - keep);
     }
-    let removed = entries.len() - retained.len();
-    replace_history(data, &retained)?;
+    let removed = before - entries.len();
+    replace_history(data, &entries)?;
     Ok(removed)
 }
 
