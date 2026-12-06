@@ -165,11 +165,22 @@ pub fn rows_to_text(rows: &[(String, bool)], unwrap: bool) -> String {
 
 pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
     let (rows, cols) = screen.size();
-    let scrollback = screen.scrollback_rows();
-    let mut all = Vec::with_capacity(scrollback + usize::from(rows));
-    all.extend(screen.scrollback_rows_detailed(0, cols));
-    all.extend(screen.rows_detailed(0, cols));
-    let mut text = rows_to_text(&all, unwrap);
+    let mut text = String::new();
+    for (row, wrapped) in screen.scrollback_rows_detailed(0, cols) {
+        text.push_str(&row);
+        if !(unwrap && wrapped) {
+            text.push('\n');
+        }
+    }
+    for (row, wrapped) in screen.rows_detailed(0, cols).take(usize::from(rows)) {
+        text.push_str(&row);
+        if !(unwrap && wrapped) {
+            text.push('\n');
+        }
+    }
+    while text.ends_with('\n') {
+        text.pop();
+    }
     if trim {
         while text.ends_with(['\n', ' ']) {
             text.pop();
