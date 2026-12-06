@@ -1121,6 +1121,12 @@ impl Row {
                     row.resize(end, 0);
                 }
                 row[start..end].copy_from_slice(&bytes[..available]);
+                if self.dirty && available > 0 {
+                    self.fresh_len = self.fresh_len.max((start + available) as u16);
+                    if self.fresh_len == self.cols() {
+                        self.dirty = false;
+                    }
+                }
                 return available;
             }
         }
@@ -1974,6 +1980,17 @@ mod tests {
         let mut contents = String::new();
         row.write_contents(&mut contents, 0, 5, false);
         assert_eq!(contents, "");
+    }
+
+    #[test]
+    fn plain_rows_copy_text_written_after_clear() {
+        let mut row = Row::new(5);
+        row.clear(crate::attrs::Attrs::default());
+        row.write_ascii_run(0, b"ok", crate::attrs::Attrs::default());
+
+        let mut contents = String::new();
+        row.write_contents(&mut contents, 0, 5, false);
+        assert_eq!(contents, "ok");
     }
 
     #[test]
