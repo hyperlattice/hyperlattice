@@ -44,10 +44,33 @@ pub fn read_server_file(root: &Path) -> Option<ServerFile> {
     serde_json::from_slice(&std::fs::read(server_file(root)).ok()?).ok()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListenOptions {
+    pub host: std::net::IpAddr,
+    pub port: u16,
+}
+
+impl Default for ListenOptions {
+    fn default() -> Self {
+        Self {
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+        }
+    }
+}
+
 pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
+    run_server_with_listen(root, scrollback, ListenOptions::default()).await
+}
+
+pub async fn run_server_with_listen(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let listener = TcpListener::bind((listen.host, listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
     let file = ServerFile {
         pid: std::process::id(),
@@ -130,6 +153,10 @@ pub fn server_executable_is_companion() -> bool {
 }
 
 pub async fn start_detached(root: &Path) -> Result<()> {
+    start_detached_with_listen(root, ListenOptions::default()).await
+}
+
+pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let exe = server_executable();
     let log = std::fs::OpenOptions::new()
@@ -148,6 +175,11 @@ pub async fn start_detached(root: &Path) -> Result<()> {
             .arg("--root")
             .arg(root);
     }
+    command
+        .arg("--host")
+        .arg(listen.host.to_string())
+        .arg("--port")
+        .arg(listen.port.to_string());
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
@@ -1896,9 +1928,12 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
 }
 
 pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
-    let address = endpoint
+    let mut address = endpoint
         .strip_prefix("tcp://")
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
+    if address.ip().is_unspecified() {
+        address.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
     Ok(TcpStream::connect(address).await?)
 }

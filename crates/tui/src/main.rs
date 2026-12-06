@@ -78,6 +78,8 @@ struct Args {
 enum CliCommand {
     #[command(about = "Manage persistent terminal multiplexor sessions")]
     Mux {
+        #[command(flatten)]
+        connection: hl_mux::cli::ConnectionArgs,
         #[command(subcommand)]
         command: hl_mux::cli::MuxCommand,
     },
@@ -301,9 +303,12 @@ async fn run_cli(args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let live_engine = matches!(args.engine, EngineKind::Live);
     match args.command {
-        Some(CliCommand::Mux { command }) => {
+        Some(CliCommand::Mux {
+            command,
+            connection,
+        }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            return hl_mux::cli::run_mux(paths.data.join("mux"), command).await;
+            return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
         }
         Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {

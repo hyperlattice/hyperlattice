@@ -205,3 +205,36 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn configured_listener_accepts_remote_style_clients() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    tokio::spawn(hl_mux::server::run_server_with_listen(
+        root.clone(),
+        100,
+        hl_mux::server::ListenOptions {
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let file = loop {
+        if let Some(file) = hl_mux::server::read_server_file(&root) {
+            break file;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(file.endpoint, format!("tcp://127.0.0.1:{port}"));
+    let client = MuxClient::connect(&file.endpoint, &file.token)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.request(Request::Ping).await.unwrap(),
+        Response::Pong
+    ));
+}
