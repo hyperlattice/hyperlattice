@@ -292,6 +292,14 @@ fn safe_html_hyperlink(uri: &str) -> bool {
         )
 }
 
+fn html_style(cell: &vt100::Cell) -> HtmlCellStyle {
+    let mut style = HtmlCellStyle::from_cell(cell);
+    if style.hyperlink.is_some_and(|uri| !safe_html_hyperlink(uri)) {
+        style.hyperlink = None;
+    }
+    style
+}
+
 fn render_html_row<'a>(
     html: &mut String,
     cells: impl Iterator<Item = &'a vt100::Cell>,
@@ -301,7 +309,7 @@ fn render_html_row<'a>(
     let mut end = cells.len();
     while end > 0 {
         let cell = cells[end - 1];
-        if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
+        if cell.has_contents() || !html_style(cell).is_default() {
             break;
         }
         end -= 1;
@@ -313,7 +321,7 @@ fn render_html_row<'a>(
         if cell.is_wide_continuation() {
             continue;
         }
-        let style = HtmlCellStyle::from_cell(cell);
+        let style = html_style(cell);
         if active_style != Some(style) {
             push_html_escaped(html, &text);
             text.clear();
@@ -326,7 +334,7 @@ fn render_html_row<'a>(
             }
             active_style = None;
             if !style.is_default() {
-                if let Some(hyperlink) = style.hyperlink.filter(|uri| safe_html_hyperlink(uri)) {
+                if let Some(hyperlink) = style.hyperlink {
                     html.push_str("<a href=\"");
                     push_html_escaped(html, hyperlink);
                     html.push_str("\" style=\"");

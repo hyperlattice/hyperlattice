@@ -88,3 +88,12 @@ fn sgr_reset_does_not_clear_hyperlink_state() {
         Some("https://example.com")
     );
 }
+
+#[test]
+fn blocked_hyperlinks_close_html_spans() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b[31m\x1b]8;;javascript:alert(1)\x1b\\x");
+    let html = hl_mux::render::capture_html(parser.screen(), false, false);
+    assert!(html.contains("</span>"));
+    assert!(!html.contains("</a>"));
+}
