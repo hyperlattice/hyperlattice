@@ -1874,19 +1874,43 @@ fn write_session_search_cache(
     }
 }
 
+struct CountingWriter<W> {
+    inner: W,
+    bytes: usize,
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.bytes += written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn write_maybe_compressed(
-    mut writer: impl std::io::Write,
+    writer: impl std::io::Write,
     content: &str,
     compressed: bool,
 ) -> std::io::Result<usize> {
     if compressed {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        std::io::Write::write_all(&mut encoder, content.as_bytes())?;
-        let bytes = encoder.finish()?;
-        std::io::Write::write_all(&mut writer, &bytes)?;
-        std::io::Write::flush(&mut writer)?;
-        Ok(bytes.len())
+        let mut writer = CountingWriter {
+            inner: writer,
+            bytes: 0,
+        };
+        {
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut writer, flate2::Compression::fast());
+            std::io::Write::write_all(&mut encoder, content.as_bytes())?;
+            let _ = encoder.finish()?;
+        }
+        std::io::Write::flush(&mut writer.inner)?;
+        Ok(writer.bytes)
     } else {
+        let mut writer = writer;
         std::io::Write::write_all(&mut writer, content.as_bytes())?;
         std::io::Write::flush(&mut writer)?;
         Ok(content.len())
