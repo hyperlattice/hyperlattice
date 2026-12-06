@@ -125,6 +125,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::OscString => {
+                    let consumed = self.advance_simple_osc(&bytes[i..]);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -160,6 +171,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() && !performer.terminated() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::OscString => {
+                    let consumed = self.advance_simple_osc(&bytes[i..]);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -408,6 +430,44 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             },
             0x7F => (),
             _ => self.anywhere(performer, byte),
+        }
+    }
+
+    /// Consume ordinary OSC payload bytes in contiguous runs.
+    ///
+    /// Controls, separators, and terminators retain their byte-at-a-time state
+    /// machine behavior; only bytes which would be appended unchanged are
+    /// batched here.
+    #[inline(always)]
+    fn advance_simple_osc(&mut self, bytes: &[u8]) -> usize {
+        let mut index = 0;
+
+        while index < bytes.len() {
+            let start = index;
+            while index < bytes.len() && bytes[index] >= 0x20 && bytes[index] != 0x3B {
+                index += 1;
+            }
+            self.action_osc_put_slice(&bytes[start..index]);
+
+            if index == bytes.len() {
+                break;
+            }
+            match bytes[index] {
+                0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1C..=0x1F => index += 1,
+                _ => break,
+            }
+        }
+
+        index
+    }
+
+    #[inline(always)]
+    fn action_osc_put_slice(&mut self, bytes: &[u8]) {
+        #[cfg(feature = "std")]
+        self.osc_raw.extend_from_slice(bytes);
+        #[cfg(not(feature = "std"))]
+        for byte in bytes {
+            self.action_osc_put(*byte);
         }
     }
 
@@ -959,6 +1019,24 @@ mod tests {
                 assert_eq!(params.len(), 2);
                 assert_eq!(params[0], &OSC_BYTES[2..3]);
                 assert_eq!(params[1], &OSC_BYTES[4..(OSC_BYTES.len() - 1)]);
+            },
+            _ => panic!("expected osc sequence"),
+        }
+    }
+
+    #[test]
+    fn osc_payload_batching_across_input_chunks() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, b"\x1b]52;c;QUJ");
+        parser.advance(&mut dispatcher, b"DRA");
+        parser.advance(&mut dispatcher, b"\x07");
+
+        assert_eq!(dispatcher.dispatched.len(), 1);
+        match &dispatcher.dispatched[0] {
+            Sequence::Osc(params, true) => {
+                assert_eq!(params, &[b"52".as_slice(), b"c".as_slice(), b"QUJDRA".as_slice()]);
             },
             _ => panic!("expected osc sequence"),
         }
