@@ -628,6 +628,12 @@ pub fn restore(remote: &Remote, input: &Path) -> Result<i32> {
     run_status(&mut command, "ssh")
 }
 
+pub fn ensure_workspace(remote: &Remote) -> Result<i32> {
+    let mut command = ssh_command(remote);
+    command.arg(format!("mkdir -p {}", remote_path(&remote.path)));
+    run_status(&mut command, "ssh")
+}
+
 pub fn shell(remote: &Remote) -> Result<i32> {
     let mut command = ssh_command_with_options(remote, &["-t"]);
     command.arg(format!(

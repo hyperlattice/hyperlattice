@@ -316,6 +316,61 @@ fn fleet_names(base: &str, count: u8) -> Result<Vec<String>> {
     Ok((1..=count).map(|index| format!("{base}-{index}")).collect())
 }
 
+pub fn run_ephemeral(
+    config: &Path,
+    options: &CreateOptions,
+    run_options: remote::RunOptions<'_>,
+    purge: bool,
+    args: &[String],
+) -> Result<i32> {
+    validate_create_options(options)?;
+    let name = options.name.clone();
+    if remote::load(config)?.remotes.contains_key(&name) {
+        bail!("ephemeral VM workspace {name} is already registered");
+    }
+    if info(&name).is_ok() {
+        bail!("Multipass VM {name} already exists");
+    }
+    if let Err(create_error) = create(config, options) {
+        let cleanup_error = cleanup_ephemeral(config, &name, purge).err();
+        return match cleanup_error {
+            None => Err(create_error),
+            Some(cleanup_error) => bail!(
+                "ephemeral VM creation failed: {create_error}; cleanup also failed: {cleanup_error}"
+            ),
+        };
+    }
+
+    let run_result = (|| {
+        let remote = remote::get(config, &name)?;
+        let prepare_code = remote::ensure_workspace(&remote)?;
+        if prepare_code != 0 {
+            return Ok(prepare_code);
+        }
+        remote::run(&remote, run_options, args)
+    })();
+    let cleanup_result = cleanup_ephemeral(config, &name, purge);
+    match (run_result, cleanup_result) {
+        (Ok(code), Ok(())) => Ok(code),
+        (Err(run_error), Ok(())) => Err(run_error),
+        (Ok(code), Err(cleanup_error)) => {
+            bail!("ephemeral VM command exited with {code}, but cleanup failed: {cleanup_error}")
+        }
+        (Err(run_error), Err(cleanup_error)) => {
+            bail!("ephemeral VM command failed: {run_error}; cleanup also failed: {cleanup_error}")
+        }
+    }
+}
+
+fn cleanup_ephemeral(config: &Path, name: &str, purge: bool) -> Result<()> {
+    if info(name).is_ok() {
+        delete(config, name, purge)?;
+    } else {
+        remote::remove(config, name)?;
+    }
+    Ok(())
+}
+
 pub fn clone(
     config: &Path,
     source: &str,
