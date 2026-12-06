@@ -198,7 +198,7 @@ impl vt100::Callbacks for PaneCallbacks {
             match params {
                 [[5]] if first.is_none() => self.replies.extend_from_slice(b"\x1b[0n"),
                 [[6]] => {
-                    let (row, column) = screen.cursor_position();
+                    let (row, column) = screen.cursor_report_position();
                     let private = if first == Some(b'?') { "?" } else { "" };
                     self.replies.extend_from_slice(
                         format!("\x1b[{private}{};{}R", row + 1, column + 1).as_bytes(),
@@ -1954,5 +1954,19 @@ mod tests {
             parser.callbacks().replies,
             b"\x1b[?1;1R\x1b[8;4;8t\x1b[9;4;8t".to_vec()
         );
+    }
+
+    #[test]
+    fn cursor_reports_clamp_pending_wrap_columns() {
+        let mut parser = vt100::Parser::new_with_callbacks(1, 4, 0, PaneCallbacks::default());
+        parser.process(b"abcd\x1b[6n");
+        assert_eq!(parser.callbacks().replies, b"\x1b[1;4R".to_vec());
+    }
+
+    #[test]
+    fn cursor_reports_are_relative_in_origin_mode() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[2;3r\x1b[?6h\x1b[1;1H\x1b[?6n");
+        assert_eq!(parser.callbacks().replies, b"\x1b[?1;1R".to_vec());
     }
 }
