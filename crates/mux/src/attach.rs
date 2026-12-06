@@ -1188,7 +1188,7 @@ mod tests {
     fn scrollback_status_truncation_keeps_search_tail() {
         assert_eq!(truncate_display("abcdef", 3), "abc");
         assert_eq!(tail_display("abcdef", 3), "def");
-        assert_eq!(tail_display("a中b", 2), "中");
+        assert_eq!(tail_display("a中b", 2), "b");
     }
 
     #[test]
