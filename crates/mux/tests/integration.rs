@@ -1220,3 +1220,71 @@ async fn window_layout_presets_resize_live_panes() {
     assert!(focused.cols >= 45);
     assert!(panes.iter().any(|pane| pane.cols < focused.cols));
 }
+
+#[tokio::test]
+async fn windows_reorder_without_losing_active_window() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("reorder".into()),
+            window_label: Some("one".into()),
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    for label in ["two", "three"] {
+        client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: None,
+                anchor: None,
+                direction: None,
+                ratio: 50,
+                new_window: true,
+                focus: true,
+                spawn: SpawnRequest {
+                    label: Some(label.into()),
+                    ..shell_spawn()
+                },
+            })
+            .await
+            .unwrap();
+    }
+    let Response::Session(before) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(before.windows.len(), 3);
+    let third = before.windows[2].id.to_string();
+    client
+        .request(Request::MoveWindow {
+            target: third.clone(),
+            session: Some(session.clone()),
+            position: 1,
+        })
+        .await
+        .unwrap();
+    let Response::Session(after) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(after.windows[0].id.to_string(), third);
+    assert_eq!(after.windows[1].id, before.windows[0].id);
+    assert_eq!(after.windows[2].id, before.windows[1].id);
+    assert_eq!(after.active_window.as_ref(), Some(&after.windows[0].id));
+    assert!(after.windows[0].active);
+}

@@ -144,6 +144,11 @@ pub enum Request {
         layout: WindowLayoutPreset,
         main_ratio: u8,
     },
+    MoveWindow {
+        target: String,
+        session: Option<String>,
+        position: usize,
+    },
     Input {
         pane: String,
         session: Option<String>,

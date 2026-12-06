@@ -1016,6 +1016,14 @@ async fn handle_request(
             set_window_layout(&state, target.as_deref(), session, layout, main_ratio)?;
             Ok(Response::Done)
         }
+        Request::MoveWindow {
+            target,
+            session,
+            position,
+        } => {
+            move_window(&state, &target, session, position)?;
+            Ok(Response::Done)
+        }
         Request::Input {
             pane,
             session,
@@ -2290,6 +2298,60 @@ fn close_window(
     for pane in panes {
         close_pane_by_id(state, &pane, true);
     }
+    Ok(())
+}
+
+fn move_window(
+    state: &Arc<ServerState>,
+    target: &str,
+    session_target: Option<String>,
+    position: usize,
+) -> Result<()> {
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    let (window_id, from, to) = {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        if session.windows.is_empty() {
+            bail!("session has no windows");
+        }
+        if !(1..=session.windows.len()).contains(&position) {
+            bail!("position must be between 1 and {}", session.windows.len());
+        }
+        let from = resolve_window_in(session, Some(target))?;
+        let to = position - 1;
+        if from == to {
+            return Ok(());
+        }
+        let active_id = session
+            .windows
+            .get(session.active_window)
+            .map(|window| window.id.clone());
+        let window = session.windows.remove(from);
+        let window_id = window.id.clone();
+        session.windows.insert(to, window);
+        if let Some(active_id) = active_id {
+            session.active_window = session
+                .windows
+                .iter()
+                .position(|window| window.id == active_id)
+                .unwrap_or_else(|| to.min(session.windows.len() - 1));
+        }
+        session.revision += 1;
+        (window_id, from, to)
+    };
+    state.event_for(
+        "window_moved",
+        Some(&session_id),
+        Some(&window_id),
+        None,
+        serde_json::json!({
+            "from": from + 1,
+            "to": to + 1,
+        }),
+    );
     Ok(())
 }
 
