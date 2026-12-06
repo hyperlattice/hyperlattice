@@ -8,7 +8,6 @@ use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
-use serde::Serialize;
 use serde_json::json;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -675,95 +674,6 @@ async fn run_or_split(
     Ok(())
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct MuxSearchHit {
-    session: String,
-    pane: String,
-    line: usize,
-    text: String,
-    before: Vec<String>,
-    after: Vec<String>,
-}
-
-fn ascii_contains_case_insensitive(text: &str, needle: &str) -> bool {
-    let text = text.as_bytes();
-    let needle = needle.as_bytes();
-    let Some((&first, rest)) = needle.split_first() else {
-        return true;
-    };
-    let first = first.to_ascii_lowercase();
-    let upper = first.to_ascii_uppercase();
-    let mut offset = 0;
-    while offset + needle.len() <= text.len() {
-        let end = text.len() - needle.len() + 1;
-        let Some(found) = memchr::memchr2(first, upper, &text[offset..end]) else {
-            return false;
-        };
-        let start = offset + found;
-        if text[start + 1..start + needle.len()].eq_ignore_ascii_case(rest) {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
-fn contains_case_insensitive(
-    text: &str,
-    lowercase_text: impl FnOnce() -> String,
-    needle: &str,
-) -> bool {
-    if text.is_ascii() && needle.is_ascii() {
-        ascii_contains_case_insensitive(text, needle)
-    } else {
-        lowercase_text().contains(needle)
-    }
-}
-
-fn search_capture_lines(
-    session: &str,
-    pane: &str,
-    capture: &str,
-    pattern: &str,
-    ignore_case: bool,
-    context: usize,
-) -> Vec<MuxSearchHit> {
-    let lines = capture.lines().collect::<Vec<_>>();
-    let needle = if ignore_case {
-        pattern.to_lowercase()
-    } else {
-        pattern.to_owned()
-    };
-    let mut hits = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let matched = if ignore_case {
-            contains_case_insensitive(line, || line.to_lowercase(), &needle)
-        } else {
-            line.contains(&needle)
-        };
-        if !matched {
-            continue;
-        }
-        let before_start = index.saturating_sub(context);
-        let after_end = (index + context + 1).min(lines.len());
-        hits.push(MuxSearchHit {
-            session: session.to_owned(),
-            pane: pane.to_owned(),
-            line: index + 1,
-            text: (*line).to_owned(),
-            before: lines[before_start..index]
-                .iter()
-                .map(|line| (*line).to_owned())
-                .collect(),
-            after: lines[index + 1..after_end]
-                .iter()
-                .map(|line| (*line).to_owned())
-                .collect(),
-        });
-    }
-    hits
-}
-
 fn short_mux_id(value: &str) -> &str {
     let start = value.len().saturating_sub(6);
     &value[start..]
@@ -780,48 +690,27 @@ async fn search_mux(
     if pattern.is_empty() {
         bail!("search pattern cannot be empty");
     }
-    let Response::Panes(panes) = client
-        .request(Request::ListPanes {
-            session: session.clone(),
+    let Response::Search(hits) = client
+        .request(Request::SearchScrollback {
+            session,
+            pattern: pattern.to_owned(),
+            ignore_case,
+            context,
         })
         .await?
     else {
         bail!("unexpected mux response");
     };
-    let mut hits = Vec::new();
-    for pane in panes {
-        let pane_id = pane.id.to_string();
-        let session_id = pane.session.to_string();
-        let capture = client
-            .request(Request::Capture {
-                pane: Some(pane_id.clone()),
-                session: Some(session_id.clone()),
-                window: None,
-                format: CaptureFormat::Text,
-                trim: false,
-                unwrap: true,
-            })
-            .await;
-        let Ok(Response::Capture(capture)) = capture else {
-            continue;
-        };
-        let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-        let text = String::from_utf8_lossy(&bytes);
-        hits.extend(search_capture_lines(
-            &session_id,
-            &pane_id,
-            &text,
-            pattern,
-            ignore_case,
-            context,
-        ));
-    }
     if json {
         println!("{}", serde_json::to_string_pretty(&hits)?);
         return Ok(());
     }
     for hit in hits {
-        let location = format!("{}/{}", short_mux_id(&hit.session), short_mux_id(&hit.pane));
+        let location = format!(
+            "{}/{}",
+            short_mux_id(hit.session.as_str()),
+            short_mux_id(hit.pane.as_str())
+        );
         let first_context_line = hit.line - hit.before.len();
         for (offset, line) in hit.before.iter().enumerate() {
             println!("{location}:{}-{line}", first_context_line + offset);
@@ -1143,33 +1032,4 @@ async fn server_command(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scrollback_search_reports_lines_and_context() {
-        let hits = search_capture_lines(
-            "session:abcdef",
-            "pane:123456",
-            "before\nneedle hit\nafter\nother NEEDLE\nend\n",
-            "needle",
-            true,
-            1,
-        );
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].line, 2);
-        assert_eq!(hits[0].before, ["before"]);
-        assert_eq!(hits[0].after, ["after"]);
-        assert_eq!(hits[1].line, 4);
-        assert_eq!(hits[1].text, "other NEEDLE");
-    }
-
-    #[test]
-    fn scrollback_search_is_case_sensitive_by_default() {
-        let hits = search_capture_lines("s", "p", "Needle\n", "needle", false, 0);
-        assert!(hits.is_empty());
-    }
 }

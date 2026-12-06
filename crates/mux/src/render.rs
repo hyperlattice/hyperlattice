@@ -163,13 +163,48 @@ pub fn rows_to_text(rows: &[(String, bool)], unwrap: bool) -> String {
     out
 }
 
-pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
+fn detailed_rows(screen: &vt100::Screen) -> Vec<(String, bool)> {
     let (rows, cols) = screen.size();
     let scrollback = screen.scrollback_rows();
     let mut all = Vec::with_capacity(scrollback + usize::from(rows));
     all.extend(screen.scrollback_rows_detailed(0, cols));
     all.extend(screen.rows_detailed(0, cols));
-    let mut text = rows_to_text(&all, unwrap);
+    all
+}
+
+pub fn for_each_capture_line(screen: &vt100::Screen, unwrap: bool, mut visit: impl FnMut(String)) {
+    let (_, cols) = screen.size();
+    let mut current = String::new();
+    let mut trailing_empty = 0;
+    for (row, wrapped) in screen
+        .scrollback_rows_detailed(0, cols)
+        .chain(screen.rows_detailed(0, cols))
+    {
+        current.push_str(&row);
+        if unwrap && wrapped {
+            continue;
+        }
+        let line = std::mem::take(&mut current);
+        if line.is_empty() {
+            trailing_empty += 1;
+            continue;
+        }
+        for _ in 0..trailing_empty {
+            visit(String::new());
+        }
+        trailing_empty = 0;
+        visit(line);
+    }
+    if !current.is_empty() {
+        for _ in 0..trailing_empty {
+            visit(String::new());
+        }
+        visit(current);
+    }
+}
+
+pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
+    let mut text = rows_to_text(&detailed_rows(screen), unwrap);
     if trim {
         while text.ends_with(['\n', ' ']) {
             text.pop();

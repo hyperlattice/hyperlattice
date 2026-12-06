@@ -119,6 +119,12 @@ pub enum Request {
         trim: bool,
         unwrap: bool,
     },
+    SearchScrollback {
+        session: Option<String>,
+        pattern: String,
+        ignore_case: bool,
+        context: usize,
+    },
     ResizePane {
         pane: String,
         session: Option<String>,
@@ -207,6 +213,16 @@ pub struct CaptureResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub session: SessionId,
+    pub pane: PaneId,
+    pub line: usize,
+    pub text: String,
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     pub pid: u32,
@@ -244,6 +260,7 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
     Capture(CaptureResult),
+    Search(Vec<SearchHit>),
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,

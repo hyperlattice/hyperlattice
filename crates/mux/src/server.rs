@@ -3,7 +3,8 @@ use crate::model::{
     SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot,
+    for_each_capture_line, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
@@ -542,6 +543,14 @@ async fn handle_request(
             trim,
             unwrap,
         } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        Request::SearchScrollback {
+            session,
+            pattern,
+            ignore_case,
+            context,
+        } => {
+            search_scrollback(&state, session, &pattern, ignore_case, context).map(Response::Search)
+        }
         Request::ResizePane {
             pane,
             session,
@@ -1373,6 +1382,175 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     );
 }
 
+fn ascii_contains_case_insensitive(text: &str, needle: &str) -> bool {
+    let text = text.as_bytes();
+    let needle = needle.as_bytes();
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let first = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while offset + needle.len() <= text.len() {
+        let end = text.len() - needle.len() + 1;
+        let Some(found) = memchr::memchr2(first, upper, &text[offset..end]) else {
+            return false;
+        };
+        let start = offset + found;
+        if text[start + 1..start + needle.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn line_matches(line: &str, needle: &str, ignore_case: bool) -> bool {
+    if !ignore_case {
+        return line.contains(needle);
+    }
+    if line.is_ascii() && needle.is_ascii() {
+        ascii_contains_case_insensitive(line, needle)
+    } else {
+        line.to_lowercase().contains(needle)
+    }
+}
+
+struct PendingSearchHit {
+    line: usize,
+    before: Vec<String>,
+    text: String,
+    after: Vec<String>,
+    remaining_after: usize,
+}
+
+struct LineSearcher<'a> {
+    needle: &'a str,
+    ignore_case: bool,
+    context: usize,
+    before: std::collections::VecDeque<String>,
+    pending: std::collections::VecDeque<PendingSearchHit>,
+    hits: Vec<(usize, Vec<String>, String, Vec<String>)>,
+    index: usize,
+}
+
+impl<'a> LineSearcher<'a> {
+    fn new(needle: &'a str, ignore_case: bool, context: usize) -> Self {
+        Self {
+            needle,
+            ignore_case,
+            context,
+            before: std::collections::VecDeque::new(),
+            pending: std::collections::VecDeque::new(),
+            hits: Vec::new(),
+            index: 0,
+        }
+    }
+
+    fn finish_pending_front(&mut self) {
+        while self
+            .pending
+            .front()
+            .is_some_and(|hit| hit.remaining_after == 0)
+        {
+            let hit = self.pending.pop_front().unwrap();
+            self.hits.push((hit.line, hit.before, hit.text, hit.after));
+        }
+    }
+
+    fn push(&mut self, line: String) {
+        self.index += 1;
+        for hit in &mut self.pending {
+            if hit.remaining_after != 0 {
+                hit.after.push(line.clone());
+                hit.remaining_after -= 1;
+            }
+        }
+        self.finish_pending_front();
+        if line_matches(&line, self.needle, self.ignore_case) {
+            let hit = PendingSearchHit {
+                line: self.index,
+                before: self.before.iter().cloned().collect(),
+                text: line.clone(),
+                after: Vec::new(),
+                remaining_after: self.context,
+            };
+            if self.context == 0 {
+                self.hits.push((hit.line, hit.before, hit.text, hit.after));
+            } else {
+                self.pending.push_back(hit);
+            }
+        }
+        if self.context != 0 {
+            self.before.push_back(line);
+            if self.before.len() > self.context {
+                self.before.pop_front();
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<(usize, Vec<String>, String, Vec<String>)> {
+        while let Some(hit) = self.pending.pop_front() {
+            self.hits.push((hit.line, hit.before, hit.text, hit.after));
+        }
+        self.hits
+    }
+}
+
+fn search_scrollback(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+    pattern: &str,
+    ignore_case: bool,
+    context: usize,
+) -> Result<Vec<wire::SearchHit>> {
+    if pattern.is_empty() {
+        bail!("search pattern cannot be empty");
+    }
+    let mut panes = {
+        let inner = state.inner.read().unwrap();
+        let session_id = if session_target.is_some() || inner.sessions.len() == 1 {
+            Some(resolve_session(state, session_target.as_deref())?)
+        } else {
+            None
+        };
+        inner
+            .panes
+            .values()
+            .filter(|pane| session_id.as_ref().is_none_or(|id| pane.session == *id))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    panes.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    let needle = if ignore_case {
+        pattern.to_lowercase()
+    } else {
+        pattern.to_owned()
+    };
+    let mut hits = Vec::new();
+    for pane in panes {
+        let pane_hits = {
+            let core = pane.core.lock().unwrap();
+            let mut searcher = LineSearcher::new(&needle, ignore_case, context);
+            for_each_capture_line(core.parser.screen(), true, |line| searcher.push(line));
+            searcher.finish()
+        };
+        hits.extend(
+            pane_hits
+                .into_iter()
+                .map(|(line, before, text, after)| wire::SearchHit {
+                    session: pane.session.clone(),
+                    pane: pane.id.clone(),
+                    line,
+                    text,
+                    before,
+                    after,
+                }),
+        );
+    }
+    Ok(hits)
+}
+
 fn capture(
     state: &Arc<ServerState>,
     pane: Option<String>,
@@ -1901,4 +2079,46 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn search_lines_test(
+        lines: Vec<String>,
+        needle: &str,
+        ignore_case: bool,
+        context: usize,
+    ) -> Vec<(usize, Vec<String>, String, Vec<String>)> {
+        let mut searcher = LineSearcher::new(needle, ignore_case, context);
+        for line in lines {
+            searcher.push(line);
+        }
+        searcher.finish()
+    }
+
+    #[test]
+    fn search_lines_reports_context_and_case_insensitive_matches() {
+        let lines = vec![
+            "before".to_owned(),
+            "needle hit".to_owned(),
+            "after".to_owned(),
+            "other NEEDLE".to_owned(),
+            "end".to_owned(),
+        ];
+        let hits = search_lines_test(lines, "needle", true, 1);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 2);
+        assert_eq!(hits[0].1, ["before"]);
+        assert_eq!(hits[0].3, ["after"]);
+        assert_eq!(hits[1].0, 4);
+        assert_eq!(hits[1].2, "other NEEDLE");
+    }
+
+    #[test]
+    fn search_lines_is_case_sensitive_by_default() {
+        let lines = vec!["Needle".to_owned()];
+        assert!(search_lines_test(lines, "needle", false, 0).is_empty());
+    }
 }
