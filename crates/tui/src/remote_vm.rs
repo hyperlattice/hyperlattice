@@ -46,6 +46,36 @@ pub struct VmSpec {
     pub count: Option<u8>,
 }
 
+pub const EXAMPLE_SPEC: &str = r##"# Hyperlattice cloud VM fleet spec
+image = "lts"
+cpus = 2
+memory = "2G"
+disk = "10G"
+workspace_path = "hyperlattice-workspace"
+count = 1
+timeout_seconds = 90
+bootstrap = true
+# identity = "keys/builder"
+# bootstrap_script = "setup.sh"
+# forward_agent = true  # requires passing --forward-agent for confirmation
+packages = ["git", "ripgrep"]
+# networks = ["name=br0"]
+# bridged = true
+"##;
+
+pub fn write_spec(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!("{} exists; pass --force to replace it", path.display());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, EXAMPLE_SPEC)
+        .with_context(|| format!("could not write VM spec {}", path.display()))
+}
+
 pub fn load_spec(path: &Path) -> Result<VmSpec> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("could not read VM spec {}", path.display()))?;
@@ -1084,5 +1114,23 @@ forward_agent = true
         let info = parse_info("builder", output).unwrap();
         assert_eq!(info.state, "Stopped");
         assert!(info.ipv4.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spec_init_tests {
+    use super::*;
+
+    #[test]
+    fn initialized_specs_are_valid_and_force_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.toml");
+        write_spec(&path, false).unwrap();
+        assert!(write_spec(&path, false).is_err());
+        let spec = load_spec(&path).unwrap();
+        assert_eq!(spec.cpus, Some(2));
+        assert_eq!(spec.count, Some(1));
+        assert!(spec.bootstrap.unwrap_or(false));
+        write_spec(&path, true).unwrap();
     }
 }
