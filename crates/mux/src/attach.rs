@@ -159,6 +159,13 @@ fn scrollback_top_line(view: &ScrollbackView) -> usize {
     end.saturating_sub(view.height())
 }
 
+fn logical_line_at_display(view: &ScrollbackView, display: usize) -> usize {
+    match view.line_starts.binary_search(&display) {
+        Ok(index) => index,
+        Err(index) => index.saturating_sub(1),
+    }
+}
+
 fn set_scrollback_top_line(view: &mut ScrollbackView, line: usize) {
     view.offset = view
         .lines
@@ -184,7 +191,7 @@ fn jump_search(view: &mut ScrollbackView, backwards: bool) {
             matches[(position + 1) % len]
         }
     } else {
-        let current = scrollback_top_line(view);
+        let current = logical_line_at_display(view, scrollback_top_line(view));
         if backwards {
             matches
                 .iter()
