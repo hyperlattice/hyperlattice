@@ -125,6 +125,18 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::SosPmApcString => {
+                    let consumed = memchr::memchr3(0x18, 0x1A, 0x1B, &bytes[i..])
+                        .unwrap_or(bytes.len() - i);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -160,6 +172,18 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() && !performer.terminated() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::SosPmApcString => {
+                    let consumed = memchr::memchr3(0x18, 0x1A, 0x1B, &bytes[i..])
+                        .unwrap_or(bytes.len() - i);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -1264,6 +1288,18 @@ mod tests {
         }
         assert_eq!(dispatcher.dispatched[1], Sequence::DcsPut(b'x'));
         assert_eq!(dispatcher.dispatched[2], Sequence::DcsUnhook);
+    }
+
+    #[test]
+    fn apc_payload_is_skipped_until_string_terminator() {
+        const INPUT: &[u8] = b"\x1b_Gpayload-data\x1b\\x";
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, INPUT);
+
+        assert_eq!(dispatcher.dispatched.last(), Some(&Sequence::Print('x')));
+        assert!(!dispatcher.dispatched.contains(&Sequence::Print('p')));
     }
 
     #[test]
