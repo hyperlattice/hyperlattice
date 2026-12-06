@@ -106,6 +106,8 @@ pub enum MuxCommand {
             help = "Give up after a duration such as 10s or 5m"
         )]
         timeout: Option<String>,
+        #[arg(long, help = "Wait for the next OSC 133 command completion mark")]
+        command: bool,
         #[arg(long)]
         json: bool,
     },
@@ -502,6 +504,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             target,
             session,
             timeout,
+            command,
             json,
         } => {
             let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
@@ -510,6 +513,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     target,
                     session,
                     timeout_ms,
+                    command,
                 })
                 .await?
             else {
@@ -643,6 +647,7 @@ async fn run_or_split(
                 target: pane.to_string(),
                 session: Some(created.session_id.to_string()),
                 timeout_ms: None,
+                command: false,
             })
             .await?
         else {
