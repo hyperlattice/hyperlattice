@@ -845,6 +845,62 @@ async fn automation_uses_configured_cwd_and_environment() {
 }
 
 #[tokio::test]
+async fn automation_templates_render_event_context() {
+    let (temp, client) = server_client().await;
+    let output = temp.path().join("template.out");
+    let script = format!(
+        "printf '%s|%s|%s' \"$1\" \"$2\" \"$3\" > '{}'",
+        output.display()
+    );
+    client
+        .request(Request::AutomationAdd {
+            name: "template".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script,
+                "sh".into(),
+                "{{data.automation_name}}".into(),
+                "{{kind}}".into(),
+                "{{missing}}".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["template".into()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&output).ok().as_deref()
+            == Some("template|automation_triggered|{{missing}}")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation did not render its templates"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
 async fn automation_cooldown_skips_rapid_restarts() {
     let (temp, client) = server_client().await;
     let output = temp.path().join("cooldown.out");

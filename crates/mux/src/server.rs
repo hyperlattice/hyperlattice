@@ -321,6 +321,69 @@ impl PaneHandle {
 const MAX_AUTOMATION_PROCESSES: usize = 16;
 const AUTOMATION_OUTPUT_LIMIT: usize = 16 * 1024;
 
+fn automation_template_value(event: &Event, key: &str) -> Option<String> {
+    match key {
+        "at" => Some(event.at.to_rfc3339()),
+        "event" | "kind" => Some(event.kind.clone()),
+        "session" => Some(
+            event
+                .session
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string),
+        ),
+        "window" => Some(
+            event
+                .window
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string),
+        ),
+        "pane" => Some(
+            event
+                .pane
+                .as_ref()
+                .map_or_else(String::new, ToString::to_string),
+        ),
+        _ => key.strip_prefix("data.").and_then(|path| {
+            let mut value = &event.data;
+            for part in path.split('.') {
+                if part.is_empty() {
+                    return None;
+                }
+                value = value.get(part)?;
+            }
+            match value {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                serde_json::Value::Bool(boolean) => Some(boolean.to_string()),
+                _ => None,
+            }
+        }),
+    }
+}
+
+fn render_automation_template(template: &str, event: &Event) -> String {
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        rendered.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            rendered.push_str(&rest[start..]);
+            return rendered;
+        };
+        let key = after[..end].trim();
+        let token_end = start + 2 + end + 2;
+        if let Some(value) = automation_template_value(event, key) {
+            rendered.push_str(&value);
+        } else {
+            rendered.push_str(&rest[start..token_end]);
+        }
+        rest = &rest[token_end..];
+    }
+    rendered.push_str(rest);
+    rendered
+}
+
 enum AutomationWait {
     Exited(std::process::ExitStatus),
     TimedOut,
@@ -666,7 +729,8 @@ impl ServerState {
         let guard = AutomationInflightGuard(inflight);
         let automation_id = automation.id.clone();
         let automations = Arc::clone(&self.automations);
-        let event_json = serde_json::to_string(event).unwrap_or_default();
+        let event = event.clone();
+        let event_json = serde_json::to_string(&event).unwrap_or_default();
         let event_kind = event.kind.clone();
         let event_session = event.session.as_ref().map(ToString::to_string);
         let event_window = event.window.as_ref().map(ToString::to_string);
@@ -678,7 +742,12 @@ impl ServerState {
         std::thread::spawn(move || {
             let _guard = guard;
             let _running_guard = running_guard;
-            let Some((program, args)) = automation.command.split_first() else {
+            let rendered_command: Vec<String> = automation
+                .command
+                .iter()
+                .map(|argument| render_automation_template(argument, &event))
+                .collect();
+            let Some((program, args)) = rendered_command.split_first() else {
                 return;
             };
             let mut command = std::process::Command::new(program);
@@ -689,11 +758,11 @@ impl ServerState {
                 command.process_group(0);
             }
             if let Some(cwd) = &automation.cwd {
-                command.current_dir(cwd);
+                command.current_dir(render_automation_template(cwd, &event));
             }
             for assignment in &automation.env {
                 if let Some((name, value)) = assignment.split_once('=') {
-                    command.env(name, value);
+                    command.env(name, render_automation_template(value, &event));
                 }
             }
             if automation.capture_output {
