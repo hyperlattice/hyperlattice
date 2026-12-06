@@ -1626,12 +1626,21 @@ async fn set_pane_recording(
 ) -> Result<()> {
     let pane = resolve_pane(state, pane_target.as_deref(), session.as_deref())?;
     if let Some(path) = path {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options
             .open(&path)
             .with_context(|| format!("could not open pane recording {path}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         let recording = spawn_recording_writer(file, &pane, Arc::clone(state));
         let previous = pane.recording.lock().unwrap().replace(recording);
         if let Some(previous) = previous {

@@ -277,6 +277,14 @@ async fn pane_recording_writes_asciinema_events_until_stopped() {
         })
         .await
         .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     client
         .input(&created.pane_ids[0], b"echo mux-record-integration\n")
         .await
