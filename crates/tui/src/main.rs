@@ -395,6 +395,24 @@ enum RemoteCommand {
         #[arg(last = true, help = "Additional hyperlattice exec arguments")]
         exec_args: Vec<String>,
     },
+    #[command(about = "Run a command across comma-separated SSH workspaces")]
+    RunAll {
+        #[arg(help = "Comma-separated workspace names")]
+        names: String,
+        #[arg(long, help = "Set a remote environment variable as NAME=value")]
+        env: Vec<String>,
+        #[arg(
+            long = "env-file",
+            help = "Read remote environment variables from a KEY=VALUE file"
+        )]
+        env_file: Vec<PathBuf>,
+        #[arg(long, help = "Maximum remote command runtime in seconds")]
+        timeout: Option<u64>,
+        #[arg(long, help = "Stop after the first failing workspace")]
+        stop_on_error: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     #[command(about = "Run a command in an SSH workspace")]
     Run {
         name: String,
@@ -707,6 +725,49 @@ async fn run_cli(args: Args) -> Result<()> {
                         &exec_args,
                     )?;
                     std::process::exit(code);
+                }
+                RemoteCommand::RunAll {
+                    names,
+                    env,
+                    env_file,
+                    timeout,
+                    stop_on_error,
+                    command,
+                } => {
+                    if timeout == Some(0) {
+                        bail!("--timeout must be at least 1 second");
+                    }
+                    let names: Vec<_> = names.split(',').map(str::trim).collect();
+                    if names.is_empty() || names.iter().any(|name| name.is_empty()) {
+                        bail!("run-all needs at least one workspace name");
+                    }
+                    let env = load_remote_env(&env_file, env)?;
+                    let mut result = 0;
+                    for name in names {
+                        let item = remote::get(&paths.config, name)?;
+                        eprintln!("==> {name}");
+                        let code = remote::run(
+                            &item,
+                            remote::RunOptions {
+                                local: None,
+                                sync_first: false,
+                                download_back: false,
+                                delete: false,
+                                excludes: &[],
+                                env: &env,
+                                timeout_seconds: timeout,
+                            },
+                            &command,
+                        )?;
+                        if result == 0 {
+                            result = code;
+                        }
+                        if code != 0 && stop_on_error {
+                            result = code;
+                            break;
+                        }
+                    }
+                    std::process::exit(result);
                 }
                 RemoteCommand::Run {
                     name,

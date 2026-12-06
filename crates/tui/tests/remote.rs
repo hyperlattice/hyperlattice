@@ -903,3 +903,59 @@ fn restore_streams_a_local_tarball_into_the_remote_workspace() {
         "{ssh_log}"
     );
 }
+
+#[test]
+fn run_all_executes_across_multiple_workspaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("run-all-log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!("#!/bin/sh\necho ssh \"$@\" >> {}\n", log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for name in ["one", "two"] {
+        assert_eq!(
+            remote(
+                dir.path(),
+                &["add", name, "example.com", "--path", "cloud/project"]
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "run-all",
+            "one,two",
+            "--timeout",
+            "5",
+            "--",
+            "cargo",
+            "test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches("'cargo' 'test'").count(), 2, "{log}");
+    assert!(log.contains("example.com"), "{log}");
+}
