@@ -2,7 +2,8 @@ use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
-    read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
+    read_log_tail, read_server_file, run_server, server_executable, server_executable_is_companion,
+    start_detached,
 };
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
@@ -322,6 +323,10 @@ pub enum ServerCommand {
         #[arg(long)]
         json: bool,
     },
+    Logs {
+        #[arg(long, default_value_t = 100, value_name = "COUNT")]
+        lines: usize,
+    },
     Stop,
 }
 
@@ -372,6 +377,27 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         }
     ) {
         start_detached(&root).await?;
+        return Ok(());
+    }
+    if let MuxCommand::Server {
+        command: ServerCommand::Logs { lines },
+    } = command
+    {
+        if lines == 0 {
+            bail!("--lines must be at least 1");
+        }
+        let text = match MuxClient::connect_root(&root, false).await {
+            Ok(client) => {
+                let Response::ServerLog(text) =
+                    client.request(Request::ServerLogs { lines }).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                text
+            }
+            Err(_) => read_log_tail(&crate::server::server_log(&root), lines)?,
+        };
+        print!("{text}");
         return Ok(());
     }
     let autostart = !matches!(
@@ -969,7 +995,9 @@ async fn server_command(
     command: ServerCommand,
 ) -> Result<()> {
     match command {
-        ServerCommand::Run { .. } | ServerCommand::Start => unreachable!(),
+        ServerCommand::Run { .. } | ServerCommand::Start | ServerCommand::Logs { .. } => {
+            unreachable!()
+        }
         ServerCommand::RotateToken { json } => {
             let Response::ServerToken(token) = client.request(Request::ServerRotateToken).await?
             else {

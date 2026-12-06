@@ -65,6 +65,9 @@ impl ResponseEnvelope {
 pub enum Request {
     Ping,
     ServerStatus,
+    ServerLogs {
+        lines: usize,
+    },
     ServerRotateToken,
     ServerStop,
     NewSession {
@@ -241,6 +244,7 @@ pub struct WaitResult {
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
+    ServerLog(String),
     ServerToken(String),
     ServerStopped,
     CreatedSession(CreatedSession),

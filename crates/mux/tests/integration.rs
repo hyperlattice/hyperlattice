@@ -291,3 +291,21 @@ async fn server_token_rotation_persists_and_rejects_the_old_token() {
             .any(|event| event.kind == "server_token_rotated")
     );
 }
+
+#[tokio::test]
+async fn server_logs_can_be_read_through_the_mux_connection() {
+    let (temp, client) = server_client().await;
+    std::fs::write(
+        hl_mux::server::server_log(temp.path()),
+        "one\ntwo\nthree\nfour\n",
+    )
+    .unwrap();
+    let Response::ServerLog(text) = client
+        .request(Request::ServerLogs { lines: 2 })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(text, "three\nfour\n");
+}

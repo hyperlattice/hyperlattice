@@ -36,6 +36,36 @@ pub fn server_file(root: &Path) -> PathBuf {
     root.join("server.json")
 }
 
+pub fn read_log_tail(path: &Path, lines: usize) -> Result<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| eyre!("could not open {}: {error}", path.display()))?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(256 * 1024);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if start > 0
+        && let Some(index) = text.find('\n')
+    {
+        text.drain(..=index);
+    }
+    let rows: Vec<&str> = text.lines().collect();
+    let tail = rows
+        .iter()
+        .skip(rows.len().saturating_sub(lines))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(if tail.is_empty() {
+        tail
+    } else {
+        format!("{tail}\n")
+    })
+}
+
 pub fn server_log(root: &Path) -> PathBuf {
     root.join("server.log")
 }
@@ -495,6 +525,10 @@ async fn handle_request(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::ServerLogs { lines } => Ok(Response::ServerLog(read_log_tail(
+            &server_log(&state.root),
+            lines.clamp(1, 10_000),
+        )?)),
         Request::ServerRotateToken => {
             let token = Uuid::new_v4().to_string();
             let file = ServerFile {
@@ -1961,4 +1995,28 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_tail_returns_the_requested_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        std::fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(read_log_tail(&path, 2).unwrap(), "three\nfour\n");
+        assert_eq!(read_log_tail(&path, 20).unwrap(), "one\ntwo\nthree\nfour\n");
+    }
+
+    #[test]
+    fn log_tail_reads_only_the_end_of_large_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.log");
+        let mut text = "x".repeat(300 * 1024);
+        text.push_str("\nlast\n");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(read_log_tail(&path, 5).unwrap(), "last\n");
+    }
 }
