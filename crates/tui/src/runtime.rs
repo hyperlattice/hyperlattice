@@ -121,6 +121,7 @@ pub async fn run(
     paths: Paths,
     live_usage: bool,
     launch: Launch,
+    requested_session: Option<String>,
 ) -> Result<()> {
     let _interrupts = interrupt_guard();
     let prefs_path = paths.prefs();
@@ -145,6 +146,7 @@ pub async fn run(
         size: (size.width, size.height),
         now: Utc::now(),
         actions: actions.clone(),
+        requested_session,
     });
     for text in keymap_warnings.into_iter().chain(theme_warnings) {
         let _ = actions.send(Action::Notify(Notice {

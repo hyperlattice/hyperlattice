@@ -134,6 +134,14 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(
+        about = "Open an imported session directly in the interactive UI",
+        visible_alias = "resume"
+    )]
+    Open {
+        #[arg(help = "Session id, unique title, or @last for the most recently updated session")]
+        session: String,
+    },
     #[command(about = "List imported agent sessions")]
     Sessions {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -409,6 +417,10 @@ async fn run_cli(args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let live_engine = matches!(args.engine, EngineKind::Live);
+    let requested_session = match &args.command {
+        Some(CliCommand::Open { session }) => Some(session.clone()),
+        _ => None,
+    };
     match args.command {
         Some(CliCommand::Mux { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
@@ -2009,7 +2021,7 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             std::process::exit(worst_code);
         }
-        None => {}
+        Some(CliCommand::Open { .. }) | None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
@@ -2066,7 +2078,7 @@ async fn run_cli(args: Args) -> Result<()> {
             false,
         ),
     };
-    runtime::run(engine, paths, live, launch).await
+    runtime::run(engine, paths, live, launch, requested_session).await
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
