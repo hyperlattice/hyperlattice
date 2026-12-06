@@ -460,6 +460,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     drop(outgoing);
     writer_task.abort();
     let _ = writer_task.await;
+    state.mark_dirty();
     state.event_for(
         "client_disconnected",
         None,
