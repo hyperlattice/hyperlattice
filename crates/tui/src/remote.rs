@@ -2,8 +2,9 @@ use eyre::{Context as _, Result, bail};
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 const SSH: &str = "ssh";
@@ -247,6 +248,73 @@ fn run_status(command: &mut Command, what: &str) -> Result<i32> {
         .status()
         .with_context(|| format!("could not start {what}"))?;
     Ok(status.code().unwrap_or(1))
+}
+
+fn run_script_status_with_timeout(
+    command: &mut Command,
+    what: &str,
+    timeout_seconds: Option<u64>,
+    script: &str,
+) -> Result<i32> {
+    #[cfg(unix)]
+    if timeout_seconds.is_some() {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    command.stdin(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not start {what}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        match stdin.write_all(script.as_bytes()) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            result => result?,
+        }
+    }
+    let Some(timeout_seconds) = timeout_seconds else {
+        let status = child.wait()?;
+        return Ok(status.code().unwrap_or(1));
+    };
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.code().unwrap_or(1));
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(timeout_seconds) {
+            #[cfg(unix)]
+            {
+                if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("remote command timed out after {timeout_seconds}s");
+            return Ok(124);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn environment_script(remote: &Remote, env: &[String], command: &str) -> Result<Option<String>> {
+    let assignments = env
+        .iter()
+        .map(|value| env_assignment(value))
+        .collect::<Result<Vec<_>>>()?;
+    if assignments.is_empty() {
+        return Ok(None);
+    }
+    let mut script = format!("cd {} || exit 1\n", remote_path(&remote.path));
+    for assignment in assignments {
+        script.push_str("export ");
+        script.push_str(&assignment);
+        script.push('\n');
+    }
+    script.push_str("exec ");
+    script.push_str(command);
+    script.push('\n');
+    Ok(Some(script))
 }
 
 fn run_status_with_timeout(
@@ -743,21 +811,16 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
         .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ");
-    let env = options
-        .env
-        .iter()
-        .map(|value| env_assignment(value))
-        .collect::<Result<Vec<_>>>()?
-        .join(" ");
-    let env = if env.is_empty() {
-        env
-    } else {
-        format!("{env} ")
-    };
-    let remote_command = format!("cd {} && {env}{joined}", remote_path(&remote.path));
+    let remote_command = format!("cd {} && {joined}", remote_path(&remote.path));
+    let script = environment_script(remote, options.env, &joined)?;
     let mut command = ssh_command(remote);
-    command.arg(remote_command);
-    let code = run_status_with_timeout(&mut command, "ssh", options.timeout_seconds)?;
+    let code = if let Some(script) = script {
+        command.arg("sh -s");
+        run_script_status_with_timeout(&mut command, "ssh", options.timeout_seconds, &script)?
+    } else {
+        command.arg(remote_command);
+        run_status_with_timeout(&mut command, "ssh", options.timeout_seconds)?
+    };
     if options.download_back {
         let local = options
             .local
@@ -810,28 +873,20 @@ pub fn agent(
             return Ok(code);
         }
     }
-    let env = options
-        .env
-        .iter()
-        .map(|value| env_assignment(value))
-        .collect::<Result<Vec<_>>>()?
-        .join(" ");
-    let env = if env.is_empty() {
-        env
-    } else {
-        format!("{env} ")
-    };
     let binary = remote_path("~/.local/bin/hyperlattice");
     let mut parts = vec![binary, shell_quote("exec"), shell_quote(prompt)];
     parts.extend(exec_args.iter().map(|arg| shell_quote(arg)));
-    let remote_command = format!(
-        "cd {} && {env}{}",
-        remote_path(&remote.path),
-        parts.join(" ")
-    );
+    let joined = parts.join(" ");
+    let remote_command = format!("cd {} && {joined}", remote_path(&remote.path));
+    let script = environment_script(remote, options.env, &joined)?;
     let mut command = ssh_command(remote);
-    command.arg(remote_command);
-    let code = run_status_with_timeout(&mut command, "ssh", options.timeout_seconds)?;
+    let code = if let Some(script) = script {
+        command.arg("sh -s");
+        run_script_status_with_timeout(&mut command, "ssh", options.timeout_seconds, &script)?
+    } else {
+        command.arg(remote_command);
+        run_status_with_timeout(&mut command, "ssh", options.timeout_seconds)?
+    };
     if options.download_back {
         let local = options
             .local
