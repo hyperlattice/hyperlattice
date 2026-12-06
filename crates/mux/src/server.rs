@@ -322,28 +322,25 @@ const MAX_AUTOMATION_PROCESSES: usize = 16;
 const MAX_AUTOMATION_CHAIN_DEPTH: u64 = 8;
 const AUTOMATION_OUTPUT_LIMIT: usize = 16 * 1024;
 
-fn automation_template_value(event: &Event, key: &str) -> Option<String> {
+fn automation_template_value<'a>(event: &'a Event, key: &str) -> Option<std::borrow::Cow<'a, str>> {
     match key {
-        "at" => Some(event.at.to_rfc3339()),
-        "event" | "kind" => Some(event.kind.clone()),
+        "at" => Some(event.at.to_rfc3339().into()),
+        "event" | "kind" => Some(event.kind.as_str().into()),
         "session" => Some(
             event
                 .session
                 .as_ref()
-                .map_or_else(String::new, ToString::to_string),
+                .map_or("", |session| session.as_str())
+                .into(),
         ),
         "window" => Some(
             event
                 .window
                 .as_ref()
-                .map_or_else(String::new, ToString::to_string),
+                .map_or("", |window| window.as_str())
+                .into(),
         ),
-        "pane" => Some(
-            event
-                .pane
-                .as_ref()
-                .map_or_else(String::new, ToString::to_string),
-        ),
+        "pane" => Some(event.pane.as_ref().map_or("", |pane| pane.as_str()).into()),
         _ => key.strip_prefix("data.").and_then(|path| {
             let mut value = &event.data;
             for part in path.split('.') {
@@ -353,9 +350,11 @@ fn automation_template_value(event: &Event, key: &str) -> Option<String> {
                 value = value.get(part)?;
             }
             match value {
-                serde_json::Value::String(text) => Some(text.clone()),
-                serde_json::Value::Number(number) => Some(number.to_string()),
-                serde_json::Value::Bool(boolean) => Some(boolean.to_string()),
+                serde_json::Value::String(text) => Some(text.as_str().into()),
+                serde_json::Value::Number(number) => Some(number.to_string().into()),
+                serde_json::Value::Bool(boolean) => {
+                    Some(if *boolean { "true" } else { "false" }.into())
+                }
                 _ => None,
             }
         }),
@@ -1671,7 +1670,7 @@ fn event_payload_matches(rules: &[String], data: &serde_json::Value) -> bool {
         };
         event_payload_value(data, path).is_some_and(|value| match value {
             serde_json::Value::String(actual) => actual == expected,
-            serde_json::Value::Bool(actual) => actual.to_string() == expected,
+            serde_json::Value::Bool(actual) => expected == if *actual { "true" } else { "false" },
             serde_json::Value::Number(actual) => actual.to_string() == expected,
             serde_json::Value::Null => expected == "null",
             _ => false,
