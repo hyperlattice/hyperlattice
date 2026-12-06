@@ -1518,12 +1518,11 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
             }
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
-        EngineEvent::SessionReplaced { old, .. } => {
+        EngineEvent::SessionReplaced { old, .. }
             if !state.model.session_tags(*old).is_empty()
-                || state.model.session_note(*old).is_some()
-            {
-                follow_ups.push(Action::Effect(Effect::SavePrefs));
-            }
+                || state.model.session_note(*old).is_some() =>
+        {
+            follow_ups.push(Action::Effect(Effect::SavePrefs));
         }
         EngineEvent::TokenUsage { session, usage } => {
             if let Some(pct) = usage.context_pct() {
