@@ -173,7 +173,7 @@ prompt = "Review the failing test output in this workspace, make the smallest co
 when = "failure"
 ```
 
-Add `every` to make a workflow schedulable with `hyperlattice automation serve` (or the shorter `hyperlattice auto` alias). Use `automation serve --once` to run each scheduled workflow one time for CI or validation. The server keeps each scheduled workflow on its own interval, accepting `s`, `m`, `h` and `d` units with a ten-second minimum. The command runs in the foreground so it works naturally inside `mux`, a system service manager or a cloud workspace. Use `serve --max-runs <count>` for bounded recurring runs in maintenance windows or tests.
+Add `every` to make a workflow schedulable with `hyperlattice automation serve` (or the shorter `hyperlattice auto` alias). Use `automation serve --once` to run each scheduled workflow one time for CI or validation. The server keeps each scheduled workflow on its own interval, accepting `s`, `m`, `h` and `d` units with a ten-second minimum. The command runs in the foreground so it works naturally inside `mux`, a system service manager or a cloud workspace. Use `serve --max-runs <count>` for bounded recurring runs in maintenance windows or tests, and `--skip-initial` to wait one interval instead of running immediately at startup.
 
 ## Controls
 

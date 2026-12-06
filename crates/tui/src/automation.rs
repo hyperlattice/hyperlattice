@@ -1094,7 +1094,12 @@ pub async fn serve_once(runner: &Runner, json: bool) -> Result<i32> {
     Ok(if failed { 1 } else { 0 })
 }
 
-pub async fn serve(runner: &Runner, json: bool, max_runs: Option<u64>) -> Result<()> {
+pub async fn serve(
+    runner: &Runner,
+    json: bool,
+    max_runs: Option<u64>,
+    skip_initial: bool,
+) -> Result<()> {
     let mut automations = Vec::new();
     for path in list(&runner.config)? {
         let automation = load(&path)?;
@@ -1112,6 +1117,9 @@ pub async fn serve(runner: &Runner, json: bool, max_runs: Option<u64>) -> Result
     for (path, interval) in automations {
         let runner = runner.clone();
         tasks.spawn(async move {
+            if skip_initial {
+                tokio::time::sleep(interval).await;
+            }
             if let Some(max_runs) = max_runs {
                 for run in 0..max_runs {
                     let started = Instant::now();

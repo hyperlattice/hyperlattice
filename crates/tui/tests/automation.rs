@@ -80,7 +80,12 @@ when = "failure"
     )
     .unwrap();
     let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
-    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     assert_eq!(
         std::fs::read_to_string(dir.path().join("output.txt")).unwrap(),
         "shell-ok"
@@ -166,7 +171,12 @@ prompt = "explain the token refresh"
     )
     .unwrap();
     let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
-    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     let events = json_lines(&run);
     let finished = events
         .iter()
@@ -218,7 +228,12 @@ command = "printf four > four.txt"
             "three",
         ],
     );
-    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     assert!(!dir.path().join("one.txt").exists());
     assert!(dir.path().join("two.txt").is_file());
     assert!(dir.path().join("three.txt").is_file());
@@ -311,7 +326,12 @@ prompt = "inspect {{target}}"
             "target=release ready",
         ],
     );
-    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     let events = json_lines(&run);
     assert_eq!(events[0]["type"], "automation_plan");
     assert_eq!(
@@ -673,7 +693,12 @@ command = "true"
             report_path.to_str().unwrap(),
         ],
     );
-    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     let report: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
     assert_eq!(report["automation"], "report");
     assert_eq!(report["success"], true);
@@ -802,7 +827,12 @@ command = "true"
     )
     .unwrap();
     let run = automation(dir.path(), &["run", spec.to_str().unwrap()]);
-    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     let output = automation(dir.path(), &["reports", "--json", "--limit", "1"]);
     assert_eq!(output.status.code(), Some(0));
     let rows: Vec<Value> = String::from_utf8(output.stdout)
@@ -965,5 +995,37 @@ command = "printf '{{workspace}}:{{channel}}' > vars-output.txt"
     assert_eq!(
         std::fs::read_to_string(dir.path().join("vars-output.txt")).unwrap(),
         "cli-wins:stable"
+    );
+}
+
+#[test]
+fn serve_skip_initial_waits_before_recurring_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir.path().join("config/automations");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(
+        installed.join("scheduled.toml"),
+        r##"
+name = "scheduled"
+every = "10s"
+[[step]]
+name = "write"
+command = "printf ran > delayed-output.txt"
+"##,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let run = automation(dir.path(), &["serve", "--max-runs", "1", "--skip-initial"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_secs(10));
+    assert!(
+        dir.path()
+            .join("config/automations/delayed-output.txt")
+            .exists()
     );
 }

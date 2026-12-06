@@ -337,6 +337,12 @@ enum AutomationCommand {
             help = "Stop after this many runs of each automation"
         )]
         max_runs: Option<u64>,
+        #[arg(
+            long,
+            conflicts_with = "once",
+            help = "Wait one interval before the first run"
+        )]
+        skip_initial: bool,
     },
 }
 
@@ -598,6 +604,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     json,
                     once,
                     max_runs,
+                    skip_initial,
                 } => {
                     if once {
                         let code = automation::serve_once(&runner, json).await?;
@@ -606,7 +613,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     if max_runs == Some(0) {
                         bail!("--max-runs must be at least 1");
                     }
-                    return automation::serve(&runner, json, max_runs).await;
+                    return automation::serve(&runner, json, max_runs, skip_initial).await;
                 }
             }
         }
