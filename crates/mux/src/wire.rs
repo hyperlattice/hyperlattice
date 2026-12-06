@@ -158,6 +158,12 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    EmitEvent {
+        kind: String,
+        session: Option<String>,
+        pane: Option<String>,
+        data: serde_json::Value,
+    },
     AutomationAdd {
         name: String,
         event: String,
@@ -324,6 +330,7 @@ pub enum Response {
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,
+    Event(Event),
     Automation(AutomationInfo),
     Automations(Vec<AutomationInfo>),
     Done,

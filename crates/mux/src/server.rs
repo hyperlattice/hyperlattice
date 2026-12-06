@@ -583,7 +583,7 @@ impl ServerState {
         window: Option<&WindowId>,
         pane: Option<&PaneId>,
         data: serde_json::Value,
-    ) {
+    ) -> Event {
         let mut event = Event::new(kind);
         event.session = session.cloned();
         event.window = window.cloned();
@@ -591,6 +591,7 @@ impl ServerState {
         event.data = data;
         let _ = self.events.send(event.clone());
         self.run_automations(&event);
+        event
     }
 
     fn persist_automations(&self) {
@@ -632,11 +633,15 @@ impl ServerState {
                     event.kind.as_str(),
                     "automation_completed" | "automation_failed"
                 );
-                let chain_depth = event
-                    .data
-                    .get("automation_chain_depth")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
+                let chain_depth = if completion {
+                    event
+                        .data
+                        .get("automation_chain_depth")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let self_completion = completion
                     && event
                         .data
@@ -869,12 +874,19 @@ impl ServerState {
                     }
                 }
             }
-            let chain_depth = event
-                .data
-                .get("automation_chain_depth")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-                + 1;
+            let parent_depth = if matches!(
+                event.kind.as_str(),
+                "automation_completed" | "automation_failed"
+            ) {
+                event
+                    .data
+                    .get("automation_chain_depth")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let chain_depth = parent_depth.saturating_add(1);
             let kind = if outcome == "success" {
                 "automation_completed"
             } else {
@@ -1144,6 +1156,38 @@ async fn handle_request(
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
+        }
+        Request::EmitEvent {
+            kind,
+            session,
+            pane,
+            data,
+        } => {
+            if !valid_custom_event_kind(&kind) {
+                bail!(
+                    "custom event kinds must use the custom. namespace and contain only letters, numbers, dots, dashes, and underscores"
+                );
+            }
+            let pane_handle = pane
+                .as_deref()
+                .map(|target| resolve_pane(&state, Some(target), session.as_deref()))
+                .transpose()?;
+            let (session_id, pane_id) = if let Some(pane_handle) = pane_handle {
+                (
+                    Some(pane_handle.session.clone()),
+                    Some(pane_handle.id.clone()),
+                )
+            } else {
+                (
+                    session
+                        .as_deref()
+                        .map(|target| resolve_session(&state, Some(target)))
+                        .transpose()?,
+                    None,
+                )
+            };
+            let event = state.event_for(&kind, session_id.as_ref(), None, pane_id.as_ref(), data);
+            Ok(Response::Event(event))
         }
         Request::AutomationAdd {
             name,
@@ -1608,6 +1652,17 @@ fn matches_id(id: &str, target: &str) -> bool {
         || id
             .split_once(':')
             .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
+}
+
+fn valid_custom_event_kind(kind: &str) -> bool {
+    let Some(suffix) = kind.strip_prefix("custom.") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.len() <= 128
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
