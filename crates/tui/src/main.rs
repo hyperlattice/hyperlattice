@@ -703,7 +703,6 @@ async fn run_cli(args: Args) -> Result<()> {
                     .accounts()
                     .iter()
                     .filter_map(|record| profiles.account(record.id, None))
-                    .filter(|account| profiles.credentials_present(account.id))
                     .filter(|account| {
                         wanted
                             .as_ref()
