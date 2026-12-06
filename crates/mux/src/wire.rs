@@ -72,6 +72,7 @@ impl ResponseEnvelope {
 pub enum Request {
     Ping,
     ServerStatus,
+    ServerMetrics,
     ServerStop,
     NewSession {
         label: Option<String>,
@@ -224,6 +225,22 @@ pub struct ServerStatus {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerMetrics {
+    pub connections_active: u64,
+    pub connections_total: u64,
+    pub requests_total: u64,
+    pub request_errors_total: u64,
+    pub frames_received_total: u64,
+    pub frame_payload_bytes_received_total: u64,
+    pub frames_sent_total: u64,
+    pub frame_payload_bytes_sent_total: u64,
+    pub input_frames_total: u64,
+    pub input_bytes_total: u64,
+    pub output_bytes_total: u64,
+    pub events_total: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AttachAccept {
     pub session: SessionId,
     pub window: Option<WindowId>,
@@ -242,6 +259,7 @@ pub struct WaitResult {
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
+    ServerMetrics(ServerMetrics),
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),

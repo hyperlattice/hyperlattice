@@ -4,7 +4,8 @@ use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
-use crate::wire::{Request, Response, SpawnRequest};
+use crate::service;
+use crate::wire::{Request, Response, ServerMetrics, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
@@ -312,7 +313,26 @@ pub enum ServerCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Print mux server traffic and event counters")]
+    Metrics {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, conflicts_with = "json")]
+        prometheus: bool,
+    },
+    #[command(about = "Install or manage the mux server as a login service")]
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
     Stop,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    Install,
+    Uninstall,
+    Status,
 }
 
 pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
@@ -347,10 +367,18 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         start_detached(&root).await?;
         return Ok(());
     }
+    if let MuxCommand::Server {
+        command: ServerCommand::Service { command },
+    } = command
+    {
+        return service_command(&root, command).await;
+    }
     let autostart = !matches!(
         command,
         MuxCommand::Server {
-            command: ServerCommand::Status { .. } | ServerCommand::Stop
+            command: ServerCommand::Status { .. }
+                | ServerCommand::Metrics { .. }
+                | ServerCommand::Stop
         }
     );
     let client = Arc::new(MuxClient::connect_root(&root, autostart).await?);
@@ -925,13 +953,35 @@ fn print_created(response: Response, json: bool) -> Result<()> {
     Ok(())
 }
 
+async fn service_command(root: &Path, command: ServiceCommand) -> Result<()> {
+    match command {
+        ServiceCommand::Install => {
+            if let Ok(client) = MuxClient::connect_root(root, false).await {
+                let _ = client.request(Request::ServerStop).await;
+                for _ in 0..20 {
+                    if read_server_file(root).is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            println!("{}", service::install(root)?);
+        }
+        ServiceCommand::Uninstall => println!("{}", service::uninstall(root)?),
+        ServiceCommand::Status => println!("{}", service::status()?),
+    }
+    Ok(())
+}
+
 async fn server_command(
     client: &Arc<MuxClient>,
     root: &Path,
     command: ServerCommand,
 ) -> Result<()> {
     match command {
-        ServerCommand::Run { .. } | ServerCommand::Start => unreachable!(),
+        ServerCommand::Run { .. } | ServerCommand::Start | ServerCommand::Service { .. } => {
+            unreachable!()
+        }
         ServerCommand::Status { json } => {
             let file = read_server_file(root);
             let status = client.request(Request::ServerStatus).await;
@@ -956,10 +1006,124 @@ async fn server_command(
                 _ => println!("mux server is not running"),
             }
         }
+        ServerCommand::Metrics { json, prometheus } => {
+            let Response::ServerMetrics(metrics) = client.request(Request::ServerMetrics).await?
+            else {
+                bail!("unexpected mux metrics response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&metrics)?);
+            } else if prometheus {
+                print!("{}", prometheus_metrics(&metrics));
+            } else {
+                println!("connections_active: {}", metrics.connections_active);
+                println!("connections_total: {}", metrics.connections_total);
+                println!("requests_total: {}", metrics.requests_total);
+                println!("request_errors_total: {}", metrics.request_errors_total);
+                println!("frames_received_total: {}", metrics.frames_received_total);
+                println!(
+                    "frame_payload_bytes_received_total: {}",
+                    metrics.frame_payload_bytes_received_total
+                );
+                println!("frames_sent_total: {}", metrics.frames_sent_total);
+                println!(
+                    "frame_payload_bytes_sent_total: {}",
+                    metrics.frame_payload_bytes_sent_total
+                );
+                println!("input_frames_total: {}", metrics.input_frames_total);
+                println!("input_bytes_total: {}", metrics.input_bytes_total);
+                println!("output_bytes_total: {}", metrics.output_bytes_total);
+                println!("events_total: {}", metrics.events_total);
+            }
+        }
         ServerCommand::Stop => {
             let _ = client.request(Request::ServerStop).await;
             println!("mux server stopping");
         }
     }
     Ok(())
+}
+
+fn prometheus_metrics(metrics: &ServerMetrics) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let mut metric = |name: &str, kind: &str, value: u64| {
+        let _ = writeln!(out, "# TYPE hyperlattice_mux_{name} {kind}");
+        let _ = writeln!(out, "hyperlattice_mux_{name} {value}");
+    };
+    metric("connections_active", "gauge", metrics.connections_active);
+    metric("connections_total", "counter", metrics.connections_total);
+    metric("requests_total", "counter", metrics.requests_total);
+    metric(
+        "request_errors_total",
+        "counter",
+        metrics.request_errors_total,
+    );
+    metric(
+        "frames_received_total",
+        "counter",
+        metrics.frames_received_total,
+    );
+    metric(
+        "frame_payload_bytes_received_total",
+        "counter",
+        metrics.frame_payload_bytes_received_total,
+    );
+    metric("frames_sent_total", "counter", metrics.frames_sent_total);
+    metric(
+        "frame_payload_bytes_sent_total",
+        "counter",
+        metrics.frame_payload_bytes_sent_total,
+    );
+    metric("input_frames_total", "counter", metrics.input_frames_total);
+    metric("input_bytes_total", "counter", metrics.input_bytes_total);
+    metric("output_bytes_total", "counter", metrics.output_bytes_total);
+    metric("events_total", "counter", metrics.events_total);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prometheus_metrics;
+    use crate::wire::ServerMetrics;
+
+    #[test]
+    fn prometheus_output_uses_standard_types_and_names() {
+        let metrics = ServerMetrics {
+            connections_active: 2,
+            connections_total: 7,
+            requests_total: 11,
+            request_errors_total: 1,
+            frames_received_total: 13,
+            frame_payload_bytes_received_total: 140,
+            frames_sent_total: 17,
+            frame_payload_bytes_sent_total: 190,
+            input_frames_total: 3,
+            input_bytes_total: 5,
+            output_bytes_total: 23,
+            events_total: 29,
+        };
+        let text = prometheus_metrics(&metrics);
+        assert!(text.contains(
+            "# TYPE hyperlattice_mux_connections_active gauge
+"
+        ));
+        assert!(text.contains(
+            "hyperlattice_mux_connections_active 2
+"
+        ));
+        assert!(text.contains(
+            "# TYPE hyperlattice_mux_requests_total counter
+"
+        ));
+        assert!(text.contains(
+            "hyperlattice_mux_output_bytes_total 23
+"
+        ));
+        assert!(text.ends_with(
+            "hyperlattice_mux_events_total 29
+"
+        ));
+    }
 }

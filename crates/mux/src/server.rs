@@ -7,7 +7,7 @@ use crate::render::{
 };
 use crate::wire::{
     self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerStatus, WaitResult,
+    ResponseEnvelope, ServerMetrics, ServerStatus, WaitResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -318,6 +318,87 @@ pub struct ServerState {
     token: String,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
+    metrics: ServerMetricsAtomic,
+}
+
+struct ServerMetricsAtomic {
+    connections_active: AtomicU64,
+    connections_total: AtomicU64,
+    requests_total: AtomicU64,
+    request_errors_total: AtomicU64,
+    frames_received_total: AtomicU64,
+    frame_payload_bytes_received_total: AtomicU64,
+    frames_sent_total: AtomicU64,
+    frame_payload_bytes_sent_total: AtomicU64,
+    input_frames_total: AtomicU64,
+    input_bytes_total: AtomicU64,
+    output_bytes_total: AtomicU64,
+    events_total: AtomicU64,
+}
+
+impl ServerMetricsAtomic {
+    fn new() -> Self {
+        Self {
+            connections_active: AtomicU64::new(0),
+            connections_total: AtomicU64::new(0),
+            requests_total: AtomicU64::new(0),
+            request_errors_total: AtomicU64::new(0),
+            frames_received_total: AtomicU64::new(0),
+            frame_payload_bytes_received_total: AtomicU64::new(0),
+            frames_sent_total: AtomicU64::new(0),
+            frame_payload_bytes_sent_total: AtomicU64::new(0),
+            input_frames_total: AtomicU64::new(0),
+            input_bytes_total: AtomicU64::new(0),
+            output_bytes_total: AtomicU64::new(0),
+            events_total: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> ServerMetrics {
+        ServerMetrics {
+            connections_active: self.connections_active.load(Ordering::Relaxed),
+            connections_total: self.connections_total.load(Ordering::Relaxed),
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            request_errors_total: self.request_errors_total.load(Ordering::Relaxed),
+            frames_received_total: self.frames_received_total.load(Ordering::Relaxed),
+            frame_payload_bytes_received_total: self
+                .frame_payload_bytes_received_total
+                .load(Ordering::Relaxed),
+            frames_sent_total: self.frames_sent_total.load(Ordering::Relaxed),
+            frame_payload_bytes_sent_total: self
+                .frame_payload_bytes_sent_total
+                .load(Ordering::Relaxed),
+            input_frames_total: self.input_frames_total.load(Ordering::Relaxed),
+            input_bytes_total: self.input_bytes_total.load(Ordering::Relaxed),
+            output_bytes_total: self.output_bytes_total.load(Ordering::Relaxed),
+            events_total: self.events_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct ActiveConnectionGuard(Arc<ServerState>);
+
+impl ActiveConnectionGuard {
+    fn new(state: &Arc<ServerState>) -> Self {
+        state
+            .metrics
+            .connections_active
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .connections_total
+            .fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0
+            .metrics
+            .connections_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl ServerState {
@@ -340,6 +421,7 @@ impl ServerState {
             token,
             scrollback,
             started,
+            metrics: ServerMetricsAtomic::new(),
         }
     }
 
@@ -356,6 +438,7 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
+        self.metrics.events_total.fetch_add(1, Ordering::Relaxed);
         let _ = self.events.send(event);
     }
 
@@ -373,11 +456,20 @@ impl ServerState {
 }
 
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
+    let _connection = ActiveConnectionGuard::new(&state);
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let hello_frame = wire::read_frame(&mut reader)
         .await?
         .ok_or_else(|| eyre!("connection closed before hello"))?;
+    state
+        .metrics
+        .frames_received_total
+        .fetch_add(1, Ordering::Relaxed);
+    state
+        .metrics
+        .frame_payload_bytes_received_total
+        .fetch_add(hello_frame.payload.len() as u64 + 5, Ordering::Relaxed);
     if hello_frame.kind != wire::FRAME_HELLO {
         bail!("first frame was not hello");
     }
@@ -406,8 +498,17 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         },
     )?;
     wire::write_frame(&mut writer, &ok).await?;
+    state
+        .metrics
+        .frames_sent_total
+        .fetch_add(1, Ordering::Relaxed);
+    state
+        .metrics
+        .frame_payload_bytes_sent_total
+        .fetch_add(ok.payload.len() as u64 + 5, Ordering::Relaxed);
 
     let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
+    let writer_state = Arc::clone(&state);
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = outgoing_rx.recv().await {
             if wire::write_frame_with_compression(&mut writer, &frame, compression)
@@ -416,30 +517,61 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             {
                 break;
             }
+            writer_state
+                .metrics
+                .frames_sent_total
+                .fetch_add(1, Ordering::Relaxed);
+            writer_state
+                .metrics
+                .frame_payload_bytes_sent_total
+                .fetch_add(frame.payload.len() as u64 + 5, Ordering::Relaxed);
         }
     });
 
     while let Some(frame) = wire::read_frame(&mut reader).await? {
+        state
+            .metrics
+            .frames_received_total
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .frame_payload_bytes_received_total
+            .fetch_add(frame.payload.len() as u64 + 5, Ordering::Relaxed);
         match frame.kind {
             wire::FRAME_REQUEST => {
+                state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
                 let envelope: RequestEnvelope = frame.parse_json()?;
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
-                    {
-                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                        Err(error) => {
-                            ResponseEnvelope::error(envelope.request_id, error.to_string())
-                        }
-                    };
+                    let response =
+                        match handle_request(Arc::clone(&state), envelope.op, outgoing.clone())
+                            .await
+                        {
+                            Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                            Err(error) => {
+                                state
+                                    .metrics
+                                    .request_errors_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                ResponseEnvelope::error(envelope.request_id, error.to_string())
+                            }
+                        };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
                 });
             }
             wire::FRAME_INPUT => {
+                state
+                    .metrics
+                    .input_frames_total
+                    .fetch_add(1, Ordering::Relaxed);
                 if let Some((pane, bytes)) = wire::decode_input(&frame.payload) {
+                    state
+                        .metrics
+                        .input_bytes_total
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     let pane_id = PaneId::from_str_lenient(&pane);
                     let handle = {
                         let inner = state.inner.read().unwrap();
@@ -485,6 +617,7 @@ async fn handle_request(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::ServerMetrics => Ok(Response::ServerMetrics(state.metrics.snapshot())),
         Request::ServerStop => {
             let shutdown = &state.shutdown;
             shutdown.notify_waiters();
@@ -704,6 +837,10 @@ fn spawn_process(
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
+                state_for_read
+                    .metrics
+                    .output_bytes_total
+                    .fetch_add(count as u64, Ordering::Relaxed);
                 let callbacks = core.parser.callbacks_mut();
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
