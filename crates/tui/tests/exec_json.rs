@@ -205,6 +205,43 @@ fn repeated_context_options_combine_prior_sessions() {
 }
 
 #[test]
+fn context_query_filters_prior_session_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed_preview = "00000000-0000-0000-0000-000000000c05";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--context",
+            failed_preview,
+            "--context-query",
+            "preview deploy",
+            "use only matching prior context",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(lines(&output)[0]["type"], "turn_started");
+
+    let output = exec(
+        dir.path(),
+        &[
+            "--context",
+            failed_preview,
+            "--context-query",
+            "not-present-in-the-transcript",
+            "use only matching prior context",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("no transcript text matching --context-query")
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn context_option_rejects_unknown_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let output = exec(
@@ -608,4 +645,67 @@ fn unsuccessful_stop_reasons_fail_without_saving_the_last_message() {
         assert_eq!(result["error"], error);
         assert!(!saved.exists(), "{prompt}");
     }
+}
+
+#[test]
+fn context_chars_validates_the_total_context_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &[
+            "--context",
+            "00000000-0000-0000-0000-000000000c05",
+            "--context-chars",
+            "99",
+            "use prior context",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("--context-chars must be between 100 and 100000")
+    );
+}
+
+#[test]
+fn context_recent_automatically_reuses_workspace_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--context-recent",
+            "3",
+            "--context-query",
+            "backoff",
+            "use relevant prior workspace context",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = lines(&output);
+    assert_eq!(rows.last().unwrap()["type"], "result");
+    assert_eq!(rows.last().unwrap()["success"], true);
+}
+
+#[test]
+fn context_recent_validates_workspace_availability_and_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &["--json", "--context-recent", "5", "use prior context"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let rows = lines(&output);
+    assert!(
+        rows.last().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("--context-recent must be between 1 and 4")
+    );
 }
