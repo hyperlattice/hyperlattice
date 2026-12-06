@@ -1179,6 +1179,8 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
         "run",
         "builder",
         "--background",
+        "--job-name",
+        "nightly-build",
         "--env",
         "MODE=it's fine",
         "--",
@@ -1193,6 +1195,7 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Started remote job"), "{stdout}");
+    assert!(stdout.contains("job nightly-build"), "{stdout}");
     assert!(stdout.contains("pid 12345"), "{stdout}");
     assert!(stdout.contains("output.log"), "{stdout}");
     let job = stdout
@@ -1201,6 +1204,17 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
         .expect("job id in output")
         .to_owned();
 
+    assert_eq!(job, "nightly-build");
+    let invalid = run(&[
+        "run",
+        "builder",
+        "--background",
+        "--job-name",
+        "../bad",
+        "--",
+        "true",
+    ]);
+    assert_eq!(invalid.status.code(), Some(1));
     let output = run(&["job-status", "builder", &job]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "running\n");
@@ -1247,6 +1261,8 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     assert!(ssh_log.contains("nohup setsid sh"), "{ssh_log}");
     assert!(ssh_log.contains("nohup sh"), "{ssh_log}");
     assert!(ssh_log.contains("run.sh"), "{ssh_log}");
+    assert!(ssh_log.contains("test ! -e"), "{ssh_log}");
+    assert!(ssh_log.contains("remote job already exists"), "{ssh_log}");
     assert!(ssh_log.contains("chmod 700"), "{ssh_log}");
     assert!(ssh_log.contains("chmod 600"), "{ssh_log}");
     assert!(ssh_log.contains("cp "), "{ssh_log}");

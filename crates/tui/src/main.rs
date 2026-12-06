@@ -458,6 +458,8 @@ enum RemoteCommand {
             help = "Run detached and print a remote job id"
         )]
         background: bool,
+        #[arg(long, requires = "background", help = "Use a stable remote job id")]
+        job_name: Option<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -848,6 +850,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             env: &load_remote_env(&env_file, env)?,
                             timeout_seconds: timeout,
                             background: false,
+                            job_name: None,
                         },
                         &prompt,
                         &exec_args,
@@ -891,6 +894,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                 env: &env,
                                 timeout_seconds: timeout,
                                 background: false,
+                                job_name: None,
                             },
                             &command,
                         )
@@ -954,6 +958,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     env_file,
                     timeout,
                     background,
+                    job_name,
                     command,
                 } => {
                     if timeout == Some(0) {
@@ -971,6 +976,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             env: &load_remote_env(&env_file, env)?,
                             timeout_seconds: timeout,
                             background,
+                            job_name: job_name.as_deref(),
                         },
                         &command,
                     )?;

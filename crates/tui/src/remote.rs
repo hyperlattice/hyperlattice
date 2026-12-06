@@ -695,10 +695,11 @@ pub struct RunOptions<'a> {
     pub env: &'a [String],
     pub timeout_seconds: Option<u64>,
     pub background: bool,
+    pub job_name: Option<&'a str>,
 }
 
 fn valid_job_id(job: &str) -> bool {
-    valid_name(job) && job != "." && job != ".."
+    valid_name(job) && job.len() <= 128 && job != "." && job != ".."
 }
 
 fn new_job_id() -> String {
@@ -722,7 +723,7 @@ fn job_remote_path(remote: &Remote, job: &str, file: &str) -> String {
     )
 }
 
-fn validate_job_id(job: &str) -> Result<()> {
+pub fn validate_job_id(job: &str) -> Result<()> {
     if valid_job_id(job) {
         Ok(())
     } else {
@@ -847,6 +848,9 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
     if args.is_empty() {
         bail!("remote run needs a command after --");
     }
+    if let Some(job_name) = options.job_name {
+        validate_job_id(job_name)?;
+    }
     if options.sync_first {
         let local = options
             .local
@@ -886,7 +890,12 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
         format!("{env} ")
     };
     if options.background {
-        let job = new_job_id();
+        let job = options
+            .job_name
+            .map(str::to_owned)
+            .unwrap_or_else(new_job_id);
+        validate_job_id(&job)?;
+        let jobs_root = shell_quote(".hyperlattice/jobs");
         let job_dir = shell_quote(&format!(".hyperlattice/jobs/{job}"));
         let log = shell_quote(&job_relative_path(&job, "output.log"));
         let pid_file = shell_quote(&job_relative_path(&job, "pid"));
@@ -897,7 +906,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             "#!/bin/sh\n{shell_command}\ncode=$?\nprintf '%s\\n' \"$code\" > \"$(dirname \"$0\")/status\"\nexit \"$code\"\n"
         );
         let script = format!(
-            "cd {workspace} || exit 1\nmkdir -p {job_dir} || exit 1\nchmod 700 {job_dir} || exit 1\nprintf '%s' {runner_content} > {runner} || exit 1\nprintf '%s\\n' {shell_command} > {command_file} || exit 1\nchmod 600 {runner} {command_file} || exit 1\nif command -v setsid >/dev/null 2>&1; then\n  nohup setsid sh {runner} > {log} 2>&1 < /dev/null &\nelse\n  nohup sh {runner} > {log} 2>&1 < /dev/null &\nfi\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
+            "cd {workspace} || exit 1\nmkdir -p {jobs_root} || exit 1\ntest ! -e {job_dir} || {{ echo 'remote job already exists' >&2; exit 1; }}\nmkdir {job_dir} || exit 1\nchmod 700 {job_dir} || exit 1\nprintf '%s' {runner_content} > {runner} || exit 1\nprintf '%s\\n' {shell_command} > {command_file} || exit 1\nchmod 600 {runner} {command_file} || exit 1\nif command -v setsid >/dev/null 2>&1; then\n  nohup setsid sh {runner} > {log} 2>&1 < /dev/null &\nelse\n  nohup sh {runner} > {log} 2>&1 < /dev/null &\nfi\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
             workspace = remote_path(&remote.path),
             runner_content = shell_quote(&runner_content),
             shell_command = shell_quote(&shell_command),
