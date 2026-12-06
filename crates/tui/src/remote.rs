@@ -210,6 +210,7 @@ pub fn sync(
     bandwidth_limit: Option<u64>,
     checksum: bool,
     partial: bool,
+    stats: bool,
 ) -> Result<i32> {
     if download {
         std::fs::create_dir_all(local)?;
@@ -259,6 +260,9 @@ pub fn sync(
     }
     if partial {
         command.arg("--partial");
+    }
+    if stats {
+        command.arg("--stats");
     }
     let remote_root = format!("{}:{}/", remote.destination(), remote_path(&remote.path));
     command.arg("-e").arg(ssh_shell_string(remote));
@@ -603,6 +607,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             None,
             false,
             false,
+            false,
         )?;
         if code != 0 {
             return Ok(code);
@@ -642,6 +647,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             None,
             false,
             false,
+            false,
         )?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
@@ -671,6 +677,7 @@ pub fn agent(
             false,
             false,
             None,
+            false,
             false,
             false,
         )?;
@@ -712,6 +719,7 @@ pub fn agent(
             false,
             true,
             None,
+            false,
             false,
             false,
         )?;
