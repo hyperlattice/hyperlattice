@@ -755,7 +755,7 @@ fn run_timeout_kills_a_hung_remote_command() {
 }
 
 #[test]
-fn sync_bwlimit_is_forwarded_to_rsync() {
+fn sync_transfer_controls_are_forwarded_to_rsync() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
         remote(
@@ -797,7 +797,7 @@ fn sync_bwlimit_is_forwarded_to_rsync() {
         .env("RSYNC_ARGS", &rsync_args)
         .args(["remote", "sync", "builder", "--local"])
         .arg(&local)
-        .args(["--bwlimit", "512"])
+        .args(["--bwlimit", "512", "--checksum"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
