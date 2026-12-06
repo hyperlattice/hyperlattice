@@ -97,7 +97,8 @@ pub enum MuxCommand {
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
     Wait {
-        target: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
         #[arg(long, short)]
         session: Option<String>,
         #[arg(
@@ -499,20 +500,26 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 .await?;
         }
         MuxCommand::Wait {
-            target,
+            targets,
             session,
             timeout,
             json,
         } => {
             let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
-            let Response::Wait(wait) = client
-                .request(Request::Wait {
-                    target,
+            let request = if targets.len() == 1 {
+                Request::Wait {
+                    target: targets.into_iter().next().unwrap(),
                     session,
                     timeout_ms,
-                })
-                .await?
-            else {
+                }
+            } else {
+                Request::WaitAny {
+                    targets,
+                    session,
+                    timeout_ms,
+                }
+            };
+            let Response::Wait(wait) = client.request(request).await? else {
                 bail!("unexpected mux response");
             };
             if json {

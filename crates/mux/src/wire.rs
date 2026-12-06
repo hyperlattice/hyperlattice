@@ -154,6 +154,11 @@ pub enum Request {
         session: Option<String>,
         timeout_ms: Option<u64>,
     },
+    WaitAny {
+        targets: Vec<String>,
+        session: Option<String>,
+        timeout_ms: Option<u64>,
+    },
     SubscribeEvents {
         session: Option<String>,
         all: bool,

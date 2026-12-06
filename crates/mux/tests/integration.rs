@@ -168,6 +168,52 @@ async fn session_split_input_capture_resize_and_close() {
 }
 
 #[tokio::test]
+async fn wait_any_returns_the_first_finished_target() {
+    let (_temp, client) = server_client().await;
+    let mut panes = Vec::new();
+    for (label, command) in [("slow", "sleep 2; exit 7"), ("fast", "sleep 0.1; exit 9")] {
+        let spawn = SpawnRequest {
+            argv: vec!["/bin/bash".into(), "-c".into(), command.into()],
+            cwd: None,
+            keep_open: false,
+            shell: None,
+            shell_none: true,
+            interactive: false,
+            env: Vec::new(),
+            label: Some(label.into()),
+        };
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(label.into()),
+                window_label: None,
+                spawn,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        panes.push(created.pane_ids[0].clone());
+    }
+    let started = Instant::now();
+    let Response::Wait(result) = client
+        .request(Request::WaitAny {
+            targets: panes.iter().map(ToString::to_string).collect(),
+            session: None,
+            timeout_ms: Some(3_000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(result.target, panes[1].as_str());
+    assert_eq!(result.exit_status, Some(9));
+    assert!(!result.timed_out);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {

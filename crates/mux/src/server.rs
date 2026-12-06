@@ -601,6 +601,13 @@ async fn handle_request(
         } => wait_target(state, target, session, timeout_ms)
             .await
             .map(Response::Wait),
+        Request::WaitAny {
+            targets,
+            session,
+            timeout_ms,
+        } => wait_targets(state, targets, session, timeout_ms)
+            .await
+            .map(Response::Wait),
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
@@ -1621,72 +1628,98 @@ async fn wait_target(
     session_target: Option<String>,
     timeout_ms: Option<u64>,
 ) -> Result<WaitResult> {
-    let mut events = state.events.subscribe();
-    let initial = target_state(&state, &target, session_target.as_deref());
-    let Some((kind, status, done, canonical_target)) = initial else {
-        bail!("wait target not found: {target}");
-    };
-    if done {
-        return Ok(WaitResult {
-            target,
-            kind,
-            exit_status: status,
-            timed_out: false,
-        });
+    wait_targets(state, vec![target], session_target, timeout_ms).await
+}
+
+async fn wait_targets(
+    state: Arc<ServerState>,
+    targets: Vec<String>,
+    session_target: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<WaitResult> {
+    if targets.is_empty() {
+        bail!("at least one wait target is required");
     }
-    let wait_target_name = canonical_target;
-    let wait_kind = kind.clone();
-    let wait = async {
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    let matches = match wait_kind.as_str() {
-                        "pane" => event
-                            .pane
-                            .as_ref()
-                            .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
-                        "window" => event
-                            .window
-                            .as_ref()
-                            .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
-                        _ => event
-                            .session
-                            .as_ref()
-                            .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
-                    };
-                    if matches
-                        && matches!(
-                            event.kind.as_str(),
-                            "pane_exited" | "pane_closed" | "window_closed" | "session_destroyed"
-                        )
-                    {
-                        let exit_status = event
-                            .data
-                            .get("exit_status")
-                            .and_then(serde_json::Value::as_i64)
-                            .map(|code| code as i32)
-                            .or(status);
-                        return Ok(WaitResult {
-                            target: wait_target_name.clone(),
-                            kind: wait_kind.clone(),
-                            exit_status,
-                            timed_out: false,
-                        });
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(eyre!("server event stream closed"));
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-            }
+    let mut events = state.events.subscribe();
+    let mut pending = Vec::new();
+    for target in &targets {
+        let Some((kind, status, done, canonical_target)) =
+            target_state(&state, target, session_target.as_deref())
+        else {
+            bail!("wait target not found: {target}");
+        };
+        if done {
+            return Ok(WaitResult {
+                target: target.clone(),
+                kind,
+                exit_status: status,
+                timed_out: false,
+            });
         }
+        pending.push((kind, status, canonical_target));
+    }
+    let multiple = pending.len() > 1;
+    let timeout_kind = if multiple {
+        "any".into()
+    } else {
+        pending[0].0.clone()
     };
+    let timeout_target = targets.join(",");
+    let wait =
+        async {
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        for (kind, status, canonical_target) in &pending {
+                            let matches =
+                                match kind.as_str() {
+                                    "pane" => event.pane.as_ref().is_some_and(|id| {
+                                        matches_id(id.as_str(), canonical_target)
+                                    }),
+                                    "window" => event.window.as_ref().is_some_and(|id| {
+                                        matches_id(id.as_str(), canonical_target)
+                                    }),
+                                    _ => event.session.as_ref().is_some_and(|id| {
+                                        matches_id(id.as_str(), canonical_target)
+                                    }),
+                                };
+                            if matches
+                                && matches!(
+                                    event.kind.as_str(),
+                                    "pane_exited"
+                                        | "pane_closed"
+                                        | "window_closed"
+                                        | "session_destroyed"
+                                )
+                            {
+                                let exit_status = event
+                                    .data
+                                    .get("exit_status")
+                                    .and_then(serde_json::Value::as_i64)
+                                    .map(|code| code as i32)
+                                    .or(*status);
+                                return Ok(WaitResult {
+                                    target: canonical_target.clone(),
+                                    kind: kind.clone(),
+                                    exit_status,
+                                    timed_out: false,
+                                });
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(eyre!("server event stream closed"));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                }
+            }
+        };
     if let Some(timeout_ms) = timeout_ms {
         match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait).await {
             Ok(result) => result,
             Err(_) => Ok(WaitResult {
-                target,
-                kind,
+                target: timeout_target,
+                kind: timeout_kind,
                 exit_status: None,
                 timed_out: true,
             }),
