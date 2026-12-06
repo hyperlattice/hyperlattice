@@ -1397,3 +1397,56 @@ command = "{escaped}"
         proc.display()
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_timeout_cancels_process_group_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("workflow-sleeper.pid");
+    let command = format!(
+        "sleep 30 & printf '%s' \"$!\" > '{}'; wait",
+        pid_path.display()
+    );
+    let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+    let spec = dir.path().join("workflow-timeout.toml");
+    std::fs::write(
+        &spec,
+        format!(
+            r#"
+name = "workflow-timeout"
+[[step]]
+name = "spawn"
+command = "{escaped}"
+"#
+        ),
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--json", "--timeout", "1"],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(124),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("automation_timeout"),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let pid = std::fs::read_to_string(pid_path).unwrap();
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    for _ in 0..20 {
+        if !proc.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!(
+        "timed-out workflow child process still exists at {}",
+        proc.display()
+    );
+}

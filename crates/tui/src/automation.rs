@@ -688,6 +688,47 @@ fn file_tail(path: &Path, bytes: usize) -> std::io::Result<Vec<u8>> {
     Ok(tail)
 }
 
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pid: Option<rustix::process::Pid>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        let pid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ProcessGroupGuard;
+
+#[cfg(not(unix))]
+impl ProcessGroupGuard {
+    fn new(_child: &tokio::process::Child) -> Self {
+        Self
+    }
+
+    fn disarm(&mut self) {}
+}
+
 fn terminate_process_group(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     {
@@ -768,7 +809,9 @@ async fn command_output(
         command.stdout(std::fs::File::create(stdout_path)?);
         command.stderr(std::fs::File::create(stderr_path)?);
         let child = command.spawn()?;
+        let mut guard = ProcessGroupGuard::new(&child);
         let status = wait_child(child, timeout_seconds).await?;
+        guard.disarm();
         return Ok(std::process::Output {
             status,
             stdout: file_tail(stdout_path, OUTPUT_TAIL_BYTES)?,
@@ -796,7 +839,9 @@ async fn command_output(
     } else {
         full_reader(stderr_pipe)
     };
+    let mut guard = ProcessGroupGuard::new(&child);
     let status = wait_child(child, timeout_seconds).await?;
+    guard.disarm();
     let stdout = stdout.await??;
     let stderr = stderr.await??;
     Ok(std::process::Output {
