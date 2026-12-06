@@ -452,11 +452,13 @@ fn encode_mouse_in_pane(pane: &crate::render::SnapshotPane, event: MouseEvent) -
         }
         vt100::MouseProtocolMode::AnyMotion => true,
     };
+    if pane.mouse_mode == vt100::MouseProtocolMode::Press
+        && !matches!(event.kind, MouseEventKind::Down(_))
+    {
+        return None;
+    }
     match event.kind {
         MouseEventKind::Drag(_) | MouseEventKind::Moved if !motion_allowed => return None,
-        MouseEventKind::Up(_) if pane.mouse_mode == vt100::MouseProtocolMode::Press => {
-            return None;
-        }
         _ => {}
     }
 
@@ -482,14 +484,16 @@ fn encode_mouse_in_pane(pane: &crate::render::SnapshotPane, event: MouseEvent) -
     if matches!(event.kind, MouseEventKind::Drag(_)) {
         button += 32;
     }
-    if event.modifiers.contains(KeyModifiers::SHIFT) {
-        button += 4;
-    }
-    if event.modifiers.contains(KeyModifiers::ALT) {
-        button += 8;
-    }
-    if event.modifiers.contains(KeyModifiers::CONTROL) {
-        button += 16;
+    if pane.mouse_mode != vt100::MouseProtocolMode::Press {
+        if event.modifiers.contains(KeyModifiers::SHIFT) {
+            button += 4;
+        }
+        if event.modifiers.contains(KeyModifiers::ALT) {
+            button += 8;
+        }
+        if event.modifiers.contains(KeyModifiers::CONTROL) {
+            button += 16;
+        }
     }
 
     let release = matches!(event.kind, MouseEventKind::Up(_));
@@ -820,6 +824,34 @@ mod tests {
             )
             .is_some()
         );
+
+        let x10 = mouse_snapshot(
+            vt100::MouseProtocolMode::Press,
+            vt100::MouseProtocolEncoding::Default,
+        );
+        assert!(
+            encode_mouse(
+                &x10,
+                MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: 12,
+                    row: 7,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )
+            .is_none()
+        );
+        let (_, bytes) = encode_mouse(
+            &x10,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 12,
+                row: 7,
+                modifiers: KeyModifiers::CONTROL,
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, [0x1b, b'[', b'M', 32, 35, 35]);
     }
 
     #[test]
