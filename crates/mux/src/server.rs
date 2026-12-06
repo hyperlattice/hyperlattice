@@ -2035,15 +2035,19 @@ async fn stream_webhook_events(mut stream: TcpStream, state: Arc<ServerState>) -
         )
         .await?;
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
+    let mut frame = Vec::with_capacity(256);
     loop {
         tokio::select! {
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        let data = serde_json::to_string(&event)?;
-                        stream
-                            .write_all(format!("event: {}\ndata: {data}\n\n", event.kind).as_bytes())
-                            .await?;
+                        frame.clear();
+                        frame.extend_from_slice(b"event: ");
+                        frame.extend_from_slice(event.kind.as_bytes());
+                        frame.extend_from_slice(b"\ndata: ");
+                        serde_json::to_writer(&mut frame, &event)?;
+                        frame.extend_from_slice(b"\n\n");
+                        stream.write_all(&frame).await?;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         stream
