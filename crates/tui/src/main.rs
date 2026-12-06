@@ -311,10 +311,45 @@ enum ClipboardCommand {
         #[arg(long, help = "Remove the newest entry containing this text")]
         search: Option<String>,
     },
+    #[command(about = "Export shared clipboard history as newline-delimited JSON")]
+    Export {
+        output: PathBuf,
+        #[arg(long, help = "Replace an existing export file")]
+        force: bool,
+    },
+    #[command(about = "Merge entries from a clipboard history export")]
+    Import { input: PathBuf },
     #[command(about = "Clear shared clipboard history")]
     Clear {
-        #[arg(long, default_value_t = 0, help = "Keep this many newest entries")]
-        keep: usize,
+        #[arg(long, help = "Keep this many newest entries")]
+        keep: Option<usize>,
+        #[arg(long, help = "Only remove entries older than an age like 24h or 7d")]
+        older_than: Option<String>,
+    },
+    #[command(about = "Send a clipboard history entry to another machine over SSH")]
+    Send {
+        destination: String,
+        #[arg(long, help = "1-based entry number, newest first")]
+        index: Option<usize>,
+        #[arg(long, help = "Send the newest entry containing this text")]
+        search: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+    #[command(about = "Receive the newest clipboard entry from another machine over SSH")]
+    Receive {
+        destination: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Record history without writing the local system clipboard"
+        )]
+        no_system: bool,
     },
     #[command(about = "Record system clipboard text as it changes")]
     Watch {
@@ -322,6 +357,10 @@ enum ClipboardCommand {
         interval_ms: u64,
         #[arg(long, help = "Record the current text once and exit")]
         once: bool,
+        #[arg(long, help = "Do not record clipboard text containing this text")]
+        exclude: Vec<String>,
+        #[arg(long, help = "Read newline-delimited exclusion text from a file")]
+        exclude_file: Option<PathBuf>,
     },
 }
 
@@ -2035,6 +2074,17 @@ fn clipboard_preview(text: &str) -> String {
     preview
 }
 
+fn parse_exclusion_file(contents: &str) -> Vec<String> {
+    contents
+        .strip_prefix('\u{feff}')
+        .unwrap_or(contents)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
     match command {
         ClipboardCommand::Copy {
@@ -2163,22 +2213,100 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             };
             println!("Removed clipboard entry {}", entry.id);
         }
-        ClipboardCommand::Clear { keep } => {
-            let count = clipboard::clear_history(&data, keep)
-                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+        ClipboardCommand::Export { output, force } => {
+            let count = clipboard::export_history(&data, &output, force)
+                .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
+            println!(
+                "Exported {count} clipboard history entries to {}",
+                output.display()
+            );
+        }
+        ClipboardCommand::Import { input } => {
+            let (added, skipped) = clipboard::import_history(&data, &input)
+                .map_err(|error| eyre!("could not import clipboard history: {error}"))?;
+            println!("Imported {added} clipboard history entries; skipped {skipped} duplicates.");
+        }
+        ClipboardCommand::Clear { keep, older_than } => {
+            let count = if let Some(age) = older_than {
+                let age = clipboard::parse_age(&age)
+                    .map_err(|error| eyre!("invalid --older-than value: {error}"))?;
+                clipboard::clear_history_before(&data, Utc::now() - age, keep.unwrap_or(usize::MAX))
+                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+            } else {
+                clipboard::clear_history(&data, keep.unwrap_or(0))
+                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+            };
             println!("Cleared {count} clipboard history entries.");
         }
-        ClipboardCommand::Watch { interval_ms, once } => {
+        ClipboardCommand::Send {
+            destination,
+            index,
+            search,
+            port,
+            identity,
+        } => {
+            if index == Some(0) {
+                bail!("--index must be at least 1");
+            }
+            let entries = clipboard_entries(&data);
+            let entry = if let Some(search) = &search {
+                let needle = search.to_lowercase();
+                entries
+                    .iter()
+                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
+            } else {
+                let index = index.unwrap_or(1);
+                entries
+                    .get(index - 1)
+                    .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
+            }?;
+            clipboard::send_text_ssh(&destination, port, identity.as_deref(), &entry.text)
+                .map_err(|error| eyre!("could not send clipboard text: {error}"))?;
+            println!("Sent clipboard entry {} to {destination}", entry.id);
+        }
+        ClipboardCommand::Receive {
+            destination,
+            port,
+            identity,
+            no_system,
+        } => {
+            let text = clipboard::receive_text_ssh(&destination, port, identity.as_deref())
+                .map_err(|error| eyre!("could not receive clipboard text: {error}"))?;
+            clipboard::record_text(&data, &text)
+                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+            if !no_system && let Err(error) = clipboard::copy_text(&text) {
+                eprintln!("warning: system clipboard unavailable: {error}");
+            }
+            println!("Received clipboard text from {destination}");
+        }
+        ClipboardCommand::Watch {
+            interval_ms,
+            once,
+            exclude,
+            exclude_file,
+        } => {
             if !(50..=60_000).contains(&interval_ms) {
                 bail!("--interval-ms must be between 50 and 60000");
             }
-            clipboard::watch_system_text(
+            let mut exclusions = exclude;
+            if let Some(path) = exclude_file {
+                let contents = std::fs::read_to_string(&path)
+                    .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
+                exclusions.extend(parse_exclusion_file(&contents));
+            }
+            exclusions.retain(|exclusion| !exclusion.trim().is_empty());
+            let report = clipboard::watch_system_text(
                 &data,
                 Duration::from_millis(interval_ms),
                 once,
+                &exclusions,
                 |entry| println!("Recorded clipboard entry {}", entry.id),
             )
             .map_err(|error| eyre!("could not watch the system clipboard: {error}"))?;
+            if once && report.skipped > 0 {
+                eprintln!("Skipped clipboard content matching an exclusion");
+            }
         }
     }
     Ok(())
@@ -2322,6 +2450,14 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+    }
+
+    #[test]
+    fn exclusion_files_preserve_hash_text_and_ignore_boms() {
+        assert_eq!(
+            parse_exclusion_file("\u{feff}#secret\n\n  token  \n"),
+            vec!["#secret".to_owned(), "token".to_owned()]
+        );
     }
 
     #[test]

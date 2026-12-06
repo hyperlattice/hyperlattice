@@ -264,3 +264,155 @@ fn clipboard_watch_validates_its_interval_before_touching_the_system_clipboard()
         );
     }
 }
+
+#[test]
+fn clipboard_watch_validates_exclusion_files_before_touching_the_system_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-exclusions.txt");
+    let output = clipboard(
+        dir.path(),
+        &[
+            "watch",
+            "--once",
+            "--exclude-file",
+            missing.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("could not read")
+    );
+}
+
+#[test]
+fn clipboard_send_and_receive_use_ssh_stdin_and_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("ssh-log");
+    let stdin_capture = dir.path().join("ssh-stdin");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh
+echo ssh \"$@\" >> {}
+case \"$*\" in
+  *'clipboard paste'*) printf remote-text ;;
+  *) cat > {} ;;
+esac
+",
+            log.display(),
+            stdin_capture.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "local text"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .arg("--config-dir")
+            .arg(dir.path().join("config"))
+            .arg("--data-dir")
+            .arg(dir.path().join("data"))
+            .arg("clipboard")
+            .args(args)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), path.to_string_lossy()),
+            )
+            .output()
+            .unwrap()
+    };
+    let output = run(&["send", "ubuntu@example.com", "--port", "2222"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&stdin_capture).unwrap(),
+        "local text"
+    );
+
+    let output = run(&["receive", "ubuntu@example.com", "--no-system"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let list = clipboard(dir.path(), &["list", "--json"], None);
+    let stdout = String::from_utf8(list.stdout).unwrap();
+    assert!(stdout.contains("remote-text"), "{stdout}");
+    let ssh_log = std::fs::read_to_string(&log).unwrap();
+    assert!(ssh_log.contains("-p 2222"), "{ssh_log}");
+    assert!(ssh_log.contains("clipboard copy --no-system"), "{ssh_log}");
+    assert!(ssh_log.contains("clipboard paste"), "{ssh_log}");
+    assert_eq!(
+        ssh_log.matches(".local/bin/hyperlattice").count(),
+        4,
+        "{ssh_log}"
+    );
+}
+
+#[test]
+fn clipboard_clear_rejects_invalid_age_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = clipboard(dir.path(), &["clear", "--older-than", "0d"], None);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("invalid --older-than")
+    );
+}
+
+#[test]
+fn clipboard_history_exports_and_imports_portably() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "portable entry"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let backup = dir.path().join("clipboard.jsonl");
+    let output = clipboard(dir.path(), &["export", backup.to_str().unwrap()], None);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        clipboard(dir.path(), &["clear"], None).status.code(),
+        Some(0)
+    );
+    assert_eq!(clipboard(dir.path(), &["list"], None).stdout, b"");
+    let output = clipboard(dir.path(), &["import", backup.to_str().unwrap()], None);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Imported 1 clipboard history entries; skipped 0 duplicates.\n"
+    );
+    assert_eq!(
+        clipboard(dir.path(), &["paste"], None).stdout,
+        b"portable entry"
+    );
+    let output = clipboard(dir.path(), &["import", backup.to_str().unwrap()], None);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Imported 0")
+    );
+}
