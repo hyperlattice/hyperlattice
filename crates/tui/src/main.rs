@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    AccountId, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId, SessionMeta,
-    UsageState,
+    AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, ProviderId, SessionId,
+    SessionMeta, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -176,6 +176,13 @@ enum CliCommand {
         account: Option<String>,
         #[arg(long, help = "Include tokens spent in the last 5 hours and 7 days")]
         spend: bool,
+    },
+    #[command(about = "Print MCP server status without the UI")]
+    Mcp {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Only print MCP status for an account or provider")]
+        account: Option<String>,
     },
     #[command(about = "Export an imported session transcript")]
     Export {
@@ -737,6 +744,134 @@ async fn run_cli(args: Args) -> Result<()> {
                             model.id,
                             model.label,
                             model.efforts.join(",")
+                        )?;
+                    }
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        Some(CliCommand::Mcp { json, account }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: false,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_ascii_lowercase);
+            let account_matches = |account: &hl_core::Account| {
+                wanted.as_ref().is_none_or(|wanted| {
+                    account.slug() == *wanted
+                        || account.display_name().eq_ignore_ascii_case(wanted)
+                        || account.provider.slug() == *wanted
+                })
+            };
+            if wanted.is_some() && !snapshot.accounts.iter().any(&account_matches) {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let accounts: Vec<_> = snapshot
+                .accounts
+                .iter()
+                .filter(|account| account_matches(account))
+                .collect();
+            let mut pending: std::collections::HashSet<AccountId> =
+                accounts.iter().map(|account| account.id).collect();
+            let mut statuses = std::collections::HashMap::new();
+            engine
+                .commands
+                .send(EngineCommand::RefreshMcp { account: None })?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !pending.is_empty() {
+                let now = Instant::now();
+                if now >= deadline {
+                    bail!("MCP status timed out");
+                }
+                match timeout(deadline - now, engine.events.recv()).await {
+                    Ok(Some(EngineEvent::McpStatus { account, servers })) => {
+                        if pending.remove(&account) {
+                            statuses.insert(account, servers);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while checking MCP status"),
+                    Err(_) => bail!("MCP status timed out"),
+                }
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            use std::io::Write;
+            let state_text = |state: &McpState| match state {
+                McpState::Connected => "connected".into(),
+                McpState::Disconnected => "disconnected".into(),
+                McpState::NeedsAuth => "needs-auth".into(),
+                McpState::Error(error) => format!("error:{error}"),
+            };
+            for account in accounts {
+                let servers = statuses.get(&account.id).cloned().unwrap_or_default();
+                if json {
+                    let servers: Vec<_> = servers
+                        .iter()
+                        .map(|server| {
+                            serde_json::json!({
+                                "name": server.name,
+                                "transport": server.transport,
+                                "state": state_text(&server.state),
+                                "tools": server.tools,
+                            })
+                        })
+                        .collect();
+                    serde_json::to_writer(
+                        &mut out,
+                        &serde_json::json!({
+                            "account": account.slug(),
+                            "provider": account.provider.slug(),
+                            "display_name": account.display_name(),
+                            "servers": servers,
+                        }),
+                    )?;
+                    out.write_all(
+                        b"
+",
+                    )?;
+                } else if servers.is_empty() {
+                    writeln!(
+                        out,
+                        "{}	{}	-	-	no-servers	-",
+                        account.slug(),
+                        account.provider.slug()
+                    )?;
+                } else {
+                    for server in servers {
+                        writeln!(
+                            out,
+                            "{}	{}	{}	{}	{}	{}",
+                            account.slug(),
+                            account.provider.slug(),
+                            server.name,
+                            server.transport,
+                            state_text(&server.state),
+                            server.tools.join(",")
                         )?;
                     }
                 }
