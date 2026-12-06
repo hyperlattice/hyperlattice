@@ -506,7 +506,10 @@ enum RemoteVmCommand {
 
     #[command(about = "Run a command in a disposable Multipass VM")]
     Run {
-        #[arg(long, help = "VM/workspace name (defaults to a unique generated name)")]
+        #[arg(
+            long,
+            help = "VM/workspace base name (a unique suffix is always added)"
+        )]
         name: Option<String>,
         #[arg(long, help = "Multipass image name or alias")]
         image: Option<String>,
@@ -803,10 +806,9 @@ async fn run_cli(args: Args) -> Result<()> {
                             packages.extend(package);
                             let mut networks = spec.networks;
                             networks.extend(network);
-                            let name = name.unwrap_or_else(|| {
-                                let id = uuid::Uuid::new_v4().simple().to_string();
-                                format!("hl-job-{}", &id[..12])
-                            });
+                            let id = uuid::Uuid::new_v4().simple().to_string();
+                            let base = name.unwrap_or_else(|| "hl-job".into());
+                            let name = format!("{base}-{}", &id[..12]);
                             let options = remote_vm::CreateOptions {
                                 name,
                                 image: image.or(spec.image).unwrap_or_else(|| "lts".into()),
@@ -1026,24 +1028,42 @@ async fn run_cli(args: Args) -> Result<()> {
                             jobs,
                             json,
                         } => {
-                            let infos = remote_vm::wait_many(
+                            let results = remote_vm::wait_many(
                                 &paths.config,
                                 &names,
                                 timeout,
                                 !skip_cloud_init,
                                 jobs,
                             )?;
-                            for (index, info) in infos.iter().enumerate() {
-                                if json {
-                                    println!("{}", serde_json::to_string(&info)?);
-                                } else {
-                                    if index > 0 {
-                                        println!();
+                            let mut errors = Vec::new();
+                            let mut printed = 0;
+                            for result in results {
+                                match result {
+                                    Ok(info) => {
+                                        if json {
+                                            println!("{}", serde_json::to_string(&info)?);
+                                        } else {
+                                            if printed > 0 {
+                                                println!();
+                                            }
+                                            println!("name\t{}", info.name);
+                                            println!("state\t{}", info.state);
+                                            println!("ipv4\t{}", info.ipv4.join(","));
+                                        }
+                                        printed += 1;
                                     }
-                                    println!("name\t{}", info.name);
-                                    println!("state\t{}", info.state);
-                                    println!("ipv4\t{}", info.ipv4.join(","));
+                                    Err(error) => errors.push(error),
                                 }
+                            }
+                            if errors.len() == 1 {
+                                return Err(errors.remove(0));
+                            }
+                            if !errors.is_empty() {
+                                let first = errors.remove(0);
+                                bail!(
+                                    "{} VMs failed to become ready; first error: {first}",
+                                    errors.len() + 1
+                                );
                             }
                         }
                         RemoteVmCommand::Mount {

@@ -437,10 +437,7 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     assert!(log.contains("uname -s && uname -m"), "{log}");
     assert!(log.contains("mkdir -p $HOME/'.local/bin'"), "{log}");
     assert!(log.contains("rsync -az"), "{log}");
-    assert!(
-        log.contains("example.com:$HOME/'.local/bin'/hyperlattice"),
-        "{log}"
-    );
+    assert!(log.contains("example.com:.local/bin/hyperlattice"), "{log}");
     assert!(
         log.contains("chmod 755 $HOME/'.local/bin'/hyperlattice"),
         "{log}"

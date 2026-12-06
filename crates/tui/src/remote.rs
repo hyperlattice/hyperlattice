@@ -1,4 +1,5 @@
 use eyre::{Context as _, Result, bail};
+use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,9 +38,26 @@ impl Remote {
     }
 }
 
-fn write_lock() -> &'static Mutex<()> {
+struct RemoteWriteGuard {
+    _process: std::sync::MutexGuard<'static, ()>,
+    _file: std::fs::File,
+}
+
+fn write_lock(config: &Path) -> Result<RemoteWriteGuard> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+    let process = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    std::fs::create_dir_all(config)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(config.join(".remotes.toml.lock"))?;
+    file.lock_exclusive()?;
+    Ok(RemoteWriteGuard {
+        _process: process,
+        _file: file,
+    })
 }
 
 pub fn config_path(config: &Path) -> PathBuf {
@@ -83,7 +101,7 @@ pub fn add(config: &Path, name: &str, remote: Remote, force: bool) -> Result<()>
     if remote.path.trim().is_empty() {
         bail!("remote path cannot be empty");
     }
-    let _guard = write_lock().lock().unwrap();
+    let _guard = write_lock(config)?;
     let mut config_file = load(config)?;
     if config_file.remotes.contains_key(name) && !force {
         bail!("remote {name} already exists; pass --force to replace it");
@@ -93,7 +111,7 @@ pub fn add(config: &Path, name: &str, remote: Remote, force: bool) -> Result<()>
 }
 
 pub fn remove(config: &Path, name: &str) -> Result<bool> {
-    let _guard = write_lock().lock().unwrap();
+    let _guard = write_lock(config)?;
     let mut config_file = load(config)?;
     let removed = config_file.remotes.remove(name).is_some();
     if removed {
@@ -316,7 +334,7 @@ pub fn sync(
         }
         command.arg("--exclude").arg(exclude);
     }
-    if delete {
+    if delete && !download {
         command.arg("--delete");
     }
     if dry_run {
@@ -544,7 +562,7 @@ pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
     }
     let mut copy = rsync_command(remote);
     copy.arg(&executable)
-        .arg(format!("{}:{target}", remote.destination()));
+        .arg(format!("{}:.local/bin/hyperlattice", remote.destination()));
     let code = run_status(&mut copy, "rsync")?;
     if code != 0 {
         return Ok(code);
