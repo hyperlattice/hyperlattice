@@ -169,6 +169,10 @@ pub enum Request {
         every_secs: Option<u64>,
         #[serde(default)]
         timeout_secs: Option<u64>,
+        #[serde(default)]
+        retries: u32,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
         command: Vec<String>,
     },
     AutomationList,
@@ -239,8 +243,14 @@ pub struct AutomationInfo {
     pub every_secs: Option<u64>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default)]
+    pub retry_delay_secs: Option<u64>,
     pub command: Vec<String>,
     pub runs: u64,
+    #[serde(default)]
+    pub last_attempts: u32,
     pub last_exit_status: Option<i32>,
     pub last_error: Option<String>,
 }

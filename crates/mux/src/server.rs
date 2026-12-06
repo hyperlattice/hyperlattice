@@ -599,6 +599,9 @@ impl ServerState {
         let event_window = event.window.as_ref().map(ToString::to_string);
         let event_pane = event.pane.as_ref().map(ToString::to_string);
         let timeout = automation.timeout_secs.map(std::time::Duration::from_secs);
+        let retry_delay = automation
+            .retry_delay_secs
+            .map(std::time::Duration::from_secs);
         std::thread::spawn(move || {
             let _guard = guard;
             let _running_guard = running_guard;
@@ -624,10 +627,25 @@ impl ServerState {
             if let Some(pane) = event_pane {
                 command.env("HL_MUX_PANE", pane);
             }
-            let result = command
-                .spawn()
-                .and_then(|mut child| wait_automation_child(&mut child, timeout));
+            let mut attempts = 0;
+            let result = loop {
+                attempts += 1;
+                let result = command
+                    .spawn()
+                    .and_then(|mut child| wait_automation_child(&mut child, timeout));
+                let failed = match &result {
+                    Ok(AutomationWait::Exited(status)) => !status.success(),
+                    Ok(AutomationWait::TimedOut) | Err(_) => true,
+                };
+                if !failed || attempts > automation.retries {
+                    break result;
+                }
+                if let Some(delay) = retry_delay {
+                    std::thread::sleep(delay);
+                }
+            };
             if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
+                stored.last_attempts = attempts;
                 match result {
                     Ok(AutomationWait::Exited(status)) => {
                         stored.last_exit_status = status.code();
@@ -901,6 +919,8 @@ async fn handle_request(
             no_overlap,
             every_secs,
             timeout_secs,
+            retries,
+            retry_delay_secs,
             command,
         } => {
             if name.trim().is_empty() {
@@ -932,8 +952,11 @@ async fn handle_request(
                 no_overlap,
                 every_secs,
                 timeout_secs,
+                retries,
+                retry_delay_secs,
                 command,
                 runs: 0,
+                last_attempts: 0,
                 last_exit_status: None,
                 last_error: None,
             };

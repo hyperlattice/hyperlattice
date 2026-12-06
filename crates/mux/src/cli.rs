@@ -275,6 +275,14 @@ pub enum AutomationCommand {
             help = "Stop each run after a duration such as 30s or 5m"
         )]
         timeout: Option<String>,
+        #[arg(long, default_value_t = 0, help = "Retry a failed run this many times")]
+        retries: u32,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            help = "Wait between retries, using a duration such as 1s or 5m"
+        )]
+        retry_delay: Option<String>,
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
@@ -800,6 +808,8 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             no_overlap,
             every,
             timeout,
+            retries,
+            retry_delay,
             mut command,
         } => {
             if command.first().is_some_and(|arg| arg == "--") {
@@ -828,6 +838,15 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                     Ok(milliseconds.div_ceil(1_000))
                 })
                 .transpose()?;
+            let mut retry_delay_secs = retry_delay
+                .as_deref()
+                .map(|value| {
+                    parse_duration_ms(value).map(|milliseconds| milliseconds.div_ceil(1_000))
+                })
+                .transpose()?;
+            if retries > 0 && retry_delay_secs.is_none() {
+                retry_delay_secs = Some(1);
+            }
             let event = event
                 .or_else(|| every_secs.map(|_| "automation_scheduled".into()))
                 .ok_or_else(|| eyre!("pass --event or --every"))?;
@@ -840,6 +859,8 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                     no_overlap,
                     every_secs,
                     timeout_secs,
+                    retries,
+                    retry_delay_secs,
                     command,
                 })
                 .await?

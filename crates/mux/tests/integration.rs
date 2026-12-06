@@ -223,6 +223,8 @@ async fn server_automation_runs_for_matching_events() {
             no_overlap: false,
             every_secs: None,
             timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -302,6 +304,8 @@ async fn automations_survive_server_restart() {
             no_overlap: false,
             every_secs: None,
             timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
         })
         .await
@@ -351,6 +355,8 @@ async fn scheduled_automation_runs_without_an_event() {
             no_overlap: false,
             every_secs: Some(1),
             timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -412,6 +418,8 @@ async fn automation_can_be_triggered_manually() {
             no_overlap: false,
             every_secs: None,
             timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -446,6 +454,8 @@ async fn no_overlap_automation_skips_concurrent_runs() {
             no_overlap: true,
             every_secs: None,
             timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -475,6 +485,8 @@ async fn automation_timeout_stops_runaway_command() {
             no_overlap: false,
             every_secs: None,
             timeout_secs: Some(1),
+            retries: 0,
+            retry_delay_secs: None,
             command: vec!["sleep".into(), "30".into()],
         })
         .await
@@ -527,6 +539,8 @@ async fn automation_timeout_kills_process_group_children() {
             no_overlap: false,
             every_secs: None,
             timeout_secs: Some(1),
+            retries: 0,
+            retry_delay_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -570,6 +584,64 @@ async fn automation_timeout_kills_process_group_children() {
         assert!(
             Instant::now() < deadline,
             "automation child process is still alive: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn automation_retries_failed_commands() {
+    let (temp, client) = server_client().await;
+    let attempts_file = temp.path().join("retry-attempts");
+    let script = format!(
+        "count=$(cat '{}' 2>/dev/null || echo 0); count=$((count + 1)); echo \"$count\" > '{}'; test \"$count\" -ge 2",
+        attempts_file.display(),
+        attempts_file.display()
+    );
+    client
+        .request(Request::AutomationAdd {
+            name: "retry".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 2,
+            retry_delay_secs: Some(0),
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["retry".into()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected automation list response");
+        };
+        let automation = automations
+            .iter()
+            .find(|automation| automation.name == "retry")
+            .expect("retry automation");
+        let file_attempts = std::fs::read_to_string(&attempts_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if file_attempts == Some(2)
+            && automation.last_attempts == 2
+            && automation.last_exit_status == Some(0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation did not retry successfully: {automation:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
