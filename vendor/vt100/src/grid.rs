@@ -16,6 +16,76 @@ pub struct Grid {
     scrollback_offset: usize,
 }
 
+
+struct VisibleRows<'a> {
+    entries: std::collections::vec_deque::Iter<'a, crate::row::Row>,
+    current_entry: Option<&'a crate::row::Row>,
+    repeat_remaining: usize,
+    scrollback_remaining: usize,
+    drawing_rows: std::collections::vec_deque::Iter<'a, crate::row::Row>,
+    drawing_remaining: usize,
+}
+
+impl<'a> VisibleRows<'a> {
+    fn new(grid: &'a Grid) -> Self {
+        let rows_len = grid.rows.len();
+        let offset = grid.scrollback_offset;
+        let skipped_rows = grid.scrollback_row_count.saturating_sub(offset);
+        let mut entries = grid.scrollback.iter();
+        let mut current_entry = None;
+        let mut repeat_remaining = 0;
+        if skipped_rows < grid.scrollback_row_count {
+            let mut position = 0;
+            for row in entries.by_ref() {
+                let count = row.scrollback_run_len();
+                if position + count <= skipped_rows {
+                    position += count;
+                    continue;
+                }
+                current_entry = Some(row);
+                repeat_remaining = count - skipped_rows.saturating_sub(position);
+                break;
+            }
+        }
+        Self {
+            entries,
+            current_entry,
+            repeat_remaining,
+            scrollback_remaining: rows_len.min(offset),
+            drawing_rows: grid.rows.iter(),
+            drawing_remaining: rows_len.saturating_sub(offset),
+        }
+    }
+}
+
+impl<'a> Iterator for VisibleRows<'a> {
+    type Item = &'a crate::row::Row;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.scrollback_remaining > 0 {
+            if let Some(row) = self.current_entry {
+                if self.repeat_remaining > 0 {
+                    self.repeat_remaining -= 1;
+                    self.scrollback_remaining -= 1;
+                    return Some(row);
+                }
+            }
+            if let Some(row) = self.entries.next() {
+                self.current_entry = Some(row);
+                self.repeat_remaining = row.scrollback_run_len();
+            } else {
+                self.scrollback_remaining = 0;
+            }
+        }
+        if self.drawing_remaining == 0 {
+            return None;
+        }
+        let row = self.drawing_rows.next()?;
+        self.drawing_remaining -= 1;
+        Some(row)
+    }
+}
+
 impl Grid {
     pub fn new(size: Size, scrollback_len: usize) -> Self {
         Self {
@@ -134,22 +204,7 @@ impl Grid {
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
-        let scrollback_len = self.scrollback_row_count;
-        let rows_len = self.rows.len();
-        self.scrollback_row_iter()
-            .skip(scrollback_len - self.scrollback_offset)
-            // when scrollback_offset > rows_len (e.g. rows = 3,
-            // scrollback_len = 10, offset = 9) the skip(10 - 9)
-            // will take 9 rows instead of 3. we need to set
-            // the upper bound to rows_len (e.g. 3)
-            .take(rows_len)
-            // same for rows_len - scrollback_offset (e.g. 3 - 9).
-            // it'll panic with overflow. we have to saturate the subtraction.
-            .chain(
-                self.rows
-                    .iter()
-                    .take(rows_len.saturating_sub(self.scrollback_offset)),
-            )
+        VisibleRows::new(self)
     }
 
     pub fn drawing_rows_mut(
@@ -159,7 +214,17 @@ impl Grid {
     }
 
     pub fn visible_row(&self, row: u16) -> Option<&crate::row::Row> {
-        self.visible_rows().nth(usize::from(row))
+        let index = usize::from(row);
+        let rows_len = self.rows.len();
+        if index >= rows_len {
+            return None;
+        }
+        let scrollback_rows = rows_len.min(self.scrollback_offset);
+        if index < scrollback_rows {
+            let first = self.scrollback_row_count.saturating_sub(self.scrollback_offset);
+            return self.scrollback_row(first + index);
+        }
+        self.rows.get(index - scrollback_rows)
     }
 
     pub fn drawing_row(&self, row: u16) -> Option<&crate::row::Row> {
