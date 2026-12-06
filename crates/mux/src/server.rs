@@ -527,10 +527,19 @@ async fn handle_request(
         Request::Input {
             pane,
             session,
+            window,
             data_base64,
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
-            let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
+            let pane = if let Some(window) = window.as_deref() {
+                resolve_window_focused_pane(&state, session.as_deref(), Some(window))?
+            } else {
+                resolve_pane(
+                    &state,
+                    (!pane.is_empty()).then_some(pane.as_str()),
+                    session.as_deref(),
+                )?
+            };
             pane.write_input(&bytes)?;
             Ok(Response::Done)
         }
@@ -949,6 +958,29 @@ fn resolve_window_in(session: &Session, target: Option<&str>) -> Result<usize> {
         1 => Ok(matches[0].0),
         _ => Err(eyre!("window target is ambiguous: {target}")),
     }
+}
+
+fn resolve_window_focused_pane(
+    state: &Arc<ServerState>,
+    session_target: Option<&str>,
+    window_target: Option<&str>,
+) -> Result<Arc<PaneHandle>> {
+    let session_id = resolve_session(state, session_target)?;
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    let index = resolve_window_in(session, window_target)?;
+    let window = session
+        .windows
+        .get(index)
+        .ok_or_else(|| eyre!("window not found"))?;
+    inner
+        .panes
+        .get(&window.focused)
+        .cloned()
+        .ok_or_else(|| eyre!("focused pane not found"))
 }
 
 fn resolve_pane(

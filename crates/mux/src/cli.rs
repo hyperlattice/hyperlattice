@@ -445,7 +445,6 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             session,
             window,
         } => {
-            let _ = window;
             let bytes = match text {
                 Some(text) => text.into_bytes(),
                 None => {
@@ -454,7 +453,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     bytes
                 }
             };
-            input(&client, block, session, &bytes).await?;
+            input(&client, block, session, window, &bytes).await?;
         }
         MuxCommand::SendKey {
             keys,
@@ -462,10 +461,16 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             session,
             window,
         } => {
-            let _ = window;
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
-                input(&client, block.clone(), session.clone(), &bytes).await?;
+                input(
+                    &client,
+                    block.clone(),
+                    session.clone(),
+                    window.clone(),
+                    &bytes,
+                )
+                .await?;
             }
         }
         MuxCommand::Capture {
@@ -657,75 +662,131 @@ async fn input(
     client: &Arc<MuxClient>,
     block: Option<String>,
     session: Option<String>,
+    window: Option<String>,
     bytes: &[u8],
 ) -> Result<()> {
-    let pane = match block {
-        Some(block) => block,
-        None => focused_pane(client, session.clone()).await?,
-    };
     client
         .request(Request::Input {
-            pane,
+            pane: block.unwrap_or_default(),
             session,
+            window,
             data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         })
         .await?;
     Ok(())
 }
 
-async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Result<String> {
-    let Response::Panes(panes) = client
-        .request(Request::ListPanes {
-            session: session.clone(),
-        })
-        .await?
-    else {
-        bail!("unexpected mux response");
-    };
-    if let Some(pane) = panes.first().map(|pane| pane.id.to_string()) {
-        // The server already resolves an empty pane target to the focused pane;
-        // this branch is retained for clarity but prefer the server's active window
-        // when it is available through the window list.
-        let Response::Windows(windows) = client.request(Request::ListWindows { session }).await?
-        else {
-            bail!("unexpected mux response");
-        };
-        if let Some(window) = windows.iter().find(|window| window.active)
-            && let Some(focused) = &window.focused_pane
-        {
-            return Ok(focused.to_string());
-        }
-        return Ok(pane);
-    }
-    Err(eyre!("no pane is focused"))
-}
-
 fn key_bytes(key: &str) -> Option<Vec<u8>> {
+    const SHIFT: u8 = 1;
+    const ALT: u8 = 2;
+    const CTRL: u8 = 4;
+
     let lower = key.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("ctrl+") {
-        let ch = rest.chars().next()?;
-        if ch.is_ascii_lowercase() {
-            return Some(vec![ch as u8 - b'a' + 1]);
-        }
+    let parts: Vec<_> = lower.split('+').collect();
+    let key = *parts.last()?;
+    let mut modifiers = 0;
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        modifiers |= match *part {
+            "shift" => SHIFT,
+            "alt" | "meta" => ALT,
+            "ctrl" | "control" => CTRL,
+            _ => return None,
+        };
     }
-    Some(match lower.as_str() {
-        "enter" | "return" => vec![b'\r'],
-        "tab" => vec![b'\t'],
-        "escape" | "esc" => vec![0x1b],
-        "backspace" => vec![0x7f],
-        "up" => b"\x1b[A".to_vec(),
-        "down" => b"\x1b[B".to_vec(),
-        "right" => b"\x1b[C".to_vec(),
-        "left" => b"\x1b[D".to_vec(),
-        "home" => b"\x1b[H".to_vec(),
-        "end" => b"\x1b[F".to_vec(),
-        "delete" => b"\x1b[3~".to_vec(),
-        "pageup" => b"\x1b[5~".to_vec(),
-        "pagedown" => b"\x1b[6~".to_vec(),
-        "space" => vec![b' '],
-        _ if lower.len() == 1 => lower.into_bytes(),
+
+    if modifiers == 0 {
+        return Some(match key {
+            "enter" | "return" => vec![b'\r'],
+            "tab" => vec![b'\t'],
+            "backtab" => b"\x1b[Z".to_vec(),
+            "escape" | "esc" => vec![0x1b],
+            "backspace" => vec![0x7f],
+            "up" => b"\x1b[A".to_vec(),
+            "down" => b"\x1b[B".to_vec(),
+            "right" => b"\x1b[C".to_vec(),
+            "left" => b"\x1b[D".to_vec(),
+            "home" => b"\x1b[H".to_vec(),
+            "end" => b"\x1b[F".to_vec(),
+            "insert" => b"\x1b[2~".to_vec(),
+            "delete" => b"\x1b[3~".to_vec(),
+            "pageup" => b"\x1b[5~".to_vec(),
+            "pagedown" => b"\x1b[6~".to_vec(),
+            "space" => vec![b' '],
+            "f1" => b"\x1bOP".to_vec(),
+            "f2" => b"\x1bOQ".to_vec(),
+            "f3" => b"\x1bOR".to_vec(),
+            "f4" => b"\x1bOS".to_vec(),
+            "f5" => b"\x1b[15~".to_vec(),
+            "f6" => b"\x1b[17~".to_vec(),
+            "f7" => b"\x1b[18~".to_vec(),
+            "f8" => b"\x1b[19~".to_vec(),
+            "f9" => b"\x1b[20~".to_vec(),
+            "f10" => b"\x1b[21~".to_vec(),
+            "f11" => b"\x1b[23~".to_vec(),
+            "f12" => b"\x1b[24~".to_vec(),
+            _ if key.len() == 1 => key.as_bytes().to_vec(),
+            _ => return None,
+        });
+    }
+
+    let parameter = modifiers + 1;
+    if let Some(final_byte) = match key {
+        "up" => Some(b'A'),
+        "down" => Some(b'B'),
+        "right" => Some(b'C'),
+        "left" => Some(b'D'),
+        "home" => Some(b'H'),
+        "end" => Some(b'F'),
+        "f1" => Some(b'P'),
+        "f2" => Some(b'Q'),
+        "f3" => Some(b'R'),
+        "f4" => Some(b'S'),
+        _ => None,
+    } {
+        return Some(format!("\x1b[1;{parameter}{}", final_byte as char).into_bytes());
+    }
+    if let Some(number) = match key {
+        "insert" => Some(2),
+        "delete" => Some(3),
+        "pageup" => Some(5),
+        "pagedown" => Some(6),
+        "f5" => Some(15),
+        "f6" => Some(17),
+        "f7" => Some(18),
+        "f8" => Some(19),
+        "f9" => Some(20),
+        "f10" => Some(21),
+        "f11" => Some(23),
+        "f12" => Some(24),
+        _ => None,
+    } {
+        return Some(format!("\x1b[{number};{parameter}~").into_bytes());
+    }
+    if key == "tab" && modifiers == SHIFT {
+        return Some(b"\x1b[Z".to_vec());
+    }
+
+    let mut base = match key {
+        "enter" | "return" if modifiers & (SHIFT | CTRL) == 0 => vec![b'\r'],
+        "escape" | "esc" if modifiers & (SHIFT | CTRL) == 0 => vec![0x1b],
+        "backspace" if modifiers & (SHIFT | CTRL) == 0 => vec![0x7f],
+        "space" => vec![if modifiers & CTRL != 0 { 0 } else { b' ' }],
+        _ if key.len() == 1 => {
+            let ch = key.as_bytes()[0];
+            if modifiers & CTRL != 0 && ch.is_ascii_lowercase() {
+                vec![ch - b'a' + 1]
+            } else if modifiers & SHIFT != 0 && ch.is_ascii_lowercase() {
+                vec![ch.to_ascii_uppercase()]
+            } else {
+                vec![ch]
+            }
+        }
         _ => return None,
-    })
+    };
+    if modifiers & ALT != 0 {
+        base.insert(0, 0x1b);
+    }
+    Some(base)
 }
 
 fn parse_duration_ms(value: &str) -> Result<u64> {
@@ -962,4 +1023,29 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_bytes;
+
+    #[test]
+    fn key_bytes_encode_modified_special_keys() {
+        assert_eq!(key_bytes("ctrl+right").unwrap(), b"\x1b[1;5C");
+        assert_eq!(key_bytes("shift+left").unwrap(), b"\x1b[1;2D");
+        assert_eq!(key_bytes("alt+home").unwrap(), b"\x1b[1;3H");
+        assert_eq!(key_bytes("ctrl+delete").unwrap(), b"\x1b[3;5~");
+        assert_eq!(key_bytes("shift+tab").unwrap(), b"\x1b[Z");
+    }
+
+    #[test]
+    fn key_bytes_encode_function_keys_and_modified_characters() {
+        assert_eq!(key_bytes("f5").unwrap(), b"\x1b[15~");
+        assert_eq!(key_bytes("ctrl+f5").unwrap(), b"\x1b[15;5~");
+        assert_eq!(key_bytes("f12").unwrap(), b"\x1b[24~");
+        assert_eq!(key_bytes("ctrl+c").unwrap(), vec![3]);
+        assert_eq!(key_bytes("alt+x").unwrap(), b"\x1bx");
+        assert_eq!(key_bytes("shift+x").unwrap(), b"X");
+        assert_eq!(key_bytes("ctrl+alt+c").unwrap(), vec![0x1b, 3]);
+    }
 }

@@ -68,6 +68,7 @@ async fn session_split_input_capture_resize_and_close() {
         .request(Request::Input {
             pane: first.clone(),
             session: Some(session.clone()),
+            window: None,
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
                 b"echo mux-integration-ok\n",
@@ -204,4 +205,103 @@ async fn wait_reports_command_exit_status() {
     };
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
+}
+
+#[tokio::test]
+async fn input_can_target_a_window_focused_pane() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("input-window".into()),
+            window_label: Some("first".into()),
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::CreatedPane(second_window) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::Input {
+            pane: String::new(),
+            session: Some(session.clone()),
+            window: Some("first".into()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo mux-window-input-ok\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let first = created.pane_ids[0].to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(first.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("mux-window-input-ok") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "window-targeted input did not reach the first pane: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let second = second_window.pane_ids[0].to_string();
+    let Response::Capture(capture) = client
+        .request(Request::Capture {
+            pane: Some(second),
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &capture.bytes_base64,
+    )
+    .unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("mux-window-input-ok"));
 }

@@ -109,6 +109,7 @@ pub enum Request {
     Input {
         pane: String,
         session: Option<String>,
+        window: Option<String>,
         data_base64: String,
     },
     Capture {
