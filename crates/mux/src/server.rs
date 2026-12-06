@@ -540,11 +540,11 @@ async fn handle_request(
             data_base64,
         } => {
             let mut bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
-            if contains_bytes(&bytes, b"\x1b[200~") || contains_bytes(&bytes, b"\x1b[201~") {
-                bail!("paste input contains a bracketed paste control sequence");
-            }
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
             if pane.core.lock().unwrap().parser.screen().bracketed_paste() {
+                if contains_bytes(&bytes, b"\x1b[200~") || contains_bytes(&bytes, b"\x1b[201~") {
+                    bail!("paste input contains a bracketed paste control sequence");
+                }
                 let mut wrapped = Vec::with_capacity(bytes.len() + 12);
                 wrapped.extend_from_slice(b"\x1b[200~");
                 wrapped.extend_from_slice(&bytes);

@@ -297,19 +297,33 @@ async fn paste_input_uses_bracketed_paste_when_enabled() {
 }
 
 #[tokio::test]
-async fn paste_input_rejects_embedded_paste_controls() {
+async fn paste_input_rejects_embedded_paste_controls_when_enabled() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
             label: None,
             window_label: None,
-            spawn: shell_spawn(),
+            spawn: SpawnRequest {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '\\033[?2004h'; sleep 5".into(),
+                ],
+                cwd: None,
+                keep_open: false,
+                shell: None,
+                shell_none: true,
+                interactive: false,
+                env: Vec::new(),
+                label: None,
+            },
         })
         .await
         .unwrap()
     else {
         panic!("unexpected response");
     };
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         client
             .request(Request::PasteInput {
