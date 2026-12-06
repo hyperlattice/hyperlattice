@@ -61,6 +61,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let mut latest: Option<Snapshot> = None;
     let mut host_cursor_shape = None;
     let mut mouse_capture = false;
+    let mut mouse_drag_pane = None;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
@@ -68,6 +69,9 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         && let Some(snapshot) = decode_snapshot(&payload)
     {
         sync_mouse_capture(&snapshot, &mut mouse_capture)?;
+        if !mouse_capture {
+            mouse_drag_pane = None;
+        }
         draw(&snapshot, &mut host_cursor_shape)?;
         latest = Some(snapshot);
     }
@@ -127,30 +131,47 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
                         if let Some(snapshot) = latest.as_ref() {
-                            if let Some((pane, bytes)) = encode_mouse(snapshot, mouse) {
-                                if matches!(mouse.kind, MouseEventKind::Down(_))
-                                    && !snapshot.panes.iter().any(|target| {
+                            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                                mouse_drag_pane = None;
+                            }
+                            let encoded = if matches!(
+                                mouse.kind,
+                                MouseEventKind::Drag(_) | MouseEventKind::Up(_)
+                            ) && let Some(target) = mouse_drag_pane.as_ref()
+                            {
+                                encode_mouse_in_target(snapshot, mouse, target)
+                            } else {
+                                encode_mouse(snapshot, mouse)
+                            };
+                            if let Some((pane, bytes)) = encoded {
+                                if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                                    mouse_drag_pane = Some(pane.clone());
+                                    if !snapshot.panes.iter().any(|target| {
                                         target.id == pane && target.focused
-                                    })
-                                {
-                                    client
-                                        .request(Request::Focus {
-                                            session: Some(session.to_owned()),
-                                            target: pane.to_string(),
-                                        })
-                                        .await?;
+                                    }) {
+                                        client
+                                            .request(Request::Focus {
+                                                session: Some(session.to_owned()),
+                                                target: pane.to_string(),
+                                            })
+                                            .await?;
+                                    }
                                 }
                                 client.input(&pane, &bytes).await?;
                             } else if matches!(mouse.kind, MouseEventKind::Down(_))
                                 && let Some(pane) = mouse_target(snapshot, mouse.column, mouse.row)
                                 && !pane.focused
                             {
+                                mouse_drag_pane = None;
                                 client
                                     .request(Request::Focus {
                                         session: Some(session.to_owned()),
                                         target: pane.id.to_string(),
                                     })
                                     .await?;
+                            }
+                            if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                                mouse_drag_pane = None;
                             }
                         }
                     }
@@ -398,6 +419,19 @@ fn mouse_target(
 
 fn encode_mouse(snapshot: &Snapshot, event: MouseEvent) -> Option<(crate::model::PaneId, Vec<u8>)> {
     let pane = mouse_target(snapshot, event.column, event.row)?;
+    encode_mouse_in_pane(pane, event).map(|bytes| (pane.id.clone(), bytes))
+}
+
+fn encode_mouse_in_target(
+    snapshot: &Snapshot,
+    event: MouseEvent,
+    target: &crate::model::PaneId,
+) -> Option<(crate::model::PaneId, Vec<u8>)> {
+    let pane = snapshot.panes.iter().find(|pane| &pane.id == target)?;
+    encode_mouse_in_pane(pane, event).map(|bytes| (pane.id.clone(), bytes))
+}
+
+fn encode_mouse_in_pane(pane: &crate::render::SnapshotPane, event: MouseEvent) -> Option<Vec<u8>> {
     if pane.status != crate::model::PaneStatus::Running
         || pane.mouse_mode == vt100::MouseProtocolMode::None
     {
@@ -419,8 +453,10 @@ fn encode_mouse(snapshot: &Snapshot, event: MouseEvent) -> Option<(crate::model:
         _ => {}
     }
 
-    let x = event.column - pane.rect.x + 1;
-    let y = event.row - pane.rect.y + 1;
+    let max_x = pane.rect.x.saturating_add(pane.rect.cols.saturating_sub(1));
+    let max_y = pane.rect.y.saturating_add(pane.rect.rows.saturating_sub(1));
+    let x = event.column.clamp(pane.rect.x, max_x) - pane.rect.x + 1;
+    let y = event.row.clamp(pane.rect.y, max_y) - pane.rect.y + 1;
     let mut button = match event.kind {
         MouseEventKind::Down(button) | MouseEventKind::Drag(button) => mouse_button_code(button),
         MouseEventKind::Up(button) => {
@@ -463,7 +499,7 @@ fn encode_mouse(snapshot: &Snapshot, event: MouseEvent) -> Option<(crate::model:
         }
         bytes
     };
-    Some((pane.id.clone(), bytes))
+    Some(bytes)
 }
 
 fn mouse_button_code(button: MouseButton) -> u16 {
@@ -710,6 +746,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes, b"\x1b[<16;3;3m");
+
+        let target = snapshot.panes[0].id.clone();
+        let (_, bytes) = encode_mouse_in_target(
+            &snapshot,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 35,
+                row: 7,
+                modifiers: KeyModifiers::NONE,
+            },
+            &target,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"\x1b[<0;20;3m");
     }
 
     #[test]
