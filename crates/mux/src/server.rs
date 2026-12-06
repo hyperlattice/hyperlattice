@@ -220,6 +220,7 @@ struct PaneCore {
     cols: u16,
     output_bytes: u64,
     title: Option<String>,
+    formatted_rows: Option<(u64, Vec<bytes::Bytes>)>,
 }
 
 struct PaneHandle {
@@ -275,6 +276,7 @@ impl PaneHandle {
             core.rows = rows;
             core.cols = cols;
             core.parser.screen_mut().set_size(rows, cols);
+            self.dirty.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(master) = self.master.lock().unwrap().as_ref() {
             master
@@ -286,7 +288,6 @@ impl PaneHandle {
                 })
                 .map_err(|err| eyre!(err.to_string()))?;
         }
-        self.dirty.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -675,6 +676,7 @@ fn spawn_process(
             cols,
             output_bytes: 0,
             title: None,
+            formatted_rows: None,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -695,7 +697,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -706,18 +708,17 @@ fn spawn_process(
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                if let Some((rows, cols)) = resize {
+                    core.rows = rows;
+                    core.cols = cols;
+                    core.parser.screen_mut().set_size(rows, cols);
+                }
+                dirty.fetch_add(1, Ordering::Relaxed);
+                (replies, title)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
             }
-            if let Some((rows, cols)) = resize {
-                let mut core = read_core.lock().unwrap();
-                core.rows = rows;
-                core.cols = cols;
-                core.parser.screen_mut().set_size(rows, cols);
-            }
-            dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
                 state_for_read.event_for(
                     "pane_title_changed",
@@ -743,8 +744,8 @@ fn spawn_process(
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
+            exit_dirty.fetch_add(1, Ordering::Relaxed);
         }
-        exit_dirty.fetch_add(1, Ordering::Relaxed);
         exit_state.event_for(
             "pane_exited",
             Some(&exit_session),
@@ -1857,7 +1858,6 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             let inner = state.inner.read().unwrap();
             inner.panes.get(&pane_id).cloned()
         }?;
-        dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
@@ -1868,8 +1868,17 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
                 rows: area.rows,
             };
         }
-        let core = handle.core.lock().unwrap();
-        let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+        let mut core = handle.core.lock().unwrap();
+        let dirty = handle.dirty.load(Ordering::Relaxed);
+        dirty_version = dirty_version.wrapping_add(dirty);
+        let rows = match &core.formatted_rows {
+            Some((version, rows)) if *version == dirty => rows.clone(),
+            _ => {
+                let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+                core.formatted_rows = Some((dirty, rows.clone()));
+                rows
+            }
+        };
         let (cursor_row, cursor_col) = core.parser.screen().cursor_position();
         panes.push(SnapshotPane {
             id: pane_id.clone(),
