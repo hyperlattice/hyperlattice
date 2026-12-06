@@ -204,6 +204,18 @@ impl vt100::Callbacks for PaneCallbacks {
         }
     }
 
+    fn unhandled_escape(
+        &mut self,
+        _: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        final_byte: u8,
+    ) {
+        if first.is_none() && second.is_none() && final_byte == b'Z' {
+            self.replies.extend_from_slice(b"\x1b[?1;2c");
+        }
+    }
+
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = Some(title.to_vec());
     }
@@ -1901,4 +1913,16 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod decid_tests {
+    use super::PaneCallbacks;
+
+    #[test]
+    fn decid_receives_device_attributes() {
+        let mut parser = vt100::Parser::new_with_callbacks(1, 4, 0, PaneCallbacks::default());
+        parser.process(b"\x1bZ");
+        assert_eq!(parser.callbacks().replies, b"\x1b[?1;2c".to_vec());
+    }
 }
