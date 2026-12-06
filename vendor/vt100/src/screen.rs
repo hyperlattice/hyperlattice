@@ -36,6 +36,29 @@ pub enum MouseProtocolMode {
     // DecLocator,
 }
 
+/// The xterm cursor style currently in use.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum CursorStyle {
+    /// A blinking block cursor.
+    #[default]
+    BlinkingBlock,
+
+    /// A steady block cursor.
+    SteadyBlock,
+
+    /// A blinking underline cursor.
+    BlinkingUnderline,
+
+    /// A steady underline cursor.
+    SteadyUnderline,
+
+    /// A blinking bar cursor.
+    BlinkingBar,
+
+    /// A steady bar cursor.
+    SteadyBar,
+}
+
 /// The encoding to use for the enabled [`MouseProtocolMode`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum MouseProtocolEncoding {
@@ -63,6 +86,7 @@ pub struct Screen {
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
+    cursor_style: CursorStyle,
 }
 
 impl Screen {
@@ -82,6 +106,7 @@ impl Screen {
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
+            cursor_style: CursorStyle::default(),
         }
     }
 
@@ -672,6 +697,12 @@ impl Screen {
         self.mouse_protocol_encoding
     }
 
+    /// Returns the currently active cursor style.
+    #[must_use]
+    pub fn cursor_style(&self) -> CursorStyle {
+        self.cursor_style
+    }
+
     /// Returns the currently active foreground color.
     #[must_use]
     pub fn fgcolor(&self) -> crate::Color {
@@ -1141,6 +1172,19 @@ impl Screen {
     // ESC >
     pub(crate) fn deckpnm(&mut self) {
         self.clear_mode(MODE_APPLICATION_KEYPAD);
+    }
+
+    // CSI Ps SP q
+    pub(crate) fn decscusr(&mut self, style: u16) {
+        self.cursor_style = match style {
+            0 | 1 => CursorStyle::BlinkingBlock,
+            2 => CursorStyle::SteadyBlock,
+            3 => CursorStyle::BlinkingUnderline,
+            4 => CursorStyle::SteadyUnderline,
+            5 => CursorStyle::BlinkingBar,
+            6 => CursorStyle::SteadyBar,
+            _ => return,
+        };
     }
 
     // ESC M

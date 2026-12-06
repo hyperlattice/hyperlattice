@@ -29,6 +29,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = std::io::stdout().write_all(b"\x1b[0 q");
         let _ = execute!(
             std::io::stdout(),
             cursor::Show,
@@ -845,6 +846,7 @@ fn draw(snapshot: &Snapshot, host_cols: u16) -> Result<()> {
             pane.rect.x + pane.cursor_col,
             pane.rect.y + pane.cursor_row,
         )?;
+        out.write_all(&cursor_style_sequence(pane.cursor_style))?;
         out.write_all(b"\x1b[?25h")?;
     }
     out.flush()?;
@@ -867,6 +869,18 @@ fn pane_display_name(pane: &crate::render::SnapshotPane) -> Option<String> {
         (_, false) => Some(title),
         _ => None,
     }
+}
+
+fn cursor_style_sequence(style: vt100::CursorStyle) -> [u8; 5] {
+    let code = match style {
+        vt100::CursorStyle::BlinkingBlock => b'1',
+        vt100::CursorStyle::SteadyBlock => b'2',
+        vt100::CursorStyle::BlinkingUnderline => b'3',
+        vt100::CursorStyle::SteadyUnderline => b'4',
+        vt100::CursorStyle::BlinkingBar => b'5',
+        vt100::CursorStyle::SteadyBar => b'6',
+    };
+    [0x1b, b'[', code, b' ', b'q']
 }
 
 fn write_move(out: &mut impl std::io::Write, x: u16, y: u16) -> std::io::Result<()> {
@@ -1069,6 +1083,7 @@ mod tests {
             cursor_row: 0,
             cursor_col: 0,
             cursor_visible: true,
+            cursor_style: vt100::CursorStyle::default(),
             bracketed_paste: false,
             focus_events: false,
             application_cursor: false,
@@ -1131,6 +1146,18 @@ mod tests {
         assert_eq!(
             encode_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::CONTROL), false),
             Some(b"\x1b[1;5P".to_vec())
+        );
+    }
+
+    #[test]
+    fn cursor_style_sequences_use_xterm_parameters() {
+        assert_eq!(
+            cursor_style_sequence(vt100::CursorStyle::SteadyBar),
+            *b"\x1b[6 q"
+        );
+        assert_eq!(
+            cursor_style_sequence(vt100::CursorStyle::SteadyUnderline),
+            *b"\x1b[4 q"
         );
     }
 

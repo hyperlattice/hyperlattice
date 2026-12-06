@@ -1,7 +1,7 @@
 use crate::model::{PaneId, PaneStatus, Rect};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX6";
+pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX7";
 
 #[derive(Clone, Debug)]
 pub struct SnapshotPane {
@@ -12,6 +12,7 @@ pub struct SnapshotPane {
     pub cursor_row: u16,
     pub cursor_col: u16,
     pub cursor_visible: bool,
+    pub cursor_style: vt100::CursorStyle,
     pub bracketed_paste: bool,
     pub focus_events: bool,
     pub application_cursor: bool,
@@ -56,6 +57,7 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
         out.put_u16_le(pane.cursor_row);
         out.put_u16_le(pane.cursor_col);
         out.put_u8(u8::from(pane.cursor_visible));
+        out.put_u8(cursor_style_code(pane.cursor_style));
         out.put_u8(u8::from(pane.bracketed_paste));
         out.put_u8(u8::from(pane.focus_events));
         out.put_u8(u8::from(pane.application_cursor));
@@ -82,6 +84,28 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
     out.freeze()
 }
 
+fn cursor_style_code(style: vt100::CursorStyle) -> u8 {
+    match style {
+        vt100::CursorStyle::BlinkingBlock => 1,
+        vt100::CursorStyle::SteadyBlock => 2,
+        vt100::CursorStyle::BlinkingUnderline => 3,
+        vt100::CursorStyle::SteadyUnderline => 4,
+        vt100::CursorStyle::BlinkingBar => 5,
+        vt100::CursorStyle::SteadyBar => 6,
+    }
+}
+
+fn decode_cursor_style(code: u8) -> vt100::CursorStyle {
+    match code {
+        2 => vt100::CursorStyle::SteadyBlock,
+        3 => vt100::CursorStyle::BlinkingUnderline,
+        4 => vt100::CursorStyle::SteadyUnderline,
+        5 => vt100::CursorStyle::BlinkingBar,
+        6 => vt100::CursorStyle::SteadyBar,
+        _ => vt100::CursorStyle::BlinkingBlock,
+    }
+}
+
 fn put_string(out: &mut BytesMut, value: &str) {
     out.put_u16_le(value.len().min(u16::MAX as usize) as u16);
     out.extend_from_slice(&value.as_bytes()[..value.len().min(u16::MAX as usize)]);
@@ -103,10 +127,12 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     if bytes.remaining() < 4 {
         return None;
     }
-    let has_pane_names = if &bytes[..4] == SNAPSHOT_MAGIC {
-        true
+    let (has_cursor_style, has_pane_names) = if &bytes[..4] == SNAPSHOT_MAGIC {
+        (true, true)
+    } else if &bytes[..4] == b"HMX6" {
+        (false, true)
     } else if &bytes[..4] == b"HMX5" {
-        false
+        (false, false)
     } else {
         return None;
     };
@@ -126,7 +152,8 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     let mut panes = Vec::with_capacity(pane_count);
     for _ in 0..pane_count {
         let id = take_string(&mut bytes)?.parse().ok()?;
-        if bytes.remaining() < 22 {
+        let fixed_len = if has_cursor_style { 23 } else { 22 };
+        if bytes.remaining() < fixed_len {
             return None;
         }
         let rect = Rect {
@@ -144,6 +171,11 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         let cursor_row = bytes.get_u16_le();
         let cursor_col = bytes.get_u16_le();
         let cursor_visible = bytes.get_u8() != 0;
+        let cursor_style = if has_cursor_style {
+            decode_cursor_style(bytes.get_u8())
+        } else {
+            vt100::CursorStyle::default()
+        };
         let bracketed_paste = bytes.get_u8() != 0;
         let focus_events = bytes.get_u8() != 0;
         let application_cursor = bytes.get_u8() != 0;
@@ -187,6 +219,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_row,
             cursor_col,
             cursor_visible,
+            cursor_style,
             bracketed_paste,
             focus_events,
             application_cursor,
@@ -580,6 +613,7 @@ mod tests {
             cursor_row: 3,
             cursor_col: 4,
             cursor_visible: true,
+            cursor_style: vt100::CursorStyle::SteadyBar,
             bracketed_paste: true,
             focus_events: true,
             application_cursor: true,
@@ -600,6 +634,7 @@ mod tests {
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
+        assert_eq!(decoded.panes[0].cursor_style, vt100::CursorStyle::SteadyBar);
         assert!(decoded.panes[0].bracketed_paste);
         assert!(decoded.panes[0].focus_events);
         assert!(decoded.panes[0].application_cursor);
@@ -614,6 +649,59 @@ mod tests {
         assert_eq!(decoded.panes[0].label, "worker");
         assert_eq!(decoded.panes[0].title, "build output");
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+    }
+
+    #[test]
+    fn snapshot_decoder_accepts_hmx6_frames_without_cursor_styles() {
+        let pane = SnapshotPane {
+            id: PaneId::new(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                cols: 30,
+                rows: 10,
+            },
+            focused: true,
+            status: PaneStatus::Running,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            cursor_style: vt100::CursorStyle::SteadyBar,
+            bracketed_paste: false,
+            focus_events: false,
+            application_cursor: false,
+            mouse_mode: vt100::MouseProtocolMode::None,
+            mouse_encoding: vt100::MouseProtocolEncoding::Default,
+            label: "worker".into(),
+            title: "build output".into(),
+            rows: vec![Bytes::from_static(b"hello")],
+        };
+        let snapshot = Snapshot {
+            revision: 7,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![pane],
+        };
+        let mut encoded = encode_snapshot(&snapshot).to_vec();
+        let mut position = 4 + 8 + 2 + 2;
+        for _ in 0..2 {
+            let len = u16::from_le_bytes([encoded[position], encoded[position + 1]]) as usize;
+            position += 2 + len;
+        }
+        position += 2;
+        let id_len = u16::from_le_bytes([encoded[position], encoded[position + 1]]) as usize;
+        position += 2 + id_len;
+        encoded.remove(position + 15);
+        encoded[..4].copy_from_slice(b"HMX6");
+
+        let decoded = decode_snapshot(&encoded).unwrap();
+        assert_eq!(decoded.panes[0].label, "worker");
+        assert_eq!(
+            decoded.panes[0].cursor_style,
+            vt100::CursorStyle::BlinkingBlock
+        );
     }
 
     #[test]
