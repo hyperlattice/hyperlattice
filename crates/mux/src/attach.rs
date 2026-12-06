@@ -167,10 +167,10 @@ async fn handle_prefix(
         }
         KeyCode::Char('n') => focus(client, session, "next").await?,
         KeyCode::Char('p') => focus(client, session, "prev").await?,
-        KeyCode::Right => focus(client, session, "direction:right").await?,
-        KeyCode::Left => focus(client, session, "direction:left").await?,
-        KeyCode::Up => focus(client, session, "direction:up").await?,
-        KeyCode::Down => focus(client, session, "direction:down").await?,
+        KeyCode::Right => focus_direction(client, session, "right", Some("next")).await?,
+        KeyCode::Left => focus_direction(client, session, "left", Some("prev")).await?,
+        KeyCode::Up => focus_direction(client, session, "up", None).await?,
+        KeyCode::Down => focus_direction(client, session, "down", None).await?,
         KeyCode::Char(';') => focus(client, session, "last-pane").await?,
         KeyCode::Char('z') => {
             client
@@ -197,6 +197,25 @@ async fn handle_prefix(
         _ => {}
     }
     Ok(false)
+}
+
+async fn focus_direction(
+    client: &Arc<MuxClient>,
+    session: &str,
+    direction: &str,
+    fallback: Option<&str>,
+) -> Result<()> {
+    let namespaced = format!("direction:{direction}");
+    match focus(client, session, &namespaced).await {
+        Err(error) if error.to_string().starts_with("pane not found:") => {
+            if let Some(fallback) = fallback {
+                focus(client, session, fallback).await
+            } else {
+                Ok(())
+            }
+        }
+        result => result,
+    }
 }
 
 async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<()> {
