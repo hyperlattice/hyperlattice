@@ -4,6 +4,7 @@ use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
+use crate::service;
 use crate::wire::{Request, Response, ServerMetrics, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
@@ -319,7 +320,19 @@ pub enum ServerCommand {
         #[arg(long, conflicts_with = "json")]
         prometheus: bool,
     },
+    #[command(about = "Install or manage the mux server as a login service")]
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
     Stop,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    Install,
+    Uninstall,
+    Status,
 }
 
 pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
@@ -353,6 +366,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
     ) {
         start_detached(&root).await?;
         return Ok(());
+    }
+    if let MuxCommand::Server {
+        command: ServerCommand::Service { command },
+    } = command
+    {
+        return service_command(&root, command).await;
     }
     let autostart = !matches!(
         command,
@@ -934,13 +953,35 @@ fn print_created(response: Response, json: bool) -> Result<()> {
     Ok(())
 }
 
+async fn service_command(root: &Path, command: ServiceCommand) -> Result<()> {
+    match command {
+        ServiceCommand::Install => {
+            if let Ok(client) = MuxClient::connect_root(root, false).await {
+                let _ = client.request(Request::ServerStop).await;
+                for _ in 0..20 {
+                    if read_server_file(root).is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            println!("{}", service::install(root)?);
+        }
+        ServiceCommand::Uninstall => println!("{}", service::uninstall(root)?),
+        ServiceCommand::Status => println!("{}", service::status()?),
+    }
+    Ok(())
+}
+
 async fn server_command(
     client: &Arc<MuxClient>,
     root: &Path,
     command: ServerCommand,
 ) -> Result<()> {
     match command {
-        ServerCommand::Run { .. } | ServerCommand::Start => unreachable!(),
+        ServerCommand::Run { .. } | ServerCommand::Start | ServerCommand::Service { .. } => {
+            unreachable!()
+        }
         ServerCommand::Status { json } => {
             let file = read_server_file(root);
             let status = client.request(Request::ServerStatus).await;
