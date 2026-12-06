@@ -1084,7 +1084,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     let stores = live::history_stores(paths.data.clone(), adopt_defaults);
                     history::scan_cached(&stores, &paths.data.join("history-scan"))
                         .into_iter()
-                        .filter(|found| matches!(found.source, history::Source::Codex(_)))
+                        .filter(|found| {
+                            matches!(
+                                found.source,
+                                history::Source::Codex(_) | history::Source::Claude(_)
+                            )
+                        })
                         .map(|found| (found.session_id(), found.source))
                         .collect()
                 } else {
@@ -1309,8 +1314,12 @@ async fn run_cli(args: Args) -> Result<()> {
             let stream_source = if matches!(format, export::ExportFormat::Jsonl)
                 && matches!(args.engine, EngineKind::Live)
             {
-                find_history_source(&paths, adopt_defaults, meta.id)
-                    .filter(|source| matches!(source, history::Source::Codex(_)))
+                find_history_source(&paths, adopt_defaults, meta.id).filter(|source| {
+                    matches!(
+                        source,
+                        history::Source::Codex(_) | history::Source::Claude(_)
+                    )
+                })
             } else {
                 None
             };

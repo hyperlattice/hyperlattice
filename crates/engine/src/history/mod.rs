@@ -588,7 +588,11 @@ pub fn stream_complete_without_tool_outputs(
             codex::stream_light_complete(path, sink)?;
             Ok(true)
         }
-        Source::Claude(_) | Source::Devin { .. } => Ok(false),
+        Source::Claude(path) => {
+            claude::stream_light_complete(path, sink)?;
+            Ok(true)
+        }
+        Source::Devin { .. } => Ok(false),
     }
 }
 
@@ -2071,6 +2075,136 @@ impl Builder {
             self.events.push(AgentEvent::TurnEnded(StopReason::EndTurn));
         }
         self.events
+    }
+}
+
+pub(super) trait EventBuilder {
+    fn user(&mut self, text: &str) -> Result<(), StreamHistoryError>;
+    fn assistant(&mut self, text: &str) -> Result<(), StreamHistoryError>;
+    fn thought(&mut self, text: &str) -> Result<(), StreamHistoryError>;
+    fn tool(&mut self, id: &str, name: &str, input: &Value) -> Result<(), StreamHistoryError>;
+    fn output_clipped(&mut self, id: &str, output: String) -> Result<(), StreamHistoryError>;
+}
+
+impl EventBuilder for Builder {
+    fn user(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        Builder::user(self, text);
+        Ok(())
+    }
+
+    fn assistant(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        Builder::assistant(self, text);
+        Ok(())
+    }
+
+    fn thought(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        Builder::thought(self, text);
+        Ok(())
+    }
+
+    fn tool(&mut self, id: &str, name: &str, input: &Value) -> Result<(), StreamHistoryError> {
+        Builder::tool(self, id, name, input);
+        Ok(())
+    }
+
+    fn output_clipped(&mut self, id: &str, output: String) -> Result<(), StreamHistoryError> {
+        Builder::output_clipped(self, id, output);
+        Ok(())
+    }
+}
+
+struct StreamingBuilder<F>
+where
+    F: FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+{
+    sink: F,
+    open_turn: bool,
+    last_text: bool,
+}
+
+impl<F> StreamingBuilder<F>
+where
+    F: FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+{
+    fn new(sink: F) -> Self {
+        Self {
+            sink,
+            open_turn: false,
+            last_text: false,
+        }
+    }
+
+    fn emit(&mut self, event: AgentEvent) -> Result<(), StreamHistoryError> {
+        self.last_text = matches!(event, AgentEvent::TextDelta(_));
+        (self.sink)(event)
+    }
+
+    fn finish(mut self) -> Result<(), StreamHistoryError> {
+        if self.open_turn {
+            self.emit(AgentEvent::TurnEnded(StopReason::EndTurn))?;
+        }
+        Ok(())
+    }
+}
+
+impl<F> EventBuilder for StreamingBuilder<F>
+where
+    F: FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+{
+    fn user(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        let Some(text) = user_text(text) else {
+            return Ok(());
+        };
+        if self.open_turn {
+            self.emit(AgentEvent::TurnEnded(StopReason::EndTurn))?;
+        }
+        self.emit(AgentEvent::UserMessage(text))?;
+        self.open_turn = true;
+        Ok(())
+    }
+
+    fn assistant(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let text = if self.last_text {
+            format!("\n\n{text}")
+        } else {
+            text.to_owned()
+        };
+        self.emit(AgentEvent::TextDelta(text))
+    }
+
+    fn thought(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        let text = text.replace("**", "");
+        let text = text.trim();
+        if !text.is_empty() {
+            self.emit(AgentEvent::ThoughtDelta(clip(text, MAX_OUTPUT)))?;
+        }
+        Ok(())
+    }
+
+    fn tool(&mut self, id: &str, name: &str, input: &Value) -> Result<(), StreamHistoryError> {
+        self.emit(AgentEvent::ToolCall(ToolCall {
+            id: ToolCallId::new(id),
+            kind: tool_kind(name),
+            title: tool_title(name, input),
+            status: ToolStatus::Completed,
+            content: Vec::new(),
+        }))
+    }
+
+    fn output_clipped(&mut self, id: &str, output: String) -> Result<(), StreamHistoryError> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        self.emit(AgentEvent::ToolUpdate(ToolUpdate {
+            id: ToolCallId::new(id),
+            status: None,
+            title: None,
+            content: Some(vec![ToolContent::Text(output)]),
+        }))
     }
 }
 

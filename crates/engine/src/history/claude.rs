@@ -1,7 +1,9 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source,
-    contains_any_marker, lines, parallel_filter_map, scan_header, tail_values, text_of, title_from,
+    AccountRef, Builder, EventBuilder, FileFingerprint, Found, HeaderScanCache, OutputText, Source,
+    StreamHistoryError, StreamingBuilder, contains_any_marker, lines, parallel_filter_map,
+    scan_header, tail_values, text_of, title_from,
 };
+use hl_core::AgentEvent;
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
@@ -152,63 +154,98 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     ))
 }
 
+fn apply_record(
+    builder: &mut impl EventBuilder,
+    mut entry: Record,
+) -> Result<(), StreamHistoryError> {
+    if entry.sidechain || entry.meta {
+        return Ok(());
+    }
+    match entry.kind.as_deref() {
+        Some("user") => {
+            if let Content::Blocks(blocks) = &entry.content {
+                let text = blocks
+                    .iter()
+                    .filter(|block| block.kind.as_deref() == Some("text"))
+                    .filter_map(|block| block.text.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let blocks = std::mem::take(&mut entry.content);
+                if let Content::Blocks(blocks) = blocks {
+                    for block in blocks {
+                        if block.kind.as_deref() == Some("tool_result") {
+                            builder.output_clipped(
+                                block.tool_use_id.as_deref().unwrap_or_default(),
+                                block.output.0,
+                            )?;
+                        }
+                    }
+                }
+                builder.user(&text)?;
+            } else if let Content::Scalar(text) = &entry.content {
+                builder.user(text)?;
+            }
+        }
+        Some("assistant") => {
+            if let Content::Blocks(blocks) = &entry.content {
+                for block in blocks {
+                    match block.kind.as_deref() {
+                        Some("text") => {
+                            builder.assistant(block.text.as_deref().unwrap_or_default())?
+                        }
+                        Some("thinking") => {
+                            builder.thought(block.thinking.as_deref().unwrap_or_default())?
+                        }
+                        Some("tool_use") => builder.tool(
+                            block.id.as_deref().unwrap_or_default(),
+                            block.name.as_deref().unwrap_or("tool"),
+                            &block.input,
+                        )?,
+                        _ => {}
+                    }
+                }
+            } else if let Content::Scalar(text) = &entry.content {
+                builder.assistant(text)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
     let mut builder = Builder::default();
-    for mut entry in entries {
-        if entry.sidechain || entry.meta {
-            continue;
-        }
-        match entry.kind.as_deref() {
-            Some("user") => {
-                if let Content::Blocks(blocks) = &entry.content {
-                    let text = blocks
-                        .iter()
-                        .filter(|block| block.kind.as_deref() == Some("text"))
-                        .filter_map(|block| block.text.as_deref())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let blocks = std::mem::take(&mut entry.content);
-                    if let Content::Blocks(blocks) = blocks {
-                        for block in blocks {
-                            if block.kind.as_deref() == Some("tool_result") {
-                                builder.output_clipped(
-                                    block.tool_use_id.as_deref().unwrap_or_default(),
-                                    block.output.0,
-                                );
-                            }
-                        }
-                    }
-                    builder.user(&text);
-                } else if let Content::Scalar(text) = &entry.content {
-                    builder.user(text);
-                }
-            }
-            Some("assistant") => {
-                if let Content::Blocks(blocks) = &entry.content {
-                    for block in blocks {
-                        match block.kind.as_deref() {
-                            Some("text") => {
-                                builder.assistant(block.text.as_deref().unwrap_or_default())
-                            }
-                            Some("thinking") => {
-                                builder.thought(block.thinking.as_deref().unwrap_or_default())
-                            }
-                            Some("tool_use") => builder.tool(
-                                block.id.as_deref().unwrap_or_default(),
-                                block.name.as_deref().unwrap_or("tool"),
-                                &block.input,
-                            ),
-                            _ => {}
-                        }
-                    }
-                } else if let Content::Scalar(text) = &entry.content {
-                    builder.assistant(text);
-                }
-            }
-            _ => {}
-        }
+    for entry in entries {
+        let _ = apply_record(&mut builder, entry);
     }
     builder
+}
+
+pub(super) fn stream_light_complete(
+    path: &Path,
+    sink: impl FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+) -> Result<(), StreamHistoryError> {
+    stream_build(
+        super::lines_transformed::<LightRecord>(
+            path,
+            &["\"user\"", "\"assistant\""],
+            super::strip_light_outputs,
+        )
+        .map_err(StreamHistoryError::Message)?
+        .map(|record| record.0),
+        sink,
+    )
+}
+
+fn stream_build(
+    entries: impl IntoIterator<Item = Record>,
+    sink: impl FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+) -> Result<(), StreamHistoryError> {
+    let mut builder = StreamingBuilder::new(sink);
+    for entry in entries {
+        apply_record(&mut builder, entry)?;
+    }
+    builder.finish()
 }
 
 #[derive(Default)]
@@ -700,5 +737,28 @@ mod tests {
         );
         assert!(matches!(events[3], AgentEvent::ToolUpdate(_)));
         assert_eq!(events.len(), 5);
+    }
+
+    #[test]
+    fn streamed_light_history_matches_buffered_events() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            [
+                r#"{"type":"user","message":{"role":"user","content":"question"}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"thinking","thinking":"reasoning"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"output"}]}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let expected = load_light_complete(file.path()).unwrap().finish_unbounded();
+        let mut streamed = Vec::new();
+        stream_light_complete(file.path(), |event| {
+            streamed.push(event);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(streamed, expected);
     }
 }
