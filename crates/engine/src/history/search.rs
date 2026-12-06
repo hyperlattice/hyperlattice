@@ -69,6 +69,11 @@ impl Text {
     fn len(&self) -> usize {
         self.original.len()
     }
+
+    fn compact(&mut self) {
+        self.original.shrink_to_fit();
+        self.folded.shrink_to_fit();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +254,8 @@ fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
             if let Ok(builder) = devin::load(db, id) {
                 push_events(&mut doc.committed, &builder.events);
             }
+            doc.committed.compact();
+            doc.pending.compact();
             doc
         }
         Source::Codex(path) | Source::Claude(path) => {
@@ -262,6 +269,8 @@ fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
                     let (committed, pending, consumed) = index_lines(&found.source, &bytes);
                     doc.committed = committed;
                     doc.pending = pending;
+                    doc.committed.compact();
+                    doc.pending.compact();
                     let offset = consumed as u64;
                     doc.revision = Revision::File {
                         fingerprint,
