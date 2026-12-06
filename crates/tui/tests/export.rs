@@ -456,3 +456,56 @@ fn exports_and_search_include_early_turns_from_long_live_transcripts() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
 }
+
+#[test]
+fn export_can_write_gzip_compressed_transcripts() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let session = "00000000-0000-0000-0000-000000000c02";
+    let output_path = dir.path().join("transcript.md.gz");
+    let output = export(
+        dir.path(),
+        &[session, output_path.to_str().unwrap(), "--compress"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let compressed = std::fs::read(&output_path).unwrap();
+    assert_eq!(&compressed[..2], b"\x1f\x8b");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(text.contains("split the db module"), "{text}");
+}
+
+#[test]
+fn export_all_compresses_files_and_reports_actual_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("compressed-backups");
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &["--json", "--compress", "--limit", "1"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let row: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(row["compressed"], true);
+    let path = row["path"].as_str().unwrap();
+    assert!(path.ends_with(".md.gz"), "{path}");
+    let bytes = std::fs::metadata(path).unwrap().len();
+    assert_eq!(row["bytes"].as_u64().unwrap(), bytes);
+}
+
+#[test]
+fn export_all_filters_bounded_time_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("window-backups");
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &["--json", "--since", "2h", "--before", "30m"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("refactor-db"), "{stdout}");
+}
