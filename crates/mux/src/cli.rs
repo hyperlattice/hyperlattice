@@ -98,6 +98,8 @@ pub enum MuxCommand {
         target: Option<String>,
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(long, help = "Clear every pane, optionally limited by --session")]
+        all: bool,
     },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
@@ -499,13 +501,40 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
         }
-        MuxCommand::ClearHistory { target, session } => {
-            client
-                .request(Request::ClearScrollback {
-                    pane: target,
-                    session,
-                })
-                .await?;
+        MuxCommand::ClearHistory {
+            target,
+            session,
+            all,
+        } => {
+            if all && target.is_some() {
+                bail!("choose only one of a pane target and --all");
+            }
+            if all {
+                let Response::Panes(panes) = client
+                    .request(Request::ListPanes {
+                        session: session.clone(),
+                    })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                for pane in &panes {
+                    client
+                        .request(Request::ClearScrollback {
+                            pane: Some(pane.id.to_string()),
+                            session: None,
+                        })
+                        .await?;
+                }
+                println!("cleared {} panes", panes.len());
+            } else {
+                client
+                    .request(Request::ClearScrollback {
+                        pane: target,
+                        session,
+                    })
+                    .await?;
+            }
         }
         MuxCommand::Kill { sessions } => {
             client
