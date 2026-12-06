@@ -352,7 +352,8 @@ async fn event_loop(
         }
         for effect in effects {
             let failure = match effect {
-                Effect::Alert => write!(io::stdout(), "\x07")
+                Effect::Alert => io::stdout()
+                    .write_all(attention_alert_bytes())
                     .and_then(|()| io::stdout().flush())
                     .err()
                     .map(|error| error.to_string()),
@@ -1528,6 +1529,14 @@ async fn hand_off(
         )),
         Err(error) => Err(format!("Could not start {}: {error}", launch.program)),
     }
+}
+
+fn attention_alert_bytes() -> &'static [u8] {
+    // Keep the terminal bell for every terminal, then emit the two common
+    // terminal-native desktop notification forms. Unsupported terminals ignore
+    // these OSC payloads silently, while supported terminals surface attention
+    // even when Hyperlattice is behind another workspace or window.
+    b"\x07\x1b]9;Hyperlattice needs attention\x07\x1b]777;notify;Hyperlattice;Attention needed\x07"
 }
 
 fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<EngineEvent> {
@@ -3152,5 +3161,16 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         result.unwrap();
         assert!(std::fs::read_to_string(&target).unwrap().contains("ctrl+x"));
+    }
+}
+
+#[cfg(test)]
+mod attention_alert_tests {
+    #[test]
+    fn attention_alerts_include_bell_and_desktop_notification_sequences() {
+        let bytes = super::attention_alert_bytes();
+        assert!(bytes.starts_with(b"\x07"));
+        assert!(bytes.windows(4).any(|window| window == b"\x1b]9;"));
+        assert!(bytes.windows(5).any(|window| window == b"\x1b]777"));
     }
 }
