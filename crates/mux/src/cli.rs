@@ -475,17 +475,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             window,
             all,
         } => {
+            let panes = input_panes(&client, block, session.clone(), window, all).await?;
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
-                input(
-                    &client,
-                    block.clone(),
-                    session.clone(),
-                    window.clone(),
-                    all,
-                    &bytes,
-                )
-                .await?;
+                send_input(&client, &panes, session.clone(), &bytes).await?;
             }
         }
         MuxCommand::Capture {
@@ -681,6 +674,17 @@ async fn input(
     all: bool,
     bytes: &[u8],
 ) -> Result<()> {
+    let panes = input_panes(client, block, session.clone(), window, all).await?;
+    send_input(client, &panes, session, bytes).await
+}
+
+async fn input_panes(
+    client: &Arc<MuxClient>,
+    block: Option<String>,
+    session: Option<String>,
+    window: Option<String>,
+    all: bool,
+) -> Result<Vec<String>> {
     let panes = if all {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
@@ -724,10 +728,19 @@ async fn input(
     if panes.is_empty() {
         bail!("no running mux panes matched the input target");
     }
+    Ok(panes)
+}
+
+async fn send_input(
+    client: &Arc<MuxClient>,
+    panes: &[String],
+    session: Option<String>,
+    bytes: &[u8],
+) -> Result<()> {
     for pane in panes {
         client
             .request(Request::Input {
-                pane,
+                pane: pane.clone(),
                 session: session.clone(),
                 data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             })
