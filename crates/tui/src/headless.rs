@@ -148,12 +148,12 @@ pub fn emit_result(
 const MAX_CONTEXT_CHARS: usize = 12_000;
 const MAX_CONTEXT_ENTRY_CHARS: usize = 2_000;
 
-fn clip_context_text(text: &str, max_chars: usize) -> String {
+fn clip_context_text(text: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
     if text.chars().count() <= max_chars {
-        return text.trim().to_owned();
+        return std::borrow::Cow::Borrowed(text.trim());
     }
     let clipped: String = text.chars().take(max_chars).collect();
-    format!("{}…", clipped.trim_end())
+    std::borrow::Cow::Owned(format!("{}…", clipped.trim_end()))
 }
 
 fn push_assistant_context(entries: &mut Vec<String>, assistant: &mut String) {
@@ -216,16 +216,16 @@ fn context_excerpt(events: &[AgentEvent], max_chars: usize, query: Option<&str>)
     }
     let mut selected = Vec::new();
     let mut used = 0;
-    for entry in entries.iter().rev() {
+    for entry in entries.into_iter().rev() {
         let extra = entry.len() + 2;
         if !selected.is_empty() && used + extra > max_chars {
             break;
         }
         if selected.is_empty() && entry.len() > max_chars {
-            selected.push(clip_context_text(entry, max_chars));
+            selected.push(clip_context_text(&entry, max_chars).into_owned());
             break;
         }
-        selected.push(entry.clone());
+        selected.push(entry);
         used += extra;
         if used >= max_chars {
             break;
@@ -290,8 +290,8 @@ fn load_context_cache(
     max_chars: usize,
     query: Option<&str>,
 ) -> Option<String> {
-    let bytes = std::fs::read(context_cache_path(data, meta.id, max_chars, query)).ok()?;
-    let entry: ContextCacheEntry = serde_json::from_slice(&bytes).ok()?;
+    let file = std::fs::File::open(context_cache_path(data, meta.id, max_chars, query)).ok()?;
+    let entry: ContextCacheEntry = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
     if entry.version == CONTEXT_CACHE_VERSION
         && entry.session == meta.id
         && entry.updated_at == meta.updated_at
@@ -318,13 +318,22 @@ fn store_context_cache(
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    let entry = ContextCacheEntry {
+    #[derive(Serialize)]
+    struct ContextCacheEntryRef<'a> {
+        version: u8,
+        session: SessionId,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        max_chars: usize,
+        query: Option<&'a str>,
+        excerpt: &'a str,
+    }
+    let entry = ContextCacheEntryRef {
         version: CONTEXT_CACHE_VERSION,
         session: meta.id,
         updated_at: meta.updated_at,
         max_chars,
-        query: query.map(str::to_owned),
-        excerpt: excerpt.to_owned(),
+        query,
+        excerpt,
     };
     let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
         return;
