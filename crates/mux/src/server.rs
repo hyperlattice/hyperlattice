@@ -15,6 +15,7 @@ use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::hash::{Hash as _, Hasher as _};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -2040,16 +2041,19 @@ fn snapshot_version(state: &Arc<ServerState>, session_id: &SessionId) -> Option<
     let inner = state.inner.read().unwrap();
     let session = inner.sessions.get(session_id)?;
     let window = session.windows.get(session.active_window)?;
-    let mut version = session.revision;
     let mut missing = false;
+    let mut version = std::collections::hash_map::DefaultHasher::new();
+    session.revision.hash(&mut version);
+    window.id.hash(&mut version);
     window.layout.for_each_pane(|pane_id| {
+        pane_id.hash(&mut version);
         if let Some(handle) = inner.panes.get(pane_id) {
-            version = version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+            handle.dirty.load(Ordering::Relaxed).hash(&mut version);
         } else {
             missing = true;
         }
     });
-    (!missing).then_some(version)
+    (!missing).then(|| version.finish())
 }
 
 fn encoded_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Bytes)> {
