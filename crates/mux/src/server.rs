@@ -233,6 +233,19 @@ fn osc7_working_directory(uri: &[u8]) -> Option<String> {
         }
     }
     let path = String::from_utf8(decoded).ok()?;
+    if path.bytes().any(|byte| byte < 0x20 || byte == 0x7f) || path.starts_with("//") {
+        return None;
+    }
+    if cfg!(windows) {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return Some(path[1..].to_owned());
+        }
+    }
     path.starts_with('/').then_some(path)
 }
 
@@ -267,10 +280,19 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        if let [b"7", uri] = params
-            && let Some(cwd) = osc7_working_directory(uri)
+        if let [b"7", uri_parts @ ..] = params
+            && !uri_parts.is_empty()
         {
-            self.cwd = Some(cwd);
+            let mut uri = Vec::new();
+            for (index, part) in uri_parts.iter().enumerate() {
+                if index != 0 {
+                    uri.push(b';');
+                }
+                uri.extend_from_slice(part);
+            }
+            if let Some(cwd) = osc7_working_directory(&uri) {
+                self.cwd = Some(cwd);
+            }
         }
     }
 }
@@ -1160,7 +1182,17 @@ fn creation_cwd(
     let inner = state.inner.read().unwrap();
     let session = inner.sessions.get(session_id)?;
     let anchor = if let Some(target) = anchor_target {
-        PaneId::from_str_lenient(target)
+        inner
+            .panes
+            .values()
+            .find(|pane| {
+                pane.session == *session_id
+                    && (pane.id.as_str() == target
+                        || pane.label.read().unwrap().as_deref() == Some(target)
+                        || matches_id(pane.id.as_str(), target))
+            })?
+            .id
+            .clone()
     } else {
         let window_index = resolve_window_in(session, window_target).ok()?;
         session.windows.get(window_index)?.focused.clone()
