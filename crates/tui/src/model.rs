@@ -316,39 +316,45 @@ impl Model {
                             | crate::transcript::Item::StatusNote(_)
                     )
                 };
-                let merged = match self.transcripts.get(&session) {
-                    None => Some(transcript),
-                    Some(existing) => {
-                        let existing_provider: Vec<_> = existing
-                            .items
-                            .iter()
-                            .filter(|item| !local_overlay(item))
-                            .collect();
-                        let history_provider: Vec<_> = transcript
-                            .items
-                            .iter()
-                            .filter(|item| !local_overlay(item))
-                            .collect();
-                        if existing_provider.len() <= history_provider.len()
-                            && existing_provider
-                                .iter()
-                                .zip(&history_provider)
-                                .all(|(existing, history)| *existing == *history)
-                        {
-                            let mut merged = existing.clone();
-                            merged.extend_items(
-                                history_provider[existing_provider.len()..]
-                                    .iter()
-                                    .map(|item| (*item).clone()),
-                            );
-                            Some(merged)
-                        } else {
-                            None
+                let mut replace = false;
+                let mut extension = None;
+                if let Some(existing) = self.transcripts.get(&session) {
+                    let mut existing_provider =
+                        existing.items.iter().filter(|item| !local_overlay(item));
+                    let mut history_provider =
+                        transcript.items.iter().filter(|item| !local_overlay(item));
+                    let mut prefix_len = 0;
+                    let mut is_prefix = true;
+                    loop {
+                        match (existing_provider.next(), history_provider.next()) {
+                            (Some(existing), Some(history)) if existing == history => {
+                                prefix_len += 1;
+                            }
+                            (None, _) => break,
+                            _ => {
+                                is_prefix = false;
+                                break;
+                            }
                         }
                     }
-                };
-                if let Some(transcript) = merged {
+                    if is_prefix {
+                        extension = Some(prefix_len);
+                    }
+                } else {
+                    replace = true;
+                }
+                if replace {
                     self.transcripts.insert(session, transcript);
+                } else if let Some(skip) = extension
+                    && let Some(existing) = self.transcripts.get_mut(&session)
+                {
+                    existing.extend_items(
+                        transcript
+                            .items
+                            .into_iter()
+                            .filter(|item| !local_overlay(item))
+                            .skip(skip),
+                    );
                 }
                 self.refresh_attention(session);
             }
