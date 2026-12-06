@@ -403,6 +403,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         &wire::HelloOk {
             protocol: crate::model::PROTOCOL_VERSION,
             server: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec!["attach_create".into()],
         },
     )?;
     wire::write_frame(&mut writer, &ok).await?;
@@ -904,15 +905,27 @@ fn matches_id(id: &str, target: &str) -> bool {
             .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
 }
 
-fn resolve_named_session(inner: &Inner, target: &str) -> Result<Option<SessionId>> {
+fn exact_named_session(inner: &Inner, target: &str) -> Result<Option<SessionId>> {
     let matches: Vec<_> = inner
         .sessions
         .values()
-        .filter(|session| {
-            session.id.as_str() == target
-                || session.label.as_deref() == Some(target)
-                || matches_id(session.id.as_str(), target)
-        })
+        .filter(|session| session.id.as_str() == target || session.label.as_deref() == Some(target))
+        .collect();
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches[0].id.clone())),
+        _ => Err(eyre!("session target is ambiguous: {target}")),
+    }
+}
+
+fn resolve_named_session(inner: &Inner, target: &str) -> Result<Option<SessionId>> {
+    if let Some(exact) = exact_named_session(inner, target)? {
+        return Ok(Some(exact));
+    }
+    let matches: Vec<_> = inner
+        .sessions
+        .values()
+        .filter(|session| matches_id(session.id.as_str(), target))
         .collect();
     match matches.len() {
         0 => Ok(None),
@@ -1577,7 +1590,7 @@ fn attach_or_create(
         let _creation = state.session_creation.lock().unwrap();
         let exists = {
             let inner = state.inner.read().unwrap();
-            resolve_named_session(&inner, target)?
+            exact_named_session(&inner, target)?
         };
         if exists.is_none() {
             new_session(

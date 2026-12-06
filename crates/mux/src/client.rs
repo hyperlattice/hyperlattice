@@ -17,6 +17,7 @@ pub struct MuxClient {
     next: AtomicU64,
     events: broadcast::Sender<Event>,
     snapshots: watch::Sender<Option<Bytes>>,
+    attach_create_supported: bool,
     _read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -51,6 +52,11 @@ impl MuxClient {
         if hello.kind != wire::FRAME_HELLO_OK {
             bail!("mux server rejected the handshake");
         }
+        let hello_ok: wire::HelloOk = hello.parse_json()?;
+        let attach_create_supported = hello_ok
+            .capabilities
+            .iter()
+            .any(|capability| capability == "attach_create");
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
         let (snapshots, _) = watch::channel(None);
@@ -98,6 +104,7 @@ impl MuxClient {
             next: AtomicU64::new(1),
             events,
             snapshots,
+            attach_create_supported,
             _read_task: read_task,
         })
     }
@@ -115,6 +122,10 @@ impl MuxClient {
             .await
             .map_err(|_| eyre!("mux response task stopped"))?
             .map_err(|error| eyre!(error))
+    }
+
+    pub fn supports_attach_create(&self) -> bool {
+        self.attach_create_supported
     }
 
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {

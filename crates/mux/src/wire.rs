@@ -28,6 +28,8 @@ pub struct Hello {
 pub struct HelloOk {
     pub protocol: u16,
     pub server: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

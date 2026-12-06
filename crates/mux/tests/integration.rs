@@ -250,3 +250,48 @@ async fn attach_can_create_a_missing_session_once() {
         1
     );
 }
+
+#[tokio::test]
+async fn attach_create_treats_id_fragments_as_new_names() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(existing) = client
+        .request(Request::NewSession {
+            label: Some("existing".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let fragment = existing.session_id.short().to_owned();
+    let Response::Attach(accepted) = client
+        .request(Request::Attach {
+            session: fragment.clone(),
+            rows: 24,
+            cols: 80,
+            create: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_ne!(accepted.session, existing.session_id);
+    let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert!(
+        sessions
+            .iter()
+            .any(|session| session.label.as_deref() == Some(fragment.as_str()))
+    );
+}
+
+#[test]
+fn hello_ok_capabilities_default_for_older_servers() {
+    let hello: hl_mux::wire::HelloOk =
+        serde_json::from_str(r#"{"protocol":1,"server":"0.1.0"}"#).unwrap();
+    assert!(hello.capabilities.is_empty());
+}

@@ -33,6 +33,34 @@ impl Drop for TerminalGuard {
     }
 }
 
+async fn ensure_session_without_server_create(client: &MuxClient, target: &str) -> Result<String> {
+    let Response::Sessions(sessions) = client.request(Request::ListSessions).await? else {
+        bail!("unexpected mux response");
+    };
+    let exact: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.id.as_str() == target || session.label.as_deref() == Some(target))
+        .map(|session| session.id.as_str().to_owned())
+        .collect();
+    if exact.len() > 1 {
+        bail!("session target is ambiguous: {target}");
+    }
+    if let Some(existing) = exact.into_iter().next() {
+        return Ok(existing);
+    }
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some(target.to_owned()),
+            window_label: None,
+            spawn: SpawnRequest::default(),
+        })
+        .await?
+    else {
+        bail!("unexpected mux response");
+    };
+    Ok(created.session_id.to_string())
+}
+
 pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdin())
         || !std::io::IsTerminal::is_terminal(&std::io::stdout())
@@ -41,12 +69,18 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Resu
     }
     let (cols, rows) = terminal::size()?;
     let workspace_rows = rows.saturating_sub(1).max(1);
+    let server_create = create && client.supports_attach_create();
+    let session = if create && !server_create {
+        ensure_session_without_server_create(&client, session).await?
+    } else {
+        session.to_owned()
+    };
     let response = client
         .request(Request::Attach {
-            session: session.to_owned(),
+            session: session.clone(),
             rows: workspace_rows,
             cols,
-            create,
+            create: server_create,
         })
         .await?;
     let Response::Attach(_) = response else {
@@ -85,7 +119,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Resu
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest).await? {
+                            if handle_prefix(&client, &session, key, &latest).await? {
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
@@ -100,7 +134,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Resu
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
                         let client = Arc::clone(&client);
-                        let session = session.to_owned();
+                        let session = session.clone();
                         tokio::spawn(async move {
                             let _ = client
                                 .request(Request::AttachResize {
