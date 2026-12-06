@@ -160,6 +160,15 @@ enum CliCommand {
         #[arg(long, help = "Maximum number of sessions to print")]
         limit: Option<usize>,
     },
+    #[command(about = "Summarize session activity across accounts and projects")]
+    Stats {
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+        #[arg(long, help = "Only include sessions for an account or provider")]
+        account: Option<String>,
+        #[arg(long, help = "Only include sessions for a project name, id, or folder")]
+        project: Option<String>,
+    },
     #[command(about = "Check this machine, install steps, and connect a first account")]
     Setup {
         #[arg(long, help = "Print diagnostics without prompting")]
@@ -382,6 +391,12 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
     })
 }
 
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '\u{fffd}' } else { ch })
+        .collect()
+}
+
 async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -529,9 +544,11 @@ async fn run_cli(args: Args) -> Result<()> {
             let project_matches = |project: &hl_core::Project, wanted: &str| {
                 project.id.to_string().eq_ignore_ascii_case(wanted)
                     || project.name.eq_ignore_ascii_case(wanted)
-                    || wanted_project_path
-                        .as_ref()
-                        .is_some_and(|path| project.root == *path)
+                    || wanted_project_path.as_ref().is_some_and(|path| {
+                        std::fs::canonicalize(&project.root)
+                            .unwrap_or_else(|_| project.root.clone())
+                            == *path
+                    })
             };
             if let Some(wanted) = &wanted_project
                 && !snapshot
@@ -659,6 +676,196 @@ async fn run_cli(args: Args) -> Result<()> {
                         account.map_or_else(|| "unknown".into(), |account| account.slug()),
                         session.title
                     )?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        Some(CliCommand::Stats {
+            json,
+            account,
+            project,
+        }) => {
+            for (flag, value) in [("--account", &account), ("--project", &project)] {
+                if value
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    bail!("{flag} cannot be empty");
+                }
+            }
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_lowercase);
+            let account_matches = |account: &hl_core::Account| {
+                wanted.as_ref().is_none_or(|wanted| {
+                    account.slug() == *wanted
+                        || account.display_name().eq_ignore_ascii_case(wanted)
+                        || account.provider.slug() == *wanted
+                })
+            };
+            if wanted.is_some() && !snapshot.accounts.iter().any(&account_matches) {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let wanted_project = project
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_owned);
+            let wanted_project_path = wanted_project
+                .as_deref()
+                .and_then(|requested| std::fs::canonicalize(requested).ok());
+            let project_matches = |project: &hl_core::Project, wanted: &str| {
+                project.id.to_string().eq_ignore_ascii_case(wanted)
+                    || project.name.eq_ignore_ascii_case(wanted)
+                    || wanted_project_path.as_ref().is_some_and(|path| {
+                        std::fs::canonicalize(&project.root)
+                            .unwrap_or_else(|_| project.root.clone())
+                            == *path
+                    })
+            };
+            if let Some(wanted) = &wanted_project
+                && !snapshot
+                    .projects
+                    .iter()
+                    .any(|project| project_matches(project, wanted))
+            {
+                bail!("no project matches {}", project.as_deref().unwrap());
+            }
+            let sessions: Vec<_> = snapshot
+                .sessions
+                .iter()
+                .filter(|session| {
+                    snapshot
+                        .accounts
+                        .iter()
+                        .find(|account| account.id == session.account)
+                        .is_some_and(&account_matches)
+                })
+                .filter(|session| {
+                    wanted_project.as_ref().is_none_or(|wanted| {
+                        snapshot
+                            .projects
+                            .iter()
+                            .find(|project| project.id == session.project)
+                            .is_some_and(|project| project_matches(project, wanted))
+                    })
+                })
+                .collect();
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let now = Utc::now();
+            let mut providers: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let mut projects: std::collections::BTreeMap<String, (String, usize)> =
+                std::collections::BTreeMap::new();
+            let mut project_ids = std::collections::BTreeSet::new();
+            let mut account_ids = std::collections::BTreeSet::new();
+            for session in &sessions {
+                project_ids.insert(session.project);
+                account_ids.insert(session.account);
+                let provider = snapshot
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == session.account)
+                    .map(|account| account.provider.slug().to_owned())
+                    .unwrap_or_else(|| "unknown".into());
+                *providers.entry(provider).or_default() += 1;
+                let project = snapshot
+                    .projects
+                    .iter()
+                    .find(|project| project.id == session.project)
+                    .map(|project| project.name.clone())
+                    .unwrap_or_else(|| session.project.to_string());
+                projects
+                    .entry(session.project.to_string())
+                    .or_insert_with(|| (project, 0))
+                    .1 += 1;
+            }
+            let latest = sessions.iter().map(|session| session.updated_at).max();
+            let last_24h = sessions
+                .iter()
+                .filter(|session| now - session.updated_at <= chrono::Duration::hours(24))
+                .count();
+            let last_7d = sessions
+                .iter()
+                .filter(|session| now - session.updated_at <= chrono::Duration::days(7))
+                .count();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            use std::io::Write;
+            if json {
+                serde_json::to_writer(
+                    &mut out,
+                    &serde_json::json!({
+                        "total": sessions.len(),
+                        "unarchived": sessions.iter().filter(|session| !session.archived).count(),
+                        "archived": sessions.iter().filter(|session| session.archived).count(),
+                        "accounts": account_ids.len(),
+                        "projects": project_ids.len(),
+                        "last_24h": last_24h,
+                        "last_7d": last_7d,
+                        "latest_updated_at": latest,
+                        "by_provider": providers,
+                        "by_project": projects
+                            .iter()
+                            .map(|(id, (name, count))| {
+                                serde_json::json!({"project": id, "name": name, "sessions": count})
+                            })
+                            .collect::<Vec<_>>(),
+                    }),
+                )?;
+                out.write_all(b"\n")?;
+            } else {
+                writeln!(
+                    out,
+                    "sessions\ttotal={}\tunarchived={}\tarchived={}\tworktrees={}\tforks={}",
+                    sessions.len(),
+                    sessions.iter().filter(|session| !session.archived).count(),
+                    sessions.iter().filter(|session| session.archived).count(),
+                    sessions.iter().filter(|session| session.worktree).count(),
+                    sessions
+                        .iter()
+                        .filter(|session| session.parent.is_some())
+                        .count()
+                )?;
+                writeln!(
+                    out,
+                    "activity\tlast_24h={last_24h}\tlast_7d={last_7d}\tlatest={}",
+                    latest
+                        .map(|time| time.to_rfc3339())
+                        .unwrap_or_else(|| "-".into())
+                )?;
+                writeln!(out, "accounts\t{}", account_ids.len())?;
+                writeln!(out, "projects\t{}", project_ids.len())?;
+                for (provider, count) in providers {
+                    writeln!(out, "provider\t{provider}\t{count}")?;
+                }
+                for (_, (project, count)) in projects {
+                    writeln!(out, "project\t{}\t{count}", terminal_safe(&project))?;
                 }
             }
             out.flush()?;
