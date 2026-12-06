@@ -195,7 +195,8 @@ pub async fn run(
     paths: Paths,
     command: AutomationCommand,
     engine: &str,
-    default_paths: bool,
+    explicit_config: bool,
+    explicit_data: bool,
 ) -> Result<()> {
     let paths = Paths {
         config: paths.config.canonicalize()?,
@@ -328,7 +329,8 @@ pub async fn run(
                 name,
                 automation,
                 engine,
-                default_paths,
+                explicit_config,
+                explicit_data,
                 AutomationRunKind::Manual,
             )
             .await;
@@ -370,10 +372,10 @@ pub async fn run(
                 }
             }
         }
-        AutomationCommand::Start => start_daemon(&paths, engine, default_paths)?,
+        AutomationCommand::Start => start_daemon(&paths, engine, explicit_config, explicit_data)?,
         AutomationCommand::Stop => stop_daemon(&paths)?,
         AutomationCommand::Status { json } => print_status(&paths, json)?,
-        AutomationCommand::Daemon => daemon(&paths, engine, default_paths).await?,
+        AutomationCommand::Daemon => daemon(&paths, engine, explicit_config, explicit_data).await?,
     }
     Ok(())
 }
@@ -546,35 +548,27 @@ fn set_enabled(paths: &Paths, names: &[String], enabled: bool) -> Result<()> {
     store.save(&path)
 }
 
-fn custom_path_args(paths: &Paths, default_paths: bool) -> Vec<(&'static str, PathBuf)> {
-    let defaults = Paths::resolve(None, None, None).ok().map(|paths| {
-        (
-            paths.config.canonicalize().unwrap_or(paths.config),
-            paths.data.canonicalize().unwrap_or(paths.data),
-        )
-    });
-    custom_path_args_for(paths, default_paths, defaults.as_ref())
-}
-
-fn custom_path_args_for(
+fn custom_path_args(
     paths: &Paths,
-    default_paths: bool,
-    defaults: Option<&(PathBuf, PathBuf)>,
+    explicit_config: bool,
+    explicit_data: bool,
 ) -> Vec<(&'static str, PathBuf)> {
-    if default_paths {
-        return Vec::new();
-    }
     let mut args = Vec::new();
-    if defaults.is_none_or(|(config, _)| config != &paths.config) {
+    if explicit_config {
         args.push(("--config-dir", paths.config.clone()));
     }
-    if defaults.is_none_or(|(_, data)| data != &paths.data) {
+    if explicit_data {
         args.push(("--data-dir", paths.data.clone()));
     }
     args
 }
 
-fn start_daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> {
+fn start_daemon(
+    paths: &Paths,
+    engine: &str,
+    explicit_config: bool,
+    explicit_data: bool,
+) -> Result<()> {
     if let Some(pid) = read_pid(paths)
         && pid_alive(pid)
     {
@@ -589,7 +583,7 @@ fn start_daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> 
     let exe = std::env::current_exe()?;
     let mut command = std::process::Command::new(exe);
     command.arg("--engine").arg(engine);
-    for (flag, path) in custom_path_args(paths, default_paths) {
+    for (flag, path) in custom_path_args(paths, explicit_config, explicit_data) {
         command.arg(flag).arg(path);
     }
     command
@@ -730,7 +724,12 @@ fn print_status(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> {
+async fn daemon(
+    paths: &Paths,
+    engine: &str,
+    explicit_config: bool,
+    explicit_data: bool,
+) -> Result<()> {
     if let Some(pid) = read_pid(paths)
         && pid != std::process::id()
         && pid_alive(pid)
@@ -778,7 +777,8 @@ async fn daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> 
                     name,
                     automation,
                     &engine,
-                    default_paths,
+                    explicit_config,
+                    explicit_data,
                     AutomationRunKind::Scheduled,
                 )
                 .await
@@ -810,7 +810,8 @@ async fn execute_automation(
     name: String,
     automation: Automation,
     engine: &str,
-    default_paths: bool,
+    explicit_config: bool,
+    explicit_data: bool,
     kind: AutomationRunKind,
 ) -> RunOutcome {
     let started_at = Utc::now();
@@ -844,7 +845,7 @@ async fn execute_automation(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
     );
     command.arg("--engine").arg(engine);
-    for (flag, path) in custom_path_args(paths, default_paths) {
+    for (flag, path) in custom_path_args(paths, explicit_config, explicit_data) {
         command.arg(flag).arg(path);
     }
     command
@@ -1065,16 +1066,23 @@ mod tests {
     }
 
     #[test]
-    fn custom_path_args_omit_the_default_data_directory() {
+    fn custom_path_args_follow_rather_than_compare_overrides() {
         let paths = Paths {
-            config: PathBuf::from("/tmp/custom-config"),
+            config: PathBuf::from("/tmp/default-config"),
             data: PathBuf::from("/tmp/default-data"),
         };
-        let defaults = (PathBuf::from("/tmp/default-config"), paths.data.clone());
         assert_eq!(
-            custom_path_args_for(&paths, false, Some(&defaults)),
+            custom_path_args(&paths, true, true),
+            vec![
+                ("--config-dir", paths.config.clone()),
+                ("--data-dir", paths.data.clone())
+            ]
+        );
+        assert_eq!(
+            custom_path_args(&paths, true, false),
             vec![("--config-dir", paths.config.clone())]
         );
+        assert!(custom_path_args(&paths, false, false).is_empty());
     }
 
     #[test]

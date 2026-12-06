@@ -312,6 +312,8 @@ async fn run_cli(args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
+    let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
+    let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
     let live_engine = matches!(args.engine, EngineKind::Live);
     match args.command {
         Some(CliCommand::Mux { command }) => {
@@ -320,7 +322,14 @@ async fn run_cli(args: Args) -> Result<()> {
         }
         Some(CliCommand::Automation { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            return automation::run(paths, command, engine_name(args.engine), default_paths).await;
+            return automation::run(
+                paths,
+                command,
+                engine_name(args.engine),
+                explicit_config_path,
+                explicit_data_path,
+            )
+            .await;
         }
         Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {
