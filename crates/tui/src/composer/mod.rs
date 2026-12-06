@@ -1306,7 +1306,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     prompt_history::remember(&mut state.saved_prompts, text);
                 }
                 for text in current {
-                    prompt_history::remember(&mut state.saved_prompts, text.text().as_ref());
+                    prompt_history::remember_entry(&mut state.saved_prompts, text);
                 }
             }
         }

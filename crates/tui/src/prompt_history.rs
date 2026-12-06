@@ -39,13 +39,16 @@ fn same_history_text(left: &CompressedText, right: &CompressedText) -> bool {
     }
 }
 
-pub fn remember(entries: &mut VecDeque<CompressedText>, text: &str) {
-    let text = CompressedText::new(text.to_owned());
+pub(crate) fn remember_entry(entries: &mut VecDeque<CompressedText>, text: CompressedText) {
     entries.retain(|entry| !same_history_text(entry, &text));
     entries.push_back(text);
     while entries.len() > MAX_ENTRIES {
         entries.pop_front();
     }
+}
+
+pub fn remember(entries: &mut VecDeque<CompressedText>, text: &str) {
+    remember_entry(entries, CompressedText::new(text.to_owned()));
 }
 
 pub fn load(path: &Path) -> Vec<String> {
