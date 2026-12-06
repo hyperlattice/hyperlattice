@@ -377,6 +377,24 @@ enum ClipboardCommand {
         )]
         incremental: bool,
     },
+    #[command(about = "Synchronize clipboard history with another machine over SSH")]
+    Sync {
+        destination: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(long, help = "Transfer full histories instead of only new entries")]
+        full: bool,
+        #[arg(long, help = "Keep synchronizing until interrupted")]
+        watch: bool,
+        #[arg(
+            long,
+            default_value_t = 5,
+            help = "Seconds between watched synchronization passes"
+        )]
+        interval: u64,
+    },
     #[command(about = "Record system clipboard text as it changes")]
     Watch {
         #[arg(long, default_value_t = 500, help = "Polling interval in milliseconds")]
@@ -2100,6 +2118,37 @@ fn clipboard_preview(text: &str) -> String {
     preview
 }
 
+fn sync_clipboard_once(
+    data: &Path,
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+    incremental: bool,
+) -> Result<(usize, usize, usize)> {
+    let sync_key = clipboard::sync_destination_key(destination, port);
+    let sent_since = incremental
+        .then(|| clipboard::sent_sync_marker(data, &sync_key))
+        .flatten();
+    let (sent, sent_newest) =
+        clipboard::send_history_ssh(destination, port, identity, data, sent_since)
+            .map_err(|error| eyre!("could not send clipboard history: {error}"))?;
+    if incremental && let Some(newest) = sent_newest {
+        clipboard::update_sent_sync_marker(data, &sync_key, newest)
+            .map_err(|error| eyre!("could not save clipboard sync state: {error}"))?;
+    }
+    let received_since = incremental
+        .then(|| clipboard::received_sync_marker(data, &sync_key))
+        .flatten();
+    let (added, skipped, received_newest) =
+        clipboard::receive_history_ssh(destination, port, identity, data, received_since)
+            .map_err(|error| eyre!("could not receive clipboard history: {error}"))?;
+    if incremental && let Some(newest) = received_newest {
+        clipboard::update_received_sync_marker(data, &sync_key, newest)
+            .map_err(|error| eyre!("could not save clipboard sync state: {error}"))?;
+    }
+    Ok((sent, added, skipped))
+}
+
 fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
     match command {
         ClipboardCommand::Copy {
@@ -2399,6 +2448,38 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 eprintln!("warning: system clipboard unavailable: {error}");
             }
             println!("Received clipboard text from {destination}");
+        }
+        ClipboardCommand::Sync {
+            destination,
+            port,
+            identity,
+            full,
+            watch,
+            interval,
+        } => {
+            if !(1..=3600).contains(&interval) {
+                bail!("--interval must be between 1 and 3600 seconds");
+            }
+            let incremental = !full;
+            loop {
+                match sync_clipboard_once(
+                    &data,
+                    &destination,
+                    port,
+                    identity.as_deref(),
+                    incremental,
+                ) {
+                    Ok((sent, added, skipped)) => println!(
+                        "Synchronized clipboard history with {destination}: sent {sent}, received {added}, skipped {skipped} duplicates."
+                    ),
+                    Err(error) if watch => eprintln!("clipboard sync failed: {error:#}"),
+                    Err(error) => return Err(error),
+                }
+                if !watch {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(interval));
+            }
         }
         ClipboardCommand::Watch {
             interval_ms,

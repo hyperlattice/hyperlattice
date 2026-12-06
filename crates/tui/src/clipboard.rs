@@ -59,14 +59,14 @@ pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, St
         text: text.to_owned(),
     };
     entries.push(entry.clone());
-    if entries.len() > HISTORY_LIMIT
-        || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
-    {
-        while entries.len() > HISTORY_LIMIT
-            || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
-        {
-            entries.remove(0);
+    let mut total_bytes: usize = entries.iter().map(|entry| entry.text.len()).sum();
+    if entries.len() > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+        let mut remove = 0usize;
+        while entries.len() - remove > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+            total_bytes = total_bytes.saturating_sub(entries[remove].text.len());
+            remove += 1;
         }
+        entries.drain(..remove);
         write_history(&path, &entries)?;
     } else {
         append_history(&path, &entry)?;
@@ -310,7 +310,14 @@ fn merge_imported_entries(
                 newest.max(source_synced_at)
             }),
         );
-        entry.ingested_at = Some(ingested_at);
+        let unchanged = by_id.get(&entry.id).is_some_and(|existing| {
+            existing.created_at == entry.created_at && existing.text == entry.text
+        });
+        if unchanged {
+            entry.ingested_at = by_id[&entry.id].ingested_at;
+        } else {
+            entry.ingested_at = Some(ingested_at);
+        }
         if replace {
             by_id.insert(entry.id.clone(), entry);
         } else {
@@ -445,10 +452,19 @@ pub struct WatchReport {
 }
 
 pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
-    let text = text.to_lowercase();
-    exclusions
+    let exclusions = exclusions
         .iter()
-        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect::<Vec<_>>();
+    clipboard_text_excluded_lowercase(text, &exclusions)
+}
+
+fn clipboard_text_excluded_lowercase(text: &str, exclusions: &[String]) -> bool {
+    if exclusions.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    exclusions.iter().any(|exclusion| text.contains(exclusion))
 }
 
 pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
@@ -482,18 +498,15 @@ pub fn clear_history_before(
     cutoff: DateTime<Utc>,
     keep: usize,
 ) -> Result<usize, String> {
-    let entries = load_history(&history_path(data));
-    let mut retained: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.created_at >= cutoff)
-        .cloned()
-        .collect();
-    let keep = keep.min(retained.len());
-    if retained.len() > keep {
-        retained.drain(..retained.len() - keep);
+    let mut entries = load_history(&history_path(data));
+    let before = entries.len();
+    entries.retain(|entry| entry.created_at >= cutoff);
+    let keep = keep.min(entries.len());
+    if entries.len() > keep {
+        entries.drain(..entries.len() - keep);
     }
-    let removed = entries.len() - retained.len();
-    replace_history(data, &retained)?;
+    let removed = before - entries.len();
+    replace_history(data, &entries)?;
     Ok(removed)
 }
 
@@ -507,10 +520,14 @@ pub fn watch_system_text(
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     let mut report = WatchReport::default();
     let mut last_excluded: Option<String> = None;
+    let exclusions = exclusions
+        .iter()
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect::<Vec<_>>();
     loop {
         match clipboard.get_text() {
             Ok(text) => {
-                if clipboard_text_excluded(&text, exclusions) {
+                if clipboard_text_excluded_lowercase(&text, &exclusions) {
                     if last_excluded.as_deref() != Some(text.as_str()) {
                         report.skipped += 1;
                     }
