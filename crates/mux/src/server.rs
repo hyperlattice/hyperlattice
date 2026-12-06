@@ -217,6 +217,7 @@ struct Window {
     label: Option<String>,
     layout: Layout,
     focused: PaneId,
+    previous_focused: Option<PaneId>,
     zoomed: Option<PaneId>,
 }
 
@@ -343,6 +344,18 @@ impl PaneCallbacks {
             resize: None,
             clipboard,
             copied: None,
+        }
+    }
+}
+impl Window {
+    fn focus_pane(&mut self, pane: &PaneId) {
+        if self.focused == *pane {
+            return;
+        }
+        self.previous_focused = Some(self.focused.clone());
+        self.focused = pane.clone();
+        if self.zoomed.as_ref() != Some(pane) {
+            self.zoomed = None;
         }
     }
 }
@@ -1568,6 +1581,7 @@ fn new_session(
         label: window_label,
         layout: Layout::Pane(pane_id.clone()),
         focused: pane_id.clone(),
+        previous_focused: None,
         zoomed: None,
     };
     let session = Session {
@@ -1921,6 +1935,7 @@ fn create_pane(
                 label: spawn.label.clone(),
                 layout: Layout::Pane(pane_id.clone()),
                 focused: pane_id.clone(),
+                previous_focused: None,
                 zoomed: None,
             });
             if focus {
@@ -1952,7 +1967,7 @@ fn create_pane(
                 bail!("split anchor is not in the selected window");
             }
             if focus {
-                window.focused = pane_id.clone();
+                window.focus_pane(&pane_id);
                 session.active_window = window_index;
             }
             window.id.clone()
@@ -2531,6 +2546,9 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                         if window.focused == *pane_id {
                             window.focused = window.layout.first_pane().unwrap();
                         }
+                        if window.previous_focused.as_ref() == Some(pane_id) {
+                            window.previous_focused = None;
+                        }
                         if window.zoomed.as_ref() == Some(pane_id) {
                             window.zoomed = None;
                         }
@@ -2690,6 +2708,61 @@ fn resize_split(
     Ok(())
 }
 
+fn directional_pane(layout: &Layout, focused: &PaneId, area: Rect, target: &str) -> Option<PaneId> {
+    let rects = layout_rects(layout, area);
+    let (_, current) = rects.iter().find(|(pane, _)| pane == focused)?.clone();
+    let cx = i32::from(current.x);
+    let cy = i32::from(current.y);
+    let cx_end = cx + i32::from(current.cols);
+    let cy_end = cy + i32::from(current.rows);
+    let center_x = cx + i32::from(current.cols) / 2;
+    let center_y = cy + i32::from(current.rows) / 2;
+    let mut best: Option<(PaneId, (i32, i32, i32))> = None;
+    for (pane, rect) in rects {
+        if pane == *focused {
+            continue;
+        }
+        let x = i32::from(rect.x);
+        let y = i32::from(rect.y);
+        let x_end = x + i32::from(rect.cols);
+        let y_end = y + i32::from(rect.rows);
+        let (distance, overlap, alignment) = match target {
+            "left" if x_end <= cx => (
+                cx - x_end,
+                (cy_end.min(y_end) - cy.max(y)).max(0),
+                ((y + i32::from(rect.rows) / 2) - center_y).abs(),
+            ),
+            "right" if x >= cx_end => (
+                x - cx_end,
+                (cy_end.min(y_end) - cy.max(y)).max(0),
+                ((y + i32::from(rect.rows) / 2) - center_y).abs(),
+            ),
+            "up" if y_end <= cy => (
+                cy - y_end,
+                (cx_end.min(x_end) - cx.max(x)).max(0),
+                ((x + i32::from(rect.cols) / 2) - center_x).abs(),
+            ),
+            "down" if y >= cy_end => (
+                y - cy_end,
+                (cx_end.min(x_end) - cx.max(x)).max(0),
+                ((x + i32::from(rect.cols) / 2) - center_x).abs(),
+            ),
+            _ => continue,
+        };
+        if overlap == 0 {
+            continue;
+        }
+        let score = (distance, -overlap, alignment);
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_score)| score < *best_score)
+        {
+            best = Some((pane, score));
+        }
+    }
+    best.map(|(pane, _)| pane)
+}
+
 fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str) -> Result<()> {
     let session_id = resolve_session(state, session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
@@ -2697,6 +2770,40 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         .sessions
         .get_mut(&session_id)
         .ok_or_else(|| eyre!("session not found"))?;
+    if let Some(direction) = target.strip_prefix("direction:") {
+        let window = &mut session.windows[session.active_window];
+        let area = Rect {
+            x: 0,
+            y: 0,
+            cols: session.cols,
+            rows: session.rows,
+        };
+        if !matches!(direction, "left" | "right" | "up" | "down") {
+            bail!("direction must be left, right, up, or down");
+        }
+        if let Some(pane) = directional_pane(&window.layout, &window.focused, area, direction)
+            && window.focused != pane
+        {
+            window.focus_pane(&pane);
+            session.revision += 1;
+        }
+        return Ok(());
+    }
+    if target == "last-pane" {
+        let window = &mut session.windows[session.active_window];
+        let Some(previous) = window.previous_focused.clone() else {
+            return Ok(());
+        };
+        if !window.layout.contains(&previous) {
+            window.previous_focused = None;
+            return Ok(());
+        }
+        if window.focused != previous {
+            window.focus_pane(&previous);
+            session.revision += 1;
+        }
+        return Ok(());
+    }
     if target == "next" || target == "prev" {
         if session.windows.is_empty() {
             bail!("session has no windows");
@@ -2713,7 +2820,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             } else {
                 (index + panes.len() - 1) % panes.len()
             };
-            window.focused = panes[next].clone();
+            window.focus_pane(&panes[next]);
             session.revision += 1;
         }
         return Ok(());
@@ -2737,7 +2844,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         let panes = window.layout.pane_ids();
         if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
             session.active_window = window_index;
-            session.windows[window_index].focused = pane.clone();
+            session.windows[window_index].focus_pane(pane);
             session.revision += 1;
             return Ok(());
         }
@@ -2749,7 +2856,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
     for (window_index, window) in session.windows.iter().enumerate() {
         if window.layout.contains(&pane.id) {
             session.active_window = window_index;
-            session.windows[window_index].focused = pane.id.clone();
+            session.windows[window_index].focus_pane(&pane.id);
             session.revision += 1;
             return Ok(());
         }
@@ -3440,6 +3547,8 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
 mod tests {
     use super::{PaneCallbacks, TITLE_SLOTS};
     use super::*;
+    use super::{Layout, Window};
+    use crate::model::{PaneId, WindowId};
 
     #[test]
     fn device_attribute_queries_receive_replies() {
@@ -3619,5 +3728,24 @@ mod tests {
         sequence.push(b'\x07');
         parser.process(&sequence);
         assert!(clipboard.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn changing_focus_clears_zoom() {
+        let first = PaneId::new();
+        let second = PaneId::new();
+        let mut window = Window {
+            id: WindowId::new(),
+            label: None,
+            layout: Layout::Pane(first.clone()),
+            focused: first,
+            previous_focused: None,
+            zoomed: Some(second.clone()),
+        };
+        window.focus_pane(&second);
+        assert_eq!(window.zoomed, Some(second));
+        let first = window.previous_focused.clone().unwrap();
+        window.focus_pane(&first);
+        assert_eq!(window.zoomed, None);
     }
 }

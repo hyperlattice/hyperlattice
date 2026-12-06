@@ -271,6 +271,139 @@ async fn pane_cwd_tracks_shell_directory_changes() {
 }
 
 #[tokio::test]
+async fn focus_last_pane_toggles_between_panes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("last-pane".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].clone();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = split.pane_ids[0].clone();
+    for expected in [first, second] {
+        client
+            .request(Request::Focus {
+                session: Some(session.clone()),
+                target: "last-pane".into(),
+            })
+            .await
+            .unwrap();
+        let Response::Windows(windows) = client
+            .request(Request::ListWindows {
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(windows[0].focused_pane.as_ref(), Some(&expected));
+    }
+}
+
+#[tokio::test]
+async fn directional_focus_uses_pane_geometry() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("directional".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].clone();
+    let Response::CreatedPane(right) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let upper_right = right.pane_ids[0].clone();
+    let Response::CreatedPane(below) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some(upper_right.to_string()),
+            direction: Some(hl_mux::model::SplitDirection::Below),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let lower_right = below.pane_ids[0].clone();
+    for (target, expected) in [
+        ("up", upper_right.clone()),
+        ("down", lower_right.clone()),
+        ("left", first.clone()),
+    ] {
+        client
+            .request(Request::Focus {
+                session: Some(session.clone()),
+                target: format!("direction:{target}"),
+            })
+            .await
+            .unwrap();
+        let Response::Windows(windows) = client
+            .request(Request::ListWindows {
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(
+            windows[0].focused_pane.as_ref(),
+            Some(&expected),
+            "{target}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
