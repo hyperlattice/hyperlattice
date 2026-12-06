@@ -232,13 +232,14 @@ pub fn parse_variable(value: &str) -> Result<(String, String)> {
 }
 
 fn render_text(text: &str, variables: &[(String, String)]) -> Result<String> {
-    render_text_inner(text, variables, false)
+    render_text_inner(text, variables, false, false)
 }
 
 fn render_text_inner(
     text: &str,
     variables: &[(String, String)],
     allow_step_refs: bool,
+    preserve_unknown: bool,
 ) -> Result<String> {
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
@@ -256,12 +257,13 @@ fn render_text_inner(
         };
         let name = text[content_start..end].trim();
         let valid = !name.is_empty()
-            && name
+            && (name
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                || name.starts_with("steps."));
         if valid {
             let Some((_, value)) = variables.iter().find(|(key, _)| key == name) else {
-                if allow_step_refs && name.starts_with("steps.") {
+                if (allow_step_refs && name.starts_with("steps.")) || preserve_unknown {
                     output.push_str(&text[start..end + 2]);
                     copied = end + 2;
                     continue;
@@ -290,7 +292,7 @@ fn render_optional_deferred(
     variables: &[(String, String)],
 ) -> Result<()> {
     if let Some(text) = value {
-        *text = render_text_inner(text, variables, true)?;
+        *text = render_text_inner(text, variables, true, false)?;
     }
     Ok(())
 }
@@ -494,7 +496,6 @@ async fn execute_step_once(
                 .arg("--data-dir")
                 .arg(&runner.data)
                 .arg("exec")
-                .arg(prompt)
                 .arg("--cwd")
                 .arg(&cwd)
                 .arg("--json");
@@ -510,6 +511,7 @@ async fn execute_step_once(
             if let Some(permission) = merged.permission {
                 command.arg("--permission").arg(permission);
             }
+            command.arg("--").arg(prompt);
             command
         };
         for (name, value) in env {
@@ -660,11 +662,65 @@ fn step_output_variables(results: &[StepResult]) -> Vec<(String, String)> {
     variables
 }
 
-fn render_runtime_step(step: &Step, variables: &[(String, String)]) -> Result<Step> {
+fn step_template_names(text: &str) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    let mut copied = 0;
+    while let Some(relative) = text[copied..].find("{{") {
+        let start = copied + relative;
+        let content_start = start + 2;
+        let Some(end) = text[content_start..]
+            .find("}}")
+            .map(|end| content_start + end)
+        else {
+            break;
+        };
+        let name = text[content_start..end].trim();
+        if !name.is_empty() && name.starts_with("steps.") {
+            names.insert(name);
+        }
+        copied = end + 2;
+    }
+    names
+}
+
+fn render_runtime_step(
+    step: &Step,
+    variables: &[(String, String)],
+) -> Result<(Step, Vec<(String, String)>)> {
     let mut step = step.clone();
-    render_optional(&mut step.command, variables)?;
-    render_optional(&mut step.prompt, variables)?;
-    Ok(step)
+    let step_variables: Vec<_> = variables
+        .iter()
+        .filter(|(name, _)| name.starts_with("steps."))
+        .cloned()
+        .collect();
+    let mut command_variables = Vec::new();
+    let mut command_env = Vec::new();
+    let referenced = step
+        .command
+        .as_deref()
+        .map(step_template_names)
+        .unwrap_or_default();
+    for (index, (name, value)) in step_variables
+        .iter()
+        .filter(|(name, _)| referenced.contains(name.as_str()))
+        .enumerate()
+    {
+        let env_name = format!("HL_AUTOMATION_STEP_OUTPUT_{index}");
+        let reference = if cfg!(windows) {
+            format!("%{env_name}%")
+        } else {
+            format!("${env_name}")
+        };
+        command_variables.push((name.clone(), reference));
+        command_env.push((env_name, value.clone()));
+    }
+    if let Some(command) = &mut step.command {
+        *command = render_text_inner(command, &command_variables, false, true)?;
+    }
+    if let Some(prompt) = &mut step.prompt {
+        *prompt = render_text_inner(prompt, &step_variables, false, true)?;
+    }
+    Ok((step, command_env))
 }
 
 fn configuration_error_step(step: &Step, error: eyre::Report) -> StepResult {
@@ -789,7 +845,11 @@ pub async fn run_file_with_variables(
         let mut runtime_variables = variables.to_vec();
         runtime_variables.extend(step_output_variables(&results));
         let result = match render_runtime_step(step, &runtime_variables) {
-            Ok(rendered) => execute_step(runner, &rendered, base, &automation.defaults, env).await,
+            Ok((rendered, step_env)) => {
+                let mut step_env = step_env;
+                step_env.extend_from_slice(env);
+                execute_step(runner, &rendered, base, &automation.defaults, &step_env).await
+            }
             Err(error) => configuration_error_step(step, error),
         };
         if result.status == StepStatus::Failed {

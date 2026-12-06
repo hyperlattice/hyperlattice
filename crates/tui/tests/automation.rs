@@ -159,7 +159,7 @@ cwd = {:?}
 timeout = 30
 [[step]]
 name = "agent"
-prompt = "explain the token refresh"
+prompt = "- explain the token refresh"
 "##,
             workspace
         ),
@@ -481,13 +481,13 @@ name = "produce"
 command = "printf token"
 [[step]]
 name = "consume"
-command = "test '{{steps.produce.stdout_tail}}' = token && printf consumed > consumed.txt"
+command = "test \"{{steps.produce.stdout_tail}}\" = token && printf consumed > consumed.txt"
 [[step]]
 name = "fail"
 command = "printf broken >&2; exit 3"
 [[step]]
 name = "recover"
-command = "test '{{steps.fail.stderr_tail}}' = broken && test '{{steps.fail.exit_code}}' = 3 && printf recovered > recovered.txt"
+command = "test \"{{steps.fail.stderr_tail}}\" = broken && test \"{{steps.fail.exit_code}}\" = 3 && printf recovered > recovered.txt"
 when = "failure"
 "##,
     )
@@ -531,6 +531,53 @@ when = "failure"
             .unwrap()
             .contains("steps. are reserved")
     );
+}
+
+#[test]
+fn runtime_variables_stay_literal_and_step_output_cannot_inject_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("runtime.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "runtime"
+[[step]]
+name = "literal"
+command = "printf '{{target}} {{ordinary words}}' > literal.txt"
+[[step]]
+name = "produce token"
+command = "printf 'value; printf pwned > pwned.txt'"
+[[step]]
+name = "consume"
+command = "printf '%s' {{steps.produce token.stdout_tail}} > /dev/null && printf ok > ok.txt"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--json",
+            "--var",
+            "target={{not_a_variable}}",
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("literal.txt")).unwrap(),
+        "{{not_a_variable}} {{ordinary words}}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("ok.txt")).unwrap(),
+        "ok"
+    );
+    assert!(!dir.path().join("pwned.txt").exists());
 }
 
 #[test]
