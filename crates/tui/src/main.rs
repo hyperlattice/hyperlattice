@@ -10,6 +10,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
+use hyperlattice::session_notes;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
@@ -128,6 +129,8 @@ enum CliCommand {
         project: Option<String>,
         #[arg(long, help = "Search transcript contents")]
         search: Option<String>,
+        #[arg(long, help = "Only list sessions whose note contains this text")]
+        note: Option<String>,
         #[arg(
             long,
             default_value_t = 8,
@@ -141,6 +144,15 @@ enum CliCommand {
         since: Option<String>,
         #[arg(long, help = "Maximum number of sessions to print")]
         limit: Option<usize>,
+    },
+    #[command(about = "View, set, or clear a persistent session note")]
+    Note {
+        #[arg(help = "Session id")]
+        session: String,
+        #[arg(long, help = "Clear the note")]
+        clear: bool,
+        #[arg(value_name = "TEXT")]
+        text: Vec<String>,
     },
     #[command(about = "Check this machine, install steps, and connect a first account")]
     Setup {
@@ -354,12 +366,41 @@ async fn run_cli(args: Args) -> Result<()> {
             )
             .await;
         }
+        Some(CliCommand::Note {
+            session,
+            clear,
+            text,
+        }) => {
+            if clear && !text.is_empty() {
+                bail!("pass either --clear or note text, not both");
+            }
+            let session = session
+                .parse::<SessionId>()
+                .map_err(|_| eyre!("invalid session id: {session}"))?;
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            if clear {
+                session_notes::clear(&paths.data, session)?;
+            } else if text.is_empty() {
+                let notes = session_notes::load(&paths.data);
+                if let Some(note) = notes.get(&session) {
+                    println!("{note}");
+                }
+            } else {
+                let note = text.join(" ");
+                session_notes::set(&paths.data, session, &note)?;
+                if let Some(note) = session_notes::normalize_note(&note) {
+                    println!("{note}");
+                }
+            }
+            return Ok(());
+        }
         Some(CliCommand::Sessions {
             json,
             archived,
             account,
             project,
             search,
+            note,
             jobs,
             since,
             limit,
@@ -485,6 +526,22 @@ async fn run_cli(args: Args) -> Result<()> {
             if search.is_none() && search_arg_empty {
                 bail!("--search cannot be empty");
             }
+            let note_query = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+                .map(str::to_lowercase);
+            if note_query.is_none() && note.as_deref().is_some() {
+                bail!("--note cannot be empty");
+            }
+            let notes = session_notes::load(&paths.data);
+            if let Some(query) = &note_query {
+                sessions.retain(|session| {
+                    notes
+                        .get(&session.id)
+                        .is_some_and(|note| note.to_lowercase().contains(query))
+                });
+            }
             let mut match_counts = std::collections::HashMap::new();
             if let Some(query) = search {
                 if !(1..=32).contains(&jobs) {
@@ -550,6 +607,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         "worktree": session.worktree,
                         "parent": session.parent,
                         "matches": match_counts.get(&session.id),
+                        "note": notes.get(&session.id),
                     });
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;

@@ -127,6 +127,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "prefs.rs",
             "prompt_history.rs",
             "runtime.rs",
+            "session_notes.rs",
             "settings_transfer.rs",
             "setup.rs",
             "theme.rs",
@@ -196,6 +197,7 @@ fn leaf_modules_do_not_dispatch_other_module_updates() {
             "app.rs",
             "architecture_tests.rs",
             "runtime.rs",
+            "session_notes.rs",
             "testing.rs",
         ],
     );

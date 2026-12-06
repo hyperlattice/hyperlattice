@@ -22,6 +22,7 @@ pub(crate) mod prefs;
 pub(crate) mod prompt_history;
 pub(crate) mod review;
 pub mod runtime;
+pub mod session_notes;
 pub(crate) mod settings;
 pub mod settings_transfer;
 pub mod setup;

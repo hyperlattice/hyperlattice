@@ -2,6 +2,19 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Output};
 
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 fn sessions(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .arg("--engine")
@@ -191,4 +204,43 @@ fn sessions_rejects_an_unknown_account() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("no account matches"), "{stderr}");
+}
+
+#[test]
+fn notes_can_be_managed_and_filtered_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = "00000000-0000-0000-0000-000000000c06";
+
+    let output = cli(dir.path(), &["note", session, "investigate", "billing"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "investigate billing
+"
+    );
+
+    let output = cli(dir.path(), &["note", session]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "investigate billing
+"
+    );
+
+    let output = sessions(dir.path(), &["--json", "--note", "billing"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0]["session"], session);
+    assert_eq!(rows[0]["note"], "investigate billing");
+
+    let output = cli(dir.path(), &["note", session, "--clear"]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = cli(dir.path(), &["note", session]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
 }

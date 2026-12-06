@@ -594,14 +594,13 @@ impl Model {
     }
 
     pub fn set_session_note(&mut self, session: SessionId, note: &str) -> bool {
-        let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
-        if normalized.is_empty() {
+        let Some(normalized) = crate::session_notes::normalize_note(note) else {
             let changed = self.notes.remove(&session).is_some();
             if changed {
                 self.session_order_revision += 1;
             }
             return changed;
-        }
+        };
         if self.session_note(session) == Some(normalized.as_str()) {
             return false;
         }
@@ -613,8 +612,7 @@ impl Model {
     pub fn apply_note_prefs(&mut self, prefs: &Prefs) {
         self.notes.clear();
         for (&session, note) in &prefs.session_notes {
-            let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !normalized.is_empty() {
+            if let Some(normalized) = crate::session_notes::normalize_note(note) {
                 self.notes.insert(session, normalized);
             }
         }
