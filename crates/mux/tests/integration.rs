@@ -220,6 +220,8 @@ async fn clients_can_be_listed_and_closed() {
             .all(|client| client.client == "hyperlattice-cli")
     );
     let target = other.client_id().to_string();
+    let mut connection = other.connection();
+    connection.borrow_and_update();
     assert!(clients.iter().any(|client| client.id == target));
     client
         .request(Request::CloseClient {
@@ -238,6 +240,10 @@ async fn clients_can_be_listed_and_closed() {
         assert!(Instant::now() < deadline, "client did not disconnect");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(
+        !*connection.borrow_and_update(),
+        "client still reports connected"
+    );
     drop(other);
 }
 

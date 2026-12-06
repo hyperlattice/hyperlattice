@@ -18,6 +18,7 @@ pub struct MuxClient {
     next: AtomicU64,
     events: broadcast::Sender<Event>,
     snapshots: watch::Sender<Option<Bytes>>,
+    connection: watch::Sender<bool>,
     _read_task: tokio::task::JoinHandle<()>,
 }
 
@@ -64,6 +65,8 @@ impl MuxClient {
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
         let (snapshots, _) = watch::channel(None);
+        let (connection, _) = watch::channel(true);
+        let read_connection = connection.clone();
         let read_pending = Arc::clone(&pending);
         let read_events = events.clone();
         let read_snapshots = snapshots.clone();
@@ -101,6 +104,7 @@ impl MuxClient {
             for (_, sender) in read_pending.lock().unwrap().drain() {
                 let _ = sender.send(Err("mux server disconnected".into()));
             }
+            read_connection.send_replace(false);
         });
         Ok(Self {
             client_id: hello.client_id,
@@ -109,6 +113,7 @@ impl MuxClient {
             next: AtomicU64::new(1),
             events,
             snapshots,
+            connection,
             _read_task: read_task,
         })
     }
@@ -158,6 +163,10 @@ impl MuxClient {
 
     pub fn snapshots(&self) -> watch::Receiver<Option<Bytes>> {
         self.snapshots.subscribe()
+    }
+
+    pub fn connection(&self) -> watch::Receiver<bool> {
+        self.connection.subscribe()
     }
 }
 

@@ -54,6 +54,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, exclusive: bool) -> R
     };
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
+    let mut connection = client.connection();
+    connection.borrow_and_update();
     let mut latest: Option<Snapshot> = None;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
@@ -69,6 +71,11 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, exclusive: bool) -> R
     use futures_util::StreamExt as _;
     loop {
         tokio::select! {
+            disconnected = connection.changed() => {
+                if disconnected.is_err() || !*connection.borrow() {
+                    break;
+                }
+            }
             changed = snapshots.changed() => {
                 if changed.is_err() {
                     break;
