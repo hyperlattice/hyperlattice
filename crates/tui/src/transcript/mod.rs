@@ -64,7 +64,6 @@ pub enum CompressedText {
     Compressed {
         data: Arc<Vec<u8>>,
         uncompressed_len: usize,
-        text_cache: Arc<std::sync::OnceLock<String>>,
     },
 }
 
@@ -89,7 +88,6 @@ impl CompressedText {
         Self::Compressed {
             data: Arc::new(compressed),
             uncompressed_len: text.len(),
-            text_cache: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -99,16 +97,16 @@ impl CompressedText {
             Self::Compressed {
                 data,
                 uncompressed_len,
-                text_cache,
-            } => Cow::Borrowed(text_cache.get_or_init(|| {
-                miniz_oxide::inflate::decompress_to_vec_with_limit(
+            } => {
+                let text = miniz_oxide::inflate::decompress_to_vec_with_limit(
                     data,
                     uncompressed_len.saturating_add(1),
                 )
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default()
-            })),
+                .unwrap_or_default();
+                Cow::Owned(text)
+            }
         }
     }
 
@@ -141,8 +139,14 @@ impl CompressedText {
         *self = Self::Compressed {
             data: Arc::new(compressed),
             uncompressed_len,
-            text_cache: Arc::new(std::sync::OnceLock::new()),
         };
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Inline(text) => text.capacity(),
+            Self::Compressed { data, .. } => data.capacity(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -320,7 +324,7 @@ impl From<ToolCall> for StoredToolCall {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
-    User(String),
+    User(CompressedText),
     Assistant(CompressedText),
     Thought(CompressedText),
     Tool(StoredToolCall),
@@ -330,7 +334,7 @@ pub enum Item {
     Permission(PermissionPrompt),
     Question(QuestionPrompt),
     Subagent(StoredSubagentInfo),
-    Review(ReviewResult),
+    Review(StoredReviewResult),
     Compacted {
         summary: CompressedText,
         before_tokens: Option<u64>,
@@ -346,6 +350,100 @@ pub enum Item {
     StatusNote(String),
     Error(ProviderError),
     TurnEnd(StopReason),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredReviewFinding {
+    title: CompressedText,
+    body: CompressedText,
+    pub priority: u8,
+    pub confidence_pct: Option<u8>,
+    pub path: std::path::PathBuf,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+impl StoredReviewFinding {
+    fn title(&self) -> Cow<'_, str> {
+        self.title.text()
+    }
+
+    fn body(&self) -> Cow<'_, str> {
+        self.body.text()
+    }
+
+    fn into_core(self) -> hl_core::ReviewFinding {
+        hl_core::ReviewFinding {
+            title: self.title.text().into_owned(),
+            body: self.body.text().into_owned(),
+            priority: self.priority,
+            confidence_pct: self.confidence_pct,
+            path: self.path,
+            line_start: self.line_start,
+            line_end: self.line_end,
+        }
+    }
+}
+
+impl From<hl_core::ReviewFinding> for StoredReviewFinding {
+    fn from(finding: hl_core::ReviewFinding) -> Self {
+        Self {
+            title: CompressedText::new(finding.title),
+            body: CompressedText::new(finding.body),
+            priority: finding.priority,
+            confidence_pct: finding.confidence_pct,
+            path: finding.path,
+            line_start: finding.line_start,
+            line_end: finding.line_end,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredReviewResult {
+    findings: Vec<StoredReviewFinding>,
+    overall_correctness: CompressedText,
+    overall_explanation: CompressedText,
+    overall_confidence_pct: Option<u8>,
+}
+
+impl StoredReviewResult {
+    fn correctness(&self) -> Cow<'_, str> {
+        self.overall_correctness.text()
+    }
+
+    fn explanation(&self) -> Cow<'_, str> {
+        self.overall_explanation.text()
+    }
+
+    fn findings_len(&self) -> usize {
+        self.findings.len()
+    }
+
+    pub fn to_core(&self) -> ReviewResult {
+        ReviewResult {
+            findings: self
+                .findings
+                .iter()
+                .cloned()
+                .map(StoredReviewFinding::into_core)
+                .collect(),
+            overall_correctness: self.overall_correctness.text().into_owned(),
+            overall_explanation: self.overall_explanation.text().into_owned(),
+            overall_confidence_pct: self.overall_confidence_pct,
+        }
+    }
+}
+
+impl From<ReviewResult> for StoredReviewResult {
+    fn from(result: ReviewResult) -> Self {
+        Self {
+            findings: result.findings.into_iter().map(Into::into).collect(),
+            overall_correctness: CompressedText::new(result.overall_correctness),
+            overall_explanation: CompressedText::new(result.overall_explanation),
+            overall_confidence_pct: result.overall_confidence_pct,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -371,13 +469,15 @@ pub struct PlanProposalItem {
     pub decision: Option<PlanDecision>,
 }
 
-fn review_export_text(result: &ReviewResult) -> String {
+fn review_export_text(result: &StoredReviewResult) -> String {
     let mut out = String::new();
-    if !result.overall_correctness.is_empty() {
-        out.push_str(&format!("Correctness: {}\n", result.overall_correctness));
+    let correctness = result.correctness();
+    let explanation = result.explanation();
+    if !correctness.is_empty() {
+        out.push_str(&format!("Correctness: {}\n", correctness));
     }
-    if !result.overall_explanation.is_empty() {
-        out.push_str(result.overall_explanation.trim());
+    if !explanation.is_empty() {
+        out.push_str(explanation.trim());
         out.push('\n');
     }
     if !out.is_empty() && !result.findings.is_empty() {
@@ -397,11 +497,12 @@ fn review_export_text(result: &ReviewResult) -> String {
             "- [P{} · {}] {} — {}:{}\n",
             finding.priority,
             confidence,
-            finding.title,
+            finding.title(),
             finding.path.display(),
             lines
         ));
-        for line in finding.body.lines() {
+        let body = finding.body();
+        for line in body.lines() {
             out.push_str(&format!("  {line}\n"));
         }
     }
@@ -514,7 +615,9 @@ impl Transcript {
                 Some(existing) => *existing = info.clone().into(),
                 None => self.items.push(Item::Subagent(info.clone().into())),
             },
-            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result.clone())),
+            AgentEvent::ReviewResult(result) => {
+                self.items.push(Item::Review(result.clone().into()))
+            }
             AgentEvent::Compacted {
                 summary,
                 before_tokens,
@@ -649,7 +752,7 @@ impl Transcript {
             }
             AgentEvent::ReviewResult(result) => {
                 self.revision += 1;
-                self.items.push(Item::Review(result));
+                self.items.push(Item::Review(result.into()));
             }
             AgentEvent::Compacted {
                 summary,
@@ -704,21 +807,39 @@ impl Transcript {
 
     pub fn push_user(&mut self, text: &str) {
         self.revision += 1;
-        self.items.push(Item::User(text.to_owned()));
+        self.items
+            .push(Item::User(CompressedText::new(text.to_owned())));
     }
 
-    pub(crate) fn user_messages(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn user_messages(&self) -> impl Iterator<Item = Cow<'_, str>> {
         self.items.iter().rev().filter_map(|item| match item {
-            Item::User(text) => Some(text.as_str()),
+            Item::User(text) => Some(text.text()),
             _ => None,
         })
     }
 
-    pub fn checkpoints(&self) -> Vec<(usize, &str)> {
+    pub fn checkpoint_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| matches!(item, Item::User(_)))
+            .count()
+    }
+
+    pub fn checkpoint(&self, turn: usize) -> Option<Cow<'_, str>> {
         self.items
             .iter()
             .filter_map(|item| match item {
-                Item::User(text) => Some(text.as_str()),
+                Item::User(text) => Some(text.text()),
+                _ => None,
+            })
+            .nth(turn)
+    }
+
+    pub fn checkpoints(&self) -> Vec<(usize, Cow<'_, str>)> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User(text) => Some(text.text()),
                 _ => None,
             })
             .enumerate()
@@ -803,7 +924,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             match item {
                 Item::User(text) => {
                     out.push_str("<div class=\"user\"><strong>User</strong><pre>");
-                    push_html_escaped(&mut out, text);
+                    push_html_escaped(&mut out, text.text().as_ref());
                     out.push_str("</pre></div>\n");
                 }
                 Item::Assistant(text) => {
@@ -881,7 +1002,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         );
         for item in &self.items {
             let value = match item {
-                Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
+                Item::User(text) => serde_json::json!({ "role": "user", "text": text.text() }),
                 Item::Assistant(text) => {
                     serde_json::json!({ "role": "assistant", "text": text.text() })
                 }
@@ -889,7 +1010,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     serde_json::json!({ "role": "thought", "text": text.text() })
                 }
                 Item::Review(result) => {
-                    serde_json::json!({ "role": "review", "review": result })
+                    serde_json::json!({ "role": "review", "review": result.to_core() })
                 }
                 Item::Shell {
                     command,
@@ -1013,6 +1134,85 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         (title, cwd, events)
     }
 
+    pub fn estimated_memory_bytes(&self) -> usize {
+        fn string(text: &String) -> usize {
+            text.capacity()
+        }
+        fn diff_size(diff: &StoredFileDiff) -> usize {
+            diff.path.as_os_str().len()
+                + diff
+                    .old_text
+                    .as_ref()
+                    .map_or(0, CompressedText::memory_bytes)
+                + diff.new_text.memory_bytes()
+        }
+        fn tool_content(content: &StoredToolContent) -> usize {
+            match content {
+                StoredToolContent::Text(text) => text.memory_bytes(),
+                StoredToolContent::Diff(diff) => diff_size(diff),
+                StoredToolContent::Terminal(terminal) => {
+                    string(&terminal.command) + terminal.output.memory_bytes()
+                }
+            }
+        }
+        fn review(review: &StoredReviewResult) -> usize {
+            review.overall_correctness.memory_bytes()
+                + review.overall_explanation.memory_bytes()
+                + review
+                    .findings
+                    .iter()
+                    .map(|finding| {
+                        finding.title.memory_bytes()
+                            + finding.body.memory_bytes()
+                            + finding.path.as_os_str().len()
+                    })
+                    .sum::<usize>()
+        }
+        let dynamic = self
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::User(text) => text.memory_bytes(),
+                Item::StatusNote(text) => string(text),
+                Item::Assistant(text) | Item::Thought(text) => text.memory_bytes(),
+                Item::Tool(call) => {
+                    string(&call.title) + call.content.iter().map(tool_content).sum::<usize>()
+                }
+                Item::Diff(diff) => diff_size(diff),
+                Item::Plan(items) => items.iter().map(|item| string(&item.content)).sum(),
+                Item::PlanProposal(proposal) => {
+                    string(&proposal.proposal.title)
+                        + string(&proposal.proposal.summary)
+                        + proposal
+                            .proposal
+                            .steps
+                            .iter()
+                            .map(|item| string(&item.content))
+                            .sum::<usize>()
+                }
+                Item::Permission(prompt) => string(&prompt.title),
+                Item::Question(prompt) => {
+                    string(&prompt.title)
+                        + prompt
+                            .questions
+                            .iter()
+                            .map(|question| string(&question.question))
+                            .sum::<usize>()
+                }
+                Item::Subagent(info) => {
+                    string(&info.title) + string(&info.kind) + info.summary.memory_bytes()
+                }
+                Item::Review(result) => review(result),
+                Item::Compacted { summary, .. } => summary.memory_bytes(),
+                Item::Shell {
+                    command, output, ..
+                } => string(command) + output.memory_bytes(),
+                Item::Error(_) | Item::TurnEnd(_) => 0,
+            })
+            .sum::<usize>();
+        std::mem::size_of::<Self>() + self.items.capacity() * std::mem::size_of::<Item>() + dynamic
+    }
+
     pub fn diffs(&self) -> Vec<&StoredFileDiff> {
         let mut out = Vec::new();
         for item in &self.items {
@@ -1031,9 +1231,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         out
     }
 
-    pub fn latest_review(&self) -> Option<&ReviewResult> {
+    pub fn latest_review(&self) -> Option<ReviewResult> {
         self.items.iter().rev().find_map(|item| match item {
-            Item::Review(result) => Some(result),
+            Item::Review(result) => Some(result.to_core()),
             _ => None,
         })
     }
@@ -1132,7 +1332,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             match item {
                 Item::User(text) => {
                     out.push_str("## User\n\n");
-                    out.push_str(text);
+                    out.push_str(text.text().as_ref());
                     out.push_str("\n\n");
                 }
                 Item::Assistant(text) => {
@@ -2867,6 +3067,65 @@ mod tests {
                 .to_jsonl_with_cwd("Demo", None)
                 .contains("compaction context")
         );
+    }
+
+    #[test]
+    fn large_review_text_is_compressed_and_round_trips() {
+        let explanation = "review explanation repeated\n".repeat(180);
+        let body = "finding body repeated\n".repeat(240);
+        let transcript = replay(&[AgentEvent::ReviewResult(hl_core::ReviewResult {
+            findings: vec![hl_core::ReviewFinding {
+                title: "large finding".into(),
+                body: body.clone(),
+                priority: 1,
+                confidence_pct: Some(90),
+                path: "src/lib.rs".into(),
+                line_start: 1,
+                line_end: 2,
+            }],
+            overall_correctness: "incorrect".into(),
+            overall_explanation: explanation.clone(),
+            overall_confidence_pct: Some(80),
+        })]);
+        let Some(Item::Review(result)) = transcript.items.first() else {
+            panic!("missing review");
+        };
+        assert!(result.overall_explanation.compressed_len().is_some());
+        assert!(result.findings[0].body.compressed_len().is_some());
+        let core = result.to_core();
+        assert_eq!(core.overall_explanation, explanation);
+        assert_eq!(core.findings[0].body, body);
+        assert!(transcript.to_markdown("Demo").contains(&explanation));
+    }
+
+    #[test]
+    fn large_user_messages_are_compressed_and_round_trip() {
+        let prompt = "pasted diagnostic context repeated\n".repeat(220);
+        let mut transcript = Transcript::default();
+        transcript.push_user(&prompt);
+        let Some(Item::User(text)) = transcript.items.first() else {
+            panic!("missing user message");
+        };
+        assert!(text.compressed_len().is_some());
+        assert!(text.compressed_len().unwrap() < prompt.len() / 2);
+        assert_eq!(text.text(), prompt);
+        assert_eq!(
+            transcript.user_messages().next().as_deref(),
+            Some(prompt.as_str())
+        );
+        assert_eq!(transcript.checkpoints()[0].1, prompt);
+        assert!(transcript.to_markdown("Demo").contains(&prompt));
+        assert!(transcript.to_html("Demo").contains("pasted diagnostic"));
+    }
+
+    #[test]
+    fn reading_compressed_text_does_not_retain_plaintext() {
+        let original = "plaintext cache check repeated\n".repeat(220);
+        let text = CompressedText::new(original.clone());
+        assert!(text.compressed_len().is_some());
+        let before = text.memory_bytes();
+        assert_eq!(text.text(), original);
+        assert_eq!(text.memory_bytes(), before);
     }
 
     #[test]

@@ -2459,7 +2459,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                         .into_iter()
                         .rev()
                         .map(|(turn, text)| {
-                            let preview: String = text.lines().next().unwrap_or(text).chars().take(54).collect();
+                            let preview: String = text.lines().next().unwrap_or(text.as_ref()).chars().take(54).collect();
                             picker::Item::new(turn.to_string(), format!("Turn {}: {preview}", turn + 1))
                                 .detail("Rewind before this message")
                         })
@@ -2599,7 +2599,6 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 .transcripts
                 .get(&session)
                 .and_then(|transcript| transcript.latest_review())
-                .cloned()
             else {
                 return vec![notice(
                     NoticeLevel::Info,
@@ -2663,9 +2662,9 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             let (text, attachments) = state
                 .last_prompts
                 .get(&session)
-                .filter(|(text, _)| text == latest)
+                .filter(|(text, _)| text.as_str() == latest.as_ref())
                 .cloned()
-                .unwrap_or_else(|| (latest.to_owned(), Vec::new()));
+                .unwrap_or_else(|| (latest.into_owned(), Vec::new()));
             vec![Action::SubmitPrompt {
                 session,
                 text,
@@ -3236,8 +3235,8 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                     .model
                     .transcripts
                     .get(&session)
-                    .and_then(|t| t.checkpoints().into_iter().nth(turn))
-                    .map(|(_, text)| text.to_owned())
+                    .and_then(|t| t.checkpoint(turn))
+                    .map(|text| text.into_owned())
                     .unwrap_or_default();
                 state.select_created_session = true;
                 return vec![
@@ -3257,7 +3256,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 .model
                 .transcripts
                 .get(&session)
-                .map(|transcript| transcript.checkpoints().len())
+                .map(|transcript| transcript.checkpoint_count())
                 .unwrap_or(0);
             engine(EngineCommand::RevertSession {
                 session,
@@ -4198,7 +4197,7 @@ mod tests {
             .get(&session)
             .and_then(|transcript| transcript.user_messages().next())
             .expect("the fixture has a prompt")
-            .to_owned();
+            .into_owned();
         state.model.status.insert(session, SessionStatus::Running);
         type_text(&mut state, "/retry");
         press(&mut state, "esc");
@@ -5433,7 +5432,7 @@ mod tests {
             .active_transcript()
             .and_then(|transcript| transcript.user_messages().next())
             .expect("the fixture has a prompt")
-            .to_owned();
+            .into_owned();
         type_text(&mut state, "/retry");
         assert_eq!(
             press(&mut state, "enter"),
