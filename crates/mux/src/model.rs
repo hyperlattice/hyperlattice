@@ -262,6 +262,17 @@ impl Rect {
 pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
     fn walk(layout: &Layout, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
         if area.is_empty() {
+            for id in layout.pane_ids() {
+                out.push((
+                    id,
+                    Rect {
+                        x: area.x,
+                        y: area.y,
+                        cols: 0,
+                        rows: 0,
+                    },
+                ));
+            }
             return;
         }
         match layout {
@@ -353,17 +364,15 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                 },
                 out,
             );
-            if area.cols > first_cols {
-                walk(
-                    second,
-                    Rect {
-                        x: area.x + first_cols,
-                        cols: area.cols - first_cols,
-                        ..area
-                    },
-                    out,
-                );
-            }
+            walk(
+                second,
+                Rect {
+                    x: area.x + first_cols,
+                    cols: area.cols - first_cols,
+                    ..area
+                },
+                out,
+            );
         } else {
             let first_rows = (area.rows / 2).max(1);
             walk(
@@ -374,17 +383,15 @@ pub fn layout_rects(layout: &Layout, area: Rect) -> Vec<(PaneId, Rect)> {
                 },
                 out,
             );
-            if area.rows > first_rows {
-                walk(
-                    second,
-                    Rect {
-                        y: area.y + first_rows,
-                        rows: area.rows - first_rows,
-                        ..area
-                    },
-                    out,
-                );
-            }
+            walk(
+                second,
+                Rect {
+                    y: area.y + first_rows,
+                    rows: area.rows - first_rows,
+                    ..area
+                },
+                out,
+            );
         }
     }
 
@@ -532,6 +539,28 @@ mod tests {
             panic!("inner split missing")
         };
         assert_eq!(*inner_ratio, 20);
+    }
+
+    #[test]
+    fn cramped_rects_keep_every_pane_visible_to_snapshots() {
+        let ids: Vec<_> = (0..6).map(|_| PaneId::new()).collect();
+        let mut layout = Layout::Pane(ids[0].clone());
+        for pair in ids.windows(2) {
+            assert!(layout.split(&pair[0], pair[1].clone(), SplitDirection::Below, 50));
+        }
+        let rects = layout_rects(
+            &layout,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 32,
+            },
+        );
+        assert_eq!(rects.len(), ids.len());
+        for id in ids {
+            assert!(rects.iter().any(|(pane, _)| *pane == id));
+        }
     }
 
     #[test]
