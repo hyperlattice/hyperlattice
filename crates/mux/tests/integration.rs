@@ -205,3 +205,69 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn automate_runs_a_command_for_a_matching_event() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("mux");
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let output = temp.path().join("automation-output");
+    let shell_command = format!(
+        "printf '%s:%s' \"$HL_MUX_EVENT_KIND\" \"$HL_MUX_EVENT_DATA\" > '{}'",
+        output.display()
+    );
+    let automation = tokio::spawn(hl_mux::cli::run_mux(
+        root.clone(),
+        hl_mux::cli::MuxCommand::Automate {
+            session: None,
+            all: true,
+            event: Some("pane-exited".into()),
+            contains: Some("\"exit_status\":0".into()),
+            once: false,
+            max_runs: 1,
+            command: vec!["/bin/sh".into(), "-c".into(), shell_command],
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    client
+        .request(Request::NewSession {
+            label: Some("automation".into()),
+            window_label: None,
+            spawn: SpawnRequest {
+                argv: vec!["/bin/true".into()],
+                cwd: None,
+                keep_open: false,
+                shell: None,
+                shell_none: true,
+                interactive: false,
+                env: Vec::new(),
+                label: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&output) {
+            assert_eq!(text, "pane_exited:{\"exit_status\":0}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "automation did not write output");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), automation)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

@@ -1,6 +1,6 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
+use crate::model::{CaptureFormat, Event, PaneStatus, SplitDirection};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
@@ -117,6 +117,35 @@ pub enum MuxCommand {
         all: bool,
         #[arg(long)]
         json: bool,
+    },
+    #[command(about = "Run a command whenever matching multiplexor events occur")]
+    Automate {
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, help = "Only react to one event kind, such as pane_exited")]
+        event: Option<String>,
+        #[arg(long, help = "Only react when the event JSON contains this text")]
+        contains: Option<String>,
+        #[arg(
+            long,
+            help = "Run once, wait for the command, and exit with its status"
+        )]
+        once: bool,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Stop after this many matching events (0 means unlimited)"
+        )]
+        max_runs: usize,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            required = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
     },
     #[command(about = "Focus a pane or window")]
     Focus {
@@ -544,6 +573,50 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 let _ = std::io::stdout().flush();
             }
         }
+        MuxCommand::Automate {
+            session,
+            all,
+            event: kind,
+            contains,
+            once,
+            max_runs,
+            command,
+        } => {
+            client
+                .request(Request::SubscribeEvents { session, all })
+                .await?;
+            let mut events = client.events();
+            let mut runs = 0usize;
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if !automation_matches(&event, kind.as_deref(), contains.as_deref()) {
+                    continue;
+                }
+                runs += 1;
+                let mut process = automation_process(&event, &command)?;
+                if once {
+                    let status = process.status().await?;
+                    std::process::exit((status.code().unwrap_or(1) % 256 + 256) % 256);
+                }
+                match process.spawn() {
+                    Ok(mut child) => {
+                        tokio::spawn(async move {
+                            if let Err(error) = child.wait().await {
+                                eprintln!("automation command failed: {error}");
+                            }
+                        });
+                    }
+                    Err(error) => eprintln!("automation command failed to start: {error}"),
+                }
+                if max_runs != 0 && runs >= max_runs {
+                    break;
+                }
+            }
+        }
         MuxCommand::Focus { target, session } => {
             client.request(Request::Focus { session, target }).await?;
         }
@@ -597,6 +670,47 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
     }
     Ok(())
+}
+
+fn automation_matches(event: &Event, kind: Option<&str>, contains: Option<&str>) -> bool {
+    if let Some(kind) = kind {
+        let wanted = kind.replace('-', "_");
+        if event.kind != wanted {
+            return false;
+        }
+    }
+    if let Some(contains) = contains {
+        let Ok(serialized) = serde_json::to_string(event) else {
+            return false;
+        };
+        if !serialized.contains(contains) {
+            return false;
+        }
+    }
+    true
+}
+
+fn automation_process(event: &Event, command: &[String]) -> Result<tokio::process::Command> {
+    let program = command
+        .first()
+        .ok_or_else(|| eyre!("automation command is empty"))?;
+    let mut process = tokio::process::Command::new(program);
+    process.args(&command[1..]);
+    process.env("HL_MUX_EVENT_KIND", &event.kind);
+    process.env("HL_MUX_EVENT_AT", event.at.to_rfc3339());
+    if let Ok(data) = serde_json::to_string(&event.data) {
+        process.env("HL_MUX_EVENT_DATA", data);
+    }
+    if let Some(session) = &event.session {
+        process.env("HL_MUX_SESSION", session.as_str());
+    }
+    if let Some(window) = &event.window {
+        process.env("HL_MUX_WINDOW", window.as_str());
+    }
+    if let Some(pane) = &event.pane {
+        process.env("HL_MUX_PANE", pane.as_str());
+    }
+    Ok(process)
 }
 
 async fn run_or_split(
@@ -962,4 +1076,27 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::automation_matches;
+    use crate::model::{Event, PaneId, SessionId};
+
+    #[test]
+    fn automation_matching_filters_kind_and_json_content() {
+        let mut event = Event::new("pane_exited");
+        event.session = Some(SessionId::new());
+        event.pane = Some(PaneId::new());
+        event.data = serde_json::json!({"code": 0});
+
+        assert!(automation_matches(
+            &event,
+            Some("pane-exited"),
+            Some("\"code\":0")
+        ));
+        assert!(automation_matches(&event, Some("pane_exited"), None));
+        assert!(!automation_matches(&event, Some("pane_closed"), None));
+        assert!(!automation_matches(&event, None, Some("\"code\":1")));
+    }
 }
