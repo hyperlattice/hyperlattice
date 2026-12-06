@@ -198,6 +198,7 @@ pub fn sync(
     excludes: &[String],
     dry_run: bool,
     download: bool,
+    bandwidth_limit: Option<u64>,
 ) -> Result<i32> {
     if download {
         std::fs::create_dir_all(local)?;
@@ -238,6 +239,9 @@ pub fn sync(
     }
     if dry_run {
         command.arg("--dry-run").arg("--itemize-changes");
+    }
+    if let Some(limit) = bandwidth_limit {
+        command.arg(format!("--bwlimit={limit}"));
     }
     let remote_root = format!("{}:{}/", remote.destination(), remote_path(&remote.path));
     command.arg("-e").arg(ssh_shell_string(remote));
@@ -579,6 +583,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             options.excludes,
             false,
             false,
+            None,
         )?;
         if code != 0 {
             return Ok(code);
@@ -608,7 +613,15 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
         let local = options
             .local
             .ok_or_else(|| eyre::eyre!("--download needs a local workspace path"))?;
-        let sync_code = sync(remote, local, options.delete, options.excludes, false, true)?;
+        let sync_code = sync(
+            remote,
+            local,
+            options.delete,
+            options.excludes,
+            false,
+            true,
+            None,
+        )?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
         }
@@ -636,6 +649,7 @@ pub fn agent(
             options.excludes,
             false,
             false,
+            None,
         )?;
         if code != 0 {
             return Ok(code);
@@ -667,7 +681,15 @@ pub fn agent(
         let local = options
             .local
             .ok_or_else(|| eyre::eyre!("--download needs a local workspace path"))?;
-        let sync_code = sync(remote, local, options.delete, options.excludes, false, true)?;
+        let sync_code = sync(
+            remote,
+            local,
+            options.delete,
+            options.excludes,
+            false,
+            true,
+            None,
+        )?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
         }

@@ -750,3 +750,57 @@ fn run_timeout_kills_a_hung_remote_command() {
             .contains("--timeout must be at least 1 second")
     );
 }
+
+#[test]
+fn sync_bwlimit_is_forwarded_to_rsync() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("ssh"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        bin.join("rsync"),
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$RSYNC_ARGS\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for tool in ["ssh", "rsync"] {
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    let local = dir.path().join("workspace");
+    std::fs::create_dir(&local).unwrap();
+    let rsync_args = dir.path().join("rsync-args");
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("RSYNC_ARGS", &rsync_args)
+        .args(["remote", "sync", "builder", "--local"])
+        .arg(&local)
+        .args(["--bwlimit", "512"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        std::fs::read_to_string(rsync_args)
+            .unwrap()
+            .contains("--bwlimit=512")
+    );
+}

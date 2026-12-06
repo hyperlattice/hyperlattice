@@ -304,6 +304,8 @@ enum RemoteCommand {
         dry_run: bool,
         #[arg(long, help = "Sync the remote workspace back into the local folder")]
         download: bool,
+        #[arg(long, value_name = "KBPS", help = "Cap rsync transfer rate in KiB/s")]
+        bwlimit: Option<u64>,
     },
     #[command(about = "Copy a local file or folder into an SSH workspace")]
     Push {
@@ -550,9 +552,14 @@ async fn run_cli(args: Args) -> Result<()> {
                     exclude,
                     dry_run,
                     download,
+                    bwlimit,
                 } => {
+                    if bwlimit == Some(0) {
+                        bail!("--bwlimit must be at least 1 KiB/s");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::sync(&item, &local, delete, &exclude, dry_run, download)?;
+                    let code =
+                        remote::sync(&item, &local, delete, &exclude, dry_run, download, bwlimit)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::Push {
