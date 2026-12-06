@@ -506,7 +506,10 @@ enum RemoteVmCommand {
 
     #[command(about = "Run a command in a disposable Multipass VM")]
     Run {
-        #[arg(long, help = "VM/workspace name (defaults to a unique generated name)")]
+        #[arg(
+            long,
+            help = "VM/workspace base name (a unique suffix is always added)"
+        )]
         name: Option<String>,
         #[arg(long, help = "Multipass image name or alias")]
         image: Option<String>,
@@ -524,6 +527,10 @@ enum RemoteVmCommand {
         path: Option<String>,
         #[arg(long, help = "Seconds to wait for VM SSH readiness")]
         create_timeout: Option<u64>,
+        #[arg(long, help = "Number of disposable VMs to run across")]
+        count: Option<u8>,
+        #[arg(long, help = "Maximum number of VMs to provision or use at once")]
+        jobs: Option<u8>,
         #[arg(long, help = "Install Hyperlattice in the VM before running")]
         bootstrap: bool,
         #[arg(long, help = "Run a local setup script after bootstrapping")]
@@ -764,6 +771,8 @@ async fn run_cli(args: Args) -> Result<()> {
                             identity,
                             path,
                             create_timeout,
+                            count,
+                            jobs,
                             bootstrap,
                             script,
                             forward_agent,
@@ -793,17 +802,20 @@ async fn run_cli(args: Args) -> Result<()> {
                                 .map(remote_vm::load_spec)
                                 .transpose()?
                                 .unwrap_or_default();
-                            if spec.count.unwrap_or(1) != 1 {
-                                bail!("remote vm run uses one ephemeral VM; spec count must be 1");
-                            }
                             let mut packages = spec.packages;
                             packages.extend(package);
+                            if agent.is_some() {
+                                for required in ["curl", "npm"] {
+                                    if !packages.iter().any(|item| item == required) {
+                                        packages.push(required.into());
+                                    }
+                                }
+                            }
                             let mut networks = spec.networks;
                             networks.extend(network);
-                            let name = name.unwrap_or_else(|| {
-                                let id = uuid::Uuid::new_v4().simple().to_string();
-                                format!("hl-job-{}", &id[..12])
-                            });
+                            let id = uuid::Uuid::new_v4().simple().to_string();
+                            let base = name.unwrap_or_else(|| "hl-job".into());
+                            let name = format!("{base}-{}", &id[..12]);
                             let options = remote_vm::CreateOptions {
                                 name,
                                 image: image.or(spec.image).unwrap_or_else(|| "lts".into()),
@@ -831,6 +843,19 @@ async fn run_cli(args: Args) -> Result<()> {
                                     .or(spec.timeout_seconds)
                                     .unwrap_or(90),
                             };
+                            let count = count.or(spec.count).unwrap_or(1);
+                            let jobs = jobs.or(spec.jobs).unwrap_or(4);
+                            if count == 0 {
+                                bail!("--count must be at least 1");
+                            }
+                            if jobs == 0 {
+                                bail!("--jobs must be at least 1");
+                            }
+                            if count > 1 && download {
+                                bail!(
+                                    "--download is not supported when running across multiple VMs"
+                                );
+                            }
                             let env = load_remote_env(&env_file, env)?;
                             let run_options = remote::RunOptions {
                                 local: Some(&local),
@@ -841,7 +866,26 @@ async fn run_cli(args: Args) -> Result<()> {
                                 env: &env,
                                 timeout_seconds: timeout,
                             };
-                            let code = if let Some(prompt) = agent.as_deref() {
+                            let code = if count > 1 {
+                                if let Some(prompt) = agent.as_deref() {
+                                    remote_vm::agent_ephemeral_fleet(
+                                        &paths.config,
+                                        &options,
+                                        remote_vm::EphemeralFleetConfig { count, jobs, purge },
+                                        run_options,
+                                        prompt,
+                                        &command,
+                                    )?
+                                } else {
+                                    remote_vm::run_ephemeral_fleet(
+                                        &paths.config,
+                                        &options,
+                                        remote_vm::EphemeralFleetConfig { count, jobs, purge },
+                                        run_options,
+                                        &command,
+                                    )?
+                                }
+                            } else if let Some(prompt) = agent.as_deref() {
                                 remote_vm::agent_ephemeral(
                                     &paths.config,
                                     &options,
@@ -991,24 +1035,42 @@ async fn run_cli(args: Args) -> Result<()> {
                             jobs,
                             json,
                         } => {
-                            let infos = remote_vm::wait_many(
+                            let results = remote_vm::wait_many(
                                 &paths.config,
                                 &names,
                                 timeout,
                                 !skip_cloud_init,
                                 jobs,
                             )?;
-                            for (index, info) in infos.iter().enumerate() {
-                                if json {
-                                    println!("{}", serde_json::to_string(&info)?);
-                                } else {
-                                    if index > 0 {
-                                        println!();
+                            let mut errors = Vec::new();
+                            let mut printed = 0;
+                            for result in results {
+                                match result {
+                                    Ok(info) => {
+                                        if json {
+                                            println!("{}", serde_json::to_string(&info)?);
+                                        } else {
+                                            if printed > 0 {
+                                                println!();
+                                            }
+                                            println!("name\t{}", info.name);
+                                            println!("state\t{}", info.state);
+                                            println!("ipv4\t{}", info.ipv4.join(","));
+                                        }
+                                        printed += 1;
                                     }
-                                    println!("name\t{}", info.name);
-                                    println!("state\t{}", info.state);
-                                    println!("ipv4\t{}", info.ipv4.join(","));
+                                    Err(error) => errors.push(error),
                                 }
+                            }
+                            if errors.len() == 1 {
+                                return Err(errors.remove(0));
+                            }
+                            if !errors.is_empty() {
+                                let first = errors.remove(0);
+                                bail!(
+                                    "{} VMs failed to become ready; first error: {first}",
+                                    errors.len() + 1
+                                );
                             }
                         }
                         RemoteVmCommand::Mount {
@@ -3216,6 +3278,10 @@ mod tests {
             "--agent",
             "repair the test failure",
             "--sync",
+            "--count",
+            "2",
+            "--jobs",
+            "2",
             "--",
             "--permission",
             "auto",
@@ -3229,10 +3295,19 @@ mod tests {
         else {
             panic!("expected remote vm command");
         };
-        let RemoteVmCommand::Run { agent, command, .. } = *vm_command else {
+        let RemoteVmCommand::Run {
+            agent,
+            count,
+            jobs,
+            command,
+            ..
+        } = *vm_command
+        else {
             panic!("expected remote vm run command");
         };
         assert_eq!(agent.as_deref(), Some("repair the test failure"));
+        assert_eq!(count, Some(2));
+        assert_eq!(jobs, Some(2));
         assert_eq!(command, ["--permission", "auto"]);
     }
 
