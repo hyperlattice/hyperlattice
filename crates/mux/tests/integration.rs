@@ -205,3 +205,64 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn attach_snapshots_include_mouse_protocol_state() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("mouse".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    client
+        .request(Request::Input {
+            pane: created.pane_ids[0].to_string(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"printf '\\033[?1000h\\033[?1006h'\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::Attach(_) = client
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let snapshots = client.snapshots();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let found = snapshots
+            .borrow()
+            .as_ref()
+            .and_then(|payload| hl_mux::render::decode_snapshot(payload))
+            .is_some_and(|snapshot| {
+                snapshot.panes.iter().any(|pane| {
+                    pane.mouse_mode == vt100::MouseProtocolMode::PressRelease
+                        && pane.mouse_encoding == vt100::MouseProtocolEncoding::Sgr
+                })
+            });
+        if found {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "snapshot did not include mouse state"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

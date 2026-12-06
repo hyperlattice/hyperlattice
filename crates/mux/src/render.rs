@@ -14,6 +14,8 @@ pub struct SnapshotPane {
     pub cursor_visible: bool,
     pub application_cursor: bool,
     pub cursor_shape: vt100::CursorShape,
+    pub mouse_mode: vt100::MouseProtocolMode,
+    pub mouse_encoding: vt100::MouseProtocolEncoding,
     pub rows: Vec<Bytes>,
 }
 
@@ -67,6 +69,12 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
     for pane in &snapshot.panes {
         out.put_u8(cursor_shape_code(pane.cursor_shape));
     }
+    out.extend_from_slice(b"HMXM");
+    out.put_u16_le(snapshot.panes.len() as u16);
+    for pane in &snapshot.panes {
+        out.put_u8(mouse_mode_code(pane.mouse_mode));
+        out.put_u8(mouse_encoding_code(pane.mouse_encoding));
+    }
     out.freeze()
 }
 
@@ -93,6 +101,42 @@ fn decode_cursor_shape(code: u8) -> vt100::CursorShape {
         6 => vt100::CursorShape::SteadyBar,
         7 => vt100::CursorShape::InitialResources,
         _ => vt100::CursorShape::Unspecified,
+    }
+}
+
+fn mouse_mode_code(mode: vt100::MouseProtocolMode) -> u8 {
+    match mode {
+        vt100::MouseProtocolMode::None => 0,
+        vt100::MouseProtocolMode::Press => 1,
+        vt100::MouseProtocolMode::PressRelease => 2,
+        vt100::MouseProtocolMode::ButtonMotion => 3,
+        vt100::MouseProtocolMode::AnyMotion => 4,
+    }
+}
+
+fn decode_mouse_mode(code: u8) -> vt100::MouseProtocolMode {
+    match code {
+        1 => vt100::MouseProtocolMode::Press,
+        2 => vt100::MouseProtocolMode::PressRelease,
+        3 => vt100::MouseProtocolMode::ButtonMotion,
+        4 => vt100::MouseProtocolMode::AnyMotion,
+        _ => vt100::MouseProtocolMode::None,
+    }
+}
+
+fn mouse_encoding_code(encoding: vt100::MouseProtocolEncoding) -> u8 {
+    match encoding {
+        vt100::MouseProtocolEncoding::Default => 0,
+        vt100::MouseProtocolEncoding::Utf8 => 1,
+        vt100::MouseProtocolEncoding::Sgr => 2,
+    }
+}
+
+fn decode_mouse_encoding(code: u8) -> vt100::MouseProtocolEncoding {
+    match code {
+        1 => vt100::MouseProtocolEncoding::Utf8,
+        2 => vt100::MouseProtocolEncoding::Sgr,
+        _ => vt100::MouseProtocolEncoding::Default,
     }
 }
 
@@ -176,6 +220,8 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_visible,
             application_cursor: false,
             cursor_shape: vt100::CursorShape::Unspecified,
+            mouse_mode: vt100::MouseProtocolMode::None,
+            mouse_encoding: vt100::MouseProtocolEncoding::Default,
             rows,
         });
     }
@@ -200,6 +246,22 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             pane.cursor_shape = decode_cursor_shape(bytes.get_u8());
         }
         bytes.advance(count.saturating_sub(panes.len()));
+    }
+    if bytes.remaining() >= 6 && &bytes[..4] == b"HMXM" {
+        bytes.advance(4);
+        let count = usize::from(bytes.get_u16_le());
+        if bytes.remaining() < count.saturating_mul(2) {
+            return None;
+        }
+        for pane in panes.iter_mut().take(count) {
+            pane.mouse_mode = decode_mouse_mode(bytes.get_u8());
+            pane.mouse_encoding = decode_mouse_encoding(bytes.get_u8());
+        }
+        bytes.advance(
+            count
+                .saturating_sub(panes.len().min(count))
+                .saturating_mul(2),
+        );
     }
     Some(Snapshot {
         revision,
@@ -586,6 +648,8 @@ mod tests {
             cursor_visible: true,
             application_cursor: true,
             cursor_shape: vt100::CursorShape::SteadyBar,
+            mouse_mode: vt100::MouseProtocolMode::AnyMotion,
+            mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {
@@ -602,6 +666,14 @@ mod tests {
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
         assert!(decoded.panes[0].application_cursor);
         assert_eq!(decoded.panes[0].cursor_shape, vt100::CursorShape::SteadyBar);
+        assert_eq!(
+            decoded.panes[0].mouse_mode,
+            vt100::MouseProtocolMode::AnyMotion
+        );
+        assert_eq!(
+            decoded.panes[0].mouse_encoding,
+            vt100::MouseProtocolEncoding::Sgr
+        );
     }
 
     #[test]
