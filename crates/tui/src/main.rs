@@ -227,8 +227,18 @@ enum CliCommand {
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
         prompt: String,
-        #[arg(long, help = "Continue an existing session instead of creating one")]
-        session: Option<String>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Append,
+            help = "Continue an existing session instead of creating one; repeat to fan out across sessions"
+        )]
+        session: Vec<String>,
+        #[arg(
+            long,
+            default_value_t = 1,
+            help = "Run repeated --session targets concurrently, up to N at a time"
+        )]
+        jobs: usize,
         #[arg(
             long,
             conflicts_with = "session",
@@ -1376,6 +1386,7 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Exec {
             prompt,
             session,
+            jobs,
             last,
             fork,
             worktree,
@@ -1406,15 +1417,27 @@ async fn run_cli(args: Args) -> Result<()> {
                         .parse::<SessionId>()
                         .map_err(|_| eyre!("invalid session id {value}"))
                 };
-                let session = session.map(parse_session).transpose()?;
+                let sessions = session
+                    .into_iter()
+                    .map(parse_session)
+                    .collect::<Result<Vec<_>, _>>()?;
                 let fork = fork.map(parse_session).transpose()?;
-                if (session.is_some() || last || fork.is_some()) && cwd.is_some() {
+                if jobs == 0 {
+                    bail!("--jobs must be at least 1");
+                }
+                if jobs > 1 && sessions.len() > 1 && !json {
+                    bail!("--jobs requires --json so concurrent events remain machine-readable");
+                }
+                if sessions.len() > 1 && output_last_message.is_some() {
+                    bail!("--output-last-message cannot be shared by multiple --session targets");
+                }
+                if (!sessions.is_empty() || last || fork.is_some()) && cwd.is_some() {
                     bail!("--cwd cannot be used with --session, --last, or --fork; the existing session keeps its working directory");
                 }
-                if fork.is_some() && (session.is_some() || last) {
+                if fork.is_some() && (!sessions.is_empty() || last) {
                     bail!("--fork cannot be used with --session or --last");
                 }
-                if worktree && (session.is_some() || last || fork.is_some()) {
+                if worktree && (!sessions.is_empty() || last || fork.is_some()) {
                     bail!("--worktree cannot be used with --session, --last, or --fork");
                 }
                 if branch.is_some() && !worktree {
@@ -1425,10 +1448,10 @@ async fn run_cli(args: Args) -> Result<()> {
                     bail!("{} is not a folder", cwd.display());
                 }
                 let attachments = headless::load_attachments(&image, &file)?;
-                Ok((paths, prompt, attachments, cwd, session, last, fork))
+                Ok((paths, prompt, attachments, cwd, sessions, last, fork))
             }
             .await;
-            let (paths, prompt, attachments, cwd, session, last, fork) = match prepared {
+            let (paths, prompt, attachments, cwd, sessions, last, fork) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
                     let code = headless::emit_result(None, "", Some(&report.to_string()), None)?;
@@ -1436,12 +1459,13 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
                 Err(report) => return Err(report),
             };
-            let engine = match args.engine {
+            let scan_history = !sessions.is_empty() || last || fork.is_some();
+            let spawn_engine = || match args.engine {
                 EngineKind::Live => live::spawn(LiveOptions {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
-                    scan_history: session.is_some() || last || fork.is_some(),
+                    scan_history,
                     startup_usage: false,
                     startup_spend: false,
                 }),
@@ -1450,29 +1474,67 @@ async fn run_cli(args: Args) -> Result<()> {
                     ..FakeOptions::default()
                 }),
             };
-            let code = headless::run(
-                engine,
-                headless::ExecOptions {
-                    cwd,
-                    prompt,
-                    attachments,
-                    session,
-                    last,
-                    fork,
-                    worktree,
-                    branch,
-                    account,
-                    model,
-                    effort,
-                    permission,
-                    timeout_seconds: timeout,
-                    output_last_message,
-                    json,
-                    prefs_path: paths.prefs(),
-                },
-            )
-            .await?;
-            std::process::exit(code);
+            let options_for = |session| headless::ExecOptions {
+                cwd: cwd.clone(),
+                prompt: prompt.clone(),
+                attachments: attachments.clone(),
+                session,
+                last,
+                fork,
+                worktree,
+                branch: branch.clone(),
+                account: account.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                permission,
+                timeout_seconds: timeout,
+                output_last_message: output_last_message.clone(),
+                json,
+                prefs_path: paths.prefs(),
+            };
+            if sessions.len() <= 1 {
+                let code =
+                    headless::run(spawn_engine(), options_for(sessions.first().copied())).await?;
+                std::process::exit(code);
+            }
+            let mut worst_code = 0;
+            if jobs == 1 {
+                for session in sessions {
+                    if !json {
+                        println!("==> {session} <==");
+                    }
+                    match headless::run(spawn_engine(), options_for(Some(session))).await {
+                        Ok(code) => worst_code = worst_code.max(code),
+                        Err(error) => {
+                            worst_code = worst_code.max(1);
+                            eprintln!("{session}: {error}");
+                        }
+                    }
+                }
+            } else {
+                let mut runs = Vec::new();
+                for chunk in sessions.chunks(jobs) {
+                    runs.extend(
+                        futures_util::future::join_all(chunk.iter().map(|session| async {
+                            (
+                                *session,
+                                headless::run(spawn_engine(), options_for(Some(*session))).await,
+                            )
+                        }))
+                        .await,
+                    );
+                }
+                for (session, result) in runs {
+                    match result {
+                        Ok(code) => worst_code = worst_code.max(code),
+                        Err(error) => {
+                            worst_code = worst_code.max(1);
+                            eprintln!("{session}: {error}");
+                        }
+                    }
+                }
+            }
+            std::process::exit(worst_code);
         }
         None => {}
     }
