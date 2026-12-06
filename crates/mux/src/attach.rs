@@ -230,10 +230,22 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             mouse.kind,
                             MouseEventKind::Drag(_) | MouseEventKind::Up(_)
                         );
-                        let captured = dragging
-                            && button.is_some_and(|button| mouse_buttons.contains_key(&button));
+                        let capture_button = button.and_then(|button| {
+                            if mouse_buttons.contains_key(&button) {
+                                Some(button)
+                            } else if matches!(mouse.kind, MouseEventKind::Up(_))
+                                && mouse_buttons.len() == 1
+                            {
+                                // Legacy mouse input reports every release as a left-button
+                                // release. Use the only active capture for that release.
+                                mouse_buttons.keys().next().copied()
+                            } else {
+                                None
+                            }
+                        });
+                        let captured = dragging && capture_button.is_some();
                         let target = if dragging {
-                            button
+                            capture_button
                                 .and_then(|button| mouse_buttons.get(&button).cloned())
                                 .and_then(|active| {
                                     latest
@@ -244,7 +256,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             direct
                         };
                         if dragging && target.is_none()
-                            && let Some(button) = button
+                            && let Some(button) = capture_button.or(button)
                         {
                             mouse_buttons.remove(&button);
                         }
@@ -252,10 +264,17 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             if mouse.kind == MouseEventKind::Down(MouseButton::Left) && !target.focused {
                                 focus(&client, session, target.id.as_str()).await?;
                             }
+                            let mut wire_mouse = mouse;
+                            if let (Some(captured_button), MouseEventKind::Up(button)) =
+                                (capture_button, mouse.kind)
+                                && captured_button != button
+                            {
+                                wire_mouse.kind = MouseEventKind::Up(captured_button);
+                            }
                             let bytes = if captured {
-                                encode_captured_mouse(&target, mouse)
+                                encode_captured_mouse(&target, wire_mouse)
                             } else {
-                                encode_mouse(&target, mouse)
+                                encode_mouse(&target, wire_mouse)
                             };
                             if let Some(bytes) = bytes {
                                 if let MouseEventKind::Down(button) = mouse.kind {
@@ -264,7 +283,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                                 client.input(&target.id, &bytes).await?;
                             }
                             if let MouseEventKind::Up(button) = mouse.kind {
-                                mouse_buttons.remove(&button);
+                                mouse_buttons.remove(&capture_button.unwrap_or(button));
                             }
                         }
                     }
