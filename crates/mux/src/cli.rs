@@ -1,9 +1,9 @@
 use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
-use crate::server::{
-    read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
-};
+use crate::server::{read_server_file, run_server, start_detached};
+#[cfg(unix)]
+use crate::server::{server_executable, server_executable_is_companion};
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
@@ -1086,6 +1086,7 @@ mod tests {
                     interactive: false,
                     env: Vec::new(),
                     label: Some("shell".into()),
+                    scrollback: None,
                 },
             })
             .await
