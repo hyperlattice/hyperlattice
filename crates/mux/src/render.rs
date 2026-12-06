@@ -188,6 +188,9 @@ struct HtmlCellStyle {
     italic: bool,
     underline: bool,
     inverse: bool,
+    blink: bool,
+    conceal: bool,
+    strikethrough: bool,
 }
 
 impl HtmlCellStyle {
@@ -200,6 +203,9 @@ impl HtmlCellStyle {
             italic: cell.italic(),
             underline: cell.underline(),
             inverse: cell.inverse(),
+            blink: cell.blink(),
+            conceal: cell.conceal(),
+            strikethrough: cell.strikethrough(),
         }
     }
 
@@ -228,11 +234,20 @@ impl HtmlCellStyle {
         if self.italic {
             css.push_str("font-style:italic;");
         }
-        if self.underline {
-            css.push_str("text-decoration:underline;");
+        match (self.underline, self.strikethrough) {
+            (true, true) => css.push_str("text-decoration:underline line-through;"),
+            (true, false) => css.push_str("text-decoration:underline;"),
+            (false, true) => css.push_str("text-decoration:line-through;"),
+            (false, false) => {}
         }
         if self.inverse {
             css.push_str("filter:invert(1);");
+        }
+        if self.blink {
+            css.push_str("animation:hl-terminal-blink 1s steps(2,start) infinite;");
+        }
+        if self.conceal {
+            css.push_str("visibility:hidden;");
         }
         css
     }
@@ -370,6 +385,15 @@ fn style_sgr(style: HtmlCellStyle) -> Vec<u8> {
     if style.inverse {
         codes.push(b"7".to_vec());
     }
+    if style.blink {
+        codes.push(b"5".to_vec());
+    }
+    if style.conceal {
+        codes.push(b"8".to_vec());
+    }
+    if style.strikethrough {
+        codes.push(b"9".to_vec());
+    }
     let mut color = Vec::new();
     push_sgr_color(&mut color, style.fg, false);
     if !color.is_empty() {
@@ -485,7 +509,7 @@ pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
         body.push('\n');
     }
     let mut html = String::from(
-        "<pre class=\"terminal\" style=\"background:#111;color:#d3d7cf;line-height:1.15\">",
+        "<style>@keyframes hl-terminal-blink{50%{visibility:hidden}}</style><pre class=\"terminal\" style=\"background:#111;color:#d3d7cf;line-height:1.15\">",
     );
     html.push_str(&body);
     html.push_str("</pre>\n");
@@ -606,5 +630,17 @@ mod tests {
         assert!(vt.windows(4).any(|bytes| bytes == b"\x1b[0m"));
         assert!(vt.windows(4).any(|bytes| bytes == b"1;32"));
         assert!(vt.ends_with(b"\r\n"));
+    }
+
+    #[test]
+    fn captures_preserve_blink_conceal_and_strikethrough() {
+        let mut parser = vt100::Parser::new(3, 20, 10);
+        parser.process(b"\x1b[5;8;9msecret");
+        let html = capture_html(parser.screen(), false, false);
+        assert!(html.contains("text-decoration:line-through"));
+        assert!(html.contains("animation:hl-terminal-blink"));
+        assert!(html.contains("visibility:hidden"));
+        let vt = capture_vt(parser.screen(), false, false);
+        assert!(vt.windows(5).any(|bytes| bytes == b"\x1b[5;8"));
     }
 }
