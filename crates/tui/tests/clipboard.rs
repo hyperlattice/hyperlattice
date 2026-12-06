@@ -161,6 +161,18 @@ fn clipboard_labels_are_recorded_searchable_and_deduplicated() {
     assert!(stdout.contains("[laptop] shared token"), "{stdout}");
     assert!(!stdout.contains("[desktop]"), "{stdout}");
 
+    let output = clipboard(dir.path(), &["list", "--label", "LAPTOP"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("[laptop]"), "{stdout}");
+    assert!(!stdout.contains("[desktop]"), "{stdout}");
+    assert_eq!(
+        clipboard(dir.path(), &["list", "--label", ""], None)
+            .status
+            .code(),
+        Some(1)
+    );
+
     let invalid = clipboard(
         dir.path(),
         &["copy", "bad", "--no-system", "--label", "bad\tlabel"],

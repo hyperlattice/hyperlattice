@@ -321,6 +321,8 @@ enum ClipboardCommand {
         json: bool,
         #[arg(long, help = "Only list entries containing this text")]
         search: Option<String>,
+        #[arg(long, help = "Only list entries with this exact source label")]
+        label: Option<String>,
         #[arg(long, help = "Maximum number of entries to print")]
         limit: Option<usize>,
     },
@@ -2403,6 +2405,7 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
         ClipboardCommand::List {
             json,
             search,
+            label,
             limit,
         } => {
             if limit == Some(0) {
@@ -2411,10 +2414,22 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             if search.as_deref().is_some_and(str::is_empty) {
                 bail!("--search cannot be empty");
             }
+            if label.as_deref().is_some_and(str::is_empty) {
+                bail!("--label cannot be empty");
+            }
             let entries = clipboard_entries(&data);
+            let wanted_label = label.as_deref().map(str::to_lowercase);
             let needle = search.as_deref().map(str::to_lowercase);
             let entries = entries
                 .iter()
+                .filter(|entry| {
+                    wanted_label.as_ref().is_none_or(|wanted| {
+                        entry
+                            .label
+                            .as_deref()
+                            .is_some_and(|label| label.to_lowercase() == *wanted)
+                    })
+                })
                 .filter(|entry| {
                     needle.as_ref().is_none_or(|needle| {
                         entry.text.to_lowercase().contains(needle.as_str())
