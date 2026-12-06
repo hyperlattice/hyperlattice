@@ -322,28 +322,25 @@ const MAX_AUTOMATION_PROCESSES: usize = 16;
 const MAX_AUTOMATION_CHAIN_DEPTH: u64 = 8;
 const AUTOMATION_OUTPUT_LIMIT: usize = 16 * 1024;
 
-fn automation_template_value(event: &Event, key: &str) -> Option<String> {
+fn automation_template_value<'a>(event: &'a Event, key: &str) -> Option<std::borrow::Cow<'a, str>> {
     match key {
-        "at" => Some(event.at.to_rfc3339()),
-        "event" | "kind" => Some(event.kind.clone()),
+        "at" => Some(event.at.to_rfc3339().into()),
+        "event" | "kind" => Some(event.kind.as_str().into()),
         "session" => Some(
             event
                 .session
                 .as_ref()
-                .map_or_else(String::new, ToString::to_string),
+                .map_or("", |session| session.as_str())
+                .into(),
         ),
         "window" => Some(
             event
                 .window
                 .as_ref()
-                .map_or_else(String::new, ToString::to_string),
+                .map_or("", |window| window.as_str())
+                .into(),
         ),
-        "pane" => Some(
-            event
-                .pane
-                .as_ref()
-                .map_or_else(String::new, ToString::to_string),
-        ),
+        "pane" => Some(event.pane.as_ref().map_or("", |pane| pane.as_str()).into()),
         _ => key.strip_prefix("data.").and_then(|path| {
             let mut value = &event.data;
             for part in path.split('.') {
@@ -353,9 +350,11 @@ fn automation_template_value(event: &Event, key: &str) -> Option<String> {
                 value = value.get(part)?;
             }
             match value {
-                serde_json::Value::String(text) => Some(text.clone()),
-                serde_json::Value::Number(number) => Some(number.to_string()),
-                serde_json::Value::Bool(boolean) => Some(boolean.to_string()),
+                serde_json::Value::String(text) => Some(text.as_str().into()),
+                serde_json::Value::Number(number) => Some(number.to_string().into()),
+                serde_json::Value::Bool(boolean) => {
+                    Some(if *boolean { "true" } else { "false" }.into())
+                }
                 _ => None,
             }
         }),
@@ -646,14 +645,18 @@ impl ServerState {
                         == Some(automation.id.as_str());
                 !(self_completion || (completion && chain_depth >= MAX_AUTOMATION_CHAIN_DEPTH))
                     && event_pattern_matches(&automation.event, &event.kind)
+                    && event_payload_matches(&automation.event_match, &event.data)
                     && automation.session.as_ref().is_none_or(|filter| {
                         self.automation_session_matches(filter, event.session.as_ref())
                     })
             })
             .cloned()
             .collect();
-        for automation in matches {
-            self.start_automation(automation, event);
+        if !matches.is_empty() {
+            let event = Arc::new(event.clone());
+            for automation in matches {
+                self.start_automation(automation, &event);
+            }
         }
     }
 
@@ -687,6 +690,7 @@ impl ServerState {
                 "automation_id": automation.id,
                 "automation_name": automation.name,
             });
+            let event = Arc::new(event);
             self.start_automation(automation, &event);
         }
     }
@@ -694,7 +698,7 @@ impl ServerState {
     fn start_automation(
         self: &Arc<Self>,
         mut automation: crate::wire::AutomationInfo,
-        event: &Event,
+        event: &Arc<Event>,
     ) {
         let inflight = Arc::clone(&self.automation_inflight);
         if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
@@ -751,8 +755,8 @@ impl ServerState {
         let guard = AutomationInflightGuard(inflight);
         let automation_id = automation.id.clone();
         let automations = Arc::clone(&self.automations);
-        let event = event.clone();
-        let event_json = serde_json::to_string(&event).unwrap_or_default();
+        let event = Arc::clone(event);
+        let event_json = serde_json::to_string(event.as_ref()).unwrap_or_default();
         let event_kind = event.kind.clone();
         let event_session = event.session.as_ref().map(ToString::to_string);
         let event_window = event.window.as_ref().map(ToString::to_string);
@@ -1181,6 +1185,7 @@ async fn handle_request(
         Request::AutomationAdd {
             name,
             event,
+            event_match,
             session,
             once,
             no_overlap,
@@ -1215,6 +1220,14 @@ async fn handle_request(
             if cwd.as_deref().is_some_and(str::is_empty) {
                 bail!("automation working directory cannot be empty");
             }
+            for rule in &event_match {
+                let Some((key, _)) = rule.split_once('=') else {
+                    bail!("automation event match must be KEY=VALUE: {rule}");
+                };
+                if key.is_empty() {
+                    bail!("automation event match key cannot be empty");
+                }
+            }
             for assignment in &env {
                 let Some((name, _)) = assignment.split_once('=') else {
                     bail!("automation environment assignment must be NAME=VALUE: {assignment}");
@@ -1232,6 +1245,7 @@ async fn handle_request(
                 id: format!("automation:{}", Uuid::new_v4()),
                 name,
                 event,
+                event_match,
                 session,
                 once,
                 no_overlap,
@@ -1309,6 +1323,7 @@ async fn handle_request(
                     "automation_id": automation.id,
                     "automation_name": automation.name,
                 });
+                let event = Arc::new(event);
                 state.start_automation(automation, &event);
             }
             Ok(Response::Done)
@@ -1646,6 +1661,31 @@ fn matches_id(id: &str, target: &str) -> bool {
         || id
             .split_once(':')
             .is_some_and(|(_, suffix)| compacted_ascii_startswith(suffix, target))
+}
+
+fn event_payload_matches(rules: &[String], data: &serde_json::Value) -> bool {
+    rules.iter().all(|rule| {
+        let Some((path, expected)) = rule.split_once('=') else {
+            return false;
+        };
+        event_payload_value(data, path).is_some_and(|value| match value {
+            serde_json::Value::String(actual) => actual == expected,
+            serde_json::Value::Bool(actual) => expected == if *actual { "true" } else { "false" },
+            serde_json::Value::Number(actual) => actual.to_string() == expected,
+            serde_json::Value::Null => expected == "null",
+            _ => false,
+        })
+    })
+}
+
+fn event_payload_value<'a>(
+    mut value: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    for part in path.split('.') {
+        value = value.get(part)?;
+    }
+    Some(value)
 }
 
 fn event_pattern_matches(pattern: &str, kind: &str) -> bool {
@@ -2694,7 +2734,7 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
 
 #[cfg(test)]
 mod tests {
-    use super::event_pattern_matches;
+    use super::{event_pattern_matches, event_payload_matches};
 
     #[test]
     fn automation_event_patterns_support_wildcards() {
@@ -2716,5 +2756,27 @@ mod tests {
             "custom.deploy",
             "custom.deploy.finished"
         ));
+    }
+
+    #[test]
+    fn automation_payload_matches_dot_paths_and_scalars() {
+        let data = serde_json::json!({
+            "deploy": {"environment": "production", "version": 42, "canary": true},
+            "missing_null": null,
+        });
+        assert!(event_payload_matches(
+            &[
+                "deploy.environment=production".into(),
+                "deploy.version=42".into(),
+                "deploy.canary=true".into(),
+                "missing_null=null".into(),
+            ],
+            &data
+        ));
+        assert!(!event_payload_matches(
+            &["deploy.environment=staging".into()],
+            &data
+        ));
+        assert!(!event_payload_matches(&["deploy.missing=x".into()], &data));
     }
 }
