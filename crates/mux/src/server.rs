@@ -674,6 +674,28 @@ fn retain_output_tail(tail: &mut Vec<u8>, bytes: &[u8], keep: usize) {
     }
 }
 
+fn screen_output_matches(screen: &vt100::Screen, pattern: &[u8]) -> bool {
+    let (_, cols) = screen.size();
+    let mut tail = Vec::new();
+    let keep = pattern.len().saturating_sub(1);
+    for (row, wrapped) in screen
+        .scrollback_rows_detailed(0, cols)
+        .chain(screen.rows_detailed(0, cols))
+    {
+        if output_chunk_matches(&tail, row.as_bytes(), pattern) {
+            return true;
+        }
+        retain_output_tail(&mut tail, row.as_bytes(), keep);
+        if !wrapped {
+            if output_chunk_matches(&tail, b"\n", pattern) {
+                return true;
+            }
+            retain_output_tail(&mut tail, b"\n", keep);
+        }
+    }
+    false
+}
+
 async fn wait_output(
     state: Arc<ServerState>,
     pane_target: Option<String>,
@@ -690,6 +712,13 @@ async fn wait_output(
     let wait_pattern = pattern.clone();
     let wait = async move {
         let mut output = wait_pane.output.subscribe();
+        let already_present = {
+            let core = wait_pane.core.lock().unwrap();
+            screen_output_matches(core.parser.screen(), &wait_pattern)
+        };
+        if already_present {
+            return Ok(false);
+        }
         let mut tail = Vec::new();
         loop {
             let encoded = match output.recv().await {

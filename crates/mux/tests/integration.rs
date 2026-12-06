@@ -282,3 +282,66 @@ async fn wait_output_matches_bytes_across_live_output() {
     };
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn wait_output_matches_existing_terminal_text() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    client
+        .input(&created.pane_ids[0], b"echo mux-existing-output\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(created.pane_ids[0].to_string()),
+                session: None,
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: false,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response")
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            capture.bytes_base64,
+        )
+        .unwrap();
+        if String::from_utf8_lossy(&bytes).contains("mux-existing-output") {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let Response::Wait(result) = client
+        .request(Request::WaitOutput {
+            pane: Some(created.pane_ids[0].to_string()),
+            session: None,
+            pattern_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"mux-existing-output",
+            ),
+            timeout_ms: Some(100),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert!(!result.timed_out);
+}
