@@ -1,6 +1,6 @@
 use crate::remote;
 use eyre::{Context as _, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -25,6 +25,42 @@ pub struct VmListEntry {
     pub release: String,
     pub registered: bool,
     pub workspace: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VmSpec {
+    pub image: Option<String>,
+    pub cpus: Option<u16>,
+    pub memory: Option<String>,
+    pub disk: Option<String>,
+    pub identity: Option<PathBuf>,
+    pub workspace_path: Option<String>,
+    pub bootstrap: Option<bool>,
+    pub bootstrap_script: Option<PathBuf>,
+    pub forward_agent: Option<bool>,
+    pub packages: Vec<String>,
+    pub networks: Vec<String>,
+    pub bridged: Option<bool>,
+    pub timeout_seconds: Option<u64>,
+    pub count: Option<u8>,
+}
+
+pub fn load_spec(path: &Path) -> Result<VmSpec> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read VM spec {}", path.display()))?;
+    let mut spec: VmSpec = toml::from_str(&text)
+        .with_context(|| format!("could not parse VM spec {}", path.display()))?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    for path in [&mut spec.identity, &mut spec.bootstrap_script]
+        .into_iter()
+        .flatten()
+    {
+        if path.is_relative() {
+            *path = base.join(&path);
+        }
+    }
+    Ok(spec)
 }
 
 #[derive(Clone, Debug)]
@@ -717,6 +753,37 @@ mod tests {
             reuse: false,
             timeout_seconds: 90,
         }
+    }
+
+    #[test]
+    fn vm_specs_parse_and_resolve_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("builder.toml");
+        std::fs::write(
+            &spec_path,
+            r##"
+image = "lts"
+cpus = 4
+memory = "4G"
+identity = "keys/builder"
+workspace_path = "workspace"
+bootstrap = true
+bootstrap_script = "setup.sh"
+packages = ["git", "ripgrep"]
+networks = ["name=br0"]
+count = 3
+timeout_seconds = 120
+"##,
+        )
+        .unwrap();
+        let spec = load_spec(&spec_path).unwrap();
+        assert_eq!(spec.cpus, Some(4));
+        assert_eq!(spec.identity, Some(dir.path().join("keys/builder")));
+        assert_eq!(spec.bootstrap_script, Some(dir.path().join("setup.sh")));
+        assert_eq!(spec.packages, vec!["git", "ripgrep"]);
+        assert_eq!(spec.count, Some(3));
+        std::fs::write(dir.path().join("bad.toml"), "unknown = true").unwrap();
+        assert!(load_spec(&dir.path().join("bad.toml")).is_err());
     }
 
     #[test]
