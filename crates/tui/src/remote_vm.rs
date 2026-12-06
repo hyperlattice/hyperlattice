@@ -1,8 +1,9 @@
 use crate::remote;
 use eyre::{Context as _, Result, bail};
 use serde::Serialize;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MULTIPASS: &str = "multipass";
@@ -73,17 +74,14 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         if existing.state != "Running" {
             multipass_status(&["start", &options.name], "start VM")?;
         }
+        authorize_public_key(&options.name, &public_key)?;
     } else {
-        let cloud_init_dir = tempfile::tempdir().context("could not create cloud-init folder")?;
-        let cloud_init = cloud_init_dir.path().join("user-data");
-        std::fs::write(&cloud_init, cloud_init_user_data(&public_key))
-            .context("could not write cloud-init file")?;
         let mut args = vec![
             "launch".to_owned(),
             "--name".to_owned(),
             options.name.clone(),
             "--cloud-init".to_owned(),
-            cloud_init.to_string_lossy().into_owned(),
+            "-".to_owned(),
         ];
         if let Some(cpus) = options.cpus {
             args.push("--cpus".to_owned());
@@ -98,8 +96,9 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
             args.push(disk.clone());
         }
         args.push(options.image.clone());
-        multipass_status(
+        multipass_status_with_input(
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            cloud_init_user_data(&public_key).as_bytes(),
             "launch VM",
         )?;
     }
@@ -130,11 +129,26 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
 
 pub fn delete(config: &Path, name: &str, purge: bool) -> Result<bool> {
     validate_name(name)?;
-    multipass_status(&["delete", name], "delete VM")?;
+    let addresses = info(name).map(|info| info.ipv4).unwrap_or_default();
     if purge {
-        multipass_status(&["purge"], "purge deleted VMs")?;
+        multipass_status(&["delete", "--purge", name], "permanently delete VM")?;
+    } else {
+        multipass_status(&["delete", name], "delete VM")?;
     }
-    remote::remove(config, name)
+    let managed_profile = remote::load(config)?
+        .remotes
+        .get(name)
+        .is_some_and(|profile| {
+            profile.user.as_deref() == Some(VM_USER)
+                && profile.port == Some(22)
+                && profile.jump.is_none()
+                && addresses.contains(&profile.host)
+        });
+    if managed_profile {
+        remote::remove(config, name)
+    } else {
+        Ok(false)
+    }
 }
 
 pub fn start(name: &str) -> Result<()> {
@@ -164,6 +178,53 @@ fn validate_name(name: &str) -> Result<()> {
     } else {
         bail!(
             "Multipass VM names must contain only letters, numbers, and hyphens; start with a letter; and end with a letter or number"
+        )
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn authorize_public_key(name: &str, public_key: &str) -> Result<()> {
+    let key = shell_quote(public_key);
+    let script = format!(
+        "mkdir -p /home/ubuntu/.ssh && chmod 700 /home/ubuntu/.ssh && touch /home/ubuntu/.ssh/authorized_keys && chmod 600 /home/ubuntu/.ssh/authorized_keys && (grep -qxF {key} /home/ubuntu/.ssh/authorized_keys || printf '%s\\n' {key} >> /home/ubuntu/.ssh/authorized_keys)"
+    );
+    multipass_status(
+        &["exec", name, "--", "sh", "-c", &script],
+        "authorize the VM SSH key",
+    )
+}
+
+fn multipass_status_with_input(args: &[&str], input: &[u8], action: &str) -> Result<()> {
+    let mut child = Command::new(MULTIPASS)
+        .args(args)
+        .stdin(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not start Multipass while trying to {action}"))?;
+    let input_result = {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| eyre::eyre!("could not open Multipass input"))?;
+        stdin.write_all(input)
+    };
+    drop(child.stdin.take());
+    let status = child
+        .wait()
+        .with_context(|| format!("could not wait for Multipass while trying to {action}"))?;
+    if let Err(error) = input_result
+        && error.kind() != ErrorKind::BrokenPipe
+    {
+        return Err(error).context("could not write Multipass input");
+    }
+    if status.success() {
+        Ok(())
+    } else {
+        bail!(
+            "Multipass could not {action} (exit status {})",
+            status.code().unwrap_or(1)
         )
     }
 }
@@ -259,8 +320,11 @@ fn public_key(identity: &Path) -> Result<String> {
             .with_context(|| format!("could not read {}", public_path.display()))?
             .trim()
             .to_owned();
-        if key.is_empty() {
-            bail!("public key {} is empty", public_path.display());
+        if key.is_empty() || key.contains('\n') {
+            bail!(
+                "public key {} must contain one non-empty line",
+                public_path.display()
+            );
         }
         return Ok(key);
     }
@@ -281,8 +345,11 @@ fn public_key(identity: &Path) -> Result<String> {
         .context("ssh-keygen returned non-UTF-8 public key output")?
         .trim()
         .to_owned();
-    if key.is_empty() {
-        bail!("could not derive the public key for {}", identity.display());
+    if key.is_empty() || key.contains('\n') {
+        bail!(
+            "could not derive a one-line public key for {}",
+            identity.display()
+        );
     }
     Ok(key)
 }
@@ -414,6 +481,11 @@ mod tests {
         std::fs::write(&identity, "private").unwrap();
         std::fs::write(dir.path().join("id_ed25519.pub"), "ssh-ed25519 AAA test\n").unwrap();
         assert_eq!(public_key(&identity).unwrap(), "ssh-ed25519 AAA test");
+    }
+
+    #[test]
+    fn shell_quotes_public_keys_for_guest_commands() {
+        assert_eq!(shell_quote("ssh-ed25519 it's"), "'ssh-ed25519 it'\\''s'");
     }
 
     #[test]
