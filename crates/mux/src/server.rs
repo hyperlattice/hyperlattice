@@ -757,6 +757,7 @@ fn spawn_process(
             let mut core = exit_core.lock().unwrap();
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
+                core.progress = None;
             }
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
