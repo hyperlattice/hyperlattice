@@ -6,6 +6,36 @@ fn cell(parser: &vt100::Parser, row: u16, col: u16) -> vt100::Cell {
 }
 
 #[test]
+fn recycled_plain_rows_do_not_leak_stale_cells() {
+    let mut parser = vt100::Parser::new(2, 8, 1);
+    parser.process(b"xxxxxxxx\r\nyyy\r\nzzz\r\nabc");
+
+    for (col, expected) in (*b"abc").into_iter().enumerate() {
+        assert_eq!(
+            cell(&parser, 1, col as u16).contents(),
+            (expected as char).to_string()
+        );
+    }
+    for col in 3..8 {
+        assert!(
+            !cell(&parser, 1, col).has_contents(),
+            "column {col} should be empty"
+        );
+    }
+
+    let scrollback = parser
+        .screen()
+        .scrollback_row_cells(0)
+        .unwrap()
+        .collect::<Vec<_>>();
+    assert_eq!(scrollback[0].contents(), "y");
+    assert_eq!(scrollback[2].contents(), "y");
+    for cell in &scrollback[3..] {
+        assert!(!cell.has_contents());
+    }
+}
+
+#[test]
 fn styled_partial_rows_keep_default_empty_tail() {
     let mut parser = vt100::Parser::new(4, 12, 20);
     parser.process(b"\x1b[32mab");
