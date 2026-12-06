@@ -633,7 +633,17 @@ async fn run_cli(args: Args) -> Result<()> {
             return Ok(());
         }
         Some(CliCommand::Remote { command }) => {
-            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let preview = matches!(
+                &command,
+                RemoteCommand::Vm {
+                    command: RemoteVmCommand::Create { dry_run: true, .. }
+                }
+            );
+            let paths = if preview {
+                Paths::select(args.config_dir, args.data_dir, args.home)?
+            } else {
+                Paths::resolve(args.config_dir, args.data_dir, args.home)?
+            };
             match command {
                 RemoteCommand::Vm { command } => {
                     match command {

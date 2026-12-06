@@ -109,11 +109,13 @@ fn validate_create_options(options: &CreateOptions) -> Result<()> {
         bail!("--path cannot be empty");
     }
     for (flag, value) in [("--memory", &options.memory), ("--disk", &options.disk)] {
-        if value
-            .as_deref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            bail!("{flag} cannot be empty");
+        if let Some(value) = value.as_deref() {
+            if value.trim().is_empty() {
+                bail!("{flag} cannot be empty");
+            }
+            if !valid_launch_size(value) {
+                bail!("{flag} must be a positive size such as 2G or 512M");
+            }
         }
     }
     for package in &options.packages {
@@ -124,6 +126,9 @@ fn validate_create_options(options: &CreateOptions) -> Result<()> {
     for network in &options.networks {
         if network.trim().is_empty() || network.chars().any(char::is_control) {
             bail!("--network values cannot be empty or contain control characters");
+        }
+        if !valid_network_spec(network) {
+            bail!("--network values must be interface names or comma-separated key=value settings");
         }
     }
     Ok(())
@@ -216,6 +221,7 @@ pub fn plan_fleet(config: &Path, options: &CreateOptions, count: u8) -> Result<V
         .map(|name| {
             let mut item = options.clone();
             item.name = name;
+            item.bootstrap |= item.bootstrap_script.is_some();
             validate_create_options(&item)?;
             Ok(item)
         })
@@ -474,6 +480,38 @@ fn launch_args(options: &CreateOptions, cloud_init: &Path) -> Vec<String> {
     }
     args.push(options.image.clone());
     args
+}
+
+fn valid_launch_size(value: &str) -> bool {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    if number.is_empty() || number.parse::<f64>().is_ok_and(|number| number <= 0.0) {
+        return false;
+    }
+    if number.parse::<f64>().is_err() {
+        return false;
+    }
+    unit.is_empty()
+        || matches!(
+            unit.to_ascii_lowercase().as_str(),
+            "b" | "k" | "kb" | "m" | "mb" | "g" | "gb" | "t" | "tb"
+        )
+}
+
+fn valid_network_spec(value: &str) -> bool {
+    value.split(',').all(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some((key, setting)) = part.split_once('=') {
+            !key.is_empty() && !setting.is_empty()
+        } else {
+            !part.contains('=')
+        }
+    })
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -858,6 +896,27 @@ forward_agent = true
         let mut invalid = create_options();
         invalid.networks.push("bad\nnetwork".into());
         assert!(plan_fleet(&config, &invalid, 1).is_err());
+    }
+
+    #[test]
+    fn launch_validation_rejects_invalid_sizes_and_networks() {
+        let mut options = create_options();
+        options.memory = Some("four".into());
+        assert!(plan_fleet(Path::new("/tmp"), &options, 1).is_err());
+        options.memory = Some("2G".into());
+        options.disk = Some("10G".into());
+        options.networks = vec!["name=".into()];
+        assert!(plan_fleet(Path::new("/tmp"), &options, 1).is_err());
+        options.networks = vec!["name=br0,mode=manual".into(), "br1".into()];
+        assert!(plan_fleet(Path::new("/tmp"), &options, 1).is_ok());
+    }
+
+    #[test]
+    fn provisioning_preview_reflects_script_bootstrap() {
+        let mut options = create_options();
+        options.bootstrap_script = Some(PathBuf::from("setup.sh"));
+        let plan = plan_fleet(Path::new("/tmp"), &options, 1).unwrap();
+        assert!(plan[0].bootstrap);
     }
 
     #[test]
