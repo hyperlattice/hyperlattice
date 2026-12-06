@@ -2,6 +2,7 @@ pub mod app;
 #[cfg(test)]
 mod architecture_tests;
 pub(crate) mod clipboard;
+pub mod cloud;
 pub(crate) mod commands;
 pub(crate) mod composer;
 pub(crate) mod dialog;

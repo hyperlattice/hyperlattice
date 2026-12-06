@@ -327,6 +327,20 @@ impl Profiles {
         devin::stored_key(&self.login_file(id)?)
     }
 
+    pub fn devin_credential(&self, id: AccountId) -> Option<String> {
+        let record = self.get(id)?;
+        if record.provider != ProviderId::Devin {
+            return None;
+        }
+        if !self.adopted(id) {
+            return self.devin_key(id);
+        }
+        std::env::var("WINDSURF_API_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| devin::stored_key(&devin::default_credentials().ok()?))
+    }
+
     pub fn credentials_present(&self, id: AccountId) -> bool {
         let Some(record) = self.get(id) else {
             return false;

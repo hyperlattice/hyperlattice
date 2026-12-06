@@ -8,6 +8,7 @@ use hl_core::{
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
+use hyperlattice::cloud::{self, CloudCommand};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -80,6 +81,11 @@ enum CliCommand {
     Mux {
         #[command(subcommand)]
         command: hl_mux::cli::MuxCommand,
+    },
+    #[command(about = "Start and manage cloud Devin sessions")]
+    Cloud {
+        #[command(subcommand)]
+        command: CloudCommand,
     },
     #[command(about = "Print shell completions", visible_alias = "completions")]
     Completion {
@@ -304,6 +310,10 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Mux { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hl_mux::cli::run_mux(paths.data.join("mux"), command).await;
+        }
+        Some(CliCommand::Cloud { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return cloud::run(paths, adopt_defaults, command).await;
         }
         Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {

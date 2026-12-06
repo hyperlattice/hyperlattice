@@ -99,6 +99,17 @@ cat prompt.md | hyperlattice exec -
 
 The command prints only the assistant's text, uses the current folder as the project, and defaults to the agent's automatic workspace permission mode. Use `-` as the prompt to read it from standard input, or `--output-last-message answer.md` to save the final reply. Use `--account`, `--cwd`, `--model`, `--effort`, `--permission read-only`, or `--permission full-access` to override the run. Add `--worktree` to run in a new Git worktree, optionally with `--branch <name>`. Add `--json` to print only newline-delimited JSON on standard output: a `turn_started` line with session metadata, one `agent` line per agent event, and a final `result` line with `success`, `response`, `session`, `error` and token/cost `usage` when the agent reports it. Pass that session id back with `--session <uuid>` to continue the same chat instead of creating a new one, use `--last` to continue the most recent chat, or use `--fork <uuid>` to branch a copy of an existing chat. Repeat `--image <path>` or `--file <path>` to attach inputs to the prompt. The exit code is nonzero when the run fails.
 
+A connected Devin account can also run prompts in cloud-hosted workspaces:
+
+```sh
+hyperlattice cloud run "investigate the flaky test and open a PR" --tag hyperlattice --wait
+hyperlattice cloud ls
+hyperlattice cloud status <session-id>
+hyperlattice cloud send <session-id> "use the narrower reproduction first"
+```
+
+`cloud run` prints the session URL and id, or machine-readable metadata with `--json`; use `-` as the prompt to read it from standard input. `--account` selects a Devin account when more than one is connected, `--title`, `--tag`, `--max-acu`, and `--unlisted` configure the session, and `--wait` follows it until it finishes, expires, or needs attention. `cloud wait` does the same for an existing session, and `cloud send` adds follow-up instructions to a running session.
+
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,
 `$\alpha_i^2$` displays as αᵢ² and `$e^x$` as eˣ. The transcript draws Greek letters, operators, arrows,

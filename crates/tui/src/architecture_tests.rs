@@ -118,6 +118,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "tokio::process",
         ],
         &[
+            "cloud.rs",
             "clipboard.rs",
             "headless.rs",
             "keymap.rs",
@@ -160,7 +161,7 @@ fn session_ui_does_not_branch_on_provider_variants() {
             "ProviderId::Codex",
             "ProviderId::Devin",
         ],
-        &["main.rs", "setup.rs"],
+        &["cloud.rs", "main.rs", "setup.rs"],
     );
     assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
