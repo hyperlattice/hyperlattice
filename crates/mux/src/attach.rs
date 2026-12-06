@@ -224,9 +224,16 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     let status_y = snapshot.rows;
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
+    let locked = snapshot
+        .panes
+        .iter()
+        .find(|pane| pane.focused)
+        .is_some_and(|pane| pane.input_locked);
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
-        snapshot.session_label, snapshot.window_label
+        " {} / {}{}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
+        snapshot.session_label,
+        snapshot.window_label,
+        if locked { "  LOCKED" } else { "" }
     );
     out.write_all(status.as_bytes())?;
     out.write_all(b"\x1b[m")?;

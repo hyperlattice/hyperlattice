@@ -1906,6 +1906,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             cursor_row,
             cursor_col,
             cursor_visible: !core.parser.screen().hide_cursor(),
+            input_locked: handle.input_locked.load(Ordering::Relaxed),
             rows,
         });
     }
