@@ -408,6 +408,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 id: client_id.clone(),
                 client: hello.client.clone(),
                 address: address.clone(),
+                session: None,
                 connected: chrono::Utc::now(),
             },
             close: Arc::clone(&close),
@@ -453,8 +454,15 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let envelope: RequestEnvelope = frame.parse_json()?;
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
+                let client_id = client_id.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
+                    let response = match handle_request(
+                        state,
+                        envelope.op,
+                        outgoing.clone(),
+                        &client_id,
+                    )
+                    .await
                     {
                         Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
                         Err(error) => {
@@ -541,6 +549,7 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    client_id: &str,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -644,6 +653,9 @@ async fn handle_request(
             cols,
         } => {
             let accepted = attach(&state, &session, rows, cols)?;
+            if let Some(client) = state.clients.write().unwrap().get_mut(client_id) {
+                client.info.session = Some(accepted.session.clone());
+            }
             tokio::spawn(render_attached(
                 Arc::clone(&state),
                 accepted.session.clone(),

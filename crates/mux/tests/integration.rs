@@ -240,3 +240,44 @@ async fn clients_can_be_listed_and_closed() {
     }
     drop(other);
 }
+
+#[tokio::test]
+async fn client_listing_shows_attached_session() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let other = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    other
+        .request(Request::Attach {
+            session: created.session_id.to_string(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Clients(clients) = client.request(Request::ListClients).await.unwrap() else {
+            panic!("unexpected response");
+        };
+        if clients.iter().any(|client| {
+            client.id == other.client_id() && client.session == Some(created.session_id.clone())
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "attached session was not registered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

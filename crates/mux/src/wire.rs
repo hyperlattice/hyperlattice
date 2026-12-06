@@ -217,6 +217,7 @@ pub struct ClientInfo {
     pub id: String,
     pub client: String,
     pub address: String,
+    pub session: Option<SessionId>,
     pub connected: chrono::DateTime<chrono::Utc>,
 }
 

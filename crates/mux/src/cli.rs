@@ -777,13 +777,17 @@ async fn client_command(client: &Arc<MuxClient>, command: ClientCommand) -> Resu
                     serde_json::to_string_pretty(&json!({"clients": clients}))?
                 );
             } else {
-                println!("ID	CLIENT	ADDRESS	CONNECTED");
+                println!("ID	CLIENT	ADDRESS	SESSION	CONNECTED");
                 for client in clients {
                     println!(
-                        "{}	{}	{}	{}",
+                        "{}	{}	{}	{}	{}",
                         client.id,
                         client.client,
                         client.address,
+                        client
+                            .session
+                            .map(|session| session.short().to_owned())
+                            .unwrap_or_else(|| "-".into()),
                         client.connected.to_rfc3339()
                     );
                 }
