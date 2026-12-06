@@ -88,6 +88,7 @@ impl MuxClient {
                     _ => {}
                 }
             }
+            read_snapshots.send_replace(None);
             for (_, sender) in read_pending.lock().unwrap().drain() {
                 let _ = sender.send(Err("mux server disconnected".into()));
             }

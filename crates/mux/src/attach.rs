@@ -75,12 +75,14 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     break;
                 }
                 let payload = snapshots.borrow_and_update().clone();
-                if let Some(payload) = payload
-                    && let Some(snapshot) = decode_snapshot(&payload) {
-                        shown_progress = sync_progress(&snapshot, shown_progress)?;
-                        draw(&snapshot)?;
-                        latest = Some(snapshot);
-                    }
+                let Some(payload) = payload else {
+                    break;
+                };
+                if let Some(snapshot) = decode_snapshot(&payload) {
+                    shown_progress = sync_progress(&snapshot, shown_progress)?;
+                    draw(&snapshot)?;
+                    latest = Some(snapshot);
+                }
             }
             key = events.next() => {
                 match key {
