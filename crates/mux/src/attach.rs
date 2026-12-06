@@ -46,13 +46,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     {
         bail!("mux attach needs an interactive terminal");
     }
-    let (cols, rows) = terminal::size()?;
+    let (mut host_cols, rows) = terminal::size()?;
     let mut workspace_rows = rows.saturating_sub(1).max(1);
     let response = client
         .request(Request::Attach {
             session: session.to_owned(),
             rows: workspace_rows,
-            cols,
+            cols: host_cols,
         })
         .await?;
     let Response::Attach(_) = response else {
@@ -71,7 +71,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     {
         sync_mouse_capture(&snapshot, &mut mouse_capture)?;
         sync_focus_change(&client, latest.as_ref(), &snapshot, host_focused).await?;
-        draw(&snapshot)?;
+        draw(&snapshot, host_cols)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -90,7 +90,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         sync_mouse_capture(&snapshot, &mut mouse_capture)?;
                         sync_focus_change(&client, latest.as_ref(), &snapshot, host_focused).await?;
                         if scrollback.is_none() {
-                            draw(&snapshot)?;
+                            draw(&snapshot, host_cols)?;
                         } else if !mouse_capture {
                             execute!(std::io::stdout(), event::EnableMouseCapture)?;
                         }
@@ -119,18 +119,18 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                                     execute!(std::io::stdout(), event::DisableMouseCapture)?;
                                 }
                                 if let Some(snapshot) = latest.as_ref() {
-                                    draw(snapshot)?;
+                                    draw(snapshot, host_cols)?;
                                 }
                             } else if let Some(view) = scrollback.as_mut()
                                 && handle_scrollback_key(view, key, workspace_rows)
                             {
-                                draw_scrollback(view, workspace_rows)?;
+                                draw_scrollback(view, workspace_rows, host_cols)?;
                             }
                             continue;
                         }
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest, workspace_rows, &mut scrollback).await? {
+                            if handle_prefix(&client, session, key, &latest, workspace_rows, host_cols, &mut scrollback).await? {
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
@@ -144,10 +144,11 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         }
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
+                        host_cols = cols;
                         workspace_rows = rows.saturating_sub(1).max(1);
                         if let Some(view) = scrollback.as_mut() {
                             view.clamp(workspace_rows);
-                            draw_scrollback(view, workspace_rows)?;
+                            draw_scrollback(view, workspace_rows, host_cols)?;
                         }
                         let client = Arc::clone(&client);
                         let session = session.to_owned();
@@ -168,7 +169,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                                 MouseEventKind::ScrollDown => view.scroll_down(3),
                                 _ => {}
                             }
-                            draw_scrollback(view, workspace_rows)?;
+                            draw_scrollback(view, workspace_rows, host_cols)?;
                             continue;
                         }
                         if let Some(snapshot) = latest.as_ref()
@@ -561,7 +562,7 @@ async fn open_scrollback(
     Ok(Some(view))
 }
 
-fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
+fn draw_scrollback(view: &ScrollbackView, rows: u16, cols: u16) -> Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(b"\x1b[?25l")?;
     let end = view.lines.len().saturating_sub(view.offset);
@@ -573,7 +574,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
         if index < end
             && let Some(line) = view.lines.get(index)
         {
-            out.write_all(line.as_bytes())?;
+            out.write_all(truncate_display(line, usize::from(cols)).as_bytes())?;
         }
     }
     write_move(&mut out, 0, rows)?;
@@ -593,7 +594,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
             view.lines.len()
         )
     };
-    out.write_all(status.as_bytes())?;
+    out.write_all(truncate_display(&status, usize::from(cols)).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     out.flush()?;
     Ok(())
@@ -613,6 +614,7 @@ async fn handle_prefix(
     key: KeyEvent,
     latest: &Option<Snapshot>,
     workspace_rows: u16,
+    host_cols: u16,
     scrollback: &mut Option<ScrollbackView>,
 ) -> Result<bool> {
     match key.code {
@@ -647,7 +649,7 @@ async fn handle_prefix(
                 *scrollback =
                     open_scrollback(client, session, &pane.id.to_string(), workspace_rows).await?;
                 if let Some(view) = scrollback.as_ref() {
-                    draw_scrollback(view, workspace_rows)?;
+                    draw_scrollback(view, workspace_rows, host_cols)?;
                 }
             }
         }
@@ -688,7 +690,7 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot) -> Result<()> {
+fn draw(snapshot: &Snapshot, host_cols: u16) -> Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(b"\x1b[?25l")?;
     for pane in &snapshot.panes {
@@ -716,7 +718,7 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
         " {} / {}{pane}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close  [ scroll ",
         snapshot.session_label, snapshot.window_label
     );
-    out.write_all(truncate_display(&status, usize::from(snapshot.cols)).as_bytes())?;
+    out.write_all(truncate_display(&status, usize::from(host_cols)).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     if let Some(pane) = snapshot
         .panes
