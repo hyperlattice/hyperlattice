@@ -310,8 +310,49 @@ struct Inner {
     tombstones: HashMap<String, (String, Option<i32>)>,
 }
 
+struct SnapshotCache {
+    entries: HashMap<SessionId, (u64, bytes::Bytes)>,
+    order: std::collections::VecDeque<SessionId>,
+}
+
+impl SnapshotCache {
+    const LIMIT: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, session: &SessionId, version: u64) -> Option<bytes::Bytes> {
+        let (cached_version, bytes) = self.entries.get(session)?;
+        (*cached_version == version).then(|| bytes.clone())
+    }
+
+    fn insert(&mut self, session: SessionId, version: u64, bytes: bytes::Bytes) {
+        if let Some(position) = self
+            .order
+            .iter()
+            .position(|candidate| *candidate == session)
+        {
+            self.order.remove(position);
+        }
+        self.order.push_back(session.clone());
+        self.entries.insert(session, (version, bytes));
+        while self.entries.len() > Self::LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
 pub struct ServerState {
     inner: RwLock<Inner>,
+    snapshot_cache: std::sync::Mutex<SnapshotCache>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     endpoint: String,
@@ -334,6 +375,7 @@ impl ServerState {
                 panes: HashMap::new(),
                 tombstones: HashMap::new(),
             }),
+            snapshot_cache: std::sync::Mutex::new(SnapshotCache::new()),
             events,
             shutdown: Arc::new(Notify::new()),
             endpoint,
@@ -1806,9 +1848,25 @@ pub async fn render_attached(
         match build_snapshot(&state, &session_id, last) {
             SnapshotBuild::Ready(version, snapshot) => {
                 last = Some(version);
+                let payload = encode_snapshot(&snapshot);
+                state.snapshot_cache.lock().unwrap().insert(
+                    session_id.clone(),
+                    version,
+                    payload.clone(),
+                );
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
-                    payload: encode_snapshot(&snapshot),
+                    payload,
+                };
+                if outgoing.try_send(frame).is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+                }
+            }
+            SnapshotBuild::Encoded(version, payload) => {
+                last = Some(version);
+                let frame = Frame {
+                    kind: wire::FRAME_SNAPSHOT,
+                    payload,
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
@@ -1825,6 +1883,7 @@ pub async fn render_attached(
 enum SnapshotBuild {
     Missing,
     Unchanged(u64),
+    Encoded(u64, bytes::Bytes),
     Ready(u64, Snapshot),
 }
 
@@ -1878,6 +1937,14 @@ fn build_snapshot(
     if skip_version == Some(dirty_version) {
         return SnapshotBuild::Unchanged(dirty_version);
     }
+    if let Some(payload) = state
+        .snapshot_cache
+        .lock()
+        .unwrap()
+        .get(session_id, dirty_version)
+    {
+        return SnapshotBuild::Encoded(dirty_version, payload);
+    }
     let mut panes = Vec::with_capacity(handles.len());
     for (pane_id, mut rect, handle) in handles {
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
@@ -1923,4 +1990,20 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_cache_is_bounded() {
+        let mut cache = SnapshotCache::new();
+        for index in 0..(SnapshotCache::LIMIT + 4) {
+            let _ = index;
+            cache.insert(SessionId::new(), 1, bytes::Bytes::from_static(b"snapshot"));
+            assert!(cache.entries.len() <= SnapshotCache::LIMIT);
+        }
+        assert_eq!(cache.entries.len(), SnapshotCache::LIMIT);
+    }
 }

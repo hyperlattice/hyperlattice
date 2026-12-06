@@ -205,3 +205,45 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn multiple_attached_clients_receive_the_same_snapshot() {
+    let (temp, first_client) = server_client().await;
+    let second_client = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let Response::CreatedSession(created) = first_client
+        .request(Request::NewSession {
+            label: Some("shared-snapshot".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    for client in [&first_client, &second_client] {
+        client
+            .request(Request::Attach {
+                session: session.clone(),
+                rows: 24,
+                cols: 80,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut first_snapshots = first_client.snapshots();
+    let mut second_snapshots = second_client.snapshots();
+    tokio::time::timeout(Duration::from_secs(3), first_snapshots.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), second_snapshots.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let first = first_snapshots.borrow().clone().unwrap();
+    let second = second_snapshots.borrow().clone().unwrap();
+    assert_eq!(first, second);
+}
