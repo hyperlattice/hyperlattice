@@ -616,13 +616,14 @@ async fn handle_request(
 fn inherited_pane_cwd(
     state: &Arc<ServerState>,
     session_id: &SessionId,
+    window_target: Option<&str>,
     anchor_target: Option<&str>,
 ) -> Option<String> {
     let inner = state.inner.read().unwrap();
     let session = inner.sessions.get(session_id)?;
-    let focused = session
-        .windows
-        .get(session.active_window)
+    let focused = resolve_window_in(session, window_target)
+        .ok()
+        .and_then(|index| session.windows.get(index))
         .map(|window| window.focused.clone());
     let anchor = anchor_target.map(PaneId::from_str_lenient);
     anchor
@@ -638,16 +639,15 @@ fn inherited_pane_cwd(
         .and_then(|pane| pane.cwd.read().unwrap().clone())
 }
 
-fn file_uri_path(uri: &[u8]) -> Option<String> {
-    let uri = std::str::from_utf8(uri).ok()?;
-    let rest = uri.strip_prefix("file://")?;
-    let slash = rest.find('/')?;
-    let path = &rest[slash..];
-    let bytes = path.as_bytes();
+fn percent_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
             let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             index += 3;
@@ -656,8 +656,46 @@ fn file_uri_path(uri: &[u8]) -> Option<String> {
             index += 1;
         }
     }
-    let path = String::from_utf8(out).ok()?;
-    path.starts_with('/').then_some(path)
+    Some(out)
+}
+
+#[cfg(any(windows, test))]
+fn windows_file_uri_path(authority: &str, path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let local_authority = authority.is_empty() || authority.eq_ignore_ascii_case("localhost");
+    if local_authority {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return Some(path[1..].to_owned());
+        }
+        return None;
+    }
+    Some(format!("//{authority}{path}"))
+}
+
+#[cfg(windows)]
+fn native_file_uri_path(authority: &str, path: &str) -> Option<String> {
+    windows_file_uri_path(authority, path)
+}
+
+#[cfg(not(windows))]
+fn native_file_uri_path(_authority: &str, path: &str) -> Option<String> {
+    path.starts_with('/').then(|| path.to_owned())
+}
+
+fn file_uri_path(uri: &[u8]) -> Option<String> {
+    let uri = std::str::from_utf8(uri).ok()?;
+    let rest = uri.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let authority = String::from_utf8(percent_decode(&rest[..slash])?).ok()?;
+    let path = String::from_utf8(percent_decode(&rest[slash..])?).ok()?;
+    native_file_uri_path(&authority, &path)
 }
 
 fn spawn_process(
@@ -1175,7 +1213,12 @@ fn create_pane(
     }
     let session_id = resolve_session(state, session_target.as_deref())?;
     if spawn.cwd.is_none() {
-        spawn.cwd = inherited_pane_cwd(state, &session_id, anchor_target.as_deref());
+        spawn.cwd = inherited_pane_cwd(
+            state,
+            &session_id,
+            window_target.as_deref(),
+            anchor_target.as_deref(),
+        );
     }
     let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
     let pane_id = pane.id.clone();
@@ -1976,4 +2019,38 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_uri_path, windows_file_uri_path};
+
+    #[test]
+    fn windows_file_uris_use_native_drive_and_unc_paths() {
+        assert_eq!(
+            windows_file_uri_path("", "/C:/work"),
+            Some("C:/work".to_owned())
+        );
+        assert_eq!(
+            windows_file_uri_path("localhost", "/D:/work"),
+            Some("D:/work".to_owned())
+        );
+        assert_eq!(
+            windows_file_uri_path("fileserver", "/shared/work"),
+            Some("//fileserver/shared/work".to_owned())
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn posix_file_uris_decode_absolute_paths() {
+        assert_eq!(
+            file_uri_path(b"file://localhost/tmp/work%20tree"),
+            Some("/tmp/work tree".to_owned())
+        );
+        assert_eq!(
+            file_uri_path(b"file://localhost/../outside"),
+            Some("/../outside".to_owned())
+        );
+    }
 }

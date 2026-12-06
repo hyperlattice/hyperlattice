@@ -17,6 +17,29 @@ fn shell_spawn() -> SpawnRequest {
     }
 }
 
+async fn wait_for_pane_cwd(client: &MuxClient, session: &str, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Panes(panes) = client
+            .request(Request::ListPanes {
+                session: Some(session.to_owned()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if panes
+            .iter()
+            .any(|pane| pane.cwd.as_deref() == Some(expected))
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "OSC 7 cwd was not tracked");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn server_client() -> (TempDir, MuxClient) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
@@ -313,4 +336,93 @@ async fn osc7_tracks_cwd_and_new_panes_inherit_it() {
         assert!(Instant::now() < deadline, "new pane did not inherit cwd");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn splitting_an_inactive_window_inherits_that_windows_cwd() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("osc7-window-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].clone();
+    let root = tempfile::tempdir().unwrap();
+    let first_cwd = root.path().join("first");
+    let second_cwd = root.path().join("second");
+    std::fs::create_dir(&first_cwd).unwrap();
+    std::fs::create_dir(&second_cwd).unwrap();
+    let first_cwd = first_cwd.to_string_lossy().into_owned();
+    let second_cwd = second_cwd.to_string_lossy().into_owned();
+
+    client
+        .input(
+            &first,
+            format!("printf '\\e]7;file://localhost{first_cwd}\\a'\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    wait_for_pane_cwd(&client, &session, &first_cwd).await;
+
+    let Response::CreatedPane(second_window) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = second_window.pane_ids[0].clone();
+    client
+        .input(
+            &second,
+            format!("printf '\\e]7;file://localhost{second_cwd}\\a'\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    wait_for_pane_cwd(&client, &session, &second_cwd).await;
+
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: Some("1".into()),
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let inherited = split.pane_ids[0].clone();
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: inherited.to_string(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(info.cwd.as_deref(), Some(first_cwd.as_str()));
 }
