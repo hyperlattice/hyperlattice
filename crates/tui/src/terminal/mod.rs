@@ -264,6 +264,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("terminal.selectPane", "Terminal: select a pane by number"),
         ("terminal.close", "Terminal: close the focused terminal"),
         ("terminal.copy", "Terminal: copy visible terminal text"),
+        (
+            "terminal.copyAll",
+            "Terminal: copy scrollback and visible terminal text",
+        ),
         ("terminal.clear", "Terminal: clear the focused terminal"),
         ("terminal.search", "Terminal: search scrollback"),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
@@ -827,6 +831,67 @@ fn close_pane_at(
     }
 }
 
+fn copyable_text(
+    parser: &mut vt100::Parser<Replies>,
+    width: u16,
+    include_scrollback: bool,
+) -> String {
+    let screen = parser.screen_mut();
+    let original = screen.scrollback();
+    if include_scrollback {
+        screen.set_scrollback(0);
+    }
+    let mut text = String::new();
+    {
+        let screen = &*screen;
+        if include_scrollback {
+            for row in 0..screen.scrollback_rows() {
+                screen.write_scrollback_row_contents(&mut text, row, 0, width);
+                if !screen.scrollback_row_wrapped(row) {
+                    text.push('\n');
+                }
+            }
+        }
+        for row in 0..screen.size().0 {
+            screen.write_row_contents(&mut text, row, 0, width);
+            if !screen.row_wrapped(row) {
+                text.push('\n');
+            }
+        }
+    }
+    screen.set_scrollback(original);
+    let trimmed = text.trim_end().len();
+    text.truncate(trimmed);
+    text
+}
+
+fn copy_terminal_text(state: &mut State, layout: &Layout, include_scrollback: bool) -> String {
+    if !state.open {
+        return String::new();
+    }
+    let active = state
+        .tabs
+        .get(state.tab)
+        .and_then(|tab| tab.panes.get(tab.active))
+        .map(|pane| pane.id);
+    let width = active
+        .and_then(|active| {
+            panes(state, layout)
+                .into_iter()
+                .find(|pane| pane.id == active)
+                .map(|pane| pane.area.width)
+        })
+        .filter(|width| *width > 0);
+    let Some(width) = width else {
+        return String::new();
+    };
+    state
+        .active()
+        .and_then(|pane| pane.parser.as_mut())
+        .map(|parser| copyable_text(parser, width, include_scrollback))
+        .unwrap_or_default()
+}
+
 fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
     let mut actions = Vec::new();
     match command.id.as_str() {
@@ -1298,47 +1363,17 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 },
             })];
         }
-        "terminal.copy" => {
-            let active = state
-                .tabs
-                .get(state.tab)
-                .and_then(|tab| tab.panes.get(tab.active))
-                .map(|pane| pane.id);
-            let area = active.and_then(|active| {
-                panes(state, cx.layout)
-                    .into_iter()
-                    .find(|pane| pane.id == active)
-                    .map(|pane| pane.area)
-            });
-            let text = if state.open {
-                area.and_then(|area| {
-                    state
-                        .active()
-                        .and_then(|pane| pane.parser.as_ref())
-                        .map(|parser| {
-                            let rows = parser
-                                .screen()
-                                .rows(0, area.width)
-                                .take(usize::from(area.height))
-                                .collect::<Vec<_>>();
-                            let mut text = String::new();
-                            for (index, row) in rows.iter().enumerate() {
-                                if index > 0 && !parser.screen().row_wrapped((index - 1) as u16) {
-                                    text.push('\n');
-                                }
-                                text.push_str(row);
-                            }
-                            text.trim_end().to_owned()
-                        })
-                })
-                .unwrap_or_default()
-            } else {
-                String::new()
-            };
+        "terminal.copy" | "terminal.copyAll" => {
+            let all = command.id == "terminal.copyAll";
+            let text = copy_terminal_text(state, cx.layout, all);
             if text.trim().is_empty() {
                 actions.push(Action::Notify(Notice {
                     level: NoticeLevel::Info,
-                    text: "The focused terminal has no visible text to copy.".into(),
+                    text: if all {
+                        "The focused terminal has no text to copy.".into()
+                    } else {
+                        "The focused terminal has no visible text to copy.".into()
+                    },
                 }));
             } else {
                 actions.push(Action::Effect(Effect::CopyText(text)));
@@ -2502,6 +2537,51 @@ mod tests {
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::CopyText(_))),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn copying_all_shell_text_includes_scrollback() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::from("oldest-copy-row\r\n");
+        for index in 0..100 {
+            output.push_str(&format!("filler{index}\r\n"));
+        }
+        output.push_str("newest-copy-row\r\n");
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes(),
+            }),
+        );
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copy")),
+        );
+        let visible = effects.iter().find_map(|effect| match effect {
+            Effect::CopyText(text) => Some(text),
+            _ => None,
+        });
+        assert!(visible.is_some_and(|text| !text.contains("oldest-copy-row")));
+        let effects = update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.copyAll")),
+        );
+        let all = effects.iter().find_map(|effect| match effect {
+            Effect::CopyText(text) => Some(text),
+            _ => None,
+        });
+        assert!(
+            all.is_some_and(
+                |text| text.contains("oldest-copy-row") && text.contains("newest-copy-row")
+            ),
             "{effects:?}"
         );
     }
