@@ -2014,7 +2014,10 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
         let handle = {
             let inner = state.inner.read().unwrap();
             inner.panes.get(&pane_id).cloned()
-        }?;
+        };
+        let Some(handle) = handle else {
+            continue;
+        };
         dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
