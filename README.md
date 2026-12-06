@@ -98,7 +98,7 @@ hyperlattice watch . "Run focused tests for these changes:
 {paths}"
 ```
 
-The watcher ignores `.git`, `target`, `node_modules`, and similar generated directories unless `--include-generated` is passed, debounces bursts with `--debounce-ms`, and appends the changed file list to the prompt (or substitutes `{paths}`). Prompts run one at a time; changes made while a prompt is running are queued for the next run. Use `--session` to continue the same session, `--timeout` to bound each run, and `--json` for machine-readable events.
+The watcher ignores `.git`, `target`, `node_modules`, and similar generated directories unless `--include-generated` is passed, supports additional `--ignore <glob>` filters, and debounces bursts with `--debounce-ms`, and appends the changed file list to the prompt (or substitutes `{paths}`). Prompts run one at a time; changes made while a prompt is running are queued for the next run. Use `--session` to continue the same session, `--timeout` to bound each run, and `--json` for machine-readable events.
 
 Run one prompt without opening the interface, for scripts or CI-like automation:
 

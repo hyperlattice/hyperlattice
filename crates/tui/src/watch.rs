@@ -1,4 +1,5 @@
 use eyre::{Result, eyre};
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ pub struct FsWatcher {
     root: PathBuf,
     target_file: Option<PathBuf>,
     include_generated: bool,
+    ignore: Option<Arc<GlobSet>>,
     events: mpsc::Receiver<notify::Result<notify::Event>>,
     overflow: Arc<AtomicBool>,
     _watcher: notify::RecommendedWatcher,
@@ -31,11 +33,19 @@ fn generated_path(path: &Path, root: &Path, include_generated: bool) -> bool {
         .any(|component| GENERATED_DIRS.contains(&component.as_os_str().to_string_lossy().as_ref()))
 }
 
+fn ignored_path(path: &Path, root: &Path, ignore: Option<&GlobSet>) -> bool {
+    ignore.is_some_and(|ignore| {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        ignore.is_match(relative)
+    })
+}
+
 fn relevant_event(
     event: &notify::Event,
     root: &Path,
     target_file: Option<&Path>,
     include_generated: bool,
+    ignore: Option<&GlobSet>,
 ) -> bool {
     if matches!(event.kind, EventKind::Access(_) | EventKind::Other) {
         return false;
@@ -43,10 +53,9 @@ fn relevant_event(
     if let Some(target) = target_file {
         return event.paths.iter().any(|path| path == target);
     }
-    event
-        .paths
-        .iter()
-        .any(|path| !generated_path(path, root, include_generated))
+    event.paths.iter().any(|path| {
+        !generated_path(path, root, include_generated) && !ignored_path(path, root, ignore)
+    })
 }
 
 fn collect_relevant(
@@ -54,9 +63,10 @@ fn collect_relevant(
     root: &Path,
     target_file: Option<&Path>,
     include_generated: bool,
+    ignore: Option<&GlobSet>,
     changed: &mut BTreeSet<PathBuf>,
 ) -> bool {
-    if !relevant_event(event, root, target_file, include_generated) {
+    if !relevant_event(event, root, target_file, include_generated, ignore) {
         return false;
     }
     if let Some(target) = target_file {
@@ -68,7 +78,10 @@ fn collect_relevant(
             event
                 .paths
                 .iter()
-                .filter(|path| !generated_path(path, root, include_generated))
+                .filter(|path| {
+                    !generated_path(path, root, include_generated)
+                        && !ignored_path(path, root, ignore)
+                })
                 .cloned(),
         );
     }
@@ -76,7 +89,7 @@ fn collect_relevant(
 }
 
 impl FsWatcher {
-    pub fn watch(path: &Path, include_generated: bool) -> Result<Self> {
+    pub fn watch(path: &Path, include_generated: bool, ignores: &[String]) -> Result<Self> {
         let requested = path.canonicalize()?;
         let (root, target_file, mode) = if requested.is_dir() {
             (requested, None, RecursiveMode::Recursive)
@@ -87,11 +100,21 @@ impl FsWatcher {
                 .to_path_buf();
             (parent, Some(requested), RecursiveMode::NonRecursive)
         };
+        let mut globs = GlobSetBuilder::new();
+        for pattern in ignores {
+            globs.add(Glob::new(pattern)?);
+        }
+        let ignore = if ignores.is_empty() {
+            None
+        } else {
+            Some(Arc::new(globs.build()?))
+        };
         let (events_tx, events) = mpsc::channel(EVENT_QUEUE_LIMIT);
         let overflow = Arc::new(AtomicBool::new(false));
         let callback_overflow = overflow.clone();
         let callback_root = root.clone();
         let callback_target = target_file.clone();
+        let callback_ignore = ignore.clone();
         let mut watcher = notify::recommended_watcher(move |event| {
             if let Ok(event) = &event
                 && !relevant_event(
@@ -99,6 +122,7 @@ impl FsWatcher {
                     &callback_root,
                     callback_target.as_deref(),
                     include_generated,
+                    callback_ignore.as_deref(),
                 )
             {
                 return;
@@ -122,6 +146,7 @@ impl FsWatcher {
             root,
             target_file,
             include_generated,
+            ignore,
             events,
             overflow,
             _watcher: watcher,
@@ -153,6 +178,7 @@ impl FsWatcher {
                         &self.root,
                         self.target_file.as_deref(),
                         self.include_generated,
+                        self.ignore.as_deref(),
                         &mut changed,
                     );
                     self.note_overflow(&mut changed);
@@ -175,6 +201,7 @@ impl FsWatcher {
                         &self.root,
                         self.target_file.as_deref(),
                         self.include_generated,
+                        self.ignore.as_deref(),
                         &mut changed,
                     ) || self.note_overflow(&mut changed)
                     {
@@ -228,7 +255,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("watched.txt");
         std::fs::write(&file, "one").unwrap();
-        let mut watcher = FsWatcher::watch(dir.path(), false).unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false, &[]).unwrap();
         let wait =
             tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -246,7 +273,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("watched.txt");
         std::fs::write(&file, "one").unwrap();
-        let mut watcher = FsWatcher::watch(dir.path(), false).unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false, &[]).unwrap();
         let wait =
             tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(120)).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -270,7 +297,7 @@ mod tests {
         let generated = target.join("generated.txt");
         let source = dir.path().join("source.txt");
         std::fs::write(&source, "one").unwrap();
-        let mut watcher = FsWatcher::watch(dir.path(), false).unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false, &[]).unwrap();
         let wait =
             tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -289,7 +316,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("watched.txt");
         std::fs::write(&file, "one").unwrap();
-        let mut watcher = FsWatcher::watch(dir.path(), false).unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false, &[]).unwrap();
         std::fs::write(&file, "two").unwrap();
         let first = watcher
             .wait_for_change(Duration::from_millis(20))
@@ -311,7 +338,7 @@ mod tests {
         let file = dir.path().join("watched.txt");
         let scratch = dir.path().join(".watched.tmp");
         std::fs::write(&file, "one").unwrap();
-        let mut watcher = FsWatcher::watch(&file, false).unwrap();
+        let mut watcher = FsWatcher::watch(&file, false, &[]).unwrap();
         for value in ["two", "three"] {
             std::fs::write(&scratch, value).unwrap();
             std::fs::rename(&scratch, &file).unwrap();
@@ -321,6 +348,26 @@ mod tests {
                 .unwrap();
             assert_eq!(changed, vec![file.canonicalize().unwrap()]);
         }
+    }
+
+    #[tokio::test]
+    async fn ignore_patterns_skip_matching_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let ignored = dir.path().join("output.log");
+        let source = dir.path().join("source.txt");
+        std::fs::write(&source, "one").unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false, &["**/*.log".into()]).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&ignored, "ignored").unwrap();
+        std::fs::write(&source, "two").unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![source.canonicalize().unwrap()]);
     }
 
     #[test]

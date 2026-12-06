@@ -235,6 +235,11 @@ enum CliCommand {
             help = "Include .git, target, node_modules, and other generated directories"
         )]
         include_generated: bool,
+        #[arg(
+            long = "ignore",
+            help = "Ignore changes matching this glob, relative to the watched path"
+        )]
+        ignore: Vec<String>,
         #[arg(long, help = "Continue an existing session for every triggered prompt")]
         session: Option<String>,
         #[arg(long)]
@@ -1358,6 +1363,7 @@ async fn run_cli(args: Args) -> Result<()> {
             debounce_ms,
             once,
             include_generated,
+            ignore,
             session,
             account,
             model,
@@ -1379,7 +1385,7 @@ async fn run_cli(args: Args) -> Result<()> {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let cwd = std::env::current_dir()?.canonicalize()?;
             let debounce = Duration::from_millis(debounce_ms);
-            let mut watcher = watch::FsWatcher::watch(&path, include_generated)?;
+            let mut watcher = watch::FsWatcher::watch(&path, include_generated, &ignore)?;
             loop {
                 let changed = watcher.wait_for_change(debounce).await?;
                 let prompt = watch::prompt_with_paths(&prompt, &changed);
