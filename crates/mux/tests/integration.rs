@@ -261,6 +261,7 @@ async fn client_listing_shows_attached_session() {
             session: created.session_id.to_string(),
             rows: 24,
             cols: 80,
+            exclusive: false,
         })
         .await
         .unwrap();
@@ -277,6 +278,73 @@ async fn client_listing_shows_attached_session() {
         assert!(
             Instant::now() < deadline,
             "attached session was not registered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn exclusive_attach_disconnects_other_session_clients() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    first
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 24,
+            cols: 80,
+            exclusive: false,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Clients(clients) = client.request(Request::ListClients).await.unwrap() else {
+            panic!("unexpected response");
+        };
+        if clients.iter().any(|client| {
+            client.id == first.client_id() && client.session == Some(created.session_id.clone())
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "first attach was not registered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let second = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    second
+        .request(Request::Attach {
+            session,
+            rows: 24,
+            cols: 80,
+            exclusive: true,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Clients(clients) = client.request(Request::ListClients).await.unwrap() else {
+            panic!("unexpected response");
+        };
+        let first_connected = clients.iter().any(|client| client.id == first.client_id());
+        let second_connected = clients.iter().any(|client| client.id == second.client_id());
+        if !first_connected && second_connected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exclusive attach did not disconnect only the first client"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

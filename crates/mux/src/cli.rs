@@ -57,7 +57,11 @@ pub enum MuxCommand {
         wait: bool,
     },
     #[command(about = "Attach this terminal to a multiplexor session")]
-    Attach { session: String },
+    Attach {
+        session: String,
+        #[arg(long, help = "Disconnect other clients attached to the session")]
+        exclusive: bool,
+    },
     #[command(about = "Type exact bytes into a multiplexor pane")]
     Send {
         text: Option<String>,
@@ -460,7 +464,24 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         } => {
             run_or_split(&client, pane, Some(split), false, json, wait).await?;
         }
-        MuxCommand::Attach { session } => attach::attach(client, &session).await?,
+        MuxCommand::Attach { session, exclusive } => {
+            if exclusive {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "exclusive_attach")
+                {
+                    bail!(
+                        "mux server is too old for exclusive attach; restart it when no sessions are needed"
+                    );
+                }
+            }
+            attach::attach(client, &session, exclusive).await?;
+        }
         MuxCommand::Send {
             text,
             block,
