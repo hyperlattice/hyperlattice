@@ -1241,7 +1241,7 @@ async fn handle_request(
             all,
             kinds,
         } => {
-            subscribe_events(state, session, all, kinds, outgoing);
+            subscribe_events(state, session, all, kinds, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
         Request::AutomationAdd {
@@ -1513,6 +1513,7 @@ fn spawn_process(
             }
             dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
+                let window = window_for_pane(&state_for_read, &session_for_read, &pane_for_read);
                 state_for_read.event_for(
                     "pane_title_changed",
                     Some(&handle_for_read.session_id()),
@@ -1525,7 +1526,7 @@ fn spawn_process(
                 state_for_read.event_for(
                     "clipboard_changed",
                     Some(&session_for_read),
-                    None,
+                    window.as_ref(),
                     Some(&pane_for_read),
                     serde_json::json!({"selection": selection, "byte_len": byte_len}),
                 );
@@ -1548,10 +1549,11 @@ fn spawn_process(
             }
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
+        let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
             "pane_exited",
             Some(&exit_handle.session_id()),
-            None,
+            window.as_ref(),
             Some(&exit_pane),
             serde_json::json!({"exit_status": code}),
         );
@@ -2607,11 +2609,13 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         inner.panes.get(pane_id).cloned()
     };
     let Some(handle) = handle else { return };
-    let (session_id, window_id) = {
+    let mut exit_status = None;
+    let (session_id, window_id, window_closed) = {
         let mut inner = state.inner.write().unwrap();
         let session_id = handle.session_id();
         let mut window_id = None;
         let mut close_session = false;
+        let mut window_closed = false;
         if let Some(session) = inner.sessions.get_mut(&session_id) {
             let mut remove_window = None;
             for (window_index, window) in session.windows.iter_mut().enumerate() {
@@ -2638,6 +2642,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             if let Some(index) = remove_window {
                 let window = session.windows.remove(index);
                 window_id = Some(window.id.clone());
+                window_closed = true;
                 if session.active_window >= session.windows.len() {
                     session.active_window = session.windows.len().saturating_sub(1);
                 }
@@ -2655,6 +2660,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 PaneStatus::Exited(code) => Some(code),
                 _ => None,
             };
+            exit_status = code;
             inner.insert_tombstone(pane_id.as_str().to_owned(), "pane".into(), code);
         }
         if close_session {
@@ -2663,10 +2669,10 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 Some(&session_id),
                 None,
                 None,
-                serde_json::Value::Null,
+                serde_json::json!({"exit_status": exit_status}),
             );
         }
-        (session_id, window_id)
+        (session_id, window_id, window_closed)
     };
     if let Some(window_id) = window_id.as_ref() {
         resize_window_panes(state, &session_id, window_id);
@@ -2681,8 +2687,17 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         Some(&session_id),
         window_id.as_ref(),
         Some(pane_id),
-        serde_json::Value::Null,
+        serde_json::json!({"exit_status": exit_status}),
     );
+    if window_closed {
+        state.event_for(
+            "window_closed",
+            Some(&session_id),
+            window_id.as_ref(),
+            None,
+            serde_json::json!({"exit_status": exit_status}),
+        );
+    }
 }
 
 fn resolve_pane_with_window(
@@ -3322,12 +3337,12 @@ async fn wait_target(
                             .as_ref()
                             .is_some_and(|id| matches_id(id.as_str(), &wait_target_name)),
                     };
-                    if matches
-                        && matches!(
-                            event.kind.as_str(),
-                            "pane_exited" | "pane_closed" | "window_closed" | "session_destroyed"
-                        )
-                    {
+                    let completes = match wait_kind.as_str() {
+                        "pane" => matches!(event.kind.as_str(), "pane_exited" | "pane_closed"),
+                        "window" => event.kind == "window_closed",
+                        _ => event.kind == "session_destroyed",
+                    };
+                    if matches && completes {
                         let exit_status = event
                             .data
                             .get("exit_status")
@@ -3457,6 +3472,20 @@ fn event_kind_matches(patterns: &[String], kind: &str) -> bool {
             }
         })
 }
+fn window_for_pane(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    pane_id: &PaneId,
+) -> Option<WindowId> {
+    let inner = state.inner.read().unwrap();
+    inner
+        .sessions
+        .get(session_id)?
+        .windows
+        .iter()
+        .find(|window| window.layout.contains(pane_id))
+        .map(|window| window.id.clone())
+}
 
 fn subscribe_events(
     state: Arc<ServerState>,
@@ -3464,8 +3493,10 @@ fn subscribe_events(
     all: bool,
     kinds: Vec<String>,
     outgoing: mpsc::Sender<Frame>,
-) {
-    let session_filter = session.and_then(|target| resolve_session(&state, Some(&target)).ok());
+) -> Result<()> {
+    let session_filter = session
+        .map(|target| resolve_session(&state, Some(&target)))
+        .transpose()?;
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
         loop {
@@ -3495,6 +3526,7 @@ fn subscribe_events(
             }
         }
     });
+    Ok(())
 }
 
 pub async fn render_attached(

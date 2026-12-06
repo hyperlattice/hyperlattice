@@ -1713,3 +1713,221 @@ async fn zoomed_pane_resizes_to_full_window() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test]
+async fn event_subscription_rejects_unknown_sessions() {
+    let (_temp, client) = server_client().await;
+    assert!(
+        client
+            .request(Request::SubscribeEvents {
+                session: Some("missing".into()),
+                all: false,
+            })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn pane_exit_events_include_window_and_status() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"exit 7\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+        if let Ok(Ok(event)) = event
+            && event.kind == "pane_exited"
+            && event.data["exit_status"] == serde_json::json!(7)
+        {
+            assert_eq!(event.window, Some(created.window_id.clone()));
+            break;
+        }
+        assert!(Instant::now() < deadline, "pane exit event was not emitted");
+    }
+}
+
+#[tokio::test]
+async fn keep_open_pane_exit_does_not_finish_window_wait() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.keep_open = true;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let window = created.window_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"exit 7\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::Wait(wait) = client
+        .request(Request::Wait {
+            target: window,
+            session: Some(session),
+            timeout_ms: Some(300),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(wait.timed_out);
+}
+
+#[tokio::test]
+async fn closing_last_pane_emits_window_closed() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    client
+        .request(Request::CloseWindow {
+            target: created.window_id.to_string(),
+            session: Some(session),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+        if let Ok(Ok(event)) = event
+            && event.kind == "window_closed"
+        {
+            assert_eq!(event.window, Some(created.window_id.clone()));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "window close event was not emitted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_and_window_waits_preserve_final_exit_status() {
+    let (_temp, client) = server_client().await;
+    let client = std::sync::Arc::new(client);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let window = created.window_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+
+    let wait_client = std::sync::Arc::clone(&client);
+    let wait_window = window.clone();
+    let wait_session = session.clone();
+    let window_task = tokio::spawn(async move {
+        wait_client
+            .request(Request::Wait {
+                target: wait_window,
+                session: Some(wait_session),
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+    let wait_client = std::sync::Arc::clone(&client);
+    let wait_session = session.clone();
+    let session_task = tokio::spawn(async move {
+        wait_client
+            .request(Request::Wait {
+                target: wait_session,
+                session: None,
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"sleep 0.2; exit 0\n",
+            ),
+        })
+        .await
+        .unwrap();
+
+    let Response::Wait(window_wait) = window_task.await.unwrap().unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(window_wait.exit_status, Some(0));
+    let Response::Wait(session_wait) = session_task.await.unwrap().unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(session_wait.exit_status, Some(0));
+}

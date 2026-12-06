@@ -104,6 +104,7 @@ impl MuxClient {
             for (_, sender) in read_pending.lock().unwrap().drain() {
                 let _ = sender.send(Err("mux server disconnected".into()));
             }
+            let _ = read_events.send(Event::new("mux_disconnected"));
         });
         Ok(Self {
             writer: tokio::sync::Mutex::new(writer),
