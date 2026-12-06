@@ -452,6 +452,12 @@ enum RemoteCommand {
 
 #[derive(Debug, Subcommand)]
 enum RemoteVmCommand {
+    #[command(about = "Write an example cloud VM TOML spec")]
+    InitSpec {
+        path: PathBuf,
+        #[arg(long, help = "Replace an existing spec file")]
+        force: bool,
+    },
     #[command(about = "Create a Multipass VM and register it as a cloud workspace")]
     Create {
         name: String,
@@ -459,6 +465,11 @@ enum RemoteVmCommand {
         image: Option<String>,
         #[arg(long, help = "Read VM defaults from a TOML spec file")]
         spec: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Print the resolved VM plan as JSON without creating anything"
+        )]
+        dry_run: bool,
         #[arg(long, help = "Number of virtual CPUs")]
         cpus: Option<u16>,
         #[arg(long, help = "VM memory size such as 2G")]
@@ -628,14 +639,29 @@ async fn run_cli(args: Args) -> Result<()> {
             return Ok(());
         }
         Some(CliCommand::Remote { command }) => {
-            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let preview = matches!(
+                &command,
+                RemoteCommand::Vm {
+                    command: RemoteVmCommand::Create { dry_run: true, .. }
+                }
+            );
+            let paths = if preview {
+                Paths::select(args.config_dir, args.data_dir, args.home)?
+            } else {
+                Paths::resolve(args.config_dir, args.data_dir, args.home)?
+            };
             match command {
                 RemoteCommand::Vm { command } => {
                     match command {
+                        RemoteVmCommand::InitSpec { path, force } => {
+                            remote_vm::write_spec(&path, force)?;
+                            println!("Wrote VM spec {}", path.display());
+                        }
                         RemoteVmCommand::Create {
                             name,
                             image,
                             spec,
+                            dry_run,
                             cpus,
                             memory,
                             disk,
@@ -685,6 +711,11 @@ async fn run_cli(args: Args) -> Result<()> {
                                 timeout_seconds: timeout.or(spec.timeout_seconds).unwrap_or(90),
                             };
                             let count = count.or(spec.count).unwrap_or(1);
+                            if dry_run {
+                                let plan = remote_vm::plan_fleet(&paths.config, &options, count)?;
+                                println!("{}", serde_json::to_string_pretty(&plan)?);
+                                return Ok(());
+                            }
                             let created = remote_vm::create_fleet(&paths.config, &options, count)?;
                             for (vm_name, info) in created {
                                 println!(
