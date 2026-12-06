@@ -2017,7 +2017,6 @@ pub async fn render_attached(
     let interactive_frame_interval = std::time::Duration::from_millis(16);
     let burst_frame_interval = std::time::Duration::from_millis(32);
     let mut frame_interval = interactive_frame_interval;
-    let mut dirty_events = state.dirty_events.subscribe();
     let mut last_sent = None;
     let mut last_seen = None;
     let mut consecutive_changes = 0_u8;
@@ -2026,6 +2025,14 @@ pub async fn render_attached(
         .checked_sub(interactive_frame_interval)
         .unwrap_or_else(std::time::Instant::now);
     loop {
+        if outgoing.is_closed() {
+            break;
+        }
+        let frame_deadline = last_frame_at + frame_interval;
+        let now = std::time::Instant::now();
+        if now < frame_deadline {
+            tokio::time::sleep_until(frame_deadline.into()).await;
+        }
         if outgoing.is_closed() {
             break;
         }
@@ -2055,9 +2062,7 @@ pub async fn render_attached(
                 if frame_interval != burst_interval {
                     frame_interval = burst_interval;
                 }
-                if let Some(snapshot) = snapshot
-                    && last_frame_at.elapsed() >= frame_interval
-                {
+                if let Some(snapshot) = snapshot {
                     let frame = Frame {
                         kind: wire::FRAME_SNAPSHOT,
                         payload: encode_snapshot(&snapshot),
@@ -2065,26 +2070,13 @@ pub async fn render_attached(
                     if outgoing.try_send(frame).is_ok() {
                         last_sent = Some(version);
                     }
-                    last_frame_at = std::time::Instant::now();
                 }
+                // Probe versions only at frame boundaries. Waking on every dirty
+                // notification would format output bursts that the frame limiter
+                // is intentionally going to coalesce.
+                last_frame_at = std::time::Instant::now();
             }
             None => break,
-        }
-
-        let frame_deadline = last_frame_at + frame_interval;
-        let now = std::time::Instant::now();
-        if now >= frame_deadline {
-            continue;
-        }
-        let sleep = tokio::time::sleep_until(frame_deadline.into());
-        tokio::pin!(sleep);
-        tokio::select! {
-            () = &mut sleep => {}
-            changed = dirty_events.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-            }
         }
     }
 }
