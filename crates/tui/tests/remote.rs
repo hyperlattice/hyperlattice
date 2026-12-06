@@ -1012,3 +1012,192 @@ fn tunnel_background_requests_ssh_detached_forwarding() {
     assert!(log.contains("ExitOnForwardFailure=yes"), "{log}");
     assert!(log.contains("-L 3000:localhost:3000"), "{log}");
 }
+
+#[test]
+fn sync_files_from_passes_upload_file_lists_to_rsync() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("sync-list-log");
+    for tool in ["ssh", "rsync"] {
+        std::fs::write(
+            bin.join(tool),
+            format!("#!/bin/sh\necho {tool} \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let list = dir.path().join("deploy-files.txt");
+    std::fs::write(&list, "src/main.rs\nREADME.md\n").unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "sync",
+            "builder",
+            "--files-from",
+            list.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains(&format!("--files-from={}", list.display())),
+        "{log}"
+    );
+}
+
+#[test]
+fn doctor_all_checks_every_configured_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["ssh", "rsync"] {
+        std::fs::write(bin.join(tool), "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    for name in ["one", "two"] {
+        assert_eq!(
+            remote(
+                dir.path(),
+                &["add", name, "example.com", "--path", "cloud/project"]
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "doctor", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let rows: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().any(|row| row["workspace"] == "one"));
+    assert!(rows.iter().any(|row| row["workspace"] == "two"));
+}
+
+fn write_fake_tool(path: &std::path::Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn doctor_all_reports_missing_local_ssh_for_every_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_fake_tool(&bin.join("rsync"), "#!/bin/sh\nexit 0\n");
+    for name in ["one", "two"] {
+        assert_eq!(
+            remote(
+                dir.path(),
+                &["add", name, "example.com", "--path", "cloud/project"]
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env("PATH", &bin)
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "doctor", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("name\tone\nlocal-ssh\tfalse"), "{stdout}");
+    assert!(stdout.contains("name\ttwo\nlocal-ssh\tfalse"), "{stdout}");
+    assert!(stdout.contains("remote-hyperlattice\tfalse"), "{stdout}");
+}
+
+#[test]
+fn doctor_named_workspace_keeps_the_original_row_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["ssh", "rsync"] {
+        write_fake_tool(&bin.join(tool), "#!/bin/sh\nexit 0\n");
+    }
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "one", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "doctor", "one"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("local-ssh\ttrue\n"), "{stdout}");
+    assert!(!stdout.contains("name\tone"), "{stdout}");
+    assert!(stdout.contains("remote-hyperlattice\ttrue"), "{stdout}");
+}

@@ -156,10 +156,13 @@ hyperlattice remote tunnel builder --local 3000:localhost:3000
 hyperlattice remote bootstrap builder
 hyperlattice remote shell builder
 hyperlattice remote doctor builder --json
+hyperlattice remote doctor --all --json
 hyperlattice remote list --json
 ```
 
-`remote bootstrap` copies the current Hyperlattice executable to `~/.local/bin/hyperlattice` when the remote operating system and architecture match, then verifies that it starts. `remote agent` runs that bootstrapped executable in the workspace; forward extra `hyperlattice exec` options after `--`. Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote snapshot <name> <output.tar.gz>` streams a compressed backup of the whole remote workspace to a local file, with repeatable `--exclude` tar patterns and `--force` for replacement. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted; `--background` detaches after forwarding is established and fails fast if a rule cannot bind.
+ Use repeatable `--files-from <list>` with `remote sync` to upload only newline-delimited workspace paths.
+
+`remote bootstrap` copies the current Hyperlattice executable to `~/.local/bin/hyperlattice` when the remote operating system and architecture match, then verifies that it starts. `remote agent` runs that bootstrapped executable in the workspace; forward extra `hyperlattice exec` options after `--`. Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote snapshot <name> <output.tar.gz>` streams a compressed backup of the whole remote workspace to a local file, with repeatable `--exclude` tar patterns and `--force` for replacement. `remote doctor --all` checks the whole configured fleet and returns nonzero when any workspace is unhealthy. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted; `--background` detaches after forwarding is established and fails fast if a rule cannot bind.
 
 ## Controls
 

@@ -260,6 +260,7 @@ pub fn sync(
     checksum: bool,
     partial: bool,
     stats: bool,
+    files_from: &[PathBuf],
 ) -> Result<i32> {
     if download {
         std::fs::create_dir_all(local)?;
@@ -313,6 +314,9 @@ pub fn sync(
     if stats {
         command.arg("--stats");
     }
+    for list in files_from {
+        command.arg(format!("--files-from={}", list.display()));
+    }
     let remote_root = format!("{}:{}/", remote.destination(), remote_path(&remote.path));
     command.arg("-e").arg(ssh_shell_string(remote));
     if download {
@@ -344,13 +348,14 @@ impl DoctorReport {
     }
 }
 
-fn quiet_status(command: &mut Command, what: &str) -> Result<i32> {
-    let status = command
+fn quiet_status(command: &mut Command) -> i32 {
+    command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .with_context(|| format!("could not start {what}"))?;
-    Ok(status.code().unwrap_or(1))
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(1)
 }
 
 fn local_tool(name: &str, version_arg: &str) -> bool {
@@ -367,21 +372,21 @@ pub fn doctor(remote: &Remote) -> Result<DoctorReport> {
     let local_rsync = local_tool(RSYNC, "--version");
     let mut connect = ssh_command(remote);
     connect.arg("true");
-    let connect = quiet_status(&mut connect, "ssh")? == 0;
+    let connect = local_ssh && quiet_status(&mut connect) == 0;
     let workspace = if connect {
         let mut command = ssh_command(remote);
         command.arg(format!(
             "test -d {0} && test -w {0}",
             remote_path(&remote.path)
         ));
-        quiet_status(&mut command, "ssh")? == 0
+        quiet_status(&mut command) == 0
     } else {
         false
     };
     let remote_rsync = if connect {
         let mut command = ssh_command(remote);
         command.arg("command -v rsync >/dev/null 2>&1");
-        quiet_status(&mut command, "ssh")? == 0
+        quiet_status(&mut command) == 0
     } else {
         false
     };
@@ -391,7 +396,7 @@ pub fn doctor(remote: &Remote) -> Result<DoctorReport> {
         command.arg(format!(
             "test -x {binary} || command -v hyperlattice >/dev/null 2>&1"
         ));
-        quiet_status(&mut command, "ssh")? == 0
+        quiet_status(&mut command) == 0
     } else {
         false
     };
@@ -698,6 +703,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             false,
             false,
             false,
+            &[],
         )?;
         if code != 0 {
             return Ok(code);
@@ -738,6 +744,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             false,
             false,
             false,
+            &[],
         )?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
@@ -770,6 +777,7 @@ pub fn agent(
             false,
             false,
             false,
+            &[],
         )?;
         if code != 0 {
             return Ok(code);
@@ -812,6 +820,7 @@ pub fn agent(
             false,
             false,
             false,
+            &[],
         )?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);

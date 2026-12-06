@@ -321,6 +321,12 @@ enum RemoteCommand {
         partial: bool,
         #[arg(long, help = "Print rsync transfer statistics")]
         stats: bool,
+        #[arg(
+            long,
+            conflicts_with = "download",
+            help = "Read upload file list entries from this newline-delimited file"
+        )]
+        files_from: Vec<PathBuf>,
     },
     #[command(about = "Copy a local file or folder into an SSH workspace")]
     Push {
@@ -367,9 +373,11 @@ enum RemoteCommand {
     Shell { name: String },
     #[command(about = "Check local and remote SSH workspace requirements")]
     Doctor {
-        name: String,
+        name: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long, help = "Check every configured SSH workspace")]
+        all: bool,
     },
     #[command(about = "Run a Hyperlattice agent prompt in an SSH workspace")]
     Agent {
@@ -611,14 +619,30 @@ async fn run_cli(args: Args) -> Result<()> {
                     checksum,
                     partial,
                     stats,
+                    files_from,
                 } => {
+                    if files_from
+                        .iter()
+                        .any(|path| path.as_os_str().is_empty() || !path.is_file())
+                    {
+                        bail!("--files-from paths must be existing files");
+                    }
                     if bwlimit == Some(0) {
                         bail!("--bwlimit must be at least 1 KiB/s");
                     }
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::sync(
-                        &item, &local, delete, &exclude, dry_run, download, bwlimit, checksum,
-                        partial, stats,
+                        &item,
+                        &local,
+                        delete,
+                        &exclude,
+                        dry_run,
+                        download,
+                        bwlimit,
+                        checksum,
+                        partial,
+                        stats,
+                        &files_from,
                     )?;
                     std::process::exit(code);
                 }
@@ -684,19 +708,53 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::shell(&item)?;
                     std::process::exit(code);
                 }
-                RemoteCommand::Doctor { name, json } => {
-                    let item = remote::get(&paths.config, &name)?;
-                    let report = remote::doctor(&item)?;
-                    if json {
-                        println!("{}", serde_json::to_string(&report)?);
-                    } else {
-                        println!("local-ssh\t{}", report.local_ssh);
-                        println!("local-rsync\t{}", report.local_rsync);
-                        println!("connect\t{}", report.connect);
-                        println!("workspace\t{}", report.workspace);
-                        println!("remote-rsync\t{}", report.remote_rsync);
+                RemoteCommand::Doctor { name, json, all } => {
+                    if all == name.is_some() {
+                        bail!("remote doctor needs either a workspace name or --all");
                     }
-                    std::process::exit(if report.healthy() { 0 } else { 1 });
+                    let targets: Vec<(String, remote::Remote)> = if all {
+                        remote::load(&paths.config)?.remotes.into_iter().collect()
+                    } else {
+                        let name = name.unwrap();
+                        vec![(name.clone(), remote::get(&paths.config, &name)?)]
+                    };
+                    if targets.is_empty() {
+                        bail!("no SSH workspaces are configured");
+                    }
+                    let mut healthy = true;
+                    let stdout = stdout();
+                    let mut out = std::io::BufWriter::new(stdout.lock());
+                    use std::io::Write as _;
+                    for (name, item) in targets {
+                        let report = remote::doctor(&item)?;
+                        healthy &= report.healthy();
+                        if json {
+                            if all {
+                                serde_json::to_writer(
+                                    &mut out,
+                                    &serde_json::json!({
+                                        "workspace": name,
+                                        "report": report,
+                                    }),
+                                )?;
+                            } else {
+                                serde_json::to_writer(&mut out, &report)?;
+                            }
+                            out.write_all(b"\n")?;
+                        } else {
+                            if all {
+                                writeln!(out, "name\t{name}")?;
+                            }
+                            writeln!(out, "local-ssh\t{}", report.local_ssh)?;
+                            writeln!(out, "local-rsync\t{}", report.local_rsync)?;
+                            writeln!(out, "connect\t{}", report.connect)?;
+                            writeln!(out, "workspace\t{}", report.workspace)?;
+                            writeln!(out, "remote-rsync\t{}", report.remote_rsync)?;
+                            writeln!(out, "remote-hyperlattice\t{}", report.remote_hyperlattice)?;
+                        }
+                    }
+                    out.flush()?;
+                    std::process::exit(if healthy { 0 } else { 1 });
                 }
                 RemoteCommand::Agent {
                     name,
