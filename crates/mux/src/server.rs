@@ -2027,13 +2027,84 @@ async fn answer_webhook_request(
     )
 }
 
-async fn stream_webhook_events(mut stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
+#[derive(Default)]
+struct EventStreamFilter {
+    kinds: Vec<String>,
+    sessions: Vec<String>,
+    windows: Vec<String>,
+    panes: Vec<String>,
+}
+
+impl EventStreamFilter {
+    fn matches(&self, event: &Event) -> bool {
+        (self.kinds.is_empty()
+            || self
+                .kinds
+                .iter()
+                .any(|pattern| event_pattern_matches(pattern, &event.kind)))
+            && (self.sessions.is_empty()
+                || event.session.as_ref().is_some_and(|id| {
+                    self.sessions
+                        .iter()
+                        .any(|target| matches_id(id.as_str(), target))
+                }))
+            && (self.windows.is_empty()
+                || event.window.as_ref().is_some_and(|id| {
+                    self.windows
+                        .iter()
+                        .any(|target| matches_id(id.as_str(), target))
+                }))
+            && (self.panes.is_empty()
+                || event.pane.as_ref().is_some_and(|id| {
+                    self.panes
+                        .iter()
+                        .any(|target| matches_id(id.as_str(), target))
+                }))
+    }
+}
+
+fn is_event_stream_path(path: &str) -> bool {
+    path == "/events/stream" || path.starts_with("/events/stream?")
+}
+
+fn event_stream_filter(path: &str) -> Result<EventStreamFilter> {
+    let mut filter = EventStreamFilter::default();
+    let Some((_, query)) = path.split_once('?') else {
+        return Ok(filter);
+    };
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        if value.is_empty() {
+            bail!("event stream filter values cannot be empty");
+        }
+        match key.as_ref() {
+            "kind" => filter.kinds.push(value.into_owned()),
+            "session" => filter.sessions.push(value.into_owned()),
+            "window" => filter.windows.push(value.into_owned()),
+            "pane" => filter.panes.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    Ok(filter)
+}
+
+async fn write_sse(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.write_all(bytes))
+        .await
+        .map_err(|_| eyre!("webhook event stream write timed out"))??;
+    Ok(())
+}
+
+async fn stream_webhook_events(
+    mut stream: TcpStream,
+    state: Arc<ServerState>,
+    filter: EventStreamFilter,
+) -> Result<()> {
     let mut events = state.events.subscribe();
-    stream
-        .write_all(
-            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n: connected\n\n",
-        )
-        .await?;
+    write_sse(
+        &mut stream,
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n: connected\n\n",
+    )
+    .await?;
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
     let mut frame = Vec::with_capacity(256);
     loop {
@@ -2041,24 +2112,29 @@ async fn stream_webhook_events(mut stream: TcpStream, state: Arc<ServerState>) -
             event = events.recv() => {
                 match event {
                     Ok(event) => {
+                        if !filter.matches(&event) {
+                            continue;
+                        }
                         frame.clear();
                         frame.extend_from_slice(b"event: ");
                         frame.extend_from_slice(event.kind.as_bytes());
                         frame.extend_from_slice(b"\ndata: ");
                         serde_json::to_writer(&mut frame, &event)?;
                         frame.extend_from_slice(b"\n\n");
-                        stream.write_all(&frame).await?;
+                        write_sse(&mut stream, &frame).await?;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        stream
-                            .write_all(format!(": skipped {skipped} events\n\n").as_bytes())
-                            .await?;
+                        write_sse(
+                            &mut stream,
+                            format!(": skipped {skipped} events\n\n").as_bytes(),
+                        )
+                        .await?;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             _ = heartbeat.tick() => {
-                stream.write_all(b": heartbeat\n\n").await?;
+                write_sse(&mut stream, b": heartbeat\n\n").await?;
             }
             () = state.shutdown.notified() => break,
         }
@@ -2098,9 +2174,22 @@ async fn handle_webhook_connection(mut stream: TcpStream, state: Arc<ServerState
     };
     if webhook_authorized(&request, &state.token)
         && request.method == "GET"
-        && request.path == "/events/stream"
+        && is_event_stream_path(&request.path)
     {
-        return stream_webhook_events(stream, state).await;
+        let filter = match event_stream_filter(&request.path) {
+            Ok(filter) => filter,
+            Err(error) => {
+                write_webhook_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    serde_json::json!({"error": error.to_string()}),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        return stream_webhook_events(stream, state, filter).await;
     }
     let (status, reason, body) = answer_webhook_request(request, &state).await;
     write_webhook_response(&mut stream, status, reason, body).await
