@@ -120,18 +120,36 @@ fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String
     Ok(())
 }
 
-pub fn export_history_text(data: &Path) -> Result<(String, usize), String> {
-    let entries = load_history(&history_path(data));
-    let mut payload = String::new();
-    for entry in &entries {
-        payload.push_str(&serde_json::to_string(entry).map_err(|error| error.to_string())?);
-        payload.push('\n');
+pub fn export_history_writer(data: &Path, mut writer: impl Write) -> Result<usize, String> {
+    let path = history_path(data);
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok(0);
+    };
+    let mut count = 0;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<ClipboardEntry>(&line) else {
+            continue;
+        };
+        serde_json::to_writer(&mut writer, &entry).map_err(|error| error.to_string())?;
+        writer.write_all(b"\n").map_err(|error| error.to_string())?;
+        count += 1;
     }
-    Ok((payload, entries.len()))
+    writer.flush().map_err(|error| error.to_string())?;
+    Ok(count)
+}
+
+pub fn export_history_text(data: &Path) -> Result<(String, usize), String> {
+    let mut payload = Vec::new();
+    let count = export_history_writer(data, &mut payload)?;
+    let payload = String::from_utf8(payload).map_err(|error| error.to_string())?;
+    Ok((payload, count))
 }
 
 pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
-    let entries = load_history(&history_path(data));
     let file = if force {
         std::fs::File::create(output)
     } else {
@@ -142,58 +160,28 @@ pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, 
     }
     .map_err(|error| format!("could not create {}: {error}", output.display()))?;
     let mut writer = std::io::BufWriter::new(file);
-    for entry in &entries {
-        serde_json::to_writer(&mut writer, entry).map_err(|error| error.to_string())?;
-        writer.write_all(b"\n").map_err(|error| error.to_string())?;
-    }
-    writer.flush().map_err(|error| error.to_string())?;
+    let count = export_history_writer(data, &mut writer)?;
     writer
         .get_ref()
         .sync_all()
         .map_err(|error| error.to_string())?;
-    Ok(entries.len())
+    Ok(count)
 }
 
-pub fn import_counts(data: &Path, input: &Path) -> Result<(usize, usize), String> {
-    if !input.is_file() {
-        return Err(format!("{} is not a clipboard export", input.display()));
-    }
-    let imported = load_history(input);
-    let existing = load_history(&history_path(data));
-    let existing_ids: std::collections::BTreeSet<_> =
-        existing.iter().map(|entry| entry.id.as_str()).collect();
-    let added = imported
-        .iter()
-        .filter(|entry| !existing_ids.contains(entry.id.as_str()))
-        .count();
-    Ok((added, imported.len().saturating_sub(added)))
-}
-
-pub fn import_history(data: &Path, input: &Path, replace: bool) -> Result<(usize, usize), String> {
-    if !input.is_file() {
-        return Err(format!("{} is not a clipboard export", input.display()));
-    }
-    let text = std::fs::read_to_string(input).map_err(|error| error.to_string())?;
-    import_history_text(data, &text, replace)
-}
-
-pub fn import_history_text(
+fn merge_imported_entries(
     data: &Path,
-    text: &str,
+    imported: impl IntoIterator<Item = ClipboardEntry>,
     replace: bool,
 ) -> Result<(usize, usize), String> {
-    let imported: Vec<ClipboardEntry> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
     let existing = load_history(&history_path(data));
     let mut by_id = std::collections::BTreeMap::new();
     for entry in existing {
         by_id.insert(entry.id.clone(), entry);
     }
     let before = by_id.len();
-    let total_before = imported.len();
+    let mut total_before = 0usize;
     for entry in imported {
+        total_before += 1;
         if replace {
             by_id.insert(entry.id.clone(), entry);
         } else {
@@ -210,6 +198,60 @@ pub fn import_history_text(
     let added = entries.len().saturating_sub(before);
     replace_history(data, &entries)?;
     Ok((added, total_before.saturating_sub(added)))
+}
+
+fn parse_import_lines(reader: impl BufRead) -> impl Iterator<Item = ClipboardEntry> {
+    reader
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok())
+}
+
+pub fn import_counts_reader(data: &Path, reader: impl BufRead) -> Result<(usize, usize), String> {
+    let existing = load_history(&history_path(data));
+    let existing_ids: std::collections::BTreeSet<_> =
+        existing.iter().map(|entry| entry.id.as_str()).collect();
+    let mut imported = 0usize;
+    let mut added = 0usize;
+    for entry in parse_import_lines(reader) {
+        imported += 1;
+        if !existing_ids.contains(entry.id.as_str()) {
+            added += 1;
+        }
+    }
+    Ok((added, imported.saturating_sub(added)))
+}
+
+pub fn import_counts(data: &Path, input: &Path) -> Result<(usize, usize), String> {
+    if !input.is_file() {
+        return Err(format!("{} is not a clipboard export", input.display()));
+    }
+    let file = std::fs::File::open(input).map_err(|error| error.to_string())?;
+    import_counts_reader(data, BufReader::new(file))
+}
+
+pub fn import_history_reader(
+    data: &Path,
+    reader: impl BufRead,
+    replace: bool,
+) -> Result<(usize, usize), String> {
+    merge_imported_entries(data, parse_import_lines(reader), replace)
+}
+
+pub fn import_history(data: &Path, input: &Path, replace: bool) -> Result<(usize, usize), String> {
+    if !input.is_file() {
+        return Err(format!("{} is not a clipboard export", input.display()));
+    }
+    let file = std::fs::File::open(input).map_err(|error| error.to_string())?;
+    import_history_reader(data, BufReader::new(file), replace)
+}
+
+pub fn import_history_text(
+    data: &Path,
+    text: &str,
+    replace: bool,
+) -> Result<(usize, usize), String> {
+    import_history_reader(data, text.as_bytes(), replace)
 }
 
 pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>, String> {
@@ -410,12 +452,6 @@ pub fn send_history_ssh(
     identity: Option<&Path>,
     data: &Path,
 ) -> Result<usize, String> {
-    let entries = load_history(&history_path(data));
-    let mut payload = String::new();
-    for entry in &entries {
-        payload.push_str(&serde_json::to_string(entry).map_err(|error| error.to_string())?);
-        payload.push('\n');
-    }
     let mut command = ssh_clipboard_command(
         destination,
         port,
@@ -424,17 +460,18 @@ pub fn send_history_ssh(
     )?;
     command.stdin(Stdio::piped());
     let mut child = command.spawn().map_err(|error| error.to_string())?;
-    child
-        .stdin
-        .as_mut()
-        .ok_or_else(|| "could not open ssh input".to_owned())?
-        .write_all(payload.as_bytes())
-        .map_err(|error| error.to_string())?;
+    let count = {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "could not open ssh input".to_owned())?;
+        export_history_writer(data, &mut stdin)?
+    };
     let output = child
         .wait_with_output()
         .map_err(|error| error.to_string())?;
     if output.status.success() {
-        Ok(entries.len())
+        Ok(count)
     } else {
         Err(format!(
             "remote clipboard import failed: {}",

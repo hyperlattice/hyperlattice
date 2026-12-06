@@ -2214,10 +2214,9 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
         }
         ClipboardCommand::Export { output, force } => {
             if output.as_os_str() == "-" {
-                let (payload, _) = clipboard::export_history_text(&data)
+                let stdout = stdout();
+                clipboard::export_history_writer(&data, stdout.lock())
                     .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
-                print!("{payload}");
-                stdout().flush()?;
             } else {
                 let count = clipboard::export_history(&data, &output, force)
                     .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
@@ -2232,29 +2231,14 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             dry_run,
             replace,
         } => {
-            let stdin_text = if input.as_os_str() == "-" {
-                let mut text = String::new();
-                stdin().read_to_string(&mut text)?;
-                Some(text)
-            } else {
-                None
-            };
-            let (added, skipped) = if let Some(text) = stdin_text.as_deref() {
+            let use_stdin = input.as_os_str() == "-";
+            let (added, skipped) = if use_stdin {
+                let stdin = stdin();
+                let reader = stdin.lock();
                 if dry_run {
-                    let existing = clipboard::load_history(&clipboard::history_path(&data));
-                    let existing_ids: std::collections::BTreeSet<_> =
-                        existing.iter().map(|entry| entry.id.as_str()).collect();
-                    let imported: Vec<ClipboardEntry> = text
-                        .lines()
-                        .filter_map(|line| serde_json::from_str(line).ok())
-                        .collect();
-                    let added = imported
-                        .iter()
-                        .filter(|entry| !existing_ids.contains(entry.id.as_str()))
-                        .count();
-                    Ok((added, imported.len().saturating_sub(added)))
+                    clipboard::import_counts_reader(&data, reader)
                 } else {
-                    clipboard::import_history_text(&data, text, replace)
+                    clipboard::import_history_reader(&data, reader, replace)
                 }
             } else if dry_run {
                 clipboard::import_counts(&data, &input)

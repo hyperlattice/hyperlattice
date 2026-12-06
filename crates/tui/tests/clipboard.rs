@@ -579,3 +579,18 @@ fn clipboard_receive_all_imports_remote_history() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 2);
 }
+
+#[test]
+fn streaming_export_skips_malformed_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    clipboard(dir.path(), &["copy", "valid-entry"], None);
+    let history = dir.path().join("data/clipboard-history.jsonl");
+    let mut text = std::fs::read_to_string(&history).unwrap();
+    text.push_str("not json\n");
+    std::fs::write(&history, text).unwrap();
+    let output = clipboard(dir.path(), &["export", "-"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("valid-entry"), "{stdout}");
+}
