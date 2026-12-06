@@ -251,6 +251,19 @@ fn ensure_identity(config: &Path, name: &str, identity: Option<&Path>) -> Result
 }
 
 fn public_key(identity: &Path) -> Result<String> {
+    let mut public_path = identity.as_os_str().to_owned();
+    public_path.push(".pub");
+    let public_path = PathBuf::from(public_path);
+    if public_path.exists() {
+        let key = std::fs::read_to_string(&public_path)
+            .with_context(|| format!("could not read {}", public_path.display()))?
+            .trim()
+            .to_owned();
+        if key.is_empty() {
+            bail!("public key {} is empty", public_path.display());
+        }
+        return Ok(key);
+    }
     let output = Command::new(SSH_KEYGEN)
         .arg("-y")
         .arg("-f")
@@ -392,6 +405,15 @@ mod tests {
                 ipv4: vec!["10.39.17.42".into()],
             }
         );
+    }
+
+    #[test]
+    fn reads_existing_public_keys_without_deriving_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("id_ed25519");
+        std::fs::write(&identity, "private").unwrap();
+        std::fs::write(dir.path().join("id_ed25519.pub"), "ssh-ed25519 AAA test\n").unwrap();
+        assert_eq!(public_key(&identity).unwrap(), "ssh-ed25519 AAA test");
     }
 
     #[test]
