@@ -305,3 +305,56 @@ async fn snapshot_restores_layouts_and_restarts_shells() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn autosave_snapshot_restores_after_server_restart() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    client
+        .request(Request::NewSession {
+            label: Some("autosave-source".into()),
+            window_label: Some("main".into()),
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    client.request(Request::ServerStop).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while root.join("server.json").exists() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let autosave = root.join("autosave.json");
+    assert!(autosave.is_file(), "server did not write an autosave");
+    let snapshot: hl_mux::model::MuxSnapshot =
+        serde_json::from_slice(&std::fs::read(&autosave).unwrap()).unwrap();
+    assert!(
+        snapshot
+            .sessions
+            .iter()
+            .any(|session| session.label.as_deref() == Some("autosave-source"))
+    );
+
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let restarted = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    restarted
+        .request(Request::Restore { snapshot })
+        .await
+        .unwrap();
+    let Response::Sessions(sessions) = restarted.request(Request::ListSessions).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        sessions
+            .iter()
+            .any(|session| session.label.as_deref() == Some("autosave-source"))
+    );
+}

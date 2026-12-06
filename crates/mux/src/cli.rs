@@ -2,7 +2,8 @@ use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
-    read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
+    autosave_file, read_server_file, run_server, server_executable, server_executable_is_companion,
+    start_detached,
 };
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
@@ -96,7 +97,11 @@ pub enum MuxCommand {
     #[command(about = "Write a portable JSON snapshot of mux sessions and layouts")]
     Snapshot { output: Option<PathBuf> },
     #[command(about = "Restore mux sessions and layouts from a JSON snapshot")]
-    Restore { input: PathBuf },
+    Restore {
+        input: Option<PathBuf>,
+        #[arg(long, help = "Restore the server's automatically saved snapshot")]
+        autosave: bool,
+    },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
@@ -509,7 +514,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 std::io::stdout().write_all(b"\n")?;
             }
         }
-        MuxCommand::Restore { input } => {
+        MuxCommand::Restore { input, autosave } => {
+            let input = match (input, autosave) {
+                (Some(input), false) => input,
+                (None, true) => autosave_file(&root),
+                (None, false) => bail!("pass a snapshot file or --autosave"),
+                (Some(_), true) => bail!("choose either a snapshot file or --autosave"),
+            };
             const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
             let metadata = std::fs::metadata(&input)
                 .map_err(|error| eyre!("could not read {}: {error}", input.display()))?;
