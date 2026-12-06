@@ -108,6 +108,9 @@ impl FsWatcher {
             }
         })?;
         watcher.watch(&root, mode)?;
+        if let Some(target) = &target_file {
+            watcher.watch(target, RecursiveMode::NonRecursive)?;
+        }
         Ok(Self {
             root,
             target_file,
