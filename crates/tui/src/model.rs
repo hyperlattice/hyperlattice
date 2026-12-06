@@ -70,11 +70,18 @@ pub enum Attention {
 pub struct SessionStatuses {
     inner: HashMap<SessionId, SessionStatus>,
     revision: u64,
+    running: usize,
 }
 
 impl SessionStatuses {
     pub fn insert(&mut self, session: SessionId, status: SessionStatus) -> Option<SessionStatus> {
         let old = self.inner.insert(session, status);
+        if old == Some(SessionStatus::Running) {
+            self.running = self.running.saturating_sub(1);
+        }
+        if status == SessionStatus::Running {
+            self.running += 1;
+        }
         if old != Some(status) {
             self.revision += 1;
         }
@@ -85,8 +92,17 @@ impl SessionStatuses {
         let len = self.inner.len();
         self.inner.retain(|session, status| keep(session, status));
         if self.inner.len() != len {
+            self.running = self
+                .inner
+                .values()
+                .filter(|status| **status == SessionStatus::Running)
+                .count();
             self.revision += 1;
         }
+    }
+
+    pub fn has_running(&self) -> bool {
+        self.running != 0
     }
 
     fn revision(&self) -> u64 {
@@ -1305,6 +1321,24 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "fresh"))
         );
+    }
+
+    #[test]
+    fn session_statuses_track_running_transitions() {
+        let session = SessionId::from_u128(42);
+        let mut statuses = SessionStatuses::default();
+        assert!(!statuses.has_running());
+
+        statuses.insert(session, SessionStatus::Running);
+        assert!(statuses.has_running());
+        statuses.insert(session, SessionStatus::Running);
+        assert!(statuses.has_running());
+        statuses.insert(session, SessionStatus::Idle);
+        assert!(!statuses.has_running());
+
+        statuses.insert(session, SessionStatus::Running);
+        statuses.retain(|_, _| false);
+        assert!(!statuses.has_running());
     }
 
     #[test]
