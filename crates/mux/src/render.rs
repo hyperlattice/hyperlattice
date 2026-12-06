@@ -375,6 +375,9 @@ fn style_sgr(style: HtmlCellStyle) -> Vec<u8> {
     if style.inverse {
         codes.push(b"7".to_vec());
     }
+    if style.overline {
+        codes.push(b"53".to_vec());
+    }
     let mut color = Vec::new();
     push_sgr_color(&mut color, style.fg, false);
     if !color.is_empty() {

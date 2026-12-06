@@ -13,3 +13,12 @@ fn overline_attributes_are_rendered_in_vt_captures() {
     let contents = parser.screen().contents_formatted();
     assert!(contents.windows(5).any(|window| window == b"\x1b[53m"));
 }
+
+#[test]
+fn mux_vt_captures_include_overline_attributes() {
+    let mut parser = vt100::Parser::new(1, 10, 0);
+    parser.process(b"\x1b[53mx");
+    let capture = hl_mux::render::capture_vt(parser.screen(), false, false);
+    assert!(capture.windows(5).any(|window| window == b"\x1b[53m"));
+}
+
