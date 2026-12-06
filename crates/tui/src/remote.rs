@@ -484,7 +484,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
         let local = options
             .local
             .ok_or_else(|| eyre::eyre!("--download needs a local workspace path"))?;
-        let sync_code = sync(remote, local, options.delete, options.excludes, false, true)?;
+        let sync_code = sync(remote, local, false, options.excludes, false, true)?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
         }
@@ -501,6 +501,12 @@ pub fn agent(
     if prompt.trim().is_empty() {
         bail!("remote agent prompt cannot be empty");
     }
+    let env = options
+        .env
+        .iter()
+        .map(|value| env_assignment(value))
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
     if options.sync_first {
         let local = options
             .local
@@ -517,12 +523,6 @@ pub fn agent(
             return Ok(code);
         }
     }
-    let env = options
-        .env
-        .iter()
-        .map(|value| env_assignment(value))
-        .collect::<Result<Vec<_>>>()?
-        .join(" ");
     let env = if env.is_empty() {
         env
     } else {
@@ -543,7 +543,7 @@ pub fn agent(
         let local = options
             .local
             .ok_or_else(|| eyre::eyre!("--download needs a local workspace path"))?;
-        let sync_code = sync(remote, local, options.delete, options.excludes, false, true)?;
+        let sync_code = sync(remote, local, false, options.excludes, false, true)?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
         }
