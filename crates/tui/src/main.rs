@@ -285,6 +285,8 @@ enum RemoteCommand {
         jump: Option<String>,
         #[arg(long, help = "Send an SSH keepalive every N seconds")]
         keepalive: Option<u16>,
+        #[arg(long, help = "Reuse SSH connections for this many seconds")]
+        control_persist: Option<u16>,
         #[arg(long)]
         force: bool,
     },
@@ -343,7 +345,11 @@ enum RemoteCommand {
         remote: Vec<String>,
     },
     #[command(about = "Install this Hyperlattice executable in an SSH workspace")]
-    Bootstrap { name: String },
+    Bootstrap {
+        name: String,
+        #[arg(long, help = "Run a local setup script on the remote after installing")]
+        script: Option<PathBuf>,
+    },
     #[command(about = "Download a compressed snapshot of an SSH workspace")]
     Snapshot {
         name: String,
@@ -508,8 +514,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     identity,
                     jump,
                     keepalive,
+                    control_persist,
                     force,
                 } => {
+                    if control_persist == Some(0) {
+                        bail!("--control-persist must be at least 1 second");
+                    }
                     remote::add(
                         &paths.config,
                         &name,
@@ -521,6 +531,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             identity,
                             jump,
                             keepalive,
+                            control_persist,
                         },
                         force,
                     )?;
@@ -544,6 +555,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                     "identity": item.identity,
                                     "jump": item.jump,
                                     "keepalive": item.keepalive,
+                                    "control_persist": item.control_persist,
                                     "destination": item.destination(),
                                 }),
                             )?;
@@ -615,9 +627,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::tunnel(&item, &local, &reverse)?;
                     std::process::exit(code);
                 }
-                RemoteCommand::Bootstrap { name } => {
+                RemoteCommand::Bootstrap { name, script } => {
                     let remote = remote::get(&paths.config, &name)?;
-                    let code = remote::bootstrap(&remote)?;
+                    let code = remote::bootstrap(&remote, script.as_deref())?;
                     if code == 0 {
                         println!("Bootstrapped Hyperlattice on {name}.");
                     }

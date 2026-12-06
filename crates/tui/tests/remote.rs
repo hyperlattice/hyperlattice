@@ -33,6 +33,8 @@ fn add_list_and_remove_remotes() {
             "ops@bastion.example.com",
             "--keepalive",
             "30",
+            "--control-persist",
+            "60",
         ],
     );
     assert_eq!(add.status.code(), Some(0));
@@ -44,6 +46,7 @@ fn add_list_and_remove_remotes() {
     assert_eq!(row["port"], 2222);
     assert_eq!(row["jump"], "ops@bastion.example.com");
     assert_eq!(row["keepalive"], 30);
+    assert_eq!(row["control_persist"], 60);
     assert_eq!(
         remote(dir.path(), &["remove", "builder"]).status.code(),
         Some(0)
@@ -327,9 +330,12 @@ fn tunnel_passes_local_and_reverse_forwarding_to_ssh() {
         std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     assert_eq!(
-        remote(dir.path(), &["add", "builder", "example.com"])
-            .status
-            .code(),
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--control-persist", "60"]
+        )
+        .status
+        .code(),
         Some(0)
     );
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -357,6 +363,13 @@ fn tunnel_passes_local_and_reverse_forwarding_to_ssh() {
     assert_eq!(output.status.code(), Some(0));
     let tunnel_log = std::fs::read_to_string(&log).unwrap();
     assert!(tunnel_log.contains("-N"), "{tunnel_log}");
+    assert!(tunnel_log.contains("ControlMaster=no"), "{tunnel_log}");
+    assert!(!tunnel_log.contains("ControlMaster=auto"), "{tunnel_log}");
+    let host = tunnel_log.find("example.com").unwrap();
+    let local_forward = tunnel_log.find("-L 3000:localhost:3000").unwrap();
+    let reverse_forward = tunnel_log.find("-R 8080:localhost:3000").unwrap();
+    assert!(local_forward < host, "{tunnel_log}");
+    assert!(reverse_forward < host, "{tunnel_log}");
     assert!(
         tunnel_log.contains("-L 3000:localhost:3000"),
         "{tunnel_log}"
@@ -378,9 +391,11 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let log = dir.path().join("bootstrap-log");
+    let capture = dir.path().join("setup-capture");
     let ssh_script = format!(
-        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\nesac\n",
-        log.display()
+        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"hyperlattice-setup\"*) cat > {} ;;\nesac\n",
+        log.display(),
+        capture.display()
     );
     std::fs::write(bin.join("ssh"), ssh_script).unwrap();
     std::fs::write(
@@ -405,6 +420,8 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
         .code(),
         Some(0)
     );
+    let setup = dir.path().join("setup.sh");
+    std::fs::write(&setup, "echo setup-complete\n").unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .current_dir(dir.path())
@@ -416,7 +433,8 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
         .arg(dir.path().join("config"))
         .arg("--data-dir")
         .arg(dir.path().join("data"))
-        .args(["remote", "bootstrap", "builder"])
+        .args(["remote", "bootstrap", "builder", "--script"])
+        .arg(&setup)
         .output()
         .unwrap();
     assert_eq!(
@@ -436,6 +454,13 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     assert!(
         log.contains("chmod 755 $HOME/'.local/bin'/hyperlattice"),
         "{log}"
+    );
+    assert!(log.contains("hyperlattice-setup"), "{log}");
+    assert!(log.contains("cd \"${root}\""), "{log}");
+    assert!(log.contains("chmod 700"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(capture).unwrap(),
+        "echo setup-complete\n"
     );
 }
 
