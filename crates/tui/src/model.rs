@@ -1,4 +1,5 @@
 use crate::prefs::Prefs;
+pub use crate::session_tags::normalize_tag;
 use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
 use hl_core::{
@@ -9,39 +10,6 @@ use hl_core::{
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
-
-const MAX_TAG_LEN: usize = 24;
-
-pub fn normalize_tag(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_start_matches('#').trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut normalized = String::new();
-    let mut prev_dash = false;
-    for ch in trimmed.chars() {
-        if ch.is_whitespace() {
-            if !normalized.is_empty() && !prev_dash {
-                normalized.push('-');
-                prev_dash = true;
-            }
-            continue;
-        }
-        for lower in ch.to_lowercase() {
-            if lower.is_alphanumeric() || matches!(lower, '-' | '_' | '/' | '.') {
-                normalized.push(lower);
-                prev_dash = lower == '-';
-            }
-        }
-    }
-    while normalized.ends_with('-') {
-        normalized.pop();
-    }
-    if normalized.is_empty() || normalized.chars().count() > MAX_TAG_LEN {
-        return None;
-    }
-    Some(normalized)
-}
 
 pub fn format_tags(tags: &[String]) -> String {
     tags.iter()

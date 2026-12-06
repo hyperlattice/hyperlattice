@@ -16,6 +16,19 @@ fn sessions(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn command(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn sessions_lists_imported_chats_as_json_lines() {
     let dir = tempfile::tempdir().unwrap();
@@ -191,4 +204,60 @@ fn sessions_rejects_an_unknown_account() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("no account matches"), "{stderr}");
+}
+
+#[test]
+fn session_tags_filter_and_appear_in_session_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json", "--limit", "1"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let row: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    let session = row["session"].as_str().unwrap();
+
+    for tag in ["release", "reviewed"] {
+        let output = command(dir.path(), &["tag", session, tag]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = command(dir.path(), &["tag", session, "release"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("already has tag"), "{stdout}");
+
+    let output = sessions(dir.path(), &["--json", "--tag", "release"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{stdout}");
+    assert_eq!(rows[0]["session"], session);
+    assert_eq!(rows[0]["tags"], serde_json::json!(["release", "reviewed"]));
+
+    let output = sessions(
+        dir.path(),
+        &["--json", "--tag", "release", "--tag", "reviewed"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+
+    let output = command(dir.path(), &["untag", session, "reviewed"]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = sessions(
+        dir.path(),
+        &["--json", "--tag", "release", "--tag", "reviewed"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+
+    let output = command(dir.path(), &["tag", session, "abcdefghijklmnopqrstuvwxy"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("tags must be at most 24"), "{stderr}");
 }

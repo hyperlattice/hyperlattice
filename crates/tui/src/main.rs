@@ -10,6 +10,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
+use hyperlattice::session_tags;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
@@ -141,6 +142,20 @@ enum CliCommand {
         since: Option<String>,
         #[arg(long, help = "Maximum number of sessions to print")]
         limit: Option<usize>,
+        #[arg(long = "tag", help = "Only list sessions with this tag (repeatable)")]
+        tag: Vec<String>,
+    },
+    #[command(about = "Tag a session for later filtering")]
+    Tag {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        tag: String,
+    },
+    #[command(about = "Remove a tag from a session")]
+    Untag {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        tag: String,
     },
     #[command(about = "Check this machine, install steps, and connect a first account")]
     Setup {
@@ -288,6 +303,61 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
     })
 }
 
+async fn resolve_session_meta(
+    paths: &Paths,
+    engine_kind: EngineKind,
+    adopt_defaults: bool,
+    session: &str,
+) -> Result<SessionMeta> {
+    let last = session == "@last";
+    let wanted = (!last)
+        .then(|| {
+            session
+                .parse::<SessionId>()
+                .map_err(|_| eyre!("invalid session id {session}"))
+        })
+        .transpose()?;
+    let workspace = std::env::current_dir().ok();
+    let mut engine = match engine_kind {
+        EngineKind::Live => live::spawn(LiveOptions {
+            data: paths.data.clone(),
+            adopt: adopt_defaults,
+            workspace,
+            scan_history: true,
+            startup_usage: false,
+            startup_spend: false,
+        }),
+        EngineKind::Fake => fake::spawn(FakeOptions {
+            fixture_root: workspace,
+            ..FakeOptions::default()
+        }),
+    };
+    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+        Ok(None) => bail!("engine stopped before startup completed"),
+        Err(_) => bail!("engine startup timed out"),
+    };
+    let meta = if last {
+        snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
+    } else {
+        snapshot
+            .sessions
+            .iter()
+            .find(|meta| Some(meta.id) == wanted)
+    };
+    let Some(meta) = meta else {
+        let _ = engine.commands.send(EngineCommand::Shutdown);
+        if last {
+            bail!("no sessions are available");
+        }
+        bail!("no session matches {}", wanted.unwrap());
+    };
+    let meta = meta.clone();
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+    Ok(meta)
+}
+
 async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -354,6 +424,26 @@ async fn run_cli(args: Args) -> Result<()> {
             )
             .await;
         }
+        Some(CliCommand::Tag { session, tag }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let meta = resolve_session_meta(&paths, args.engine, adopt_defaults, &session).await?;
+            if session_tags::add(&paths.data, meta.id, &tag)? {
+                println!("Tagged {} with {tag}", meta.id);
+            } else {
+                println!("Session {} already has tag {tag}", meta.id);
+            }
+            return Ok(());
+        }
+        Some(CliCommand::Untag { session, tag }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let meta = resolve_session_meta(&paths, args.engine, adopt_defaults, &session).await?;
+            if session_tags::remove(&paths.data, meta.id, &tag)? {
+                println!("Removed tag {tag} from {}", meta.id);
+            } else {
+                println!("Session {} does not have tag {tag}", meta.id);
+            }
+            return Ok(());
+        }
         Some(CliCommand::Sessions {
             json,
             archived,
@@ -363,6 +453,7 @@ async fn run_cli(args: Args) -> Result<()> {
             jobs,
             since,
             limit,
+            tag,
         }) => {
             for (flag, value) in [("--account", &account), ("--project", &project)] {
                 if value
@@ -380,6 +471,18 @@ async fn run_cli(args: Args) -> Result<()> {
             if limit == Some(0) {
                 bail!("--limit must be at least 1");
             }
+            if tag
+                .iter()
+                .any(|value| session_tags::normalize_tag(value).is_none())
+            {
+                bail!(
+                    "tags must be at most 24 letters, numbers, dots, dashes, slashes, or underscores"
+                );
+            }
+            let tag_filters: Vec<String> = tag
+                .iter()
+                .filter_map(|value| session_tags::normalize_tag(value))
+                .collect();
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {
@@ -443,6 +546,7 @@ async fn run_cli(args: Args) -> Result<()> {
             {
                 bail!("no project matches {}", project.as_deref().unwrap());
             }
+            let tags_by_session = session_tags::load(&paths.data);
             let mut sessions: Vec<_> = snapshot
                 .sessions
                 .iter()
@@ -473,6 +577,15 @@ async fn run_cli(args: Args) -> Result<()> {
             sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             if let Some(since) = since {
                 sessions.retain(|session| session.updated_at >= since);
+            }
+            if !tag_filters.is_empty() {
+                sessions.retain(|session| {
+                    tag_filters.iter().all(|wanted| {
+                        tags_by_session
+                            .get(&session.id)
+                            .is_some_and(|tags| tags.iter().any(|existing| existing == wanted))
+                    })
+                });
             }
             let search_arg_empty = search
                 .as_deref()
@@ -549,6 +662,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         "archived": session.archived,
                         "worktree": session.worktree,
                         "parent": session.parent,
+                        "tags": tags_by_session.get(&session.id).cloned().unwrap_or_default(),
                         "matches": match_counts.get(&session.id),
                     });
                     serde_json::to_writer(&mut out, &row)?;
