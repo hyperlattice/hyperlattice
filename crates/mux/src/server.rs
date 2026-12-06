@@ -201,6 +201,34 @@ impl vt100::Callbacks for PaneCallbacks {
                 }
                 _ => {}
             }
+        } else if first.is_none() && second.is_none() && final_char == 't' {
+            const CELL_WIDTH: u16 = 8;
+            const CELL_HEIGHT: u16 = 16;
+            let (rows, cols) = screen.size();
+            match params {
+                [[11]] => self.replies.extend_from_slice(b"\x1b[1t"),
+                [[13] | [13, 2]] => self.replies.extend_from_slice(b"\x1b[3;0;0t"),
+                [[14] | [14, 2]] => self.replies.extend_from_slice(
+                    format!(
+                        "\x1b[4;{};{}t",
+                        u32::from(rows) * u32::from(CELL_HEIGHT),
+                        u32::from(cols) * u32::from(CELL_WIDTH)
+                    )
+                    .as_bytes(),
+                ),
+                [[15]] => self.replies.extend_from_slice(
+                    format!(
+                        "\x1b[5;{};{}t",
+                        u32::from(rows) * u32::from(CELL_HEIGHT),
+                        u32::from(cols) * u32::from(CELL_WIDTH)
+                    )
+                    .as_bytes(),
+                ),
+                [[16]] => self
+                    .replies
+                    .extend_from_slice(format!("\x1b[6;{CELL_HEIGHT};{CELL_WIDTH}t").as_bytes()),
+                _ => {}
+            }
         }
     }
 
@@ -1901,4 +1929,19 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod window_geometry_tests {
+    use super::PaneCallbacks;
+
+    #[test]
+    fn window_geometry_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(2, 4, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[11t\x1b[13t\x1b[14t\x1b[15t\x1b[16t");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[1t\x1b[3;0;0t\x1b[4;32;32t\x1b[5;32;32t\x1b[6;16;8t".to_vec()
+        );
+    }
 }
