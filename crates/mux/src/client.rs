@@ -15,6 +15,7 @@ pub struct MuxClient {
     writer: tokio::sync::Mutex<tokio::io::WriteHalf<tokio::net::TcpStream>>,
     pending: PendingRequests,
     next: AtomicU64,
+    compression: bool,
     events: broadcast::Sender<Event>,
     snapshots: watch::Sender<Option<Bytes>>,
     _read_task: tokio::task::JoinHandle<()>,
@@ -41,6 +42,7 @@ impl MuxClient {
                     token: token.to_owned(),
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
+                    compression: true,
                 },
             )?,
         )
@@ -51,6 +53,7 @@ impl MuxClient {
         if hello.kind != wire::FRAME_HELLO_OK {
             bail!("mux server rejected the handshake");
         }
+        let compression = hello.parse_json::<wire::HelloOk>()?.compression;
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
         let (snapshots, _) = watch::channel(None);
@@ -94,6 +97,7 @@ impl MuxClient {
         });
         Ok(Self {
             writer: tokio::sync::Mutex::new(writer),
+            compression,
             pending,
             next: AtomicU64::new(1),
             events,
@@ -109,7 +113,7 @@ impl MuxClient {
         let frame = Frame::json(wire::FRAME_REQUEST, &RequestEnvelope { request_id, op })?;
         {
             let mut writer = self.writer.lock().await;
-            wire::write_frame(&mut *writer, &frame).await?;
+            wire::write_frame_with_compression(&mut *writer, &frame, self.compression).await?;
         }
         receiver
             .await
@@ -123,7 +127,7 @@ impl MuxClient {
             payload: wire::encode_input(pane, bytes),
         };
         let mut writer = self.writer.lock().await;
-        wire::write_frame(&mut *writer, &frame).await?;
+        wire::write_frame_with_compression(&mut *writer, &frame, self.compression).await?;
         Ok(())
     }
 
@@ -133,7 +137,7 @@ impl MuxClient {
             payload: Bytes::new(),
         };
         let mut writer = self.writer.lock().await;
-        wire::write_frame(&mut *writer, &frame).await?;
+        wire::write_frame_with_compression(&mut *writer, &frame, self.compression).await?;
         Ok(())
     }
 

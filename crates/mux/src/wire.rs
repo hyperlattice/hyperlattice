@@ -14,6 +14,9 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
+pub const FRAME_COMPRESSED: u8 = 128;
+
+const COMPRESSION_THRESHOLD: usize = 1024;
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 
@@ -22,12 +25,16 @@ pub struct Hello {
     pub token: String,
     pub protocol: u16,
     pub client: String,
+    #[serde(default)]
+    pub compression: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HelloOk {
     pub protocol: u16,
     pub server: String,
+    #[serde(default)]
+    pub compression: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -276,11 +283,46 @@ pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> std::io::Result<()
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
-    let len = u32::try_from(frame.payload.len() + 1)
+    write_frame_with_compression(writer, frame, false).await
+}
+
+pub async fn write_frame_with_compression<W>(
+    writer: &mut W,
+    frame: &Frame,
+    compression: bool,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let compress = compression
+        && frame.payload.len() >= COMPRESSION_THRESHOLD
+        && frame.kind != FRAME_COMPRESSED;
+    let compressed_payload = if compress {
+        let data = miniz_oxide::deflate::compress_to_vec(&frame.payload, 1);
+        if data.len() + 5 < frame.payload.len() {
+            let mut wrapped = Vec::with_capacity(data.len() + 5);
+            wrapped.push(frame.kind);
+            wrapped.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
+            wrapped.extend_from_slice(&data);
+            Some(wrapped)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (kind, payload) = match compressed_payload {
+        Some(payload) => (FRAME_COMPRESSED, std::borrow::Cow::Owned(payload)),
+        None => (
+            frame.kind,
+            std::borrow::Cow::Borrowed(frame.payload.as_ref()),
+        ),
+    };
+    let len = u32::try_from(payload.len() + 1)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
     writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_u8(frame.kind).await?;
-    writer.write_all(&frame.payload).await?;
+    writer.write_u8(kind).await?;
+    writer.write_all(&payload).await?;
     writer.flush().await
 }
 
@@ -304,9 +346,41 @@ where
     let kind = reader.read_u8().await?;
     let mut payload = vec![0_u8; len - 1];
     reader.read_exact(&mut payload).await?;
+    if kind != FRAME_COMPRESSED {
+        return Ok(Some(Frame {
+            kind,
+            payload: Bytes::from(payload),
+        }));
+    }
+    if payload.len() < 5 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "short compressed frame",
+        ));
+    }
+    let original_kind = payload[0];
+    let uncompressed_len =
+        u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    if uncompressed_len == 0 || uncompressed_len > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid compressed frame length",
+        ));
+    }
+    let decompressed = miniz_oxide::inflate::decompress_to_vec_with_limit(
+        &payload[5..],
+        uncompressed_len.saturating_add(1),
+    )
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad compressed frame"))?;
+    if decompressed.len() != uncompressed_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "compressed frame length mismatch",
+        ));
+    }
     Ok(Some(Frame {
-        kind,
-        payload: Bytes::from(payload),
+        kind: original_kind,
+        payload: Bytes::from(decompressed),
     }))
 }
 
@@ -333,4 +407,58 @@ pub fn decode_input(payload: &[u8]) -> Option<(String, &[u8])> {
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
     Frame::json(FRAME_EVENT, event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn negotiated_large_frames_round_trip_compressed() {
+        let payload = Bytes::from(vec![b'x'; 64 * 1024]);
+        let frame = Frame {
+            kind: FRAME_SNAPSHOT,
+            payload,
+        };
+        let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
+        write_frame_with_compression(&mut writer, &frame, true)
+            .await
+            .unwrap();
+        drop(writer);
+        let decoded = read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(decoded.kind, frame.kind);
+        assert_eq!(decoded.payload, frame.payload);
+    }
+
+    #[tokio::test]
+    async fn large_compressed_frames_are_much_smaller_on_the_wire() {
+        let payload = Bytes::from(vec![b'x'; 64 * 1024]);
+        let frame = Frame {
+            kind: FRAME_SNAPSHOT,
+            payload,
+        };
+        let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
+        write_frame_with_compression(&mut writer, &frame, true)
+            .await
+            .unwrap();
+        drop(writer);
+        let mut encoded = Vec::new();
+        reader.read_to_end(&mut encoded).await.unwrap();
+        assert!(encoded.len() < 1024, "encoded size: {}", encoded.len());
+    }
+
+    #[tokio::test]
+    async fn unnegotiated_frames_keep_their_original_format() {
+        let payload = Bytes::from(vec![b'x'; 64 * 1024]);
+        let frame = Frame {
+            kind: FRAME_SNAPSHOT,
+            payload: payload.clone(),
+        };
+        let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
+        write_frame(&mut writer, &frame).await.unwrap();
+        drop(writer);
+        let decoded = read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(decoded.kind, FRAME_SNAPSHOT);
+        assert_eq!(decoded.payload, payload);
+    }
 }

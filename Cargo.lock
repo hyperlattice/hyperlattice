@@ -818,6 +818,7 @@ dependencies = [
  "crossterm",
  "eyre",
  "futures-util",
+ "miniz_oxide 0.9.1",
  "portable-pty",
  "serde",
  "serde_json",

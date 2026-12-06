@@ -388,6 +388,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
+    let compression = hello.compression;
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -401,6 +402,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         &wire::HelloOk {
             protocol: crate::model::PROTOCOL_VERSION,
             server: env!("CARGO_PKG_VERSION").into(),
+            compression,
         },
     )?;
     wire::write_frame(&mut writer, &ok).await?;
@@ -408,7 +410,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = outgoing_rx.recv().await {
-            if wire::write_frame(&mut writer, &frame).await.is_err() {
+            if wire::write_frame_with_compression(&mut writer, &frame, compression)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
