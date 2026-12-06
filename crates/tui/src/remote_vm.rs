@@ -133,6 +133,40 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
     Ok(info)
 }
 
+pub fn create_fleet(
+    config: &Path,
+    options: &CreateOptions,
+    count: u8,
+) -> Result<Vec<(String, VmInfo)>> {
+    let names = fleet_names(&options.name, count)?;
+    let remotes = remote::load(config)?.remotes;
+    if !options.force {
+        for name in &names {
+            if remotes.contains_key(name) {
+                bail!("remote {name} already exists; pass --force to replace its registration");
+            }
+        }
+    }
+    let mut created = Vec::new();
+    for name in names {
+        let mut item = options.clone();
+        item.name = name.clone();
+        let info = create(config, &item)?;
+        created.push((name, info));
+    }
+    Ok(created)
+}
+
+fn fleet_names(base: &str, count: u8) -> Result<Vec<String>> {
+    if count == 0 {
+        bail!("--count must be at least 1");
+    }
+    if count == 1 {
+        return Ok(vec![base.to_owned()]);
+    }
+    Ok((1..=count).map(|index| format!("{base}-{index}")).collect())
+}
+
 pub fn clone(
     config: &Path,
     source: &str,
@@ -484,6 +518,16 @@ mod tests {
                 ipv4: vec!["10.39.17.42".into()],
             }
         );
+    }
+
+    #[test]
+    fn fleet_names_use_the_exact_name_for_one_vm() {
+        assert_eq!(fleet_names("builder", 1).unwrap(), vec!["builder"]);
+        assert_eq!(
+            fleet_names("builder", 3).unwrap(),
+            vec!["builder-1", "builder-2", "builder-3"]
+        );
+        assert!(fleet_names("builder", 0).is_err());
     }
 
     #[test]

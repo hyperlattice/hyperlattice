@@ -471,6 +471,8 @@ enum RemoteVmCommand {
         reuse: bool,
         #[arg(long, default_value_t = 90, help = "Seconds to wait for SSH readiness")]
         timeout: u64,
+        #[arg(long, default_value_t = 1, help = "Number of VMs to create")]
+        count: u8,
     },
     #[command(about = "Clone a stopped registered VM into a new cloud workspace")]
     Clone {
@@ -610,8 +612,9 @@ async fn run_cli(args: Args) -> Result<()> {
                             force,
                             reuse,
                             timeout,
+                            count,
                         } => {
-                            let info = remote_vm::create(
+                            let created = remote_vm::create_fleet(
                                 &paths.config,
                                 &remote_vm::CreateOptions {
                                     name: name.clone(),
@@ -625,11 +628,14 @@ async fn run_cli(args: Args) -> Result<()> {
                                     reuse,
                                     timeout_seconds: timeout,
                                 },
+                                count,
                             )?;
-                            println!(
-                                "Created VM {name} at {}; added remote workspace {name}.",
-                                info.ipv4.join(", ")
-                            );
+                            for (vm_name, info) in created {
+                                println!(
+                                    "Created VM {vm_name} at {}; added remote workspace {vm_name}.",
+                                    info.ipv4.join(", ")
+                                );
+                            }
                         }
                         RemoteVmCommand::Clone {
                             source,
