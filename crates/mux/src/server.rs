@@ -542,6 +542,23 @@ async fn handle_request(
             trim,
             unwrap,
         } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        Request::Search {
+            pattern,
+            pane,
+            session,
+            all_sessions,
+            case_sensitive,
+            limit,
+        } => search_panes(
+            &state,
+            &pattern,
+            pane,
+            session,
+            all_sessions,
+            case_sensitive,
+            limit,
+        )
+        .map(Response::SearchResults),
         Request::ResizePane {
             pane,
             session,
@@ -1394,6 +1411,137 @@ fn capture(
         bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         status: core.status.clone(),
     })
+}
+
+fn logical_line_matches(
+    screen: &vt100::Screen,
+    pattern: &str,
+    case_sensitive: bool,
+    limit: usize,
+) -> Vec<(usize, String)> {
+    let (_, cols) = screen.size();
+    let mut matches = Vec::new();
+    let mut logical = String::new();
+    let mut logical_index = 0_usize;
+    for (row, wrapped) in screen
+        .scrollback_rows_detailed(0, cols)
+        .chain(screen.rows_detailed(0, cols))
+    {
+        logical.push_str(&row);
+        if wrapped {
+            continue;
+        }
+        let found = if case_sensitive {
+            logical.contains(pattern)
+        } else {
+            contains_case_insensitive(&logical, pattern)
+        };
+        if found {
+            matches.push((logical_index + 1, logical.trim_end().to_owned()));
+            if matches.len() >= limit {
+                return matches;
+            }
+        }
+        logical.clear();
+        logical_index += 1;
+    }
+    matches
+}
+
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() && needle.is_ascii() {
+        let needle = needle.as_bytes();
+        if needle.is_empty() {
+            return true;
+        }
+        let first = needle[0].to_ascii_lowercase();
+        let alternate = needle[0].to_ascii_uppercase();
+        let mut offset = 0;
+        let bytes = haystack.as_bytes();
+        while let Some(found) = memchr::memchr2(first, alternate, &bytes[offset..]) {
+            let start = offset + found;
+            if bytes.len() - start < needle.len() {
+                return false;
+            }
+            if bytes[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+                return true;
+            }
+            offset = start + 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
+fn search_panes(
+    state: &Arc<ServerState>,
+    pattern: &str,
+    pane_target: Option<String>,
+    session_target: Option<String>,
+    all_sessions: bool,
+    case_sensitive: bool,
+    limit: usize,
+) -> Result<Vec<wire::SearchMatch>> {
+    if pattern.is_empty() {
+        bail!("search pattern must not be empty");
+    }
+    let limit = if limit == 0 { usize::MAX } else { limit };
+    let explicit_pane = pane_target
+        .as_deref()
+        .map(|target| resolve_pane(state, Some(target), session_target.as_deref()))
+        .transpose()?;
+    let session_filter = if all_sessions || explicit_pane.is_some() {
+        None
+    } else {
+        Some(resolve_session(state, session_target.as_deref())?)
+    };
+    let (panes, windows) = {
+        let inner = state.inner.read().unwrap();
+        let mut panes = if let Some(pane) = explicit_pane {
+            vec![pane]
+        } else {
+            inner
+                .panes
+                .values()
+                .filter(|pane| {
+                    session_filter
+                        .as_ref()
+                        .is_none_or(|session| pane.session == *session)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        panes.sort_by_key(|pane| pane.id.as_str().to_owned());
+        let mut windows = HashMap::new();
+        for session in inner.sessions.values() {
+            for window in &session.windows {
+                for pane in window.layout.pane_ids() {
+                    windows.insert(pane, window.id.clone());
+                }
+            }
+        }
+        (panes, windows)
+    };
+    let mut out = Vec::new();
+    for pane in panes {
+        let remaining = limit.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let found = {
+            let core = pane.core.lock().unwrap();
+            logical_line_matches(core.parser.screen(), pattern, case_sensitive, remaining)
+        };
+        out.extend(found.into_iter().map(|(line, text)| wire::SearchMatch {
+            session: pane.session.clone(),
+            window: windows.get(&pane.id).cloned(),
+            pane: pane.id.clone(),
+            line,
+            text,
+        }));
+    }
+    Ok(out)
 }
 
 fn resize_split(

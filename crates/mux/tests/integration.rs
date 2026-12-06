@@ -205,3 +205,61 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn search_finds_matches_across_wrapped_scrollback() {
+    let (_temp, client) = server_client().await;
+    let marker = format!("{}{}", "m".repeat(100), "search-end");
+    let spawn = SpawnRequest {
+        argv: vec![
+            "/bin/bash".into(),
+            "-c".into(),
+            format!("printf '{marker}'"),
+        ],
+        cwd: None,
+        keep_open: true,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: Some("searchable".into()),
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("search".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let query = format!("{}{}", "m".repeat(15), "search-end");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::SearchResults(matches) = client
+            .request(Request::Search {
+                pattern: query.clone(),
+                pane: None,
+                session: Some(session.clone()),
+                all_sessions: false,
+                case_sensitive: true,
+                limit: 10,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if let Some(result) = matches.first() {
+            assert_eq!(result.pane, created.pane_ids[0]);
+            assert!(result.text.contains(&query));
+            assert!(result.text.len() > 80);
+            break;
+        }
+        assert!(Instant::now() < deadline, "search did not find output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

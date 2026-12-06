@@ -119,6 +119,14 @@ pub enum Request {
         trim: bool,
         unwrap: bool,
     },
+    Search {
+        pattern: String,
+        pane: Option<String>,
+        session: Option<String>,
+        all_sessions: bool,
+        case_sensitive: bool,
+        limit: usize,
+    },
     ResizePane {
         pane: String,
         session: Option<String>,
@@ -207,6 +215,15 @@ pub struct CaptureResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub session: SessionId,
+    pub window: Option<WindowId>,
+    pub pane: PaneId,
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     pub pid: u32,
@@ -244,6 +261,7 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
     Capture(CaptureResult),
+    SearchResults(Vec<SearchMatch>),
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,

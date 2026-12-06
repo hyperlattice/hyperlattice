@@ -93,6 +93,26 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    #[command(about = "Search pane screens and scrollback")]
+    Search {
+        pattern: String,
+        #[arg(long, short, conflicts_with = "all_sessions")]
+        pane: Option<String>,
+        #[arg(long, short, conflicts_with = "all_sessions")]
+        session: Option<String>,
+        #[arg(long)]
+        all_sessions: bool,
+        #[arg(long)]
+        case_sensitive: bool,
+        #[arg(
+            long,
+            default_value_t = 100,
+            help = "Maximum matches, or 0 for unlimited"
+        )]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
@@ -492,6 +512,44 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::Search {
+            pattern,
+            pane,
+            session,
+            all_sessions,
+            case_sensitive,
+            limit,
+            json,
+        } => {
+            let Response::SearchResults(matches) = client
+                .request(Request::Search {
+                    pattern,
+                    pane,
+                    session,
+                    all_sessions,
+                    case_sensitive,
+                    limit,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&matches)?);
+            } else {
+                println!("SESSION	WINDOW	PANE	LINE	TEXT");
+                for result in matches {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        result.session.short(),
+                        result.window.as_ref().map(|id| id.short()).unwrap_or("-"),
+                        result.pane.short(),
+                        result.line,
+                        result.text
+                    );
+                }
+            }
         }
         MuxCommand::Kill { sessions } => {
             client
