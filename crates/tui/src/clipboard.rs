@@ -312,11 +312,20 @@ pub struct WatchReport {
     pub skipped: u64,
 }
 
-pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
+fn clipboard_text_excluded_lowercase(text: &str, exclusions: &[String]) -> bool {
+    if exclusions.is_empty() {
+        return false;
+    }
     let text = text.to_lowercase();
-    exclusions
+    exclusions.iter().any(|exclusion| text.contains(exclusion))
+}
+
+pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
+    let exclusions: Vec<_> = exclusions
         .iter()
-        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect();
+    clipboard_text_excluded_lowercase(text, &exclusions)
 }
 
 pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
@@ -373,12 +382,16 @@ pub fn watch_system_text(
     mut recorded: impl FnMut(&ClipboardEntry),
 ) -> Result<WatchReport, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    let exclusions: Vec<_> = exclusions
+        .iter()
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect();
     let mut report = WatchReport::default();
     let mut last_excluded: Option<String> = None;
     loop {
         match clipboard.get_text() {
             Ok(text) => {
-                if clipboard_text_excluded(&text, exclusions) {
+                if clipboard_text_excluded_lowercase(&text, &exclusions) {
                     if last_excluded.as_deref() != Some(text.as_str()) {
                         report.skipped += 1;
                     }
