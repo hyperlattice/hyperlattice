@@ -319,6 +319,7 @@ impl PaneHandle {
 }
 
 const MAX_AUTOMATION_PROCESSES: usize = 16;
+const MAX_AUTOMATION_CHAIN_DEPTH: u64 = 8;
 const AUTOMATION_OUTPUT_LIMIT: usize = 16 * 1024;
 
 fn automation_template_value(event: &Event, key: &str) -> Option<String> {
@@ -627,15 +628,22 @@ impl ServerState {
             .unwrap()
             .values()
             .filter(|automation| {
-                let self_completion = matches!(
+                let completion = matches!(
                     event.kind.as_str(),
                     "automation_completed" | "automation_failed"
-                ) && event
+                );
+                let chain_depth = event
                     .data
-                    .get("automation_id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(automation.id.as_str());
-                !self_completion
+                    .get("automation_chain_depth")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let self_completion = completion
+                    && event
+                        .data
+                        .get("automation_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(automation.id.as_str());
+                !(self_completion || (completion && chain_depth >= MAX_AUTOMATION_CHAIN_DEPTH))
                     && (automation.event == "*" || automation.event == event.kind)
                     && automation.session.as_ref().is_none_or(|filter| {
                         self.automation_session_matches(filter, event.session.as_ref())
@@ -861,6 +869,12 @@ impl ServerState {
                     }
                 }
             }
+            let chain_depth = event
+                .data
+                .get("automation_chain_depth")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                + 1;
             let kind = if outcome == "success" {
                 "automation_completed"
             } else {
@@ -879,6 +893,7 @@ impl ServerState {
                     "attempts": attempts,
                     "exit_status": exit_status,
                     "error": error,
+                    "automation_chain_depth": chain_depth,
                 }),
             );
         });

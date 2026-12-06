@@ -1002,3 +1002,82 @@ async fn automation_completion_events_chain_automations() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn automation_completion_chains_are_depth_limited() {
+    let (_temp, client) = server_client().await;
+    for name in ["left", "right"] {
+        client
+            .request(Request::AutomationAdd {
+                name: name.into(),
+                event: "automation_completed".into(),
+                session: None,
+                once: false,
+                no_overlap: false,
+                every_secs: None,
+                timeout_secs: None,
+                retries: 0,
+                retry_delay_secs: None,
+                capture_output: false,
+                cooldown_secs: None,
+                cwd: None,
+                env: Vec::new(),
+                command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["left".into()],
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let left = automations
+            .iter()
+            .find(|automation| automation.name == "left")
+            .unwrap();
+        let right = automations
+            .iter()
+            .find(|automation| automation.name == "right")
+            .unwrap();
+        if left.runs == 4 && right.runs == 4 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let Response::Automations(automations) =
+                client.request(Request::AutomationList).await.unwrap()
+            else {
+                panic!("unexpected response");
+            };
+            assert_eq!(
+                automations
+                    .iter()
+                    .find(|automation| automation.name == "left")
+                    .unwrap()
+                    .runs,
+                4
+            );
+            assert_eq!(
+                automations
+                    .iter()
+                    .find(|automation| automation.name == "right")
+                    .unwrap()
+                    .runs,
+                4
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation chain did not stop at the depth limit: {automations:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
