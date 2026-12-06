@@ -226,7 +226,14 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while index < bytes.len() {
             let byte = bytes[index];
             match byte {
-                0x30..=0x39 => self.action_paramnext(byte),
+                0x30..=0x39 => {
+                    let start = index;
+                    while index < bytes.len() && bytes[index].is_ascii_digit() {
+                        index += 1;
+                    }
+                    self.action_paramdigits(&bytes[start..index]);
+                    continue;
+                },
                 0x3A => self.action_subparam(),
                 0x3B => self.action_param(),
                 0x40..=0x7E => {
@@ -567,13 +574,21 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// Advance inside the parameter without terminating it.
     #[inline]
     fn action_paramnext(&mut self, byte: u8) {
+        self.action_paramdigits(&[byte]);
+    }
+
+    /// Advance inside the parameter across a contiguous digit run.
+    #[inline]
+    fn action_paramdigits(&mut self, bytes: &[u8]) {
         if self.params.is_full() {
             self.ignoring = true;
-        } else {
-            // Continue collecting bytes into param.
-            self.param = self.param.saturating_mul(10);
-            self.param = self.param.saturating_add((byte - b'0') as u16);
+            return;
         }
+        let mut value = u32::from(self.param);
+        for byte in bytes {
+            value = (value * 10 + u32::from(byte - b'0')).min(u32::from(u16::MAX));
+        }
+        self.param = value as u16;
     }
 
     /// Add OSC param separator.
