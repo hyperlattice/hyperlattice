@@ -633,11 +633,15 @@ impl ServerState {
                     event.kind.as_str(),
                     "automation_completed" | "automation_failed"
                 );
-                let chain_depth = event
-                    .data
-                    .get("automation_chain_depth")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
+                let chain_depth = if completion {
+                    event
+                        .data
+                        .get("automation_chain_depth")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let self_completion = completion
                     && event
                         .data
@@ -870,12 +874,19 @@ impl ServerState {
                     }
                 }
             }
-            let chain_depth = event
-                .data
-                .get("automation_chain_depth")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-                + 1;
+            let parent_depth = if matches!(
+                event.kind.as_str(),
+                "automation_completed" | "automation_failed"
+            ) {
+                event
+                    .data
+                    .get("automation_chain_depth")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let chain_depth = parent_depth.saturating_add(1);
             let kind = if outcome == "success" {
                 "automation_completed"
             } else {
