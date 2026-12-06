@@ -1279,8 +1279,13 @@ impl Row {
             _ => None,
         };
         if let Some(bytes) = compressed {
-            let start = usize::from(start).min(bytes.len());
-            let end = (start + usize::from(width)).min(bytes.len());
+            let visible_len = if self.dirty {
+                bytes.len().min(usize::from(self.fresh_len))
+            } else {
+                bytes.len()
+            };
+            let start = usize::from(start).min(visible_len);
+            let end = (start + usize::from(width)).min(visible_len);
             let mut last = end;
             while last > start && bytes[last - 1] == 0 {
                 last -= 1;
@@ -1802,4 +1807,15 @@ mod tests {
         assert_eq!(row.get(1).unwrap().fgcolor(), crate::Color::Idx(1));
         assert_eq!(row.get(3).unwrap().fgcolor(), crate::Color::Default);
     }
+    #[test]
+    fn cleared_styled_rows_do_not_copy_stale_text() {
+        let mut row = Row::new(5);
+        row.write_ascii_run(0, b"red", red_attrs());
+        row.clear(crate::attrs::Attrs::default());
+
+        let mut contents = String::new();
+        row.write_contents(&mut contents, 0, 5, false);
+        assert_eq!(contents, "");
+    }
+
 }
