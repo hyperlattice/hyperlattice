@@ -102,3 +102,10 @@ fn alternate_screen_modes_switch_and_restore_cursor() {
     parser.process(b"\x1b[?1047l");
     assert!(!parser.screen().alternate_screen());
 }
+
+#[test]
+fn cursor_saves_are_independent_on_each_screen() {
+    let mut parser = vt100::Parser::new(4, 12, 20);
+    parser.process(b"\x1b[31m\x1b[?1048h\x1b[?1047h\x1b[32m\x1b[?1048h\x1b[?1047l\x1b[?1048lx");
+    assert_eq!(cell(&parser, 0, 0).fgcolor(), Color::Idx(1));
+}
