@@ -38,6 +38,7 @@ pub struct StepDefaults {
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
+    pub retry_backoff: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -57,6 +58,7 @@ pub struct Step {
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
+    pub retry_backoff: Option<bool>,
     #[serde(default)]
     pub parallel: bool,
     pub env: Option<std::collections::BTreeMap<String, String>>,
@@ -620,6 +622,7 @@ fn merged<'a>(step: &'a Step, defaults: &'a StepDefaults) -> MergedStep<'a> {
         timeout: step.timeout.or(defaults.timeout),
         retries: step.retries.or(defaults.retries),
         retry_delay: step.retry_delay.or(defaults.retry_delay),
+        retry_backoff: step.retry_backoff.or(defaults.retry_backoff),
     }
 }
 
@@ -632,6 +635,7 @@ struct MergedStep<'a> {
     timeout: Option<u64>,
     retries: Option<u32>,
     retry_delay: Option<u64>,
+    retry_backoff: Option<bool>,
 }
 
 fn step_cwd(step: &Step, merged: &MergedStep, base: &Path) -> Result<PathBuf> {
@@ -891,17 +895,27 @@ async fn execute_step_once(
     }
 }
 
+fn retry_delay_for(base: u64, backoff: bool, attempt: u32) -> u64 {
+    if !backoff {
+        return base;
+    }
+    let shift = attempt.saturating_sub(2).min(20);
+    base.saturating_mul(1u64 << shift).min(300)
+}
+
 async fn execute_step(context: StepExecution<'_>, step: &Step, ordinal: usize) -> StepResult {
     let defaults = context.defaults;
     let merged = merged(step, defaults);
     let retries = merged.retries.unwrap_or(0).min(10);
     let retry_delay = merged.retry_delay.unwrap_or(0).min(300);
+    let retry_backoff = merged.retry_backoff.unwrap_or(false);
     let mut result = execute_step_once(context, step, ordinal, 1).await;
     let mut attempts = 1;
     while result.status == StepStatus::Failed && attempts <= retries {
         attempts += 1;
-        if retry_delay > 0 {
-            tokio::time::sleep(Duration::from_secs(retry_delay)).await;
+        let delay = retry_delay_for(retry_delay, retry_backoff, attempts);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
         let next = execute_step_once(context, step, ordinal, attempts).await;
         result.status = next.status;
@@ -1497,5 +1511,29 @@ when = "failure"
         assert_eq!(parse_interval("2h").unwrap(), Duration::from_secs(7200));
         assert!(parse_interval("1s").is_err());
         assert!(parse_interval("forever").is_err());
+    }
+
+    #[test]
+    fn parses_and_calculates_retry_backoff() {
+        let automation: Automation = toml::from_str(
+            r##"
+name = "backoff"
+[defaults]
+retry_backoff = true
+[[step]]
+name = "flaky"
+command = "test -f ready"
+retries = 3
+retry_delay = 5
+"##,
+        )
+        .unwrap();
+        validate(&automation).unwrap();
+        assert_eq!(automation.defaults.retry_backoff, Some(true));
+        assert_eq!(retry_delay_for(5, false, 4), 5);
+        assert_eq!(retry_delay_for(5, true, 2), 5);
+        assert_eq!(retry_delay_for(5, true, 3), 10);
+        assert_eq!(retry_delay_for(5, true, 4), 20);
+        assert_eq!(retry_delay_for(200, true, 3), 300);
     }
 }
