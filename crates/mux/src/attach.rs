@@ -140,6 +140,10 @@ async fn handle_prefix(
     key: KeyEvent,
     latest: &Option<Snapshot>,
 ) -> Result<bool> {
+    if let Some(direction) = split_direction(key.code) {
+        split_focused(client, session, latest, direction).await?;
+        return Ok(false);
+    }
     match key.code {
         KeyCode::Char('d') => return Ok(true),
         KeyCode::Char('c') => {
@@ -152,16 +156,7 @@ async fn handle_prefix(
                     ratio: 50,
                     new_window: true,
                     focus: true,
-                    spawn: SpawnRequest {
-                        argv: Vec::new(),
-                        cwd: None,
-                        keep_open: false,
-                        shell: None,
-                        shell_none: false,
-                        interactive: false,
-                        env: Vec::new(),
-                        label: None,
-                    },
+                    spawn: default_spawn(),
                 })
                 .await?;
         }
@@ -192,6 +187,51 @@ async fn handle_prefix(
         _ => {}
     }
     Ok(false)
+}
+
+fn split_direction(code: KeyCode) -> Option<crate::model::SplitDirection> {
+    match code {
+        KeyCode::Char('|') | KeyCode::Char('%') => Some(crate::model::SplitDirection::Right),
+        KeyCode::Char('-') | KeyCode::Char('"') => Some(crate::model::SplitDirection::Below),
+        _ => None,
+    }
+}
+
+fn default_spawn() -> SpawnRequest {
+    SpawnRequest {
+        argv: Vec::new(),
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: false,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    }
+}
+
+async fn split_focused(
+    client: &Arc<MuxClient>,
+    session: &str,
+    latest: &Option<Snapshot>,
+    direction: crate::model::SplitDirection,
+) -> Result<()> {
+    let Some(pane) = latest.as_ref().and_then(focused_pane) else {
+        return Ok(());
+    };
+    client
+        .request(Request::CreatePane {
+            session: Some(session.to_owned()),
+            window: None,
+            anchor: Some(pane.to_string()),
+            direction: Some(direction),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: default_spawn(),
+        })
+        .await?;
+    Ok(())
 }
 
 async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<()> {
@@ -225,7 +265,7 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
+        " {} / {}  |  Ctrl-B d detach  c window  |/- split  n/p pane  z zoom  x close ",
         snapshot.session_label, snapshot.window_label
     );
     out.write_all(status.as_bytes())?;
@@ -337,4 +377,30 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_keys_match_tmux_and_mnemonic_bindings() {
+        assert_eq!(
+            split_direction(KeyCode::Char('%')),
+            Some(crate::model::SplitDirection::Right)
+        );
+        assert_eq!(
+            split_direction(KeyCode::Char('|')),
+            Some(crate::model::SplitDirection::Right)
+        );
+        assert_eq!(
+            split_direction(KeyCode::Char('"')),
+            Some(crate::model::SplitDirection::Below)
+        );
+        assert_eq!(
+            split_direction(KeyCode::Char('-')),
+            Some(crate::model::SplitDirection::Below)
+        );
+        assert_eq!(split_direction(KeyCode::Char('c')), None);
+    }
 }
