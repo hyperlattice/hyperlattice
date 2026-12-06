@@ -109,6 +109,8 @@ struct Pane {
     parser: Option<vt100::Parser<Replies>>,
     ended: bool,
     pending_input: Vec<String>,
+    search_query: Option<String>,
+    search_match: Option<usize>,
 }
 
 #[derive(Default)]
@@ -163,6 +165,8 @@ impl State {
             parser: None,
             ended: false,
             pending_input: Vec::new(),
+            search_query: None,
+            search_match: None,
         }
     }
 
@@ -270,6 +274,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ),
         ("terminal.clear", "Terminal: clear the focused terminal"),
         ("terminal.search", "Terminal: search scrollback"),
+        (
+            "terminal.searchAgain",
+            "Terminal: repeat the last scrollback search",
+        ),
         ("terminal.stopTask", "Terminal: stop a background terminal"),
         (
             "terminal.stopAll",
@@ -679,81 +687,46 @@ fn search_normalized(text: &str) -> String {
     text.to_lowercase().replace('ς', "σ")
 }
 
-fn row_contents(screen: &vt100::Screen, row: u16, cols: u16) -> String {
-    let mut contents = String::new();
-    let mut previous_wide = false;
-    let mut previous_col = 0;
-    for col in 0..cols {
-        let Some(cell) = screen.cell(row, col) else {
-            break;
-        };
-        if previous_wide {
-            previous_wide = false;
-            continue;
-        }
-        previous_wide = cell.is_wide();
-        if cell.has_contents() {
-            for _ in previous_col..col {
-                contents.push(' ');
-            }
-            contents.push_str(cell.contents());
-            previous_col = col + if cell.is_wide() { 2 } else { 1 };
-        }
-    }
-    contents
-}
-
-fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
+fn search_scrollback_before(
+    parser: &mut vt100::Parser<Replies>,
+    query: &str,
+    before: Option<usize>,
+) -> Option<usize> {
     let needle = search_normalized(query);
     if needle.is_empty() {
-        return false;
+        return None;
     }
     let screen = parser.screen_mut();
     let (rows, cols) = screen.size();
     let original = screen.scrollback();
-    screen.set_scrollback(usize::MAX);
-    let furthest = screen.scrollback();
-    let bottom = rows.saturating_sub(1);
+    let furthest = screen.scrollback_rows();
     let start_offset = original.min(furthest);
     let cutoff = furthest.saturating_sub(start_offset) + usize::from(rows.saturating_sub(1));
     let mut normalized = String::new();
-    let mut row_positions = Vec::with_capacity(usize::from(rows) + furthest);
+    let physical_rows = furthest + usize::from(rows);
+    let mut row_positions = Vec::with_capacity(physical_rows);
     let mut physical_index = 0;
-    let scan_row = |screen: &vt100::Screen,
-                    row: u16,
-                    joined: bool,
-                    normalized: &mut String,
-                    row_positions: &mut Vec<(usize, usize)>,
-                    physical_index: usize| {
+    {
+        let mut clipped_rows = screen.scrollback_rows_exceed(cols);
+        for (contents, wrapped) in screen.scrollback_rows_detailed(0, cols) {
+            row_positions.push((normalized.len(), physical_index));
+            normalized.push_str(&search_normalized(&contents));
+            let clipped = clipped_rows.next().unwrap_or(false);
+            if !wrapped || clipped {
+                normalized.push('\n');
+            }
+            physical_index += 1;
+        }
+    }
+    screen.set_scrollback(0);
+    for (index, (contents, wrapped)) in screen.rows_detailed(0, cols).enumerate() {
         row_positions.push((normalized.len(), physical_index));
-        normalized.push_str(&search_normalized(&row_contents(screen, row, cols)));
-        if !joined {
+        normalized.push_str(&search_normalized(&contents));
+        let row = u16::try_from(index).unwrap_or(u16::MAX);
+        let clipped = screen.cell(row, cols).is_some();
+        if !wrapped || clipped {
             normalized.push('\n');
         }
-    };
-    for index in 0..rows {
-        let clipped = screen.cell(index, cols).is_some();
-        scan_row(
-            screen,
-            index,
-            screen.row_wrapped(index) && !clipped,
-            &mut normalized,
-            &mut row_positions,
-            physical_index,
-        );
-        physical_index += 1;
-    }
-    for offset in (0..furthest).rev() {
-        screen.set_scrollback(offset);
-        let clipped = screen.cell(bottom, cols).is_some();
-        scan_row(
-            screen,
-            bottom,
-            screen.row_wrapped(bottom) && !clipped,
-            &mut normalized,
-            &mut row_positions,
-            physical_index,
-        );
         physical_index += 1;
     }
     let mut matched_row = None;
@@ -774,6 +747,7 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
         if let (Some(row), Some(end_row)) = (row_at(start), row_at(end.saturating_sub(1)))
             && end_row <= cutoff
             && end_row.saturating_sub(row) < usize::from(rows)
+            && before.is_none_or(|before| row < before)
         {
             matched_row = Some(row);
         }
@@ -781,11 +755,16 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     }
     if let Some(row) = matched_row {
         screen.set_scrollback(start_offset.max(furthest.saturating_sub(row)));
-        true
+        Some(row)
     } else {
         screen.set_scrollback(original);
-        false
+        None
     }
+}
+
+#[cfg(test)]
+fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
+    search_scrollback_before(parser, query, None).is_some()
 }
 
 fn terminal_hint() -> Action {
@@ -829,6 +808,25 @@ fn close_pane_at(
         }
         tab.zoomed &= tab.panes.len() > 1;
     }
+}
+
+fn search_result_action(found: bool, repeated: bool) -> Action {
+    Action::Notify(Notice {
+        level: if found {
+            NoticeLevel::Success
+        } else {
+            NoticeLevel::Info
+        },
+        text: if found {
+            if repeated {
+                "Previous terminal scrollback match found.".into()
+            } else {
+                "Terminal scrollback match found.".into()
+            }
+        } else {
+            "No terminal scrollback match.".into()
+        },
+    })
 }
 
 fn copyable_text(
@@ -1340,6 +1338,23 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 }
             }
         }
+        "terminal.searchAgain" => {
+            let Some(pane) = state.active() else {
+                return Vec::new();
+            };
+            let Some(query) = pane.search_query.clone() else {
+                return vec![Action::Notify(Notice {
+                    level: NoticeLevel::Info,
+                    text: "Search terminal scrollback first.".into(),
+                })];
+            };
+            let found = pane
+                .parser
+                .as_mut()
+                .and_then(|parser| search_scrollback_before(parser, &query, pane.search_match));
+            pane.search_match = found;
+            return vec![search_result_action(found.is_some(), true)];
+        }
         "terminal.search" => {
             if !state.open
                 || state
@@ -1352,11 +1367,13 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     text: "Open a shell terminal before searching scrollback.".into(),
                 })];
             }
+            let initial = state
+                .active()
+                .and_then(|pane| pane.search_query.clone())
+                .unwrap_or_default();
             return vec![Action::OpenPicker(Spec {
                 title: "Search terminal scrollback".into(),
-                kind: Kind::Input {
-                    initial: String::new(),
-                },
+                kind: Kind::Input { initial },
                 purpose: Purpose::Module {
                     owner: "terminal",
                     tag: "search".into(),
@@ -1543,22 +1560,17 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
             }
         }
         Msg::Picked { tag, value } if tag == "search" => {
-            let found = state
-                .active()
-                .and_then(|pane| pane.parser.as_mut())
-                .is_some_and(|parser| search_scrollback(parser, value.trim()));
-            return vec![Action::Notify(Notice {
-                level: if found {
-                    NoticeLevel::Success
-                } else {
-                    NoticeLevel::Info
-                },
-                text: if found {
-                    "Terminal scrollback match found.".into()
-                } else {
-                    "No terminal scrollback match.".into()
-                },
-            })];
+            let query = value.trim();
+            let found = state.active().and_then(|pane| {
+                pane.search_query = (!query.is_empty()).then(|| query.to_owned());
+                let found = pane
+                    .parser
+                    .as_mut()
+                    .and_then(|parser| search_scrollback_before(parser, query, None));
+                pane.search_match = found;
+                found
+            });
+            return vec![search_result_action(found.is_some(), false)];
         }
         Msg::Picked { tag, value } if tag == "grid" => {
             return command(state, &Command::with_arg("terminal.grid", value), cx);
@@ -2376,6 +2388,53 @@ mod tests {
     }
 
     #[test]
+    fn repeating_scrollback_search_steps_to_older_matches() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let mut output = String::from("needle-first\r\n");
+        for index in 0..60 {
+            output.push_str(&format!("filler{index}\r\n"));
+        }
+        output.push_str("needle-second\r\n");
+        for index in 0..10 {
+            output.push_str(&format!("tail{index}\r\n"));
+        }
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: output.len(),
+                bytes: output.into_bytes(),
+            }),
+        );
+        update(
+            &mut state,
+            Action::Terminal(Msg::Picked {
+                tag: "search".into(),
+                value: "needle".into(),
+            }),
+        );
+        let first = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().scrollback())
+            .unwrap_or(0);
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.searchAgain")),
+        );
+        let second = state.terminal.tabs[state.terminal.tab].panes[0]
+            .parser
+            .as_ref()
+            .map(|parser| parser.screen().scrollback())
+            .unwrap_or(0);
+        assert!(second > first, "first {first}, repeated {second}");
+    }
+
+    #[test]
     fn scrollback_search_matches_wrapped_text() {
         let mut parser = vt100::Parser::new_with_callbacks(3, 10, 20, Replies::default());
         parser.process(b"12345678needle\r\n");
@@ -3101,6 +3160,32 @@ mod tests {
 
     #[test]
     #[ignore = "benchmark"]
+    fn bench_scrollback_search_profile() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 2_000, Replies::default());
+        for index in 0..2_100 {
+            parser.process(
+                format!("ordinary filler output row {index} with terminal text\r\n").as_bytes(),
+            );
+        }
+        parser.process(b"a needle near the oldest retained row\r\n");
+        for index in 0..1_000 {
+            parser.process(format!("later filler output row {index}\r\n").as_bytes());
+        }
+        let start = std::time::Instant::now();
+        let iterations = 20;
+        for _ in 0..iterations {
+            parser.screen_mut().set_scrollback(0);
+            assert!(super::search_scrollback(&mut parser, "needle"));
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "scrollback-search: {:.2} searches/s ({iterations} searches in {elapsed:?})",
+            iterations as f64 / elapsed.as_secs_f64()
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
     fn bench_terminal_parse_profile() {
         let mut parser = vt100::Parser::new_with_callbacks(24, 80, 200, Replies::default());
         let line = b"ordinary agent output with enough text to fill a terminal row 123456789\r\n";
@@ -3208,6 +3293,8 @@ mod tests {
                 parser: None,
                 ended: false,
                 pending_input: Vec::new(),
+                search_query: None,
+                search_match: None,
             })
             .collect::<Vec<_>>();
         let ids = panes.iter().map(|pane| pane.id).collect::<Vec<_>>();
