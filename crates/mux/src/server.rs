@@ -256,17 +256,31 @@ impl PaneHandle {
         }
     }
 
-    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+    fn input_sender(&self, bytes: &[u8]) -> Result<std::sync::mpsc::SyncSender<Vec<u8>>> {
         if bytes.len() > MAX_INPUT_CHUNK {
             bail!("pane input chunks are limited to {MAX_INPUT_CHUNK} bytes");
         }
         let input = self.input.lock().unwrap().clone();
-        let Some(input) = input else {
-            bail!("pane {} is closed", self.id);
-        };
-        input
-            .send(bytes.to_vec())
+        input.ok_or_else(|| eyre!("pane {} is closed", self.id))
+    }
+
+    fn write_input_vec(&self, bytes: Vec<u8>) -> Result<()> {
+        self.input_sender(&bytes)?
+            .send(bytes)
             .map_err(|_| eyre!("pane {} input is closed", self.id))
+    }
+
+    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+        self.write_input_vec(bytes.to_vec())
+    }
+
+    fn try_write_input_vec(&self, bytes: Vec<u8>) -> Result<Result<(), Vec<u8>>> {
+        use std::sync::mpsc::TrySendError;
+        match self.input_sender(&bytes)?.try_send(bytes) {
+            Ok(()) => Ok(Ok(())),
+            Err(TrySendError::Full(bytes)) => Ok(Err(bytes)),
+            Err(TrySendError::Disconnected(_)) => Err(eyre!("pane {} input is closed", self.id)),
+        }
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -537,7 +551,9 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            tokio::task::spawn_blocking(move || pane.write_input(&bytes)).await??;
+            if let Err(bytes) = pane.try_write_input_vec(bytes)? {
+                tokio::task::spawn_blocking(move || pane.write_input_vec(bytes)).await??;
+            }
             Ok(Response::Done)
         }
         Request::Capture {
