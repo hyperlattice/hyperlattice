@@ -108,21 +108,25 @@ pub struct StoredReport {
     pub failed_steps: usize,
 }
 
-fn stored_report_json(path: &Path) -> Option<serde_json::Value> {
+#[derive(Deserialize)]
+struct StoredStepMetadata {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StoredReportMetadata {
+    automation: String,
+    success: bool,
+    duration_ms: u64,
+    steps: Vec<StoredStepMetadata>,
+}
+
+fn stored_report_metadata(path: &Path) -> Option<StoredReportMetadata> {
     if !path.is_file() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let report = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    if report["automation"].is_string()
-        && report["success"].is_boolean()
-        && report["duration_ms"].is_u64()
-        && report["steps"].is_array()
-    {
-        Some(report)
-    } else {
-        None
-    }
+    let file = std::fs::File::open(path).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
 }
 
 fn report_filename_time(path: &Path) -> Option<std::time::SystemTime> {
@@ -157,24 +161,20 @@ pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     paths.sort_by_key(|path| std::cmp::Reverse(path.file_name().map(|name| name.to_owned())));
     let mut reports = Vec::new();
     for path in paths {
-        let Some(report) = stored_report_json(&path) else {
+        let Some(report) = stored_report_metadata(&path) else {
             continue;
         };
-        let Some(automation) = report["automation"].as_str() else {
-            continue;
-        };
-        let steps = report["steps"].as_array().map_or(0, Vec::len);
-        let failed_steps = report["steps"].as_array().map_or(0, |steps| {
-            steps
-                .iter()
-                .filter(|step| step["status"].as_str() == Some("failed"))
-                .count()
-        });
+        let steps = report.steps.len();
+        let failed_steps = report
+            .steps
+            .iter()
+            .filter(|step| step.status.as_deref() == Some("failed"))
+            .count();
         reports.push(StoredReport {
             path,
-            automation: automation.to_owned(),
-            success: report["success"].as_bool().unwrap_or_default(),
-            duration_ms: report["duration_ms"].as_u64().unwrap_or_default() as u128,
+            automation: report.automation,
+            success: report.success,
+            duration_ms: u128::from(report.duration_ms),
             steps,
             failed_steps,
         });
@@ -204,7 +204,7 @@ pub fn prune_reports(
         {
             continue;
         }
-        if stored_report_json(&path).is_none() {
+        if stored_report_metadata(&path).is_none() {
             continue;
         }
         let modified = path
