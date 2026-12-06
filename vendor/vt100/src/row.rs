@@ -802,6 +802,37 @@ impl Row {
     }
 
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
+        let plain_bytes = match &self.storage {
+            RowStorage::Plain(bytes) => Some(bytes.as_slice()),
+            RowStorage::StyledPlain { bytes, .. } if !self.dirty => Some(&bytes[..]),
+            _ => None,
+        };
+        if let Some(bytes) = plain_bytes {
+            let start_index = usize::from(start);
+            let end_index = start_index.saturating_add(usize::from(width)).min(bytes.len());
+            let mut wrote = false;
+            if start_index < end_index {
+                let range = &bytes[start_index..end_index];
+                if let Some(last) = range.iter().rposition(|byte| *byte != 0) {
+                    contents.reserve(last + 1);
+                    for byte in &range[..=last] {
+                        contents.push(if *byte == 0 { ' ' } else { char::from(*byte) });
+                    }
+                    wrote = true;
+                }
+            }
+            if !wrote && wrapping {
+                contents.push('\n');
+            }
+            return;
+        }
+        if matches!(self.storage, RowStorage::Fresh(_)) {
+            if wrapping {
+                contents.push('\n');
+            }
+            return;
+        }
+
         let mut prev_was_wide = false;
 
         let mut prev_col = start;
