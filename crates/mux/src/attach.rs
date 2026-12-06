@@ -88,6 +88,9 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
                         sync_mouse_capture(&snapshot, &mut mouse_capture)?;
+                        if !mouse_capture {
+                            mouse_drag_pane = None;
+                        }
                         draw(&snapshot, &mut host_cursor_shape)?;
                         latest = Some(snapshot);
                     }
