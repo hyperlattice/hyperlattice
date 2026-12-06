@@ -110,6 +110,14 @@ impl Grid {
         self.pos
     }
 
+    pub fn scroll_top(&self) -> u16 {
+        self.scroll_top
+    }
+
+    pub fn origin_mode(&self) -> bool {
+        self.origin_mode
+    }
+
     pub fn set_pos(&mut self, mut pos: Pos) {
         if self.origin_mode {
             pos.row = pos.row.saturating_add(self.scroll_top);
@@ -526,18 +534,14 @@ impl Grid {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        for col in pos.col..size.cols {
-            row.erase(col, attrs);
-        }
+        row.erase_range(pos.col, size.cols, attrs);
     }
 
     pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        for col in 0..=pos.col.min(size.cols - 1) {
-            row.erase(col, attrs);
-        }
+        row.erase_range(0, pos.col.min(size.cols - 1) + 1, attrs);
     }
 
     pub fn insert_cells(&mut self, count: u16) {
@@ -552,14 +556,14 @@ impl Grid {
                 .unwrap()
                 .is_wide_continuation();
         let row = self.current_row_mut();
-        for _ in 0..count {
-            if wide {
+        if wide {
+            for _ in 0..count {
                 row.get_mut(pos.col).unwrap().set_wide_continuation(false);
-            }
-            row.insert(pos.col, crate::Cell::new());
-            if wide {
+                row.insert(pos.col, crate::Cell::new());
                 row.get_mut(pos.col).unwrap().set_wide_continuation(true);
             }
+        } else {
+            row.insert_cells(pos.col, count, crate::Cell::new());
         }
         row.truncate(size.cols);
     }
@@ -575,12 +579,9 @@ impl Grid {
     }
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
-        let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        for col in pos.col..((pos.col.saturating_add(count)).min(size.cols)) {
-            row.erase(col, attrs);
-        }
+        row.erase_range(pos.col, pos.col.saturating_add(count), attrs);
     }
 
     pub fn insert_lines(&mut self, count: u16) {
@@ -751,6 +752,65 @@ impl Grid {
         self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
     }
 
+    pub fn scroll_bottom(&self) -> u16 {
+        self.scroll_bottom
+    }
+
+    pub fn fill_rectangle(
+        &mut self,
+        top: u16,
+        left: u16,
+        bottom: u16,
+        right: u16,
+        fill: Option<char>,
+        attrs: crate::attrs::Attrs,
+    ) {
+        let fill_width = fill.and_then(unicode_width::UnicodeWidthChar::width).unwrap_or(0);
+        for row_index in top..=bottom {
+            let mut col = left;
+            while col <= right {
+                let existing = self.drawing_cell(Pos { row: row_index, col }).map(|cell| {
+                    (cell.fgcolor(), cell.bgcolor(), cell.has_contents() || cell.is_wide() || cell.is_wide_continuation(), *cell.attrs())
+                });
+                let mut attrs = attrs;
+                if let Some((fgcolor, bgcolor, _, _)) = existing {
+                    attrs.fgcolor = fgcolor;
+                    attrs.bgcolor = bgcolor;
+                }
+                if fill.is_none()
+                    && existing.is_some_and(|(_, _, has_contents, existing_attrs)| {
+                        !has_contents && existing_attrs == attrs
+                    })
+                {
+                    col = col.saturating_add(1);
+                    continue;
+                }
+                let width = if fill_width == 2 && col == right { 0 } else { fill_width };
+                let row_cols = self.size.cols;
+                let row = self.drawing_row_mut(row_index).unwrap();
+                let wrapped = row.wrapped();
+                row.erase(col, attrs);
+                if width == 2 {
+                    row.erase(col + 1, attrs);
+                }
+                if let Some(fill) = fill.filter(|_| width > 0) {
+                    row.get_mut(col).unwrap().set(fill, attrs);
+                    if width == 2 {
+                        let continuation = row.get_mut(col + 1).unwrap();
+                        continuation.clear(attrs);
+                        continuation.set_wide_continuation(true);
+                    }
+                    if col + width as u16 - 1 == row_cols - 1 {
+                        row.wrap(wrapped);
+                    }
+                    col = col.saturating_add(width as u16);
+                } else {
+                    col = col.saturating_add(1);
+                }
+            }
+        }
+    }
+
     pub fn set_origin_mode(&mut self, mode: bool) {
         self.origin_mode = mode;
         self.set_pos(Pos { row: 0, col: 0 });
@@ -763,6 +823,7 @@ impl Grid {
     }
 
     pub fn row_inc_scroll(&mut self, count: u16) -> u16 {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         let lines = self.row_clamp_bottom(in_scroll_region);

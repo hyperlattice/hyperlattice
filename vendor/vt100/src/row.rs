@@ -108,11 +108,13 @@ fn styled_cells(attrs: crate::attrs::Attrs) -> Option<&'static [crate::Cell; 128
             interner.insert(attrs, cells);
             Some(cells)
         };
-        let mut local = local.borrow_mut();
-        if local.len() >= MAX_INTERNED_STYLES {
-            local.clear();
+        if let Some(cells) = cells {
+            let mut local = local.borrow_mut();
+            if local.len() >= MAX_INTERNED_STYLES {
+                local.clear();
+            }
+            local.insert(attrs, Some(cells));
         }
-        local.insert(attrs, cells);
         cells
     })
 }
@@ -1181,9 +1183,16 @@ impl Row {
     }
 
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
+        self.insert_cells(i, 1, cell);
+    }
+
+    pub fn insert_cells(&mut self, i: u16, count: u16, cell: crate::Cell) {
         self.materialize();
         self.plain &= cell.is_plain();
-        self.cells_vec_mut().insert(usize::from(i), cell);
+        let index = usize::from(i);
+        let count = usize::from(count).min(self.cells_vec().len().saturating_sub(index));
+        self.cells_vec_mut()
+            .splice(index..index, std::iter::repeat(cell).take(count));
         self.wrapped = false;
     }
 
@@ -1201,6 +1210,54 @@ impl Row {
         self.cells_vec_mut()[usize::from(i)].clear(attrs);
         if i == self.cols() - if wide { 2 } else { 1 } {
             self.wrapped = false;
+        }
+    }
+
+    pub fn erase_range(&mut self, start: u16, end: u16, attrs: crate::attrs::Attrs) {
+        let end = end.min(self.cols());
+        if start >= end {
+            return;
+        }
+        let start_index = usize::from(start);
+        let end_index = usize::from(end);
+        let default_attrs = attrs == crate::attrs::Attrs::default();
+        let mut compressed = false;
+        match &mut self.storage {
+            RowStorage::Fresh(_) if default_attrs => {
+                compressed = true;
+            }
+            RowStorage::Plain { bytes, .. } if default_attrs => {
+                let fill_end = end_index.min(bytes.len());
+                if start_index < fill_end {
+                    bytes[start_index..fill_end].fill(0);
+                }
+                compressed = true;
+            }
+            RowStorage::StyledPlain { bytes, cells, .. }
+                if !self.dirty && styled_attrs(cells) == attrs =>
+            {
+                if bytes.len() < end_index {
+                    bytes.resize(end_index, 0);
+                }
+                bytes[start_index..end_index].fill(0);
+                compressed = true;
+            }
+            _ => {}
+        }
+        if compressed {
+            if end == self.cols() {
+                self.wrapped = false;
+            }
+            return;
+        }
+        for i in start..end {
+            self.materialize();
+            let wide = self.cells_vec()[usize::from(i)].is_wide();
+            self.clear_wide(i);
+            self.cells_vec_mut()[usize::from(i)].clear(attrs);
+            if i == self.cols() - if wide { 2 } else { 1 } {
+                self.wrapped = false;
+            }
         }
     }
 
@@ -1287,6 +1344,95 @@ impl Row {
             return;
         };
         other.clear(*other.attrs());
+    }
+
+    pub(crate) fn write_inline_contents(&self, contents: &mut Vec<u8>, width: u16) {
+        let width = usize::from(width);
+        match &self.storage {
+            RowStorage::Fresh(_) => {}
+            RowStorage::Plain { bytes, .. } => {
+                let mut end = bytes.len().min(width);
+                while end > 0 && bytes[end - 1] == 0 {
+                    end -= 1;
+                }
+                for byte in &bytes[..end] {
+                    contents.push(if *byte == 0 { b' ' } else { *byte });
+                }
+            }
+            RowStorage::StyledPlain { bytes, cells, .. } => {
+                let visible_len = if self.dirty {
+                    usize::from(self.fresh_len).min(bytes.len())
+                } else {
+                    bytes.len()
+                };
+                let end = visible_len.min(width);
+                if end == 0 {
+                    return;
+                }
+                let attrs = styled_attrs(cells);
+                attrs.write_escape_code_diff(contents, &crate::attrs::Attrs::default());
+                for byte in &bytes[..end] {
+                    contents.push(if *byte == 0 { b' ' } else { *byte });
+                }
+            }
+            RowStorage::SegmentedPlain { bytes, spans, .. } => {
+                let visible_len = if self.dirty {
+                    usize::from(self.fresh_len).min(bytes.len())
+                } else {
+                    bytes.len()
+                };
+                let visible_len = visible_len.min(width);
+                let mut end = visible_len;
+                let default_attrs = crate::attrs::Attrs::default();
+                while end > 0 {
+                    let index = end - 1;
+                    let attrs = styled_attrs(spans[segment_index(spans, index as u16)].cells);
+                    if bytes[index] != 0 || attrs != default_attrs {
+                        break;
+                    }
+                    end -= 1;
+                }
+                let mut attrs = default_attrs;
+                for (index, byte) in bytes[..end].iter().enumerate() {
+                    let cell_attrs = styled_attrs(spans[segment_index(spans, index as u16)].cells);
+                    if cell_attrs != attrs {
+                        cell_attrs.write_escape_code_diff(contents, &attrs);
+                        attrs = cell_attrs;
+                    }
+                    contents.push(if *byte == 0 { b' ' } else { *byte });
+                }
+            }
+            RowStorage::RepeatedPlain(byte, cols) => {
+                contents.resize(contents.len() + usize::from(*cols).min(width), *byte);
+            }
+            RowStorage::Cells(_) => {
+                let mut end = 0;
+                for (index, cell) in self.cells().take(width).enumerate() {
+                    if cell.has_contents() || cell.attrs() != &crate::attrs::Attrs::default() {
+                        end = index + 1;
+                    }
+                }
+                let mut attrs = crate::attrs::Attrs::default();
+                let mut prev_was_wide = false;
+                for cell in self.cells().take(end) {
+                    if prev_was_wide {
+                        prev_was_wide = false;
+                        continue;
+                    }
+                    prev_was_wide = cell.is_wide();
+                    let cell_attrs = cell.attrs();
+                    if cell_attrs != &attrs {
+                        cell_attrs.write_escape_code_diff(contents, &attrs);
+                        attrs = *cell_attrs;
+                    }
+                    if cell.has_contents() {
+                        contents.extend_from_slice(cell.contents().as_bytes());
+                    } else {
+                        contents.push(b' ');
+                    }
+                }
+            }
+        }
     }
 
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {

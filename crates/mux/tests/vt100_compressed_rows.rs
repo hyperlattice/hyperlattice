@@ -6,6 +6,36 @@ fn cell(parser: &vt100::Parser, row: u16, col: u16) -> vt100::Cell {
 }
 
 #[test]
+fn recycled_plain_rows_do_not_leak_stale_cells() {
+    let mut parser = vt100::Parser::new(2, 8, 1);
+    parser.process(b"xxxxxxxx\r\nyyy\r\nzzz\r\nabc");
+
+    for (col, expected) in (*b"abc").into_iter().enumerate() {
+        assert_eq!(
+            cell(&parser, 1, col as u16).contents(),
+            (expected as char).to_string()
+        );
+    }
+    for col in 3..8 {
+        assert!(
+            !cell(&parser, 1, col).has_contents(),
+            "column {col} should be empty"
+        );
+    }
+
+    let scrollback = parser
+        .screen()
+        .scrollback_row_cells(0)
+        .unwrap()
+        .collect::<Vec<_>>();
+    assert_eq!(scrollback[0].contents(), "y");
+    assert_eq!(scrollback[2].contents(), "y");
+    for cell in &scrollback[3..] {
+        assert!(!cell.has_contents());
+    }
+}
+
+#[test]
 fn styled_partial_rows_keep_default_empty_tail() {
     let mut parser = vt100::Parser::new(4, 12, 20);
     parser.process(b"\x1b[32mab");
@@ -40,6 +70,26 @@ fn same_style_jump_write_does_not_fill_the_gap() {
 }
 
 #[test]
+fn clearing_styled_rows_does_not_resurrect_stale_bytes() {
+    let mut parser = vt100::Parser::new(4, 12, 20);
+    parser.process(b"\x1b[32mabcdefgh");
+    parser.process(b"\x1b[2K\x1b[1;1H\x1b[32mab");
+    parser.process(b"\x1b[mcd");
+
+    assert_eq!(cell(&parser, 0, 0).contents(), "a");
+    assert_eq!(cell(&parser, 0, 1).contents(), "b");
+    assert_eq!(cell(&parser, 0, 2).contents(), "c");
+    assert_eq!(cell(&parser, 0, 3).contents(), "d");
+    for col in 4..8 {
+        let cell = cell(&parser, 0, col);
+        assert!(
+            !cell.has_contents(),
+            "column {col} resurrected stale output"
+        );
+    }
+}
+
+#[test]
 fn styled_rows_survive_scrolling_and_scrollback_queries() {
     let mut parser = vt100::Parser::new(3, 8, 20);
     parser.process(b"\x1b[32mone\r\ntwo\r\nthree\r\nfour");
@@ -58,6 +108,14 @@ fn styled_rows_survive_scrolling_and_scrollback_queries() {
         assert!(!cell.has_contents());
         assert_eq!(cell.fgcolor(), Color::Default);
     }
+}
+
+#[test]
+fn plain_rows_preserve_cursor_gaps_in_text_contents() {
+    let mut parser = vt100::Parser::new(1, 12, 20);
+    parser.process(b"ab\x1b[1;8Hcd");
+
+    assert_eq!(parser.screen().contents(), "ab     cd");
 }
 
 #[test]
@@ -80,6 +138,66 @@ fn compressed_rows_resize_without_inventing_styled_cells() {
 }
 
 #[test]
+fn sparse_styled_prefix_resets_to_default_text() {
+    let mut parser = vt100::Parser::new(4, 16, 20);
+    parser.process(b"\x1b[32mok\x1b[0m plain tail");
+
+    assert_eq!(cell(&parser, 0, 0).contents(), "o");
+    assert_eq!(cell(&parser, 0, 0).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 1).contents(), "k");
+    assert_eq!(cell(&parser, 0, 1).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 2).contents(), " ");
+    assert_eq!(cell(&parser, 0, 2).fgcolor(), Color::Default);
+    assert_eq!(cell(&parser, 0, 3).contents(), "p");
+    assert_eq!(cell(&parser, 0, 3).fgcolor(), Color::Default);
+}
+
+#[test]
+fn sparse_midrow_styled_text_survives_scrolling() {
+    let mut parser = vt100::Parser::new(3, 16, 20);
+    parser.process(b"pre \x1b[32mmid\x1b[0m post\r\nnext\r\nthird\r\nfourth");
+
+    assert!(parser.screen().scrollback_rows() >= 1);
+    let first = parser
+        .screen()
+        .scrollback_row_cells(0)
+        .unwrap()
+        .collect::<Vec<_>>();
+    assert_eq!(first[0].contents(), "p");
+    assert_eq!(first[0].fgcolor(), Color::Default);
+    assert_eq!(first[4].contents(), "m");
+    assert_eq!(first[4].fgcolor(), Color::Idx(2));
+    assert_eq!(first[6].contents(), "d");
+    assert_eq!(first[6].fgcolor(), Color::Idx(2));
+    assert_eq!(first[7].contents(), " ");
+    assert_eq!(first[7].fgcolor(), Color::Default);
+    assert_eq!(first[8].contents(), "p");
+    assert_eq!(first[8].fgcolor(), Color::Default);
+}
+
+#[test]
+fn disjoint_same_style_writes_keep_default_gap() {
+    let mut parser = vt100::Parser::new(4, 16, 20);
+    parser.process(b"\x1b[32mab\x1b[1;8Hcd\x1b[0mef");
+
+    assert_eq!(cell(&parser, 0, 0).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 1).fgcolor(), Color::Idx(2));
+    for col in 2..7 {
+        assert_eq!(
+            cell(&parser, 0, col).fgcolor(),
+            Color::Default,
+            "column {col}"
+        );
+    }
+    assert_eq!(cell(&parser, 0, 7).contents(), "c");
+    assert_eq!(cell(&parser, 0, 7).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 8).contents(), "d");
+    assert_eq!(cell(&parser, 0, 8).fgcolor(), Color::Idx(2));
+    assert_eq!(cell(&parser, 0, 9).contents(), "e");
+    assert_eq!(cell(&parser, 0, 9).fgcolor(), Color::Default);
+}
+
+#[test]
 fn alternate_screen_and_edit_controls_retain_contents() {
     let mut parser = vt100::Parser::new(5, 12, 20);
     parser.process(b"\x1b[32mmain\x1b[?1049halt\x1b[2K\x1b[1;1Hxy\x1b[?1049l");
@@ -88,4 +206,55 @@ fn alternate_screen_and_edit_controls_retain_contents() {
     assert_eq!(cell(&parser, 0, 0).fgcolor(), Color::Idx(2));
     assert_eq!(cell(&parser, 0, 3).contents(), "n");
     assert!(!cell(&parser, 0, 4).has_contents());
+}
+
+#[test]
+fn erasing_compressed_rows_preserves_observable_cells() {
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"abcdefgh\x1b[1;3H\x1b[2X");
+    assert_eq!(cell(&parser, 0, 0).contents(), "a");
+    assert_eq!(cell(&parser, 0, 1).contents(), "b");
+    assert!(!cell(&parser, 0, 2).has_contents());
+    assert!(!cell(&parser, 0, 3).has_contents());
+    assert_eq!(cell(&parser, 0, 4).contents(), "e");
+    assert_eq!(cell(&parser, 0, 7).contents(), "h");
+
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"\x1b[31mabcdefgh\x1b[1;1H\x1b[3X");
+    for col in 0..3 {
+        let erased = cell(&parser, 0, col);
+        assert!(!erased.has_contents(), "column {col} should be erased");
+        assert_eq!(erased.fgcolor(), Color::Idx(1), "column {col}");
+    }
+    assert_eq!(cell(&parser, 0, 3).contents(), "d");
+    assert_eq!(cell(&parser, 0, 3).fgcolor(), Color::Idx(1));
+}
+
+#[test]
+fn erasing_a_styled_tail_preserves_unerased_default_gaps() {
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"\x1b[31mab\x1b[1;6H\x1b[K");
+
+    assert_eq!(cell(&parser, 0, 0).contents(), "a");
+    assert_eq!(cell(&parser, 0, 1).contents(), "b");
+    for col in 2..5 {
+        let gap = cell(&parser, 0, col);
+        assert!(
+            !gap.has_contents(),
+            "column {col} should remain a default gap"
+        );
+        assert_eq!(gap.fgcolor(), Color::Default, "column {col}");
+    }
+    for col in 5..8 {
+        let erased = cell(&parser, 0, col);
+        assert!(!erased.has_contents(), "column {col} should be erased");
+        assert_eq!(erased.fgcolor(), Color::Idx(1), "column {col}");
+    }
+
+    parser.process(b"\x1b[1;1H\x1b[K");
+    for col in 0..8 {
+        let erased = cell(&parser, 0, col);
+        assert!(!erased.has_contents(), "column {col} should be erased");
+        assert_eq!(erased.fgcolor(), Color::Idx(1), "column {col}");
+    }
 }
