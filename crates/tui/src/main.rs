@@ -352,6 +352,14 @@ async fn run_cli(args: Args) -> Result<()> {
             let Some(record) = record else {
                 bail!("no account matches {account}");
             };
+            if profiles.credentials_present(record.id)
+                && profiles.fallback_credentials_present(record.id)
+            {
+                bail!(
+                    "{} would remain signed in through its external CLI profile; sign out of that external profile first",
+                    record.slug
+                );
+            }
             match accounts::sign_out(&profiles, record.id) {
                 Ok(true) => println!("Signed out of {}", record.slug),
                 Ok(false) => bail!(

@@ -327,6 +327,32 @@ impl Profiles {
         devin::stored_key(&self.login_file(id)?)
     }
 
+    pub fn fallback_credentials_present(&self, id: AccountId) -> bool {
+        let Some(record) = self.get(id) else {
+            return false;
+        };
+        if record.custom || record.home.is_some() || !self.adopt {
+            return false;
+        }
+        match AccountSlot::for_id(id) {
+            Some(AccountSlot::CodexMain) => std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+                .is_some_and(|dir| dir.join("auth.json").is_file()),
+            Some(AccountSlot::CodexAlt) => dirs::home_dir()
+                .map(|home| home.join(".codex-alt"))
+                .is_some_and(|dir| dir.join("auth.json").is_file()),
+            Some(AccountSlot::DevinMain) => devin::default_credentials()
+                .ok()
+                .is_some_and(|path| path.is_file()),
+            Some(AccountSlot::ClaudeMain) => std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+                .is_some_and(|dir| claude::has_login(&dir)),
+            _ => false,
+        }
+    }
+
     pub fn credentials_present(&self, id: AccountId) -> bool {
         let Some(record) = self.get(id) else {
             return false;
@@ -541,6 +567,8 @@ pub fn sign_out(profiles: &Profiles, id: AccountId) -> Result<bool, &'static str
         return Ok(false);
     };
     let managed = profiles.data.join("accounts");
+    let managed = std::fs::canonicalize(&managed).unwrap_or(managed);
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
     if !dir.starts_with(&managed) {
         return Ok(false);
     }
@@ -658,6 +686,26 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("auth.json"), "{}").unwrap();
         assert!(profiles.credentials_present(codex));
+    }
+
+    #[test]
+    fn sign_out_does_not_follow_managed_paths_that_escape_the_profile_store() {
+        let data = tempfile::tempdir().unwrap();
+        let mut profiles = Profiles::load(data.path().to_owned(), false);
+        let escaped = data
+            .path()
+            .join("accounts")
+            .join("codex-alt")
+            .join("..")
+            .join("..")
+            .join("escape");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::write(escaped.join("auth.json"), "{}").unwrap();
+        profiles
+            .set_home(AccountSlot::CodexAlt.id(), escaped.clone())
+            .unwrap();
+        assert!(!sign_out(&profiles, AccountSlot::CodexAlt.id()).unwrap());
+        assert!(escaped.join("auth.json").is_file());
     }
 
     #[test]
