@@ -683,12 +683,6 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         }
     }
 
-    /// Advance the parser state from ground.
-    ///
-    /// The ground state is handled separately since it can only be left using
-    /// the escape character (`\x1b`). This allows more efficient parsing by
-    /// using SIMD search with [`memchr`].
-    #[inline]
     /// Enter escape state, immediately consuming the first byte for common
     /// string/control sequence introductions. These bytes do not trigger
     /// performer callbacks, so consuming them here preserves parser behavior
@@ -715,6 +709,12 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         2
     }
 
+    /// Advance the parser state from ground.
+    ///
+    /// The ground state is handled separately since it can only be left using
+    /// the escape character (`\x1b`). This allows more efficient parsing by
+    /// using SIMD search with [`memchr`].
+    #[inline]
     fn advance_ground<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
         // Find the next escape character.
         let num_bytes = bytes.len();
