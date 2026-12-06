@@ -968,6 +968,9 @@ async fn server_command(
                         println!("version: {}", status.version);
                         println!("sessions: {}", status.sessions);
                         println!("panes: {}", status.panes);
+                        if let Some(scrollback) = status.scrollback {
+                            println!("scrollback: {scrollback}");
+                        }
                     }
                 }
                 (_, Some(file)) => {
