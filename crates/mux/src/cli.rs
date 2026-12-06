@@ -446,15 +446,11 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             window,
         } => {
             let _ = window;
-            let bytes = match text {
-                Some(text) => text.into_bytes(),
-                None => {
-                    let mut bytes = Vec::new();
-                    std::io::stdin().read_to_end(&mut bytes)?;
-                    bytes
-                }
-            };
-            input(&client, block, session, &bytes).await?;
+            if let Some(text) = text {
+                input(&client, block, session, text.as_bytes()).await?;
+            } else {
+                stream_input(&client, block, session).await?;
+            }
         }
         MuxCommand::SendKey {
             keys,
@@ -649,6 +645,33 @@ async fn run_or_split(
             bail!("unexpected mux response");
         };
         std::process::exit(result.exit_status.unwrap_or(1));
+    }
+    Ok(())
+}
+
+async fn stream_input(
+    client: &Arc<MuxClient>,
+    block: Option<String>,
+    session: Option<String>,
+) -> Result<()> {
+    let pane = match block {
+        Some(block) => block,
+        None => focused_pane(client, session.clone()).await?,
+    };
+    let mut input = std::io::stdin().lock();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        let count = input.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        client
+            .request(Request::Input {
+                pane: pane.clone(),
+                session: session.clone(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&chunk[..count]),
+            })
+            .await?;
     }
     Ok(())
 }
