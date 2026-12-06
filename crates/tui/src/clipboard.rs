@@ -26,6 +26,8 @@ pub struct ClipboardEntry {
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingested_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime: Option<String>,
@@ -56,7 +58,10 @@ fn store_entry(data: &Path, entry: ClipboardEntry) -> Result<Option<ClipboardEnt
     let path = history_path(data);
     let mut entries = load_history(&path);
     if entries.last().is_some_and(|last| {
-        last.text == entry.text && last.mime == entry.mime && last.data == entry.data
+        last.text == entry.text
+            && last.label == entry.label
+            && last.mime == entry.mime
+            && last.data == entry.data
     }) {
         return Ok(None);
     }
@@ -77,6 +82,14 @@ fn store_entry(data: &Path, entry: ClipboardEntry) -> Result<Option<ClipboardEnt
 }
 
 pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, String> {
+    record_text_with_label(data, text, None)
+}
+
+pub fn record_text_with_label(
+    data: &Path,
+    text: &str,
+    label: Option<&str>,
+) -> Result<Option<ClipboardEntry>, String> {
     if text.is_empty() || text.len() > MAX_HISTORY_ENTRY_BYTES {
         return Ok(None);
     }
@@ -87,6 +100,7 @@ pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, St
             id: uuid::Uuid::new_v4().to_string(),
             created_at: now,
             ingested_at: Some(now),
+            label: label.map(str::to_owned),
             text: text.to_owned(),
             mime: None,
             data: None,
@@ -99,13 +113,22 @@ pub fn record_image(
     bytes: &[u8],
     mime: &str,
 ) -> Result<Option<ClipboardEntry>, String> {
+    record_image_with_label(data, bytes, mime, None)
+}
+
+pub fn record_image_with_label(
+    data: &Path,
+    bytes: &[u8],
+    mime: &str,
+    label: Option<&str>,
+) -> Result<Option<ClipboardEntry>, String> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    let encoded = STANDARD.encode(bytes);
-    if encoded.len() > MAX_HISTORY_IMAGE_BYTES {
+    if bytes.len().div_ceil(3) * 4 > MAX_HISTORY_IMAGE_BYTES {
         return Ok(None);
     }
+    let encoded = STANDARD.encode(bytes);
     let now = Utc::now();
     store_entry(
         data,
@@ -113,6 +136,7 @@ pub fn record_image(
             id: uuid::Uuid::new_v4().to_string(),
             created_at: now,
             ingested_at: Some(now),
+            label: label.map(str::to_owned),
             text: format!("[{mime} image, {} bytes]", bytes.len()),
             mime: Some(mime.to_owned()),
             data: Some(encoded),
@@ -126,13 +150,23 @@ pub fn record_file(
     mime: &str,
     name: &str,
 ) -> Result<Option<ClipboardEntry>, String> {
-    let encoded = STANDARD.encode(bytes);
-    if encoded.len() > MAX_HISTORY_IMAGE_BYTES {
+    record_file_with_label(data, bytes, mime, name, None)
+}
+
+pub fn record_file_with_label(
+    data: &Path,
+    bytes: &[u8],
+    mime: &str,
+    name: &str,
+    label: Option<&str>,
+) -> Result<Option<ClipboardEntry>, String> {
+    let encoded_len = bytes.len().div_ceil(3) * 4;
+    if encoded_len > MAX_HISTORY_IMAGE_BYTES {
         return Err(format!(
-            "file is too large for clipboard history ({} encoded bytes, limit {MAX_HISTORY_IMAGE_BYTES})",
-            encoded.len()
+            "file is too large for clipboard history ({encoded_len} encoded bytes, limit {MAX_HISTORY_IMAGE_BYTES})"
         ));
     }
+    let encoded = STANDARD.encode(bytes);
     let now = Utc::now();
     store_entry(
         data,
@@ -140,6 +174,7 @@ pub fn record_file(
             id: uuid::Uuid::new_v4().to_string(),
             created_at: now,
             ingested_at: Some(now),
+            label: label.map(str::to_owned),
             text: format!("[{mime} file {name}, {} bytes]", bytes.len()),
             mime: Some(mime.to_owned()),
             data: Some(encoded),
@@ -417,6 +452,7 @@ fn merge_imported_entries(
         let unchanged = by_id.get(&entry.id).is_some_and(|existing| {
             existing.created_at == entry.created_at
                 && existing.text == entry.text
+                && existing.label == entry.label
                 && existing.mime == entry.mime
                 && existing.data == entry.data
         });
@@ -630,6 +666,7 @@ pub fn watch_system_text(
     interval: std::time::Duration,
     once: bool,
     exclusions: &[String],
+    label: Option<&str>,
     mut recorded: impl FnMut(&ClipboardEntry),
 ) -> Result<WatchReport, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
@@ -647,7 +684,7 @@ pub fn watch_system_text(
                     last_excluded = Some(text);
                 } else {
                     last_excluded = None;
-                    if let Some(entry) = record_text(data, &text)? {
+                    if let Some(entry) = record_text_with_label(data, &text, label)? {
                         report.recorded += 1;
                         recorded(&entry);
                     }
@@ -665,7 +702,9 @@ pub fn watch_system_text(
                         PngEncoder::new(&mut png)
                             .write_image(&image.bytes, width, height, ColorType::Rgba8.into())
                             .map_err(|error| error.to_string())?;
-                        if let Some(entry) = record_image(data, &png, "image/png")? {
+                        if let Some(entry) =
+                            record_image_with_label(data, &png, "image/png", label)?
+                        {
                             report.recorded += 1;
                             recorded(&entry);
                         }
@@ -949,6 +988,7 @@ mod tests {
                 id: "old".into(),
                 created_at: now - chrono::Duration::days(8),
                 ingested_at: None,
+                label: None,
                 text: "old".into(),
                 mime: None,
                 data: None,
@@ -957,6 +997,7 @@ mod tests {
                 id: "middle".into(),
                 created_at: now - chrono::Duration::days(2),
                 ingested_at: None,
+                label: None,
                 text: "middle".into(),
                 mime: None,
                 data: None,
@@ -965,6 +1006,7 @@ mod tests {
                 id: "new".into(),
                 created_at: now,
                 ingested_at: None,
+                label: None,
                 text: "new".into(),
                 mime: None,
                 data: None,
@@ -990,6 +1032,7 @@ mod tests {
                 id: "old".into(),
                 created_at: now - chrono::Duration::days(8),
                 ingested_at: None,
+                label: None,
                 text: "old".into(),
                 mime: None,
                 data: None,
@@ -998,6 +1041,7 @@ mod tests {
                 id: "new".into(),
                 created_at: now,
                 ingested_at: None,
+                label: None,
                 text: "new".into(),
                 mime: None,
                 data: None,
