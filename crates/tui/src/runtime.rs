@@ -886,7 +886,7 @@ fn shell_operation(
             {
                 let queued = shell.input_queued.load(Ordering::Relaxed);
                 if needed > SHELL_INPUT_QUEUE_CHUNKS || queued + needed > SHELL_INPUT_QUEUE_CHUNKS {
-                    return Some("Shell input queue is full".into());
+                    return Some(format!("Shell {} input queue is full", pane.number()));
                 }
                 let mut accepted = 0;
                 for chunk in chunks {
@@ -894,7 +894,7 @@ fn shell_operation(
                         Ok(()) => accepted += 1,
                         Err(std::sync::mpsc::TrySendError::Full(_)) => {
                             shell.input_queued.fetch_add(accepted, Ordering::Relaxed);
-                            return Some("Shell input queue is full".into());
+                            return Some(format!("Shell {} input queue is full", pane.number()));
                         }
                         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                     }
@@ -3010,7 +3010,7 @@ mod tests {
                 &actions,
                 shell::Operation::Write { pane, bytes: input }
             ),
-            Some("Shell input queue is full".into())
+            Some(format!("Shell {} input queue is full", pane.number()))
         );
         assert!(receiver.try_recv().is_err());
     }
