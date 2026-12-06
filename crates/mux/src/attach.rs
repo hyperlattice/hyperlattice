@@ -28,9 +28,9 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = std::io::stdout().write_all(cursor_restore_sequence());
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
         let _ = execute!(
             std::io::stdout(),
-            DisableMouseCapture,
             cursor::Show,
             terminal::LeaveAlternateScreen
         );
