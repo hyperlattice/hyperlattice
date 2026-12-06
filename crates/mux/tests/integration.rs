@@ -220,6 +220,7 @@ async fn server_automation_runs_for_matching_events() {
             event: "session_created".into(),
             session: None,
             once: false,
+            every_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -296,6 +297,7 @@ async fn automations_survive_server_restart() {
             event: "pane_exited".into(),
             session: None,
             once: false,
+            every_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
         })
         .await
@@ -329,4 +331,60 @@ async fn automations_survive_server_restart() {
                 && automation.event == "pane_exited"
                 && automation.command.ends_with(&[":".into()]))
     );
+}
+
+#[tokio::test]
+async fn scheduled_automation_runs_without_an_event() {
+    let (temp, client) = server_client().await;
+    let output = temp.path().join("scheduled-automation.out");
+    let script = format!("printf run >> '{}'", output.display());
+    let Response::Automation(automation) = client
+        .request(Request::AutomationAdd {
+            name: "scheduled".into(),
+            event: "automation_scheduled".into(),
+            session: None,
+            once: false,
+            every_secs: Some(1),
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(automation.every_secs, Some(1));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if output.is_file() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scheduled automation did not write its output"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if automations.iter().any(|automation| {
+            automation.name == "scheduled"
+                && automation.every_secs == Some(1)
+                && automation.runs > 0
+                && automation.last_exit_status == Some(0)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scheduled automation stats did not update: {automations:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

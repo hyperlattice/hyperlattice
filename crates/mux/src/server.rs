@@ -72,6 +72,18 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
         let _ = std::fs::remove_file(server_file(&root));
         drop(accept_state);
     });
+    let scheduler_state = Arc::clone(&state);
+    let scheduler_shutdown = Arc::clone(&state.shutdown);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => scheduler_state.run_scheduled_automations(),
+                () = scheduler_shutdown.notified() => break,
+            }
+        }
+    });
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -326,6 +338,7 @@ pub struct ServerState {
     root: PathBuf,
     inner: RwLock<Inner>,
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
+    automation_schedule: Mutex<HashMap<String, std::time::Instant>>,
     automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
@@ -367,6 +380,18 @@ impl ServerState {
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
         let automations = load_automations(&root);
+        let now = std::time::Instant::now();
+        let automation_schedule = automations
+            .values()
+            .filter_map(|automation| {
+                automation.every_secs.map(|seconds| {
+                    (
+                        automation.id.clone(),
+                        now + std::time::Duration::from_secs(seconds),
+                    )
+                })
+            })
+            .collect();
         Self {
             root,
             inner: RwLock::new(Inner {
@@ -375,6 +400,7 @@ impl ServerState {
                 tombstones: HashMap::new(),
             }),
             automations: Arc::new(RwLock::new(automations)),
+            automation_schedule: Mutex::new(automation_schedule),
             automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
             shutdown: Arc::new(Notify::new()),
@@ -439,67 +465,109 @@ impl ServerState {
             })
             .cloned()
             .collect();
-        for mut automation in matches {
-            let inflight = Arc::clone(&self.automation_inflight);
-            if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
-                inflight.fetch_sub(1, Ordering::Relaxed);
-                continue;
+        for automation in matches {
+            self.start_automation(automation, event);
+        }
+    }
+
+    fn run_scheduled_automations(&self) {
+        let now = std::time::Instant::now();
+        let due: Vec<crate::wire::AutomationInfo> = {
+            let automations = self.automations.read().unwrap();
+            let mut schedules = self.automation_schedule.lock().unwrap();
+            automations
+                .values()
+                .filter_map(|automation| {
+                    let Some(seconds) = automation.every_secs else {
+                        schedules.remove(&automation.id);
+                        return None;
+                    };
+                    let interval = std::time::Duration::from_secs(seconds);
+                    let next = schedules
+                        .entry(automation.id.clone())
+                        .or_insert(now + interval);
+                    if now < *next {
+                        return None;
+                    }
+                    *next = now + interval;
+                    Some(automation.clone())
+                })
+                .collect()
+        };
+        for automation in due {
+            let mut event = Event::new("automation_scheduled");
+            event.data = serde_json::json!({
+                "automation_id": automation.id,
+                "automation_name": automation.name,
+            });
+            self.start_automation(automation, &event);
+        }
+    }
+
+    fn start_automation(&self, mut automation: crate::wire::AutomationInfo, event: &Event) {
+        let inflight = Arc::clone(&self.automation_inflight);
+        if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
+            inflight.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let mut removed_once = false;
+        {
+            let mut stored_automations = self.automations.write().unwrap();
+            if automation.once {
+                stored_automations.remove(&automation.id);
+                removed_once = true;
+            } else if let Some(stored) = stored_automations.get_mut(&automation.id) {
+                stored.runs += 1;
+                automation.runs = stored.runs;
             }
-            let mut removed_once = false;
-            {
-                let mut stored_automations = self.automations.write().unwrap();
-                if automation.once {
-                    stored_automations.remove(&automation.id);
-                    removed_once = true;
-                } else if let Some(stored) = stored_automations.get_mut(&automation.id) {
-                    stored.runs += 1;
-                    automation.runs = stored.runs;
-                }
+        }
+        if removed_once {
+            self.automation_schedule
+                .lock()
+                .unwrap()
+                .remove(&automation.id);
+            self.persist_automations();
+        }
+        let guard = AutomationInflightGuard(inflight);
+        let automation_id = automation.id.clone();
+        let automations = Arc::clone(&self.automations);
+        let event_json = serde_json::to_string(event).unwrap_or_default();
+        let event_kind = event.kind.clone();
+        let event_session = event.session.as_ref().map(ToString::to_string);
+        let event_window = event.window.as_ref().map(ToString::to_string);
+        let event_pane = event.pane.as_ref().map(ToString::to_string);
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let Some((program, args)) = automation.command.split_first() else {
+                return;
+            };
+            let mut command = std::process::Command::new(program);
+            command.args(args);
+            command.env("HL_MUX_EVENT_JSON", event_json);
+            command.env("HL_MUX_EVENT_KIND", event_kind);
+            command.env("HL_MUX_AUTOMATION_ID", &automation_id);
+            if let Some(session) = event_session {
+                command.env("HL_MUX_SESSION", session);
             }
-            if removed_once {
-                self.persist_automations();
+            if let Some(window) = event_window {
+                command.env("HL_MUX_WINDOW", window);
             }
-            let guard = AutomationInflightGuard(inflight);
-            let automation_id = automation.id.clone();
-            let automations = Arc::clone(&self.automations);
-            let event_json = serde_json::to_string(event).unwrap_or_default();
-            let event_kind = event.kind.clone();
-            let event_session = event.session.as_ref().map(ToString::to_string);
-            let event_window = event.window.as_ref().map(ToString::to_string);
-            let event_pane = event.pane.as_ref().map(ToString::to_string);
-            std::thread::spawn(move || {
-                let _guard = guard;
-                let Some((program, args)) = automation.command.split_first() else {
-                    return;
-                };
-                let mut command = std::process::Command::new(program);
-                command.args(args);
-                command.env("HL_MUX_EVENT_JSON", event_json);
-                command.env("HL_MUX_EVENT_KIND", event_kind);
-                command.env("HL_MUX_AUTOMATION_ID", &automation_id);
-                if let Some(session) = event_session {
-                    command.env("HL_MUX_SESSION", session);
-                }
-                if let Some(window) = event_window {
-                    command.env("HL_MUX_WINDOW", window);
-                }
-                if let Some(pane) = event_pane {
-                    command.env("HL_MUX_PANE", pane);
-                }
-                let result = command.spawn().and_then(|mut child| child.wait());
-                if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
-                    match result {
-                        Ok(status) => {
-                            stored.last_exit_status = status.code();
-                            stored.last_error = None;
-                        }
-                        Err(error) => {
-                            stored.last_error = Some(error.to_string());
-                        }
+            if let Some(pane) = event_pane {
+                command.env("HL_MUX_PANE", pane);
+            }
+            let result = command.spawn().and_then(|mut child| child.wait());
+            if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
+                match result {
+                    Ok(status) => {
+                        stored.last_exit_status = status.code();
+                        stored.last_error = None;
+                    }
+                    Err(error) => {
+                        stored.last_error = Some(error.to_string());
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     fn status(&self) -> ServerStatus {
@@ -753,6 +821,7 @@ async fn handle_request(
             event,
             session,
             once,
+            every_secs,
             command,
         } => {
             if name.trim().is_empty() {
@@ -763,6 +832,9 @@ async fn handle_request(
             }
             if command.is_empty() {
                 bail!("automation command cannot be empty");
+            }
+            if every_secs == Some(0) {
+                bail!("automation interval must be positive");
             }
             let session = session
                 .map(|target| {
@@ -775,11 +847,18 @@ async fn handle_request(
                 event,
                 session,
                 once,
+                every_secs,
                 command,
                 runs: 0,
                 last_exit_status: None,
                 last_error: None,
             };
+            if let Some(seconds) = every_secs {
+                state.automation_schedule.lock().unwrap().insert(
+                    info.id.clone(),
+                    std::time::Instant::now() + std::time::Duration::from_secs(seconds),
+                );
+            }
             state
                 .automations
                 .write()
@@ -818,6 +897,11 @@ async fn handle_request(
                     0 => bail!("automation not found: {target}"),
                     1 => {
                         automations.remove(&matches[0]);
+                        state
+                            .automation_schedule
+                            .lock()
+                            .unwrap()
+                            .remove(&matches[0]);
                     }
                     _ => bail!("automation target is ambiguous: {target}"),
                 }

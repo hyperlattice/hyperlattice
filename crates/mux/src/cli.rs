@@ -256,11 +256,17 @@ pub enum AutomationCommand {
     Add {
         name: String,
         #[arg(long, short)]
-        event: String,
+        event: Option<String>,
         #[arg(long, short)]
         session: Option<String>,
         #[arg(long, help = "Remove the automation after its first match")]
         once: bool,
+        #[arg(
+            long,
+            value_name = "DURATION",
+            help = "Also run periodically, using a duration such as 30s or 5m"
+        )]
+        every: Option<String>,
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
@@ -781,6 +787,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             event,
             session,
             once,
+            every,
             mut command,
         } => {
             if command.first().is_some_and(|arg| arg == "--") {
@@ -789,12 +796,26 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             if command.is_empty() {
                 bail!("pass a command after the automation options");
             }
+            let every_secs = every
+                .as_deref()
+                .map(|value| {
+                    let milliseconds = parse_duration_ms(value)?;
+                    if milliseconds == 0 {
+                        bail!("automation interval must be positive");
+                    }
+                    Ok(milliseconds.div_ceil(1_000))
+                })
+                .transpose()?;
+            let event = event
+                .or_else(|| every_secs.map(|_| "automation_scheduled".into()))
+                .ok_or_else(|| eyre!("pass --event or --every"))?;
             let Response::Automation(automation) = client
                 .request(Request::AutomationAdd {
                     name,
                     event,
                     session,
                     once,
+                    every_secs,
                     command,
                 })
                 .await?
@@ -813,18 +834,23 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             if json {
                 println!("{}", serde_json::to_string_pretty(&automations)?);
             } else {
-                println!("NAME\tID\tEVENT\tRUNS\tLAST\tCOMMAND");
+                println!("NAME\tID\tEVENT\tEVERY\tRUNS\tLAST\tCOMMAND");
                 for automation in automations {
                     let last = automation
                         .last_error
                         .map(|error| format!("error: {error}"))
                         .or_else(|| automation.last_exit_status.map(|status| status.to_string()))
                         .unwrap_or_else(|| "-".into());
+                    let every = automation
+                        .every_secs
+                        .map(|seconds| format!("{seconds}s"))
+                        .unwrap_or_else(|| "-".into());
                     println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         automation.name,
                         automation.id,
                         automation.event,
+                        every,
                         automation.runs,
                         last,
                         automation.command.join(" ")
