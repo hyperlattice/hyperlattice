@@ -1,5 +1,6 @@
 use eyre::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +22,8 @@ pub struct Remote {
     pub path: String,
     pub identity: Option<PathBuf>,
     pub jump: Option<String>,
+    pub keepalive: Option<u16>,
+    pub control_persist: Option<u16>,
 }
 
 impl Remote {
@@ -112,6 +115,63 @@ fn remote_path(path: &str) -> String {
     }
 }
 
+fn control_reuse(remote: &Remote) -> Option<u16> {
+    if cfg!(windows) {
+        None
+    } else {
+        remote.control_persist
+    }
+}
+
+fn control_path(remote: &Remote) -> Option<PathBuf> {
+    let mut hash = Sha256::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    };
+    part(remote.host.as_bytes());
+    part(remote.user.as_deref().unwrap_or_default().as_bytes());
+    part(remote.port.unwrap_or_default().to_string().as_bytes());
+    part(remote.path.as_bytes());
+    part(
+        remote
+            .identity
+            .as_ref()
+            .map(|path| path.to_string_lossy())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    part(remote.jump.as_deref().unwrap_or_default().as_bytes());
+    part(remote.keepalive.unwrap_or_default().to_string().as_bytes());
+    part(
+        remote
+            .control_persist
+            .unwrap_or_default()
+            .to_string()
+            .as_bytes(),
+    );
+    let digest = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    dirs::home_dir().map(|home| {
+        home.join(".ssh")
+            .join(format!("hyperlattice-{}", &digest[..24]))
+    })
+}
+
+fn ensure_control_dir(remote: &Remote) {
+    if let Some(path) = control_path(remote).and_then(|path| path.parent().map(Path::to_owned)) {
+        let _ = std::fs::create_dir_all(&path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
 fn ssh_command(remote: &Remote) -> Command {
     ssh_command_with_options(remote, &[])
 }
@@ -128,12 +188,30 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
         command.arg("-J").arg(jump);
     }
     command.arg("-o").arg("BatchMode=yes");
+    if let Some(keepalive) = remote.keepalive {
+        command
+            .arg("-o")
+            .arg(format!("ServerAliveInterval={keepalive}"));
+    }
+    if let Some(persist) = control_reuse(remote) {
+        ensure_control_dir(remote);
+        command.arg("-o").arg("ControlMaster=auto");
+        command.arg("-o").arg(format!("ControlPersist={persist}"));
+        if let Some(path) = control_path(remote) {
+            command
+                .arg("-o")
+                .arg(format!("ControlPath={}", path.display()));
+        }
+    }
     command.args(options);
     command.arg(remote.destination());
     command
 }
 
 fn ssh_shell_string(remote: &Remote) -> String {
+    if control_reuse(remote).is_some() {
+        ensure_control_dir(remote);
+    }
     let mut parts = vec![SSH.to_owned(), "-o".into(), "BatchMode=yes".into()];
     if let Some(port) = remote.port {
         parts.push("-p".into());
@@ -146,6 +224,20 @@ fn ssh_shell_string(remote: &Remote) -> String {
     if let Some(jump) = &remote.jump {
         parts.push("-J".into());
         parts.push(jump.clone());
+    }
+    if let Some(keepalive) = remote.keepalive {
+        parts.push("-o".into());
+        parts.push(format!("ServerAliveInterval={keepalive}"));
+    }
+    if let Some(persist) = control_reuse(remote) {
+        parts.push("-o".into());
+        parts.push("ControlMaster=auto".into());
+        parts.push("-o".into());
+        parts.push(format!("ControlPersist={persist}"));
+        if let Some(path) = control_path(remote) {
+            parts.push("-o".into());
+            parts.push(format!("ControlPath={}", path.display()));
+        }
     }
     parts
         .into_iter()
@@ -406,13 +498,18 @@ pub fn tunnel(remote: &Remote, local: &[String], reverse: &[String]) -> Result<i
     if local.is_empty() && reverse.is_empty() {
         bail!("remote tunnel needs at least one --local or --remote forwarding rule");
     }
-    let mut command = ssh_command_with_options(remote, &["-N"]);
+    let mut foreground = remote.clone();
+    foreground.control_persist = None;
+    let mut options = vec!["-o", "ControlMaster=no", "-N"];
     for spec in local {
-        command.arg("-L").arg(spec);
+        options.push("-L");
+        options.push(spec);
     }
     for spec in reverse {
-        command.arg("-R").arg(spec);
+        options.push("-R");
+        options.push(spec);
     }
+    let mut command = ssh_command_with_options(&foreground, &options);
     run_status(&mut command, "ssh")
 }
 
@@ -442,7 +539,12 @@ fn compatible_platform(system: &str, arch: &str) -> bool {
     system == std::env::consts::OS && uname_arch(arch) == std::env::consts::ARCH
 }
 
-pub fn bootstrap(remote: &Remote) -> Result<i32> {
+pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
+    if let Some(script) = script
+        && !script.is_file()
+    {
+        bail!("bootstrap script {} does not exist", script.display());
+    }
     if !local_tool(RSYNC, "--version") {
         bail!("bootstrap needs rsync installed locally");
     }
@@ -483,7 +585,32 @@ pub fn bootstrap(remote: &Remote) -> Result<i32> {
     chmod.arg(format!(
         "chmod 755 {target} && {target} --version >/dev/null"
     ));
-    run_status(&mut chmod, "ssh")
+    let code = run_status(&mut chmod, "ssh")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    if let Some(script) = script {
+        let input = std::fs::File::open(script)?;
+        let mut setup = ssh_command(remote);
+        let script_command = format!(
+            concat!(
+                "root={}; ",
+                "tmp=$(mktemp \"${{TMPDIR:-/tmp}}/hyperlattice-setup.XXXXXX\") || exit 1; ",
+                "cat > \"${{tmp}}\" || {{ rm -f -- \"${{tmp}}\"; exit 1; }}; ",
+                "chmod 700 \"${{tmp}}\" || {{ rm -f -- \"${{tmp}}\"; exit 1; }}; ",
+                "cd \"${{root}}\" || {{ rm -f -- \"${{tmp}}\"; exit 1; }}; ",
+                "\"${{tmp}}\"; ",
+                "code=$?; ",
+                "rm -f -- \"${{tmp}}\"; ",
+                "exit $code"
+            ),
+            remote_path(&remote.path)
+        );
+        setup.arg(script_command);
+        setup.stdin(std::process::Stdio::from(input));
+        return run_status(&mut setup, "ssh");
+    }
+    Ok(code)
 }
 
 pub fn snapshot(remote: &Remote, output: &Path, force: bool, excludes: &[String]) -> Result<i32> {
@@ -525,6 +652,36 @@ pub fn snapshot(remote: &Remote, output: &Path, force: bool, excludes: &[String]
         let _ = std::fs::remove_file(output);
     }
     Ok(code)
+}
+
+pub fn restore(remote: &Remote, input: &Path) -> Result<i32> {
+    if !input.is_file() {
+        bail!("snapshot {} does not exist", input.display());
+    }
+    let mut mkdir = ssh_command(remote);
+    mkdir.arg(format!("mkdir -p {}", remote_path(&remote.path)));
+    let code = run_status(&mut mkdir, "ssh")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let file = std::fs::File::open(input)?;
+    let mut command = ssh_command(remote);
+    let script = format!(
+        concat!(
+            "root={}; ",
+            "staging=$(mktemp -d \"${{root}}.hyperlattice-restore.XXXXXX\") || exit 1; ",
+            "cp -a \"${{root}}/.\" \"${{staging}}/\" || {{ rm -rf -- \"${{staging}}\"; exit 1; }}; ",
+            "tar -xzpf - -C \"${{staging}}\" || {{ rm -rf -- \"${{staging}}\"; exit 1; }}; ",
+            "backup=\"${{staging}}.backup\"; ",
+            "mv -- \"${{root}}\" \"${{backup}}\" || {{ rm -rf -- \"${{staging}}\"; exit 1; }}; ",
+            "mv -- \"${{staging}}\" \"${{root}}\" || {{ mv -- \"${{backup}}\" \"${{root}}\"; exit 1; }}; ",
+            "rm -rf -- \"${{backup}}\""
+        ),
+        remote_path(&remote.path)
+    );
+    command.arg(script);
+    command.stdin(std::process::Stdio::from(file));
+    run_status(&mut command, "ssh")
 }
 
 pub fn shell(remote: &Remote) -> Result<i32> {
@@ -744,6 +901,8 @@ mod tests {
             path: "~/work/project".into(),
             identity: Some(PathBuf::from("/home/me/.ssh/builder")),
             jump: Some("bastion.example".into()),
+            keepalive: Some(30),
+            control_persist: Some(60),
         };
         add(dir.path(), "builder", remote.clone(), false).unwrap();
         assert_eq!(get(dir.path(), "builder").unwrap(), remote);
@@ -763,10 +922,19 @@ mod tests {
             path: "workspace".into(),
             identity: None,
             jump: Some("user@bastion.example".into()),
+            keepalive: Some(30),
+            control_persist: Some(60),
         };
         let shell = ssh_shell_string(&remote);
         assert!(shell.contains("'-J'"));
         assert!(shell.contains("'user@bastion.example'"));
+        assert!(shell.contains("'ServerAliveInterval=30'"));
+        assert!(shell.contains("'ControlMaster=auto'"));
+        assert!(shell.contains("'ControlPersist=60'"));
+
+        let mut other_key = remote.clone();
+        other_key.identity = Some(PathBuf::from("/home/me/.ssh/other"));
+        assert_ne!(control_path(&remote), control_path(&other_key));
     }
 
     #[test]
