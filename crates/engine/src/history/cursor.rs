@@ -42,13 +42,14 @@ fn read_sidecar(path: &Path) -> Option<SidecarMeta> {
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
     let bytes = text.trim().as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if pairs.is_empty() || !remainder.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        let hi = hex_nibble(hi)?;
+        let lo = hex_nibble(lo)?;
         out.push((hi << 4) | lo);
     }
     Some(out)
