@@ -77,11 +77,7 @@ fn lines(keymap: &Keymap) -> Vec<Line> {
         literal("Alt+1..9", "Jump to a chat by number"),
         bound("session.tree", "Ctrl+Shift+T", "Conversation tree"),
         Line::Section("Split screen"),
-        bound(
-            "terminal.toggle",
-            "Ctrl+T",
-            "Open or close a chat on the right",
-        ),
+        literal("/spawn", "Add a shell or agent pane"),
         bound("terminal.grid", "Ctrl+Shift+G", "Show a grid of chats"),
         bound("terminal.splitShell", "Ctrl+Alt+D", "Open a shell pane"),
         bound(
@@ -272,7 +268,7 @@ mod tests {
                 "{key} {what} is clipped\n{screen}"
             );
         }
-        for key in ["Ctrl+U", "Alt+G", "Ctrl+T", "Ctrl+Q"] {
+        for key in ["Ctrl+U", "Alt+G", "/spawn", "Ctrl+Q"] {
             assert!(screen.contains(key), "{key}");
         }
     }

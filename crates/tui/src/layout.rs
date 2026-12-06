@@ -358,6 +358,23 @@ impl<T: Copy + Eq> Splits<T> {
         }
     }
 
+    pub(crate) fn ids(&self, out: &mut Vec<T>) {
+        match self {
+            Self::Pane(id) => out.push(*id),
+            Self::Pair { first, second, .. } => {
+                first.ids(out);
+                second.ids(out);
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Pane(_) => 1,
+            Self::Pair { first, second, .. } => first.len() + second.len(),
+        }
+    }
+
     pub(crate) fn without(self, closed: T) -> Option<Self> {
         match self {
             Self::Pane(id) => (id != closed).then_some(Self::Pane(id)),
@@ -556,8 +573,8 @@ pub(crate) fn terminal_regions<T: Copy + Eq>(
 ) -> TerminalRegions<T> {
     let content = terminal_content_area(area, left_border);
     let mut regions = TerminalRegions {
-        panes: Vec::new(),
-        dividers: Vec::new(),
+        panes: Vec::with_capacity(splits.len()),
+        dividers: Vec::with_capacity(splits.len().saturating_sub(1)),
     };
     if !zoomed {
         let mut next = 0;

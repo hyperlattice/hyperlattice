@@ -123,6 +123,12 @@ impl Screen {
         self.grid().scrollback()
     }
 
+    /// Sets the maximum number of scrollback rows retained, discarding the
+    /// oldest rows when the new limit is lower.
+    pub fn set_scrollback_len(&mut self, rows: usize) {
+        self.grid_mut().set_scrollback_len(rows);
+    }
+
     /// Returns the text contents of the terminal.
     ///
     /// This will not include any formatting information, and will be in plain
