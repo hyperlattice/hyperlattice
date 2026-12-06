@@ -838,3 +838,88 @@ fn clipboard_failed_receive_does_not_import_partial_history() {
         String::from_utf8_lossy(&list.stdout)
     );
 }
+
+#[test]
+fn clipboard_sync_exchanges_incremental_history() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "local text"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let remote = dir.path().join("remote.jsonl");
+    std::fs::write(
+        &remote,
+        concat!(
+            r#"{"id":"remote-1","created_at":"2024-01-01T00:00:00Z","text":"remote text"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let payload = dir.path().join("sync-ssh-payload");
+    let log = dir.path().join("sync-ssh-log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in\n  *'clipboard import'*) cat > {} ;;\n  *'clipboard export'*) cat {} ;;\nesac\n",
+            log.display(),
+            payload.display(),
+            remote.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .arg("--config-dir")
+            .arg(dir.path().join("config"))
+            .arg("--data-dir")
+            .arg(dir.path().join("data"))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), path.to_string_lossy()),
+            )
+            .arg("clipboard")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["sync", "example.com"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("sent 1"), "{stdout}");
+    assert!(stdout.contains("received 1"), "{stdout}");
+    let sent = std::fs::read_to_string(&payload).unwrap();
+    assert!(sent.contains("local text"), "{sent}");
+    let list = clipboard(dir.path(), &["list"], None);
+    let list_stdout = String::from_utf8(list.stdout).unwrap();
+    assert!(list_stdout.contains("remote text"), "{list_stdout}");
+    assert!(dir.path().join("data/clipboard-sync-state.json").is_file());
+
+    let output = run(&["sync", "example.com"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("received 0"), "{stdout}");
+
+    let output = run(&["sync", "example.com"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("sent 0"), "{stdout}");
+    assert!(stdout.contains("received 0"), "{stdout}");
+
+    let invalid = run(&["sync", "example.com", "--watch", "--interval", "0"]);
+    assert_eq!(invalid.status.code(), Some(1));
+}

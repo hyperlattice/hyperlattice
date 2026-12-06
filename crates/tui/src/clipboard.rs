@@ -310,7 +310,14 @@ fn merge_imported_entries(
                 newest.max(source_synced_at)
             }),
         );
-        entry.ingested_at = Some(ingested_at);
+        let unchanged = by_id.get(&entry.id).is_some_and(|existing| {
+            existing.created_at == entry.created_at && existing.text == entry.text
+        });
+        if unchanged {
+            entry.ingested_at = by_id[&entry.id].ingested_at;
+        } else {
+            entry.ingested_at = Some(ingested_at);
+        }
         if replace {
             by_id.insert(entry.id.clone(), entry);
         } else {
