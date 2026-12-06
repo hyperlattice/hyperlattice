@@ -351,6 +351,8 @@ enum RemoteCommand {
         #[arg(long, help = "Exclude a tar pattern from the snapshot")]
         exclude: Vec<String>,
     },
+    #[command(about = "Restore a compressed snapshot into an SSH workspace")]
+    Restore { name: String, input: PathBuf },
     #[command(about = "Open an interactive shell in an SSH workspace")]
     Shell { name: String },
     #[command(about = "Check local and remote SSH workspace requirements")]
@@ -626,6 +628,14 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::snapshot(&item, &output, force, &exclude)?;
                     if code == 0 {
                         println!("Saved remote snapshot to {}", output.display());
+                    }
+                    std::process::exit(code);
+                }
+                RemoteCommand::Restore { name, input } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::restore(&item, &input)?;
+                    if code == 0 {
+                        println!("Restored remote snapshot from {}", input.display());
                     }
                     std::process::exit(code);
                 }

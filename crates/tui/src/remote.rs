@@ -527,6 +527,23 @@ pub fn snapshot(remote: &Remote, output: &Path, force: bool, excludes: &[String]
     Ok(code)
 }
 
+pub fn restore(remote: &Remote, input: &Path) -> Result<i32> {
+    if !input.is_file() {
+        bail!("snapshot {} does not exist", input.display());
+    }
+    let mut mkdir = ssh_command(remote);
+    mkdir.arg(format!("mkdir -p {}", remote_path(&remote.path)));
+    let code = run_status(&mut mkdir, "ssh")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let file = std::fs::File::open(input)?;
+    let mut command = ssh_command(remote);
+    command.arg(format!("tar -xzf - -C {}", remote_path(&remote.path)));
+    command.stdin(std::process::Stdio::from(file));
+    run_status(&mut command, "ssh")
+}
+
 pub fn shell(remote: &Remote) -> Result<i32> {
     let mut command = ssh_command_with_options(remote, &["-t"]);
     command.arg(format!(

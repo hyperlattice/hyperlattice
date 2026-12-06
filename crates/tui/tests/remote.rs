@@ -831,3 +831,59 @@ fn sync_transfer_controls_are_forwarded_to_rsync() {
             .contains("--bwlimit=512")
     );
 }
+
+#[test]
+fn restore_streams_a_local_tarball_into_the_remote_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("restore-log");
+    let capture = dir.path().join("captured-archive");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in *'tar -xzf'*) cat > {};; esac\n",
+            log.display(),
+            capture.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let input = dir.path().join("workspace.tar.gz");
+    std::fs::write(&input, "archive-bytes").unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "restore", "builder", input.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(std::fs::read_to_string(capture).unwrap(), "archive-bytes");
+    let ssh_log = std::fs::read_to_string(log).unwrap();
+    assert!(ssh_log.contains("mkdir -p 'cloud/project'"), "{ssh_log}");
+    assert!(
+        ssh_log.contains("tar -xzf - -C 'cloud/project'"),
+        "{ssh_log}"
+    );
+}
