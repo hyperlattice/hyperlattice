@@ -12,6 +12,7 @@ pub struct SnapshotPane {
     pub cursor_row: u16,
     pub cursor_col: u16,
     pub cursor_visible: bool,
+    pub input_locked: bool,
     pub rows: Vec<Bytes>,
 }
 
@@ -49,6 +50,7 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
         out.put_u16_le(pane.cursor_row);
         out.put_u16_le(pane.cursor_col);
         out.put_u8(u8::from(pane.cursor_visible));
+        out.put_u8(u8::from(pane.input_locked));
         out.put_u16_le(pane.rows.len() as u16);
         for row in &pane.rows {
             out.put_u32_le(row.len() as u32);
@@ -95,7 +97,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     let mut panes = Vec::with_capacity(pane_count);
     for _ in 0..pane_count {
         let id = take_string(&mut bytes)?.parse().ok()?;
-        if bytes.remaining() < 17 {
+        if bytes.remaining() < 18 {
             return None;
         }
         let rect = Rect {
@@ -113,6 +115,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         let cursor_row = bytes.get_u16_le();
         let cursor_col = bytes.get_u16_le();
         let cursor_visible = bytes.get_u8() != 0;
+        let input_locked = bytes.get_u8() != 0;
         if bytes.remaining() < 2 {
             return None;
         }
@@ -136,6 +139,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_row,
             cursor_col,
             cursor_visible,
+            input_locked,
             rows,
         });
     }
@@ -551,6 +555,7 @@ mod tests {
             cursor_row: 3,
             cursor_col: 4,
             cursor_visible: true,
+            input_locked: false,
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {

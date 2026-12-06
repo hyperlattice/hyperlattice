@@ -511,6 +511,7 @@ pub struct PaneInfo {
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub title: Option<String>,
+    pub input_locked: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

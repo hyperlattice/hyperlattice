@@ -149,6 +149,11 @@ pub enum Request {
         session: Option<String>,
         position: usize,
     },
+    SetPaneInputLock {
+        pane: Option<String>,
+        session: Option<String>,
+        locked: bool,
+    },
     Input {
         pane: String,
         session: Option<String>,
