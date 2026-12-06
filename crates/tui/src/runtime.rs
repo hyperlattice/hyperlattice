@@ -536,7 +536,16 @@ async fn event_loop(
                     });
                     None
                 }
-                Effect::CopyText(text) => clipboard::copy_text(&text).err(),
+                Effect::CopyText(text) => {
+                    let history_error = clipboard::record_text(&paths.data, &text)
+                        .err()
+                        .map(|error| format!("Could not save clipboard history: {error}"));
+                    let clipboard_error = clipboard::copy_text(&text).err();
+                    [history_error, clipboard_error]
+                        .into_iter()
+                        .flatten()
+                        .reduce(|all, next| format!("{all} {next}"))
+                }
                 Effect::ReadClipboard => match clipboard::read() {
                     Ok(clip) => {
                         let _ = actions.send(Action::Clipboard(clip));
@@ -574,6 +583,15 @@ async fn event_loop(
                         };
                         let _ =
                             actions.send(Action::Composer(composer::Msg::Files { session, paths }));
+                    });
+                    None
+                }
+                Effect::LoadClipboardHistory => {
+                    let actions = actions.clone();
+                    let path = clipboard::history_path(&paths.data);
+                    tokio::task::spawn_blocking(move || {
+                        let entries = clipboard::load_history(&path);
+                        let _ = actions.send(Action::ClipboardHistoryLoaded(entries));
                     });
                     None
                 }

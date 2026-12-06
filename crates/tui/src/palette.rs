@@ -1032,12 +1032,7 @@ mod tests {
     fn reopening_the_palette_reflects_new_use_and_session_changes() {
         let mut state = booted(100, 30);
         assert!(first_result(&mut state, "").contains("Quit Hyperlattice"));
-        press(&mut state, "ctrl+p");
-        let _ = render(&state);
-        press(&mut state, "down");
-        press(&mut state, "down");
-        press(&mut state, "enter");
-        press(&mut state, "esc");
+        run_from_palette(&mut state, VERSION);
         assert!(first_result(&mut state, "").contains(VERSION));
 
         let session = state.model.sessions().next().unwrap().id;

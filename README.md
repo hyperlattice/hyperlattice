@@ -180,6 +180,23 @@ hyperlattice import-settings settings.json
 
 The export contains keybindings, preferences, themes and cached agent options; it never includes account profiles or credentials. Existing files are not replaced unless you pass `--force`.
 
+## Shared clipboard history
+
+Text copied anywhere in Hyperlattice is also kept in a bounded local history shared by every Hyperlattice window, chat pane, terminal pane and CLI invocation on the machine. The history retains at most 200 entries and 16 MiB of text; individual entries over 1 MiB are not retained. Type `/clipboard` to search that history and paste an older entry into the focused composer or terminal.
+
+The same store is scriptable without opening the interface:
+
+```sh
+hyperlattice clipboard copy "text to keep"
+printf 'build output' | hyperlattice clipboard copy
+hyperlattice clipboard list
+hyperlattice clipboard list --json --limit 20
+hyperlattice clipboard paste --index 2
+hyperlattice clipboard clear
+```
+
+`clipboard copy` also mirrors text to the operating-system clipboard when one is available. `clipboard paste` prints the exact stored text, so it works in pipes and on machines without a desktop clipboard; add `--system` to mirror it back to the operating-system clipboard. Entries are numbered newest first.
+
 ## Connect usage accounts
 
 Hyperlattice has five built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt and Claude Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir`, `--home`, `HYPERLATTICE_DATA_DIR` or `HYPERLATTICE_HOME` starts with separate profiles.

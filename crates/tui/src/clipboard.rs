@@ -1,10 +1,108 @@
+use chrono::{DateTime, Utc};
 use hl_core::Attachment;
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+pub const HISTORY_LIMIT: usize = 200;
+pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_HISTORY_ENTRY_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Clip {
     Text(String),
     Image(Attachment),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardEntry {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub text: String,
+}
+
+pub fn history_path(data: &Path) -> PathBuf {
+    data.join("clipboard-history.jsonl")
+}
+
+pub fn load_history(path: &Path) -> Vec<ClipboardEntry> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .collect()
+}
+
+pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, String> {
+    if text.is_empty() || text.len() > MAX_HISTORY_ENTRY_BYTES {
+        return Ok(None);
+    }
+    let path = history_path(data);
+    let mut entries = load_history(&path);
+    if entries.last().is_some_and(|entry| entry.text == text) {
+        return Ok(None);
+    }
+    let entry = ClipboardEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        created_at: Utc::now(),
+        text: text.to_owned(),
+    };
+    entries.push(entry.clone());
+    if entries.len() > HISTORY_LIMIT
+        || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
+    {
+        while entries.len() > HISTORY_LIMIT
+            || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
+        {
+            entries.remove(0);
+        }
+        write_history(&path, &entries)?;
+    } else {
+        append_history(&path, &entry)?;
+    }
+    Ok(Some(entry))
+}
+
+fn append_history(path: &Path, entry: &ClipboardEntry) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "clipboard history path has no parent".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut bytes = serde_json::to_vec(entry).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_data())
+        .map_err(|error| error.to_string())
+}
+
+fn write_history(path: &Path, entries: &[ClipboardEntry]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "clipboard history path has no parent".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    for entry in entries {
+        serde_json::to_writer(&mut temporary, entry).map_err(|error| error.to_string())?;
+        temporary
+            .write_all(b"\n")
+            .map_err(|error| error.to_string())?;
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    temporary.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 pub fn read() -> Result<Clip, String> {
@@ -32,4 +130,45 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_deduplicates_bounds_and_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert!(record_text(data, "first").unwrap().is_some());
+        assert!(record_text(data, "first").unwrap().is_none());
+        assert!(record_text(data, "second").unwrap().is_some());
+        let entries = load_history(&history_path(data));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "first");
+        assert_eq!(entries[1].text, "second");
+    }
+
+    #[test]
+    fn history_keeps_only_the_newest_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..HISTORY_LIMIT + 5 {
+            record_text(dir.path(), &format!("entry {index}")).unwrap();
+        }
+        let entries = load_history(&history_path(dir.path()));
+        assert_eq!(entries.len(), HISTORY_LIMIT);
+        assert_eq!(entries.first().unwrap().text, "entry 5");
+        assert_eq!(
+            entries.last().unwrap().text,
+            format!("entry {}", HISTORY_LIMIT + 4)
+        );
+    }
+
+    #[test]
+    fn malformed_history_lines_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = history_path(dir.path());
+        std::fs::write(&path, "not json\n").unwrap();
+        assert!(load_history(&path).is_empty());
+    }
 }
