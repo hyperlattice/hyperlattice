@@ -3,7 +3,7 @@ use crate::render::{Snapshot, decode_snapshot};
 use crate::wire::{Request, Response, SpawnRequest};
 use crossterm::event::{
     DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyCode,
-    KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
@@ -109,6 +109,9 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
             key = events.next() => {
                 match key {
                     Some(Ok(Event::Key(key))) => {
+                        if key.kind == KeyEventKind::Release {
+                            continue;
+                        }
                         if pane_picker {
                             pane_picker = false;
                             if let Some(pane) = latest.as_ref().and_then(|snapshot| pane_pick(snapshot, key)) {
