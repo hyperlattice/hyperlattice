@@ -64,6 +64,7 @@ pub enum CompressedText {
     Compressed {
         data: Arc<Vec<u8>>,
         uncompressed_len: usize,
+        text_cache: Arc<std::sync::OnceLock<String>>,
     },
 }
 
@@ -88,6 +89,7 @@ impl CompressedText {
         Self::Compressed {
             data: Arc::new(compressed),
             uncompressed_len: text.len(),
+            text_cache: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -97,16 +99,16 @@ impl CompressedText {
             Self::Compressed {
                 data,
                 uncompressed_len,
-            } => {
-                let text = miniz_oxide::inflate::decompress_to_vec_with_limit(
+                text_cache,
+            } => Cow::Borrowed(text_cache.get_or_init(|| {
+                miniz_oxide::inflate::decompress_to_vec_with_limit(
                     data,
                     uncompressed_len.saturating_add(1),
                 )
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default();
-                Cow::Owned(text)
-            }
+                .unwrap_or_default()
+            })),
         }
     }
 
@@ -136,10 +138,12 @@ impl PartialEq for CompressedText {
                 Self::Compressed {
                     data: left_data,
                     uncompressed_len: left_len,
+                    ..
                 },
                 Self::Compressed {
                     data: right_data,
                     uncompressed_len: right_len,
+                    ..
                 },
             ) => left_len == right_len && left_data == right_data,
             _ => self.text() == other.text(),
