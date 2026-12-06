@@ -2,7 +2,7 @@ use crate::model::{
     CaptureFormat, CommandSpec, Event, PaneId, PaneInfo, SessionId, SessionInfo, SessionInspection,
     SplitDirection, WindowId, WindowInfo,
 };
-use bytes::{Buf as _, Bytes};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -341,10 +341,9 @@ where
     };
     let len = u32::try_from(payload.len() + 1)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    let mut header = Vec::with_capacity(5);
-    header.extend_from_slice(&len.to_le_bytes());
-    header.push(kind);
-    let mut framed = Bytes::from(header).chain(payload);
+    let len = len.to_le_bytes();
+    let header = [len[0], len[1], len[2], len[3], kind];
+    let mut framed = bytes::Buf::chain(&header[..], payload);
     writer.write_all_buf(&mut framed).await?;
     writer.flush().await
 }
