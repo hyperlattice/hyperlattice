@@ -446,7 +446,7 @@ enum RemoteCommand {
     #[command(about = "Provision and manage Multipass cloud VMs")]
     Vm {
         #[command(subcommand)]
-        command: RemoteVmCommand,
+        command: Box<RemoteVmCommand>,
     },
 }
 
@@ -503,6 +503,75 @@ enum RemoteVmCommand {
         #[arg(long, help = "Attach the VM to the host network bridge")]
         bridged: bool,
     },
+
+    #[command(about = "Run a command in a disposable Multipass VM")]
+    Run {
+        #[arg(
+            long,
+            help = "VM/workspace base name (a unique suffix is always added)"
+        )]
+        name: Option<String>,
+        #[arg(long, help = "Multipass image name or alias")]
+        image: Option<String>,
+        #[arg(long, help = "Read VM defaults from a TOML spec file")]
+        spec: Option<PathBuf>,
+        #[arg(long, help = "Number of virtual CPUs")]
+        cpus: Option<u16>,
+        #[arg(long, help = "VM memory size such as 2G")]
+        memory: Option<String>,
+        #[arg(long, help = "VM disk size such as 10G")]
+        disk: Option<String>,
+        #[arg(long, help = "SSH private key to authorize in the VM")]
+        identity: Option<PathBuf>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, help = "Seconds to wait for VM SSH readiness")]
+        create_timeout: Option<u64>,
+        #[arg(long, help = "Number of disposable VMs to run across")]
+        count: Option<u8>,
+        #[arg(long, help = "Maximum number of VMs to provision or use at once")]
+        jobs: Option<u8>,
+        #[arg(long, help = "Install Hyperlattice in the VM before running")]
+        bootstrap: bool,
+        #[arg(long, help = "Run a local setup script after bootstrapping")]
+        script: Option<PathBuf>,
+        #[arg(long, help = "Forward the local SSH agent to this trusted VM")]
+        forward_agent: bool,
+        #[arg(long, help = "Install an apt package through cloud-init")]
+        package: Vec<String>,
+        #[arg(long, help = "Add a Multipass network specification")]
+        network: Vec<String>,
+        #[arg(long, help = "Attach the VM to the host network bridge")]
+        bridged: bool,
+        #[arg(long, default_value = ".")]
+        local: PathBuf,
+        #[arg(long, help = "Sync the local folder before running")]
+        sync: bool,
+        #[arg(long, help = "Delete remote files missing locally when syncing")]
+        delete: bool,
+        #[arg(long, help = "Additional rsync exclude pattern when syncing")]
+        exclude: Vec<String>,
+        #[arg(long, help = "Sync the remote workspace back after running")]
+        download: bool,
+        #[arg(long, help = "Set a remote environment variable as NAME=value")]
+        env: Vec<String>,
+        #[arg(
+            long = "env-file",
+            help = "Read remote environment variables from a KEY=VALUE file"
+        )]
+        env_file: Vec<PathBuf>,
+        #[arg(long, help = "Maximum remote command runtime in seconds")]
+        timeout: Option<u64>,
+        #[arg(
+            long,
+            help = "Run a Hyperlattice agent prompt; trailing arguments become exec options"
+        )]
+        agent: Option<String>,
+        #[arg(long, help = "Purge deleted Multipass VMs after cleanup")]
+        purge: bool,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     #[command(about = "Clone a stopped registered VM into a new cloud workspace")]
     Clone {
         source: String,
@@ -548,6 +617,12 @@ enum RemoteVmCommand {
         timeout: u64,
         #[arg(long, help = "Only wait for SSH, not first-boot cloud-init completion")]
         skip_cloud_init: bool,
+        #[arg(
+            long,
+            default_value_t = 4,
+            help = "Maximum number of VMs to wait for at once"
+        )]
+        jobs: u8,
         #[arg(long)]
         json: bool,
     },
@@ -668,9 +743,11 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Remote { command }) => {
             let preview = matches!(
                 &command,
-                RemoteCommand::Vm {
-                    command: RemoteVmCommand::Create { dry_run: true, .. }
-                }
+                RemoteCommand::Vm { command }
+                    if matches!(
+                        command.as_ref(),
+                        RemoteVmCommand::Create { dry_run: true, .. }
+                    )
             );
             let paths = if preview {
                 Paths::select(args.config_dir, args.data_dir, args.home)?
@@ -679,10 +756,154 @@ async fn run_cli(args: Args) -> Result<()> {
             };
             match command {
                 RemoteCommand::Vm { command } => {
-                    match command {
+                    match *command {
                         RemoteVmCommand::InitSpec { path, force } => {
                             remote_vm::write_spec(&path, force)?;
                             println!("Wrote VM spec {}", path.display());
+                        }
+                        RemoteVmCommand::Run {
+                            name,
+                            image,
+                            spec,
+                            cpus,
+                            memory,
+                            disk,
+                            identity,
+                            path,
+                            create_timeout,
+                            count,
+                            jobs,
+                            bootstrap,
+                            script,
+                            forward_agent,
+                            package,
+                            network,
+                            bridged,
+                            local,
+                            sync,
+                            delete,
+                            exclude,
+                            download,
+                            env,
+                            env_file,
+                            timeout,
+                            agent,
+                            purge,
+                            command,
+                        } => {
+                            if timeout == Some(0) {
+                                bail!("--timeout must be at least 1 second");
+                            }
+                            if agent.is_none() && command.is_empty() {
+                                bail!("remote vm run needs a command after --");
+                            }
+                            let spec = spec
+                                .as_deref()
+                                .map(remote_vm::load_spec)
+                                .transpose()?
+                                .unwrap_or_default();
+                            let mut packages = spec.packages;
+                            packages.extend(package);
+                            if agent.is_some() {
+                                for required in ["curl", "npm"] {
+                                    if !packages.iter().any(|item| item == required) {
+                                        packages.push(required.into());
+                                    }
+                                }
+                            }
+                            let mut networks = spec.networks;
+                            networks.extend(network);
+                            let id = uuid::Uuid::new_v4().simple().to_string();
+                            let base = name.unwrap_or_else(|| "hl-job".into());
+                            let name = format!("{base}-{}", &id[..12]);
+                            let options = remote_vm::CreateOptions {
+                                name,
+                                image: image.or(spec.image).unwrap_or_else(|| "lts".into()),
+                                cpus: cpus.or(spec.cpus),
+                                memory: memory.or(spec.memory),
+                                disk: disk.or(spec.disk),
+                                identity: identity.or(spec.identity),
+                                workspace_path: path
+                                    .or(spec.workspace_path)
+                                    .unwrap_or_else(|| "hyperlattice-workspace".into()),
+                                bootstrap: bootstrap
+                                    || spec.bootstrap.unwrap_or(false)
+                                    || agent.is_some(),
+                                bootstrap_script: script.or(spec.bootstrap_script),
+                                forward_agent: remote_vm::resolve_forward_agent(
+                                    forward_agent,
+                                    spec.forward_agent,
+                                )?,
+                                packages,
+                                networks,
+                                bridged: bridged || spec.bridged.unwrap_or(false),
+                                force: false,
+                                reuse: false,
+                                timeout_seconds: create_timeout
+                                    .or(spec.timeout_seconds)
+                                    .unwrap_or(90),
+                            };
+                            let count = count.or(spec.count).unwrap_or(1);
+                            let jobs = jobs.or(spec.jobs).unwrap_or(4);
+                            if count == 0 {
+                                bail!("--count must be at least 1");
+                            }
+                            if jobs == 0 {
+                                bail!("--jobs must be at least 1");
+                            }
+                            if count > 1 && download {
+                                bail!(
+                                    "--download is not supported when running across multiple VMs"
+                                );
+                            }
+                            let env = load_remote_env(&env_file, env)?;
+                            let run_options = remote::RunOptions {
+                                local: Some(&local),
+                                sync_first: sync,
+                                download_back: download,
+                                delete,
+                                excludes: &exclude,
+                                env: &env,
+                                timeout_seconds: timeout,
+                            };
+                            let code = if count > 1 {
+                                if let Some(prompt) = agent.as_deref() {
+                                    remote_vm::agent_ephemeral_fleet(
+                                        &paths.config,
+                                        &options,
+                                        remote_vm::EphemeralFleetConfig { count, jobs, purge },
+                                        run_options,
+                                        prompt,
+                                        &command,
+                                    )?
+                                } else {
+                                    remote_vm::run_ephemeral_fleet(
+                                        &paths.config,
+                                        &options,
+                                        remote_vm::EphemeralFleetConfig { count, jobs, purge },
+                                        run_options,
+                                        &command,
+                                    )?
+                                }
+                            } else if let Some(prompt) = agent.as_deref() {
+                                remote_vm::agent_ephemeral(
+                                    &paths.config,
+                                    &options,
+                                    run_options,
+                                    purge,
+                                    prompt,
+                                    &command,
+                                )?
+                            } else {
+                                remote_vm::run_ephemeral(
+                                    &paths.config,
+                                    &options,
+                                    run_options,
+                                    purge,
+                                    &command,
+                                )?
+                            };
+                            std::process::exit(code);
                         }
                         RemoteVmCommand::Create {
                             name,
@@ -811,25 +1032,45 @@ async fn run_cli(args: Args) -> Result<()> {
                             names,
                             timeout,
                             skip_cloud_init,
+                            jobs,
                             json,
                         } => {
-                            for (index, name) in names.iter().enumerate() {
-                                let info = remote_vm::wait(
-                                    &paths.config,
-                                    name,
-                                    timeout,
-                                    !skip_cloud_init,
-                                )?;
-                                if json {
-                                    println!("{}", serde_json::to_string(&info)?);
-                                } else {
-                                    if index > 0 {
-                                        println!();
+                            let results = remote_vm::wait_many(
+                                &paths.config,
+                                &names,
+                                timeout,
+                                !skip_cloud_init,
+                                jobs,
+                            )?;
+                            let mut errors = Vec::new();
+                            let mut printed = 0;
+                            for result in results {
+                                match result {
+                                    Ok(info) => {
+                                        if json {
+                                            println!("{}", serde_json::to_string(&info)?);
+                                        } else {
+                                            if printed > 0 {
+                                                println!();
+                                            }
+                                            println!("name\t{}", info.name);
+                                            println!("state\t{}", info.state);
+                                            println!("ipv4\t{}", info.ipv4.join(","));
+                                        }
+                                        printed += 1;
                                     }
-                                    println!("name\t{}", info.name);
-                                    println!("state\t{}", info.state);
-                                    println!("ipv4\t{}", info.ipv4.join(","));
+                                    Err(error) => errors.push(error),
                                 }
+                            }
+                            if errors.len() == 1 {
+                                return Err(errors.remove(0));
+                            }
+                            if !errors.is_empty() {
+                                let first = errors.remove(0);
+                                bail!(
+                                    "{} VMs failed to become ready; first error: {first}",
+                                    errors.len() + 1
+                                );
                             }
                         }
                         RemoteVmCommand::Mount {
@@ -2981,6 +3222,93 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+    }
+
+    #[test]
+    fn disposable_vm_run_cli_parses_command_and_options() {
+        let args = Args::try_parse_from([
+            "hyperlattice",
+            "remote",
+            "vm",
+            "run",
+            "--name",
+            "builder-job",
+            "--sync",
+            "--download",
+            "--timeout",
+            "30",
+            "--",
+            "cargo",
+            "test",
+        ])
+        .unwrap();
+        let Some(CliCommand::Remote {
+            command: RemoteCommand::Vm {
+                command: vm_command,
+            },
+        }) = args.command
+        else {
+            panic!("expected remote vm command");
+        };
+        let RemoteVmCommand::Run {
+            name,
+            sync,
+            download,
+            timeout,
+            command,
+            ..
+        } = *vm_command
+        else {
+            panic!("expected remote vm run command");
+        };
+        assert_eq!(name.as_deref(), Some("builder-job"));
+        assert!(sync);
+        assert!(download);
+        assert_eq!(timeout, Some(30));
+        assert_eq!(command, ["cargo", "test"]);
+    }
+
+    #[test]
+    fn disposable_vm_agent_cli_accepts_exec_arguments() {
+        let args = Args::try_parse_from([
+            "hyperlattice",
+            "remote",
+            "vm",
+            "run",
+            "--agent",
+            "repair the test failure",
+            "--sync",
+            "--count",
+            "2",
+            "--jobs",
+            "2",
+            "--",
+            "--permission",
+            "auto",
+        ])
+        .unwrap();
+        let Some(CliCommand::Remote {
+            command: RemoteCommand::Vm {
+                command: vm_command,
+            },
+        }) = args.command
+        else {
+            panic!("expected remote vm command");
+        };
+        let RemoteVmCommand::Run {
+            agent,
+            count,
+            jobs,
+            command,
+            ..
+        } = *vm_command
+        else {
+            panic!("expected remote vm run command");
+        };
+        assert_eq!(agent.as_deref(), Some("repair the test failure"));
+        assert_eq!(count, Some(2));
+        assert_eq!(jobs, Some(2));
+        assert_eq!(command, ["--permission", "auto"]);
     }
 
     #[test]
