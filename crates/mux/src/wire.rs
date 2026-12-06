@@ -217,6 +217,8 @@ pub struct CaptureResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub pid: u32,
     pub endpoint: String,
     pub sessions: usize,
