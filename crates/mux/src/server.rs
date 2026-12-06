@@ -312,6 +312,7 @@ struct Inner {
 
 pub struct ServerState {
     inner: RwLock<Inner>,
+    automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     endpoint: String,
@@ -334,6 +335,7 @@ impl ServerState {
                 panes: HashMap::new(),
                 tombstones: HashMap::new(),
             }),
+            automations: Arc::new(RwLock::new(HashMap::new())),
             events,
             shutdown: Arc::new(Notify::new()),
             endpoint,
@@ -356,7 +358,75 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
-        let _ = self.events.send(event);
+        let _ = self.events.send(event.clone());
+        self.run_automations(&event);
+    }
+
+    fn automation_session_matches(&self, filter: &str, session: Option<&SessionId>) -> bool {
+        session.is_some_and(|session| matches_id(session.as_str(), filter))
+    }
+
+    fn run_automations(&self, event: &Event) {
+        let matches: Vec<crate::wire::AutomationInfo> = self
+            .automations
+            .read()
+            .unwrap()
+            .values()
+            .filter(|automation| {
+                (automation.event == "*" || automation.event == event.kind)
+                    && automation.session.as_ref().is_none_or(|filter| {
+                        self.automation_session_matches(filter, event.session.as_ref())
+                    })
+            })
+            .cloned()
+            .collect();
+        for mut automation in matches {
+            if automation.once {
+                self.automations.write().unwrap().remove(&automation.id);
+            }
+            automation.runs += 1;
+            if let Some(stored) = self.automations.write().unwrap().get_mut(&automation.id) {
+                stored.runs = automation.runs;
+            }
+            let automation_id = automation.id.clone();
+            let automations = Arc::clone(&self.automations);
+            let event_json = serde_json::to_string(event).unwrap_or_default();
+            let event_kind = event.kind.clone();
+            let event_session = event.session.as_ref().map(ToString::to_string);
+            let event_window = event.window.as_ref().map(ToString::to_string);
+            let event_pane = event.pane.as_ref().map(ToString::to_string);
+            std::thread::spawn(move || {
+                let Some((program, args)) = automation.command.split_first() else {
+                    return;
+                };
+                let mut command = std::process::Command::new(program);
+                command.args(args);
+                command.env("HL_MUX_EVENT_JSON", event_json);
+                command.env("HL_MUX_EVENT_KIND", event_kind);
+                command.env("HL_MUX_AUTOMATION_ID", &automation_id);
+                if let Some(session) = event_session {
+                    command.env("HL_MUX_SESSION", session);
+                }
+                if let Some(window) = event_window {
+                    command.env("HL_MUX_WINDOW", window);
+                }
+                if let Some(pane) = event_pane {
+                    command.env("HL_MUX_PANE", pane);
+                }
+                let result = command.spawn().and_then(|mut child| child.wait());
+                if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
+                    match result {
+                        Ok(status) => {
+                            stored.last_exit_status = status.code();
+                            stored.last_error = None;
+                        }
+                        Err(error) => {
+                            stored.last_error = Some(error.to_string());
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn status(&self) -> ServerStatus {
@@ -604,6 +674,81 @@ async fn handle_request(
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
+        }
+        Request::AutomationAdd {
+            name,
+            event,
+            session,
+            once,
+            command,
+        } => {
+            if name.trim().is_empty() {
+                bail!("automation name cannot be empty");
+            }
+            if event.trim().is_empty() {
+                bail!("automation event cannot be empty");
+            }
+            if command.is_empty() {
+                bail!("automation command cannot be empty");
+            }
+            let session = session
+                .map(|target| {
+                    resolve_session(&state, Some(&target)).map(|session| session.to_string())
+                })
+                .transpose()?;
+            let info = crate::wire::AutomationInfo {
+                id: format!("automation:{}", Uuid::new_v4()),
+                name,
+                event,
+                session,
+                once,
+                command,
+                runs: 0,
+                last_exit_status: None,
+                last_error: None,
+            };
+            state
+                .automations
+                .write()
+                .unwrap()
+                .insert(info.id.clone(), info.clone());
+            Ok(Response::Automation(info))
+        }
+        Request::AutomationList => {
+            let mut automations: Vec<_> = state
+                .automations
+                .read()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            Ok(Response::Automations(automations))
+        }
+        Request::AutomationRemove { targets } => {
+            if targets.is_empty() {
+                bail!("pass at least one automation id or name");
+            }
+            let mut automations = state.automations.write().unwrap();
+            for target in targets {
+                let matches: Vec<String> = automations
+                    .values()
+                    .filter(|automation| {
+                        automation.id == target
+                            || automation.name == target
+                            || automation.id.ends_with(&target)
+                    })
+                    .map(|automation| automation.id.clone())
+                    .collect();
+                match matches.len() {
+                    0 => bail!("automation not found: {target}"),
+                    1 => {
+                        automations.remove(&matches[0]);
+                    }
+                    _ => bail!("automation target is ambiguous: {target}"),
+                }
+            }
+            Ok(Response::Done)
         }
     }
 }

@@ -158,6 +158,17 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    AutomationAdd {
+        name: String,
+        event: String,
+        session: Option<String>,
+        once: bool,
+        command: Vec<String>,
+    },
+    AutomationList,
+    AutomationRemove {
+        targets: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,6 +218,19 @@ pub struct CaptureResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomationInfo {
+    pub id: String,
+    pub name: String,
+    pub event: String,
+    pub session: Option<String>,
+    pub once: bool,
+    pub command: Vec<String>,
+    pub runs: u64,
+    pub last_exit_status: Option<i32>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     pub pid: u32,
@@ -247,6 +271,8 @@ pub enum Response {
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,
+    Automation(AutomationInfo),
+    Automations(Vec<AutomationInfo>),
     Done,
 }
 

@@ -205,3 +205,83 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn server_automation_runs_for_matching_events() {
+    let (temp, client) = server_client().await;
+    let output = temp.path().join("automation.out");
+    let script = format!(
+        "printf '%s:%s' \"$HL_MUX_EVENT_KIND\" \"$HL_MUX_SESSION\" > '{}'",
+        output.display()
+    );
+    let Response::Automation(automation) = client
+        .request(Request::AutomationAdd {
+            name: "write-event".into(),
+            event: "session_created".into(),
+            session: None,
+            once: false,
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(automation.name, "write-event");
+
+    client
+        .request(Request::NewSession {
+            label: Some("automation-target".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&output)
+            && text.starts_with("session_created:session:")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation did not write its output"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let automation = automations
+            .iter()
+            .find(|automation| automation.name == "write-event");
+        if let Some(automation) = automation
+            && automation.runs == 1
+            && automation.last_exit_status == Some(0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation stats did not update: {automations:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    client
+        .request(Request::AutomationRemove {
+            targets: vec!["write-event".into()],
+        })
+        .await
+        .unwrap();
+    let Response::Automations(automations) = client.request(Request::AutomationList).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(automations.is_empty());
+}
