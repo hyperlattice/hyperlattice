@@ -85,7 +85,7 @@ fn explicit_bearer_token_regex() -> &'static regex::Regex {
     static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     REGEX.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)\b(authorization\s*:\s*bearer\s+|bearer\s*[:=]\s*)([A-Za-z0-9._~+/=-]{8,})",
+            r#"(?i)\b(authorization\\?"?\s*:\s*\\?"?\s*bearer\s+|bearer\s*[:=]\s*)([A-Za-z0-9._~+/=-]{8,})"#,
         )
         .expect("explicit bearer token regex compiles")
     })
@@ -95,7 +95,7 @@ fn quoted_double_secret_assignment_regex() -> &'static regex::Regex {
     static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     REGEX.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\b\\?"?\s*[:=]\s*\\?")([^"\\]*(?:\\.[^"\\]*)*)(\\?")"#,
+            r#"(?i)(\b[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)[A-Za-z0-9_-]*\\?"?\s*[:=]\s*\\?")([^"\\]*(?:\\.[^"\\]*)*)(\\?")"#,
         )
         .expect("quoted secret assignment regex compiles")
     })
@@ -105,7 +105,7 @@ fn quoted_single_secret_assignment_regex() -> &'static regex::Regex {
     static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     REGEX.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\b\\?'?\s*[:=]\s*\\?')([^'\\]*(?:\\.[^'\\]*)*)(\\?')"#,
+            r#"(?i)(\b[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)[A-Za-z0-9_-]*\\?'?\s*[:=]\s*\\?')([^'\\]*(?:\\.[^'\\]*)*)(\\?')"#,
         )
         .expect("quoted secret assignment regex compiles")
     })
@@ -115,7 +115,7 @@ fn unquoted_secret_assignment_regex() -> &'static regex::Regex {
     static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     REGEX.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\b\\?["']?\s*[:=]\s*)([^\s,}\]"']{8,})"#,
+            r#"(?i)(\b[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)[A-Za-z0-9_-]*\\?["']?\s*[:=]\s*)([^\s,}\]"']{8,})"#,
         )
         .expect("unquoted secret assignment regex compiles")
     })
@@ -434,6 +434,10 @@ mod tests {
                 "abcdef1234567890abcd",
             ),
             ("Authorization: Bearer short123", "short123"),
+            (r#"{\"Authorization\":\"Bearer short123\"}"#, "short123"),
+            ("AWS_SECRET_ACCESS_KEY=abc123xyz", "abc123xyz"),
+            ("DB_PASSWORD=abc123xyz", "abc123xyz"),
+            ("AWS_SECRET_ACCESS_KEY=\"abc123xyz\"", "abc123xyz"),
         ] {
             let redacted = super::redact_secrets(input);
             assert!(!redacted.contains(secret), "{input} -> {redacted}");

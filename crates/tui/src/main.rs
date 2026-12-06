@@ -1239,7 +1239,11 @@ async fn run_cli(args: Args) -> Result<()> {
                 if json {
                     let row = serde_json::json!({
                         "session": meta.id,
-                        "title": meta.title,
+                        "title": if redact {
+                            export::redact_secrets(&meta.title)
+                        } else {
+                            meta.title.clone()
+                        },
                         "path": path,
                         "format": format.name(),
                         "bytes": bytes,
