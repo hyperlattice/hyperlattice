@@ -1,22 +1,15 @@
 use crate::model::{
     CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
-    SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo, even_layout, WindowLayoutPreset,
-    layout_rects,
+    SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo,
+    WindowLayoutPreset, even_layout, layout_rects,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
-    Request, RequestEnvelope, Response, ResponseEnvelope, ServerStatus, WaitResult,
-};
-use crate::wire::{
-    self, AttachAccept, CreatedPane, CreatedSession, Frame, RenameResult, Request, RequestEnvelope,
-    Response, ResponseEnvelope, ServerStatus, WaitResult,
-};
-use crate::wire::{
-    self, AttachAccept, CreatedPane, CreatedSession, Frame, PaneCwdResult, Request,
-    RequestEnvelope, Response, ResponseEnvelope, ServerStatus, WaitResult,
+    PaneCwdResult, RenameResult, Request, RequestEnvelope, Response, ResponseEnvelope,
+    ServerStatus, WaitResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -341,6 +334,9 @@ impl PaneCallbacks {
         Self {
             replies: Vec::new(),
             title: None,
+            window_title: None,
+            icon_title: None,
+            title_stack: TitleStack::default(),
             resize: None,
             clipboard,
             copied: None,
@@ -360,6 +356,12 @@ impl Window {
     }
 }
 
+impl Default for PaneCallbacks {
+    fn default() -> Self {
+        Self::new(Arc::new(RwLock::new(None)))
+    }
+}
+
 impl vt100::Callbacks for PaneCallbacks {
     fn unhandled_csi(
         &mut self,
@@ -369,18 +371,6 @@ impl vt100::Callbacks for PaneCallbacks {
         params: &[&[u16]],
         final_char: char,
     ) {
-        if first.is_none() && second.is_none() && final_char == 't' && params == [[18]] {
-            let (rows, cols) = screen.size();
-            self.replies
-                .extend_from_slice(format!("\x1b[8;{};{}t", rows, cols).as_bytes());
-        }
-        if final_char == 'c' {
-            match (first, second, params) {
-                (None, None, [] | [[0]]) => self.replies.extend_from_slice(b"\x1b[?1;2c"),
-                (Some(b'>'), None, [] | [[0]]) => self.replies.extend_from_slice(b"\x1b[>0;0;0c"),
-                _ => {}
-            }
-        }
         if first.is_none() && second.is_none() && final_char == 'x' && matches!(params, [[0 | 1]]) {
             let response_mode = params[0][0] + 2;
             self.replies
@@ -1183,7 +1173,7 @@ async fn handle_request(
                 } else {
                     "pane_input_unlocked"
                 },
-                Some(&pane.session),
+                Some(&pane.session_id()),
                 None,
                 Some(&pane.id),
                 serde_json::Value::Null,
@@ -1563,19 +1553,22 @@ fn spawn_process(
             }
             dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
-                let window = window_for_pane(&state_for_read, &session_for_read, &pane_for_read);
+                let session_id = handle_for_read.session_id();
+                let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
                 state_for_read.event_for(
                     "pane_title_changed",
-                    Some(&handle_for_read.session_id()),
-                    None,
+                    Some(&session_id),
+                    window.as_ref(),
                     Some(&pane_for_read),
                     serde_json::json!({"title": title.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned())}),
                 );
             }
             if let Some((selection, byte_len)) = clipboard_copy {
+                let session_id = handle_for_read.session_id();
+                let window = window_for_pane(&state_for_read, &session_id, &pane_for_read);
                 state_for_read.event_for(
                     "clipboard_changed",
-                    Some(&session_for_read),
+                    Some(&session_id),
                     window.as_ref(),
                     Some(&pane_for_read),
                     serde_json::json!({"selection": selection, "byte_len": byte_len}),
@@ -1599,6 +1592,7 @@ fn spawn_process(
             }
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
+        let exit_session = exit_handle.session_id();
         let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
             "pane_exited",
@@ -1855,7 +1849,7 @@ fn resolve_pane(
     if let Some(pane) = inner.panes.get(target)
         && session_filter
             .as_ref()
-            .is_none_or(|session| pane.session == *session)
+            .is_none_or(|session| pane.session_id() == *session)
     {
         return Ok(pane.clone());
     }
@@ -1909,7 +1903,7 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
     if first.id == second.id {
         bail!("choose two different panes to swap");
     }
-    if first.session != second.session {
+    if first.session_id() != second.session_id() {
         bail!("choose panes in the same session");
     }
     let mut affected = Vec::new();
@@ -1944,7 +1938,7 @@ fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str)
     }
     state.event_for(
         "panes_swapped",
-        Some(&first.session),
+        Some(&first.session_id()),
         None,
         Some(&first.id),
         serde_json::json!({"first": first.id, "second": second.id}),
@@ -2315,6 +2309,7 @@ fn insert_pane_into_session(
             label: None,
             layout: Layout::Pane(pane_id.clone()),
             focused: pane_id.clone(),
+            previous_focused: None,
             zoomed: None,
         });
         session.windows.len() - 1
@@ -2552,7 +2547,7 @@ fn move_window(
     Ok(())
 }
 
-fn even_layout(panes: &[PaneId], axis: SplitAxis) -> Layout {
+fn even_window_layout(panes: &[PaneId], axis: SplitAxis) -> Layout {
     if panes.len() == 1 {
         return Layout::Pane(panes[0].clone());
     }
@@ -2561,7 +2556,7 @@ fn even_layout(panes: &[PaneId], axis: SplitAxis) -> Layout {
         axis,
         ratio,
         first: Box::new(Layout::Pane(panes[0].clone())),
-        second: Box::new(even_layout(&panes[1..], axis)),
+        second: Box::new(even_window_layout(&panes[1..], axis)),
     }
 }
 
@@ -2593,8 +2588,8 @@ fn preset_layout(
         return Layout::Pane(panes[0].clone());
     }
     match preset {
-        WindowLayoutPreset::Columns => even_layout(panes, SplitAxis::Horizontal),
-        WindowLayoutPreset::Rows => even_layout(panes, SplitAxis::Vertical),
+        WindowLayoutPreset::Columns => even_window_layout(panes, SplitAxis::Horizontal),
+        WindowLayoutPreset::Rows => even_window_layout(panes, SplitAxis::Vertical),
         WindowLayoutPreset::Tiled => tiled_layout(panes, SplitAxis::Horizontal),
         WindowLayoutPreset::MainLeft | WindowLayoutPreset::MainTop => {
             let mut ordered = Vec::with_capacity(panes.len());
@@ -2609,7 +2604,7 @@ fn preset_layout(
                 axis,
                 ratio: main_ratio,
                 first: Box::new(Layout::Pane(focused.clone())),
-                second: Box::new(even_layout(&ordered[1..], rest_axis)),
+                second: Box::new(even_window_layout(&ordered[1..], rest_axis)),
             }
         }
     }
@@ -3037,7 +3032,7 @@ fn zoom(
     let Some(window_id) = window_id else {
         bail!("pane is not placed in a window");
     };
-    resize_window_panes(state, &pane.session, &window_id);
+    resize_window_panes(state, &pane.session_id(), &window_id);
     Ok(())
 }
 
@@ -3214,7 +3209,7 @@ fn rename_target(
             for pane in inner.panes.values() {
                 if session_filter
                     .as_ref()
-                    .is_some_and(|session| pane.session != *session)
+                    .is_some_and(|session| pane.session_id() != *session)
                 {
                     continue;
                 }
@@ -3224,7 +3219,7 @@ fn rename_target(
                 {
                     let window = inner
                         .sessions
-                        .get(&pane.session)
+                        .get(&pane.session_id())
                         .and_then(|session| {
                             session
                                 .windows
@@ -3234,7 +3229,7 @@ fn rename_target(
                         .map(|window| window.id.clone());
                     matches.push(RenameMatch {
                         kind: "pane",
-                        session: pane.session.clone(),
+                        session: pane.session_id(),
                         window,
                         pane: Some(pane.id.clone()),
                         target: pane.id.as_str().to_owned(),
@@ -3440,7 +3435,7 @@ fn target_state(
     if let Some(pane) = inner.panes.get(target)
         && session_filter
             .as_ref()
-            .is_none_or(|session| pane.session == *session)
+            .is_none_or(|session| pane.session_id() == *session)
     {
         let status = pane.core.lock().unwrap().status.clone();
         return Some((
@@ -3722,13 +3717,11 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaneCallbacks, TITLE_SLOTS};
-    use super::*;
-    use super::{Layout, Window};
-    use crate::model::{PaneId, WindowId};
-    use super::matches_id;
-    use super::PaneCallbacks;
     use super::Inner;
+    use super::matches_id;
+    use super::*;
+    use super::{Layout, TITLE_SLOTS, Window};
+    use crate::model::{PaneId, WindowId};
     use std::collections::HashMap;
 
     #[test]

@@ -244,17 +244,9 @@ impl<W: Write> Backend for BatchBackend<W> {
                 fg = cell.fg;
                 bg = cell.bg;
             } else if fg_changed {
-                if !text.is_empty() {
-                    output.extend_from_slice(text.as_bytes());
-                    text.clear();
-                }
                 push_color(output, b"38;", b"39", cell.fg.into_crossterm());
                 fg = cell.fg;
             } else if bg_changed {
-                if !text.is_empty() {
-                    output.extend_from_slice(text.as_bytes());
-                    text.clear();
-                }
                 push_color(output, b"48;", b"49", cell.bg.into_crossterm());
                 bg = cell.bg;
             }

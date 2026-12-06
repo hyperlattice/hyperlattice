@@ -2,18 +2,14 @@ use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, ProviderId, SessionId,
-    SessionMeta, UsageState,
-};
-use hl_core::{
-    AccountId, EngineCommand, EngineEvent, LoginMethod, NoticeLevel, ProviderId, SessionId,
-    SessionMeta, UsageState,
+    AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, NoticeLevel, ProviderId,
+    SessionId, SessionMeta, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
-use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::automation::{self, AutomationCommand};
+use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;

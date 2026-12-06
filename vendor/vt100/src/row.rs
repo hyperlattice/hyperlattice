@@ -1008,21 +1008,24 @@ impl Row {
     pub fn insert_cells(&mut self, i: u16, count: u16, cell: crate::Cell) {
         if let Some(byte) = cell.compressible_ascii() {
             let index = usize::from(i);
+            let count = usize::from(count);
             match &mut self.storage {
                 RowStorage::Fresh(cols) if index <= usize::from(*cols) => {
-                    let cols = usize::from(*cols) + 1;
+                    let cols = usize::from(*cols) + count;
                     if byte == 0 {
                         self.storage = RowStorage::Fresh(cols as u16);
                     } else {
                         let mut bytes = vec![0; cols];
-                        bytes[index] = byte;
+                        for index in index..index + count {
+                            bytes[index] = byte;
+                        }
                         self.storage = RowStorage::Plain(bytes);
                     }
                     self.wrapped = false;
                     return;
                 }
                 RowStorage::Plain(bytes) if index <= bytes.len() => {
-                    bytes.insert(index, byte);
+                    bytes.splice(index..index, std::iter::repeat(byte).take(count));
                     self.wrapped = false;
                     return;
                 }
@@ -1130,6 +1133,18 @@ impl Row {
                 let mut truncated = std::mem::take(bytes).into_vec();
                 truncated.truncate(usize::from(len));
                 *bytes = truncated.into_boxed_slice();
+                self.fresh_len = self.fresh_len.min(len);
+                self.wrapped = false;
+                return;
+            }
+            RowStorage::SpannedPlain {
+                bytes, start, end, ..
+            } => {
+                let mut truncated = std::mem::take(bytes).into_vec();
+                truncated.truncate(usize::from(len));
+                *bytes = truncated.into_boxed_slice();
+                *start = (*start).min(len);
+                *end = (*end).min(len);
                 self.fresh_len = self.fresh_len.min(len);
                 self.wrapped = false;
                 return;

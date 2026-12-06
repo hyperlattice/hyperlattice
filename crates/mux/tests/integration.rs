@@ -864,6 +864,7 @@ async fn broadcast_inputs_to_running_panes_across_sessions() {
             all: true,
             no_enter: false,
         },
+        Default::default(),
     )
     .await
     .unwrap();
@@ -1722,6 +1723,7 @@ async fn event_subscription_rejects_unknown_sessions() {
             .request(Request::SubscribeEvents {
                 session: Some("missing".into()),
                 all: false,
+                kinds: Vec::new(),
             })
             .await
             .is_err()
@@ -1748,6 +1750,7 @@ async fn pane_exit_events_include_window_and_status() {
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
             all: false,
+            kinds: Vec::new(),
         })
         .await
         .unwrap();
@@ -1840,6 +1843,7 @@ async fn closing_last_pane_emits_window_closed() {
         .request(Request::SubscribeEvents {
             session: Some(session.clone()),
             all: false,
+            kinds: Vec::new(),
         })
         .await
         .unwrap();
@@ -1972,6 +1976,7 @@ os.write(1, data.hex().encode())
                 interactive: false,
                 env: Vec::new(),
                 label: None,
+                scrollback: None,
             },
         })
         .await

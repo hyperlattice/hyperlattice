@@ -1,7 +1,9 @@
 use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowLayoutPreset};
-use crate::server::{read_server_file, ListenOptions, run_server_with_listen, start_detached_with_listen, };
+use crate::server::{
+    ListenOptions, read_server_file, run_server_with_listen, start_detached_with_listen,
+};
 #[cfg(unix)]
 use crate::server::{server_executable, server_executable_is_companion};
 use crate::wire::{MAX_CLIPBOARD_BYTES, Request, Response, SpawnRequest};
@@ -1003,7 +1005,11 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
         } => {
             let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
             client
-                .request(Request::SubscribeEvents { session, all })
+                .request(Request::SubscribeEvents {
+                    session,
+                    all,
+                    kinds: Vec::new(),
+                })
                 .await?;
             let mut events = client.events();
             let wait = async {

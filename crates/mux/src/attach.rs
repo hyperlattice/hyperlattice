@@ -436,6 +436,7 @@ mod tests {
                 cursor_row: 0,
                 cursor_col: 0,
                 cursor_visible: true,
+                input_locked: false,
                 rows: vec![
                     bytes::Bytes::copy_from_slice(row_zero.as_bytes()),
                     bytes::Bytes::copy_from_slice(b"stable"),

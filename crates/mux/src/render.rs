@@ -569,7 +569,7 @@ pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
 
 pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
     let mut data = Vec::new();
-    let mut ranges = screen.write_inline_rows(cols, rows, b"\x1b[m", &mut data);
+    let mut ranges = screen.write_inline_rows(cols, rows, b"\x1b[m\x1b]8;;\x1b\\", &mut data);
     while ranges.len() < usize::from(rows) {
         let start = data.len();
         data.extend_from_slice(b"\x1b[m\x1b]8;;\x1b\\");
