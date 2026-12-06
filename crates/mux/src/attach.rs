@@ -48,9 +48,10 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
             cols,
         })
         .await?;
-    let Response::Attach(_) = response else {
+    let Response::Attach(accepted) = response else {
         bail!("unexpected mux attach response");
     };
+    let session = accepted.session.to_string();
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
@@ -84,7 +85,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest).await? {
+                            if handle_prefix(&client, &session, key, &latest).await? {
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
