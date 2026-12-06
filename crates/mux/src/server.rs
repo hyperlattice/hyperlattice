@@ -522,7 +522,18 @@ async fn handle_request(
             label,
         } => {
             let pane = resolve_pane(&state, Some(&target), session.as_deref())?;
-            *pane.label.write().unwrap() = label.filter(|label| !label.is_empty());
+            let label = label.filter(|label| !label.is_empty());
+            if let Some(label) = label.as_deref() {
+                let inner = state.inner.read().unwrap();
+                if inner.panes.values().any(|other| {
+                    other.id != pane.id
+                        && other.session == pane.session
+                        && other.label.read().unwrap().as_deref() == Some(label)
+                }) {
+                    bail!("pane label already exists in session: {label}");
+                }
+            }
+            *pane.label.write().unwrap() = label;
             Ok(Response::Done)
         }
         Request::ClosePanes { targets, session } => {
