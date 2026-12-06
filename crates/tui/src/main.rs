@@ -21,6 +21,18 @@ use tokio::time::{Duration, Instant, timeout};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
 
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            if character.is_control() {
+                character.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![character]
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EngineKind {
     #[value(alias = "live-usage")]
@@ -858,20 +870,20 @@ async fn run_cli(args: Args) -> Result<()> {
                     writeln!(
                         out,
                         "{}	{}	-	-	no-servers	-",
-                        account.slug(),
-                        account.provider.slug()
+                        terminal_safe(&account.slug()),
+                        terminal_safe(account.provider.slug())
                     )?;
                 } else {
                     for server in servers {
                         writeln!(
                             out,
                             "{}	{}	{}	{}	{}	{}",
-                            account.slug(),
-                            account.provider.slug(),
-                            server.name,
-                            server.transport,
-                            state_text(&server.state),
-                            server.tools.join(",")
+                            terminal_safe(&account.slug()),
+                            terminal_safe(account.provider.slug()),
+                            terminal_safe(&server.name),
+                            terminal_safe(&server.transport),
+                            terminal_safe(&state_text(&server.state)),
+                            terminal_safe(&server.tools.join(","))
                         )?;
                     }
                 }
