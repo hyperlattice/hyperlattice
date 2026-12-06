@@ -1986,16 +1986,59 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     );
 }
 
+fn resolve_pane_with_window(
+    state: &Arc<ServerState>,
+    pane: Option<&str>,
+    session_target: Option<&str>,
+    window_target: Option<&str>,
+) -> Result<Arc<PaneHandle>> {
+    let Some(window_target) = window_target else {
+        return resolve_pane(state, pane, session_target);
+    };
+    let session_id = resolve_session(state, session_target)?;
+    if pane.is_none() {
+        let inner = state.inner.read().unwrap();
+        let session = inner
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let window_index = resolve_window_in(session, Some(window_target))?;
+        let window = &session.windows[window_index];
+        return inner
+            .panes
+            .get(&window.focused)
+            .cloned()
+            .ok_or_else(|| eyre!("focused pane not found"));
+    }
+    let pane = resolve_pane(state, pane, Some(session_id.as_str()))?;
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    let window_index = resolve_window_in(session, Some(window_target))?;
+    if !session.windows[window_index].layout.contains(&pane.id) {
+        bail!("pane is not in the selected window");
+    }
+    drop(inner);
+    Ok(pane)
+}
+
 fn capture(
     state: &Arc<ServerState>,
     pane: Option<String>,
     session: Option<String>,
-    _window: Option<String>,
+    window: Option<String>,
     format: CaptureFormat,
     trim: bool,
     unwrap: bool,
 ) -> Result<wire::CaptureResult> {
-    let pane = resolve_pane(state, pane.as_deref(), session.as_deref())?;
+    let pane = resolve_pane_with_window(
+        state,
+        pane.as_deref(),
+        session.as_deref(),
+        window.as_deref(),
+    )?;
     let core = pane.core.lock().unwrap();
     let bytes = match format {
         CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),

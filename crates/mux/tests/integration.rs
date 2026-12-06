@@ -647,3 +647,89 @@ async fn broadcast_inputs_to_running_panes_across_sessions() {
         capture_contains(&client, &session, &pane, "broadcast-integration-ok").await;
     }
 }
+
+#[tokio::test]
+async fn capture_honors_window_targets() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("windows".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane: first.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo first-window-marker\n",
+            ),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: None,
+                session: Some(session.clone()),
+                window: Some("1".into()),
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("first-window-marker") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "window capture missed output: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        client
+            .request(Request::Capture {
+                pane: Some(first),
+                session: Some(session),
+                window: Some("2".into()),
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .is_err()
+    );
+}
