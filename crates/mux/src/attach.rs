@@ -64,6 +64,8 @@ fn prefix_label(prefix: char) -> String {
 struct ScrollbackView {
     pane: crate::model::PaneId,
     lines: Vec<String>,
+    search_lines: Vec<String>,
+    line_starts: Vec<usize>,
     offset: usize,
     search: String,
     search_match: Option<usize>,
@@ -115,6 +117,32 @@ fn visible_scrollback_lines(view: &ScrollbackView) -> Vec<&str> {
     view.lines[start..end].iter().map(String::as_str).collect()
 }
 
+fn reflow_terminal_lines(lines: &[String], cols: u16) -> (Vec<String>, Vec<usize>) {
+    let cols = usize::from(cols.max(1));
+    let mut wrapped = Vec::new();
+    let mut starts = Vec::new();
+    for line in lines {
+        starts.push(wrapped.len());
+        let mut width = 0;
+        let mut start = 0;
+        let mut used = false;
+        for (index, ch) in line.char_indices() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+            if width + ch_width > cols {
+                wrapped.push(line[start..index].to_owned());
+                start = index;
+                width = 0;
+                used = true;
+            }
+            width += ch_width;
+        }
+        if start < line.len() || !used {
+            wrapped.push(line[start..].to_owned());
+        }
+    }
+    (wrapped, starts)
+}
+
 fn search_matches(lines: &[String], query: &str) -> Vec<usize> {
     if query.is_empty() {
         return Vec::new();
@@ -141,7 +169,7 @@ fn set_scrollback_top_line(view: &mut ScrollbackView, line: usize) {
 }
 
 fn jump_search(view: &mut ScrollbackView, backwards: bool) {
-    let matches = search_matches(&view.lines, &view.search);
+    let matches = search_matches(&view.search_lines, &view.search);
     if matches.is_empty() {
         view.search_match = None;
         return;
@@ -173,7 +201,8 @@ fn jump_search(view: &mut ScrollbackView, backwards: bool) {
         }
     };
     view.search_match = Some(target);
-    set_scrollback_top_line(view, target);
+    let display_target = view.line_starts.get(target).copied().unwrap_or(target);
+    set_scrollback_top_line(view, display_target);
 }
 
 fn copy_to_terminal_clipboard(text: &str) -> Result<()> {
@@ -196,7 +225,7 @@ async fn capture_scrollback(
             window: None,
             format: CaptureFormat::Text,
             trim: false,
-            unwrap: false,
+            unwrap: true,
         })
         .await?
     else {
@@ -205,9 +234,13 @@ async fn capture_scrollback(
     let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
     let text = String::from_utf8_lossy(&bytes);
     let (cols, rows) = terminal::size()?;
+    let search_lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let (lines, line_starts) = reflow_terminal_lines(&search_lines, cols);
     let mut view = ScrollbackView {
         pane,
-        lines: text.lines().map(str::to_owned).collect(),
+        lines,
+        search_lines,
+        line_starts,
         offset: 0,
         search: String::new(),
         search_match: None,
@@ -388,6 +421,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                                             let view = ScrollbackView {
                                                 pane,
                                                 lines: vec![format!("could not read scrollback: {error}")],
+                                                search_lines: vec![format!("could not read scrollback: {error}")],
+                                                line_starts: vec![0],
                                                 offset: 0,
                                                 search: String::new(),
                                                 search_match: None,
@@ -417,6 +452,9 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                         if let Some(view) = scrollback.as_mut() {
                             view.cols = cols;
                             view.rows = rows;
+                            let (lines, starts) = reflow_terminal_lines(&view.search_lines, cols);
+                            view.lines = lines;
+                            view.line_starts = starts;
                             view.clamp();
                             draw_scrollback(view)?;
                         }
@@ -674,8 +712,8 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ScrollbackView, fit_terminal_line, jump_search, parse_prefix_key, scrollback_top_line,
-        visible_scrollback_lines,
+        ScrollbackView, fit_terminal_line, jump_search, parse_prefix_key, reflow_terminal_lines,
+        scrollback_top_line, search_matches, visible_scrollback_lines,
     };
 
     #[test]
@@ -692,6 +730,8 @@ mod tests {
         let mut view = ScrollbackView {
             pane: crate::model::PaneId::new(),
             lines: (0..10).map(|line| line.to_string()).collect(),
+            search_lines: (0..10).map(|line| line.to_string()).collect(),
+            line_starts: (0..10).collect(),
             offset: 0,
             search: String::new(),
             search_match: None,
@@ -717,6 +757,8 @@ mod tests {
         let view = ScrollbackView {
             pane: crate::model::PaneId::new(),
             lines: (0..10).map(|line| line.to_string()).collect(),
+            search_lines: (0..10).map(|line| line.to_string()).collect(),
+            line_starts: (0..10).collect(),
             offset: 2,
             search: String::new(),
             search_match: None,
@@ -740,6 +782,16 @@ mod tests {
                     }
                 })
                 .collect(),
+            search_lines: (0..20)
+                .map(|line| {
+                    if line == 3 || line == 18 {
+                        format!("needle {line}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect(),
+            line_starts: (0..20).collect(),
             offset: 0,
             search: "needle".into(),
             search_match: None,
@@ -755,5 +807,14 @@ mod tests {
         assert_eq!(scrollback_top_line(&view), 15);
         jump_search(&mut view, true);
         assert_eq!(scrollback_top_line(&view), 3);
+    }
+
+    #[test]
+    fn scrollback_reflow_preserves_logical_search_lines() {
+        let logical = vec!["hard".to_owned(), "wrapneedlearound".to_owned()];
+        let (rows, starts) = reflow_terminal_lines(&logical, 5);
+        assert_eq!(rows, ["hard", "wrapn", "eedle", "aroun", "d"]);
+        assert_eq!(starts, [0, 1]);
+        assert_eq!(search_matches(&logical, "needlear"), [1]);
     }
 }
