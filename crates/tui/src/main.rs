@@ -295,6 +295,20 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
     })
 }
 
+fn engine_event_json(event: &EngineEvent) -> Result<serde_json::Value> {
+    let value = serde_json::to_value(event)?;
+    let (kind, body) = match &value {
+        serde_json::Value::Object(object) => object
+            .iter()
+            .next()
+            .map(|(kind, body)| (kind.as_str(), body.clone()))
+            .ok_or_else(|| eyre!("engine event serialized as an empty object"))?,
+        serde_json::Value::String(kind) => (kind.as_str(), serde_json::Value::Null),
+        _ => bail!("engine event serialized in an unexpected shape"),
+    };
+    Ok(serde_json::json!({"type": kind, "event": body}))
+}
+
 async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -395,12 +409,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 if remaining == Some(0) {
                     return Ok(false);
                 }
-                let value = serde_json::to_value(&event)?;
-                let (kind, body) = value
-                    .as_object()
-                    .and_then(|object| object.iter().next())
-                    .ok_or_else(|| eyre!("engine event did not serialize as an object"))?;
-                serde_json::to_writer(&mut out, &serde_json::json!({"type": kind, "event": body}))?;
+                serde_json::to_writer(&mut out, &engine_event_json(&event)?)?;
                 out.write_all(b"\n")?;
                 out.flush()?;
                 if let Some(left) = &mut remaining {
@@ -2148,6 +2157,14 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+    }
+
+    #[test]
+    fn unit_engine_events_have_a_stream_shape() {
+        assert_eq!(
+            engine_event_json(&EngineEvent::TokenSpendComplete).unwrap(),
+            serde_json::json!({"type": "TokenSpendComplete", "event": null})
+        );
     }
 
     #[test]
