@@ -688,16 +688,36 @@ fn file_tail(path: &Path, bytes: usize) -> std::io::Result<Vec<u8>> {
     Ok(tail)
 }
 
-async fn wait_with_timeout(
-    output: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+fn terminate_process_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+    let _ = child.start_kill();
+}
+
+async fn wait_child(
+    mut child: tokio::process::Child,
     timeout_seconds: Option<u64>,
 ) -> Result<std::process::ExitStatus> {
     match timeout_seconds {
-        Some(seconds) => match tokio::time::timeout(Duration::from_secs(seconds), output).await {
-            Ok(status) => Ok(status?),
-            Err(_) => bail!("step timed out after {seconds}s"),
-        },
-        None => Ok(output.await?),
+        Some(seconds) => {
+            match tokio::time::timeout(Duration::from_secs(seconds), child.wait()).await {
+                Ok(status) => Ok(status?),
+                Err(_) => {
+                    terminate_process_group(&mut child);
+                    let _ = child.wait().await;
+                    bail!("step timed out after {seconds}s")
+                }
+            }
+        }
+        None => Ok(child.wait().await?),
     }
 }
 
@@ -721,32 +741,34 @@ where
     })
 }
 
+fn full_reader<R>(mut reader: R) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).await?;
+        Ok(output)
+    })
+}
+
 async fn command_output(
     mut command: Command,
     timeout_seconds: Option<u64>,
     bounded: bool,
     artifact_files: Option<(&Path, &Path)>,
 ) -> Result<std::process::Output> {
-    if !bounded {
-        let output = command.output();
-        return match timeout_seconds {
-            Some(seconds) => {
-                match tokio::time::timeout(Duration::from_secs(seconds), output).await {
-                    Ok(output) => Ok(output?),
-                    Err(_) => bail!("step timed out after {seconds}s"),
-                }
-            }
-            None => Ok(output.await?),
-        };
-    }
+    #[cfg(unix)]
+    command.process_group(0);
+    command.stdin(std::process::Stdio::null());
     if let Some((stdout_path, stderr_path)) = artifact_files {
         if let Some(parent) = stdout_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         command.stdout(std::fs::File::create(stdout_path)?);
         command.stderr(std::fs::File::create(stderr_path)?);
-        let mut child = command.spawn()?;
-        let status = wait_with_timeout(child.wait(), timeout_seconds).await?;
+        let child = command.spawn()?;
+        let status = wait_child(child, timeout_seconds).await?;
         return Ok(std::process::Output {
             status,
             stdout: file_tail(stdout_path, OUTPUT_TAIL_BYTES)?,
@@ -756,19 +778,25 @@ async fn command_output(
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     let mut child = command.spawn()?;
-    let stdout = tail_reader(
-        child
-            .stdout
-            .take()
-            .ok_or_else(|| eyre!("could not capture step stdout"))?,
-    );
-    let stderr = tail_reader(
-        child
-            .stderr
-            .take()
-            .ok_or_else(|| eyre!("could not capture step stderr"))?,
-    );
-    let status = wait_with_timeout(child.wait(), timeout_seconds).await?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| eyre!("could not capture step stdout"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| eyre!("could not capture step stderr"))?;
+    let stdout = if bounded {
+        tail_reader(stdout_pipe)
+    } else {
+        full_reader(stdout_pipe)
+    };
+    let stderr = if bounded {
+        tail_reader(stderr_pipe)
+    } else {
+        full_reader(stderr_pipe)
+    };
+    let status = wait_child(child, timeout_seconds).await?;
     let stdout = stdout.await??;
     let stderr = stderr.await??;
     Ok(std::process::Output {
