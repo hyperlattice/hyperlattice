@@ -524,6 +524,14 @@ async fn handle_request(
             close_window(&state, &target, session)?;
             Ok(Response::Done)
         }
+        Request::MoveWindow {
+            target,
+            session,
+            index,
+        } => {
+            move_window(&state, &target, session, index)?;
+            Ok(Response::Done)
+        }
         Request::Input {
             pane,
             session,
@@ -1260,6 +1268,37 @@ fn close_panes(
     for pane in panes {
         close_pane_by_id(state, &pane, true);
     }
+    Ok(())
+}
+
+fn move_window(
+    state: &Arc<ServerState>,
+    target: &str,
+    session_target: Option<String>,
+    index: usize,
+) -> Result<()> {
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    let mut inner = state.inner.write().unwrap();
+    let session = inner
+        .sessions
+        .get_mut(&session_id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    if index == 0 || index > session.windows.len() {
+        bail!(
+            "window index must be between 1 and {}",
+            session.windows.len()
+        );
+    }
+    let source = resolve_window_in(session, Some(target))?;
+    let active_id = session.windows[session.active_window].id.clone();
+    let window = session.windows.remove(source);
+    session.windows.insert(index - 1, window);
+    session.active_window = session
+        .windows
+        .iter()
+        .position(|window| window.id == active_id)
+        .unwrap_or(0);
+    session.revision += 1;
     Ok(())
 }
 

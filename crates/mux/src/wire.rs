@@ -106,6 +106,11 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    MoveWindow {
+        target: String,
+        session: Option<String>,
+        index: usize,
+    },
     Input {
         pane: String,
         session: Option<String>,

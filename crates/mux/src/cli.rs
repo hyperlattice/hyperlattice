@@ -269,6 +269,12 @@ pub enum WindowCommand {
         #[arg(long)]
         json: bool,
     },
+    Move {
+        target: String,
+        index: usize,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
     Close {
         target: String,
         #[arg(long, short)]
@@ -829,6 +835,19 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
                 println!("active: {}", window.active);
                 println!("panes: {}", window.panes.len());
             }
+        }
+        WindowCommand::Move {
+            target,
+            index,
+            session,
+        } => {
+            client
+                .request(Request::MoveWindow {
+                    target,
+                    session,
+                    index,
+                })
+                .await?;
         }
         WindowCommand::Close { target, session } => {
             client
