@@ -969,9 +969,13 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
         bail!("unsupported mux snapshot version: {}", snapshot.version);
     }
     let mut pane_ids = HashSet::new();
+    let mut session_ids = HashSet::new();
     {
         let inner = state.inner.read().unwrap();
         for session in &snapshot.sessions {
+            if !session_ids.insert(session.id.clone()) {
+                bail!("snapshot session is duplicated: {}", session.id.as_str());
+            }
             if inner.sessions.contains_key(&session.id) {
                 bail!("session already exists: {}", session.id.as_str());
             }
@@ -984,7 +988,11 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
                     session.id.as_str()
                 );
             }
+            let mut window_ids = HashSet::new();
             for window in &session.windows {
+                if !window_ids.insert(window.id.clone()) {
+                    bail!("snapshot window is duplicated: {}", window.id.as_str());
+                }
                 let layout_ids: HashSet<_> = window.layout.pane_ids().into_iter().collect();
                 let snapshot_ids: HashSet<_> =
                     window.panes.iter().map(|pane| pane.id.clone()).collect();
@@ -1022,7 +1030,19 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
         }
     }
 
-    for session_snapshot in snapshot.sessions {
+    struct PreparedSession {
+        id: SessionId,
+        label: Option<String>,
+        windows: Vec<Window>,
+        active_window: usize,
+        revision: u64,
+        rows: u16,
+        cols: u16,
+        panes: Vec<Arc<PaneHandle>>,
+    }
+
+    let mut prepared_sessions = Vec::new();
+    for session_snapshot in &snapshot.sessions {
         let session_id = session_snapshot.id.clone();
         let mut spawned = Vec::new();
         for window in &session_snapshot.windows {
@@ -1038,7 +1058,11 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
                 ) {
                     Ok(handle) => spawned.push(handle),
                     Err(error) => {
-                        for handle in spawned {
+                        for handle in prepared_sessions
+                            .iter()
+                            .flat_map(|prepared: &PreparedSession| prepared.panes.iter())
+                            .chain(spawned.iter())
+                        {
                             handle.close();
                         }
                         return Err(error).with_context(|| {
@@ -1059,37 +1083,56 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
                 zoomed: window.zoomed.clone(),
             })
             .collect();
-        {
-            let mut inner = state.inner.write().unwrap();
-            if inner.sessions.contains_key(&session_id) {
-                drop(inner);
-                for handle in spawned {
+        prepared_sessions.push(PreparedSession {
+            id: session_id,
+            label: session_snapshot.label.clone(),
+            windows,
+            active_window: session_snapshot.active_window,
+            revision: 1,
+            rows: session_snapshot.rows.max(1),
+            cols: session_snapshot.cols.max(1),
+            panes: spawned,
+        });
+    }
+
+    {
+        let mut inner = state.inner.write().unwrap();
+        for prepared in &prepared_sessions {
+            if inner.sessions.contains_key(&prepared.id) {
+                for handle in prepared_sessions
+                    .iter()
+                    .flat_map(|prepared| prepared.panes.iter())
+                {
                     handle.close();
                 }
-                bail!("session already exists: {}", session_id.as_str());
+                bail!("session already exists: {}", prepared.id.as_str());
             }
-            for handle in spawned {
+        }
+        for prepared in prepared_sessions {
+            for handle in prepared.panes {
                 inner.panes.insert(handle.id.clone(), handle);
             }
             inner.sessions.insert(
-                session_id.clone(),
+                prepared.id.clone(),
                 Session {
-                    id: session_id.clone(),
-                    label: session_snapshot.label,
-                    windows,
-                    active_window: session_snapshot.active_window,
-                    revision: 1,
-                    rows: session_snapshot.rows.max(1),
-                    cols: session_snapshot.cols.max(1),
+                    id: prepared.id.clone(),
+                    label: prepared.label,
+                    windows: prepared.windows,
+                    active_window: prepared.active_window,
+                    revision: prepared.revision,
+                    rows: prepared.rows,
+                    cols: prepared.cols,
                 },
             );
         }
+    }
+    for session_snapshot in &snapshot.sessions {
         for window in &session_snapshot.windows {
-            resize_window_panes(state, &session_id, &window.id);
+            resize_window_panes(state, &session_snapshot.id, &window.id);
         }
         state.event_for(
             "session_created",
-            Some(&session_id),
+            Some(&session_snapshot.id),
             None,
             None,
             serde_json::json!({"restored": true}),

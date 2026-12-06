@@ -510,6 +510,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             }
         }
         MuxCommand::Restore { input } => {
+            const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+            let metadata = std::fs::metadata(&input)
+                .map_err(|error| eyre!("could not read {}: {error}", input.display()))?;
+            if metadata.len() > MAX_SNAPSHOT_BYTES {
+                bail!("snapshot {} exceeds the 64 MiB limit", input.display());
+            }
             let snapshot = serde_json::from_slice(
                 &std::fs::read(&input)
                     .map_err(|error| eyre!("could not read {}: {error}", input.display()))?,
