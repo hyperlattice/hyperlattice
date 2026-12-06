@@ -919,13 +919,14 @@ fn exact_named_session(inner: &Inner, target: &str) -> Result<Option<SessionId>>
 }
 
 fn resolve_named_session(inner: &Inner, target: &str) -> Result<Option<SessionId>> {
-    if let Some(exact) = exact_named_session(inner, target)? {
-        return Ok(Some(exact));
-    }
     let matches: Vec<_> = inner
         .sessions
         .values()
-        .filter(|session| matches_id(session.id.as_str(), target))
+        .filter(|session| {
+            session.id.as_str() == target
+                || session.label.as_deref() == Some(target)
+                || matches_id(session.id.as_str(), target)
+        })
         .collect();
     match matches.len() {
         0 => Ok(None),
@@ -1586,21 +1587,30 @@ fn attach_or_create(
     cols: u16,
     create: bool,
 ) -> Result<AttachAccept> {
-    if create {
+    let canonical;
+    let target = if create {
         let _creation = state.session_creation.lock().unwrap();
         let exists = {
             let inner = state.inner.read().unwrap();
             exact_named_session(&inner, target)?
         };
-        if exists.is_none() {
-            new_session(
-                state,
-                Some(target.to_owned()),
-                None,
-                crate::wire::SpawnRequest::default(),
-            )?;
-        }
-    }
+        let session_id = match exists {
+            Some(session) => session,
+            None => {
+                new_session(
+                    state,
+                    Some(target.to_owned()),
+                    None,
+                    crate::wire::SpawnRequest::default(),
+                )?
+                .session_id
+            }
+        };
+        canonical = session_id.as_str().to_owned();
+        canonical.as_str()
+    } else {
+        target
+    };
     attach(state, target, rows, cols)
 }
 
