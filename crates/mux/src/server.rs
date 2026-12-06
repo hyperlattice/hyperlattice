@@ -2027,6 +2027,41 @@ async fn answer_webhook_request(
     )
 }
 
+async fn stream_webhook_events(mut stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
+    let mut events = state.events.subscribe();
+    stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n: connected\n\n",
+        )
+        .await?;
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                match event {
+                    Ok(event) => {
+                        let data = serde_json::to_string(&event)?;
+                        stream
+                            .write_all(format!("event: {}\ndata: {data}\n\n", event.kind).as_bytes())
+                            .await?;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        stream
+                            .write_all(format!(": skipped {skipped} events\n\n").as_bytes())
+                            .await?;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                stream.write_all(b": heartbeat\n\n").await?;
+            }
+            () = state.shutdown.notified() => break,
+        }
+    }
+    Ok(())
+}
+
 async fn handle_webhook_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     let request = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -2057,6 +2092,12 @@ async fn handle_webhook_connection(mut stream: TcpStream, state: Arc<ServerState
             return Ok(());
         }
     };
+    if webhook_authorized(&request, &state.token)
+        && request.method == "GET"
+        && request.path == "/events/stream"
+    {
+        return stream_webhook_events(stream, state).await;
+    }
     let (status, reason, body) = answer_webhook_request(request, &state).await;
     write_webhook_response(&mut stream, status, reason, body).await
 }
