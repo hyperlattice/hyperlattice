@@ -212,6 +212,8 @@ enum CellIter<'a> {
         iter: std::slice::Iter<'a, u8>,
         spans: &'a [StyledSpan],
         span: usize,
+        dirty: bool,
+        fresh_len: usize,
         index: usize,
     },
     Repeated {
@@ -258,6 +260,8 @@ impl<'a> Iterator for CellIter<'a> {
                 iter,
                 spans,
                 span,
+                dirty,
+                fresh_len,
                 index,
             } => {
                 let byte = iter.next()?;
@@ -268,8 +272,13 @@ impl<'a> Iterator for CellIter<'a> {
                     *span += 1;
                 }
                 let cells = spans[*span].cells;
+                let virtual_empty = *dirty && *index >= *fresh_len;
                 *index += 1;
-                Some(&cells[usize::from(*byte)])
+                if virtual_empty {
+                    Some(&EMPTY_CELL)
+                } else {
+                    Some(&cells[usize::from(*byte)])
+                }
             }
             Self::Repeated { cell, remaining } => {
                 if *remaining == 0 {
@@ -734,6 +743,8 @@ impl Row {
                 iter: bytes.iter(),
                 spans,
                 span: 0,
+                dirty: self.dirty,
+                fresh_len: usize::from(self.fresh_len),
                 index: 0,
             },
             RowStorage::RepeatedPlain(byte, cols) => CellIter::Repeated {
@@ -757,6 +768,9 @@ impl Row {
                     .map(|byte| &cells[usize::from(*byte)])
             }
             RowStorage::SegmentedPlain { bytes, spans } => {
+                if self.dirty && col >= self.fresh_len {
+                    return (col < self.cols()).then_some(&EMPTY_CELL);
+                }
                 bytes.get(usize::from(col)).map(|byte| {
                     let span = spans[segment_index(spans, col)];
                     &span.cells[usize::from(*byte)]
@@ -1555,6 +1569,20 @@ mod tests {
             assert!(!reused.get(col).unwrap().has_contents(), "column {col}");
         }
         assert_eq!(reused.get(5).unwrap().contents(), "z");
+    }
+
+    #[test]
+    fn segmented_rows_hide_unwritten_tail_cells() {
+        let mut row = Row::new(6);
+        row.write_ascii_run(0, b"re", red_attrs());
+        row.write_ascii_run(2, b"o", crate::attrs::Attrs::default());
+        row.write_ascii_run(3, b"d", red_attrs());
+
+        assert!(matches!(row.storage, RowStorage::SegmentedPlain { .. }));
+        assert!(!row.get(5).unwrap().has_contents());
+        assert_eq!(row.get(5).unwrap().fgcolor(), crate::Color::Default);
+        let cells: Vec<_> = row.cells().collect();
+        assert_eq!(cells[5].fgcolor(), crate::Color::Default);
     }
 
     #[test]
