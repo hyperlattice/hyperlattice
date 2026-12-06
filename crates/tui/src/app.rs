@@ -1586,18 +1586,23 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
                     .sessions()
                     .max_by_key(|session| session.updated_at)
                     .map(|session| session.id)
+            } else if let Ok(id) = requested.parse::<SessionId>() {
+                state.model.session(id).map(|_| id)
             } else {
-                requested
-                    .parse::<SessionId>()
-                    .ok()
-                    .filter(|session| state.model.session(*session).is_some())
+                let matches: Vec<_> = state
+                    .model
+                    .sessions()
+                    .filter(|session| session.title.eq_ignore_ascii_case(&requested))
+                    .map(|session| session.id)
+                    .collect();
+                (matches.len() == 1).then(|| matches[0])
             };
             if let Some(session) = selected {
                 follow_ups.push(Action::SelectSession(session));
             } else {
                 follow_ups.push(notice(
                     NoticeLevel::Error,
-                    format!("No session matches {requested}"),
+                    format!("No unique session matches {requested}"),
                 ));
             }
         } else {
@@ -4174,6 +4179,12 @@ mod tests {
         let state = booted_with_requested_session(requested.to_string());
         assert_eq!(state.model.active, Some(requested));
         assert_eq!(state.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn open_command_selects_a_unique_title_case_insensitively() {
+        let state = booted_with_requested_session("REFACTOR-DB".into());
+        assert_eq!(state.model.active, Some(SessionId::from_u128(0xC02)));
     }
 
     #[test]

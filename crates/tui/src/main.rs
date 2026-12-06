@@ -121,7 +121,7 @@ enum CliCommand {
         visible_alias = "resume"
     )]
     Open {
-        #[arg(help = "Session id, or @last for the most recently updated session")]
+        #[arg(help = "Session id, unique title, or @last for the most recently updated session")]
         session: String,
     },
     #[command(about = "List imported agent sessions")]
