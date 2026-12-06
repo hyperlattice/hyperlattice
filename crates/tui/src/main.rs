@@ -1094,7 +1094,12 @@ async fn run_cli(args: Args) -> Result<()> {
                         return (meta.clone(), None);
                     };
                     let bytes = content.len();
-                    let path = output_dir.join(export::filename(&meta.title, meta.id, format));
+                    let title = if redact {
+                        export::redact_secrets(&meta.title)
+                    } else {
+                        meta.title.clone()
+                    };
+                    let path = output_dir.join(export::filename(&title, meta.id, format));
                     let result = std::fs::write(&path, content).map(|()| (path, bytes));
                     (meta.clone(), Some(result))
                 })
@@ -1155,9 +1160,14 @@ async fn run_cli(args: Args) -> Result<()> {
                         rayon::spawn(move || {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let title = if redact {
+                                        export::redact_secrets(&meta.title)
+                                    } else {
+                                        meta.title.clone()
+                                    };
                                     let mut content = export::content_as_owned(
                                         events,
-                                        &meta.title,
+                                        &title,
                                         Some(&meta.cwd),
                                         format,
                                     );
@@ -1167,11 +1177,8 @@ async fn run_cli(args: Args) -> Result<()> {
                                     let key = export_cache_key(&meta, &cache_format);
                                     write_export_cache(&data, &key, &content);
                                     let bytes = content.len();
-                                    let path = output_dir.join(export::filename(
-                                        &meta.title,
-                                        session,
-                                        format,
-                                    ));
+                                    let path =
+                                        output_dir.join(export::filename(&title, session, format));
                                     std::fs::write(&path, content)
                                         .map(|()| (path, bytes))
                                         .map_err(|error| error.to_string())
@@ -1296,6 +1303,11 @@ async fn run_cli(args: Args) -> Result<()> {
                 format.name().to_owned()
             };
             let key = export_cache_key(&meta, &cache_format);
+            let display_title = if redact {
+                export::redact_secrets(&meta.title)
+            } else {
+                meta.title.clone()
+            };
             let content = if let Some(content) = read_export_cache(&paths.data, &key) {
                 content
             } else {
@@ -1320,8 +1332,12 @@ async fn run_cli(args: Args) -> Result<()> {
                         Err(_) => bail!("loading the session timed out"),
                     }
                 };
-                let mut content =
-                    export::content_as_owned(events, &meta.title, Some(&meta.cwd), format);
+                let title = if redact {
+                    export::redact_secrets(&meta.title)
+                } else {
+                    meta.title.clone()
+                };
+                let mut content = export::content_as_owned(events, &title, Some(&meta.cwd), format);
                 if redact {
                     content = export::redact_secrets(&content);
                 }
@@ -1339,7 +1355,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::write(&output, content)?;
-                println!("Exported {} to {}", meta.title, output.display());
+                println!("Exported {} to {}", display_title, output.display());
             }
             return Ok(());
         }

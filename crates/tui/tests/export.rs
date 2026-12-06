@@ -48,6 +48,7 @@ fn write_secret_codex_transcript(dir: &Path) {
     std::fs::write(
         day.join("rollout-2026-01-01T00-00-01.jsonl"),
         r#"{"type":"session_meta","payload":{"id":"secret-session","cwd":"/code/api"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"remember sk-ant-abcdefghijklmnopqrstuvwxyz"}]}}
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"use sk-ant-abcdefghijklmnopqrstuvwxyz"}]}}
 "#,
     )
@@ -418,6 +419,8 @@ fn export_redacts_secrets_without_poisoning_the_cache() {
     let redacted = std::fs::read_to_string(&redacted_path).unwrap();
     assert!(!redacted.contains(secret), "{redacted}");
     assert!(redacted.contains("[redacted]"), "{redacted}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains(secret), "{stdout}");
 
     let backup = dir.path().join("backup");
     let output = live(
@@ -436,6 +439,9 @@ fn export_redacts_secrets_without_poisoning_the_cache() {
         .unwrap()
         .unwrap()
         .path();
+    let name = file.file_name().unwrap().to_string_lossy();
+    assert!(!name.contains("sk-ant"), "{name}");
+    assert!(!name.contains("abcdefghijklmnopqrstuvwxyz"), "{name}");
     let redacted = std::fs::read_to_string(file).unwrap();
     assert!(!redacted.contains(secret), "{redacted}");
     assert!(redacted.contains("[redacted]"), "{redacted}");
