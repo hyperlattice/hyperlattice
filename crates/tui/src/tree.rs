@@ -128,21 +128,25 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                     } else {
                         has_turn = true;
                     }
+                    let text = text.text();
                     (
                         NodeKind::User,
-                        first_line(text, 56),
-                        text.clone(),
+                        first_line(&text, 56),
+                        text.into_owned(),
                         false,
                         true,
                     )
                 }
-                Item::Assistant(text) => (
-                    NodeKind::Assistant,
-                    first_line(text, 56),
-                    text.clone(),
-                    false,
-                    false,
-                ),
+                Item::Assistant(text) => {
+                    let text = text.text();
+                    (
+                        NodeKind::Assistant,
+                        first_line(&text, 56),
+                        text.into_owned(),
+                        false,
+                        false,
+                    )
+                }
                 Item::Tool(call) => (
                     NodeKind::Tool,
                     format!("tool: {}", call.title),
@@ -150,20 +154,26 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                     true,
                     false,
                 ),
-                Item::Thought(text) => (
-                    NodeKind::Thought,
-                    format!("thinking: {}", first_line(text, 48)),
-                    text.clone(),
-                    true,
-                    false,
-                ),
-                Item::Compacted { summary, .. } => (
-                    NodeKind::Compacted,
-                    format!("compacted: {}", first_line(summary, 46)),
-                    summary.clone(),
-                    false,
-                    false,
-                ),
+                Item::Thought(text) => {
+                    let text = text.text();
+                    (
+                        NodeKind::Thought,
+                        format!("thinking: {}", first_line(&text, 48)),
+                        text.into_owned(),
+                        true,
+                        false,
+                    )
+                }
+                Item::Compacted { summary, .. } => {
+                    let summary = summary.text();
+                    (
+                        NodeKind::Compacted,
+                        format!("compacted: {}", first_line(&summary, 46)),
+                        summary.into_owned(),
+                        false,
+                        false,
+                    )
+                }
                 _ => continue,
             };
             if !is_user && state.folded_turns.contains(&current_turn) {

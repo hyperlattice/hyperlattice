@@ -14,7 +14,7 @@ use hashbrown::HashMap;
 use hl_core::{
     AgentEvent, AgentQuestion, FileDiff, Notice, NoticeLevel, PermissionOption, PlanDecision,
     PlanItem, PlanProposal, ProviderError, RequestId, ReviewResult, SessionStatus, StopReason,
-    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolStatus,
+    SubagentInfo, ToolCall, ToolCallId, ToolContent, ToolKind, ToolStatus,
 };
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
@@ -56,7 +56,7 @@ impl PartialEq for Transcript {
     }
 }
 
-const SHELL_OUTPUT_COMPRESSION_THRESHOLD: usize = 4096;
+const TEXT_COMPRESSION_THRESHOLD: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub enum CompressedText {
@@ -64,7 +64,6 @@ pub enum CompressedText {
     Compressed {
         data: Arc<Vec<u8>>,
         uncompressed_len: usize,
-        text_cache: Arc<std::sync::OnceLock<String>>,
     },
 }
 
@@ -76,7 +75,7 @@ impl CompressedText {
             }
         }
 
-        if text.len() < SHELL_OUTPUT_COMPRESSION_THRESHOLD {
+        if text.len() < TEXT_COMPRESSION_THRESHOLD {
             inline(&mut text);
             return Self::Inline(text);
         }
@@ -89,7 +88,6 @@ impl CompressedText {
         Self::Compressed {
             data: Arc::new(compressed),
             uncompressed_len: text.len(),
-            text_cache: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -99,16 +97,55 @@ impl CompressedText {
             Self::Compressed {
                 data,
                 uncompressed_len,
-                text_cache,
-            } => Cow::Borrowed(text_cache.get_or_init(|| {
-                miniz_oxide::inflate::decompress_to_vec_with_limit(
+            } => {
+                let text = miniz_oxide::inflate::decompress_to_vec_with_limit(
                     data,
                     uncompressed_len.saturating_add(1),
                 )
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default()
-            })),
+                .unwrap_or_default();
+                Cow::Owned(text)
+            }
+        }
+    }
+
+    pub fn push_str(&mut self, delta: &str) {
+        if matches!(self, Self::Compressed { .. }) {
+            let text = self.text().into_owned();
+            *self = Self::Inline(text);
+        }
+        let Self::Inline(text) = self else {
+            return;
+        };
+        text.push_str(delta);
+    }
+
+    pub fn compress(&mut self) {
+        let Self::Inline(text) = self else {
+            return;
+        };
+        if text.len() < TEXT_COMPRESSION_THRESHOLD {
+            return;
+        }
+        let compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        if compressed.len() >= text.len() / 2 {
+            shrink_completed_string(text);
+            return;
+        }
+        let uncompressed_len = text.len();
+        let mut compressed = compressed;
+        compressed.shrink_to_fit();
+        *self = Self::Compressed {
+            data: Arc::new(compressed),
+            uncompressed_len,
+        };
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Inline(text) => text.capacity(),
+            Self::Compressed { data, .. } => data.capacity(),
         }
     }
 
@@ -118,6 +155,14 @@ impl CompressedText {
             Self::Compressed {
                 uncompressed_len, ..
             } => *uncompressed_len,
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Inline(text) => text.capacity(),
+            Self::Compressed { data, .. } => data.len(),
         }
     }
 
@@ -159,25 +204,187 @@ impl From<String> for CompressedText {
 
 impl From<&str> for CompressedText {
     fn from(text: &str) -> Self {
-        Self::new(text.to_owned())
+        if text.len() < TEXT_COMPRESSION_THRESHOLD {
+            return Self::Inline(text.to_owned());
+        }
+        let mut compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        if compressed.len() >= text.len() / 2 {
+            return Self::Inline(text.to_owned());
+        }
+        compressed.shrink_to_fit();
+        Self::Compressed {
+            data: Arc::new(compressed),
+            uncompressed_len: text.len(),
+            text_cache: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredSubagentInfo {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub status: ToolStatus,
+    summary: CompressedText,
+}
+
+impl StoredSubagentInfo {
+    pub fn summary(&self) -> Cow<'_, str> {
+        self.summary.text()
+    }
+
+    pub fn summary_len(&self) -> usize {
+        self.summary.len()
+    }
+}
+
+impl From<SubagentInfo> for StoredSubagentInfo {
+    fn from(info: SubagentInfo) -> Self {
+        Self {
+            id: info.id,
+            title: info.title,
+            kind: info.kind,
+            status: info.status,
+            summary: CompressedText::new(info.summary),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredFileDiff {
+    pub path: std::path::PathBuf,
+    old_text: Option<CompressedText>,
+    new_text: CompressedText,
+}
+
+impl StoredFileDiff {
+    pub fn old_text(&self) -> Option<Cow<'_, str>> {
+        self.old_text.as_ref().map(CompressedText::text)
+    }
+
+    pub fn new_text(&self) -> Cow<'_, str> {
+        self.new_text.text()
+    }
+}
+
+impl From<FileDiff> for StoredFileDiff {
+    fn from(diff: FileDiff) -> Self {
+        Self {
+            path: diff.path,
+            old_text: diff.old_text.map(CompressedText::new),
+            new_text: CompressedText::new(diff.new_text),
+        }
+    }
+}
+
+impl From<&FileDiff> for StoredFileDiff {
+    fn from(diff: &FileDiff) -> Self {
+        Self {
+            path: diff.path.clone(),
+            old_text: diff.old_text.as_deref().map(CompressedText::from),
+            new_text: CompressedText::from(diff.new_text.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredTerminalOutput {
+    pub command: String,
+    pub output: CompressedText,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StoredToolContent {
+    Text(CompressedText),
+    Diff(Box<StoredFileDiff>),
+    Terminal(Box<StoredTerminalOutput>),
+}
+
+impl From<ToolContent> for StoredToolContent {
+    fn from(content: ToolContent) -> Self {
+        match content {
+            ToolContent::Text(text) => Self::Text(CompressedText::new(text)),
+            ToolContent::Diff(diff) => Self::Diff(Box::new((*diff).into())),
+            ToolContent::Terminal(terminal) => {
+                let hl_core::TerminalOutput {
+                    command,
+                    output,
+                    exit_code,
+                } = *terminal;
+                Self::Terminal(Box::new(StoredTerminalOutput {
+                    command,
+                    output: CompressedText::new(output),
+                    exit_code,
+                }))
+            }
+        }
+    }
+}
+
+impl From<&ToolContent> for StoredToolContent {
+    fn from(content: &ToolContent) -> Self {
+        match content {
+            ToolContent::Text(text) => Self::Text(text.as_str().into()),
+            ToolContent::Diff(diff) => Self::Diff(Box::new(diff.as_ref().into())),
+            ToolContent::Terminal(terminal) => Self::Terminal(Box::new(StoredTerminalOutput {
+                command: terminal.command.clone(),
+                output: terminal.output.as_str().into(),
+                exit_code: terminal.exit_code,
+            })),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredToolCall {
+    pub id: ToolCallId,
+    pub kind: ToolKind,
+    pub title: String,
+    pub status: ToolStatus,
+    pub content: Vec<StoredToolContent>,
+}
+
+impl From<ToolCall> for StoredToolCall {
+    fn from(call: ToolCall) -> Self {
+        Self {
+            id: call.id,
+            kind: call.kind,
+            title: call.title,
+            status: call.status,
+            content: call.content.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<&ToolCall> for StoredToolCall {
+    fn from(call: &ToolCall) -> Self {
+        Self {
+            id: call.id.clone(),
+            kind: call.kind,
+            title: call.title.clone(),
+            status: call.status,
+            content: call.content.iter().map(Into::into).collect(),
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
-    User(String),
-    Assistant(String),
-    Thought(String),
-    Tool(ToolCall),
-    Diff(FileDiff),
+    User(CompressedText),
+    Assistant(CompressedText),
+    Thought(CompressedText),
+    Tool(StoredToolCall),
+    Diff(StoredFileDiff),
     Plan(Vec<PlanItem>),
     PlanProposal(PlanProposalItem),
     Permission(PermissionPrompt),
     Question(QuestionPrompt),
-    Subagent(SubagentInfo),
-    Review(ReviewResult),
+    Subagent(StoredSubagentInfo),
+    Review(StoredReviewResult),
     Compacted {
-        summary: String,
+        summary: CompressedText,
         before_tokens: Option<u64>,
         after_tokens: Option<u64>,
     },
@@ -191,6 +398,100 @@ pub enum Item {
     StatusNote(String),
     Error(ProviderError),
     TurnEnd(StopReason),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredReviewFinding {
+    title: CompressedText,
+    body: CompressedText,
+    pub priority: u8,
+    pub confidence_pct: Option<u8>,
+    pub path: std::path::PathBuf,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+impl StoredReviewFinding {
+    fn title(&self) -> Cow<'_, str> {
+        self.title.text()
+    }
+
+    fn body(&self) -> Cow<'_, str> {
+        self.body.text()
+    }
+
+    fn into_core(self) -> hl_core::ReviewFinding {
+        hl_core::ReviewFinding {
+            title: self.title.text().into_owned(),
+            body: self.body.text().into_owned(),
+            priority: self.priority,
+            confidence_pct: self.confidence_pct,
+            path: self.path,
+            line_start: self.line_start,
+            line_end: self.line_end,
+        }
+    }
+}
+
+impl From<hl_core::ReviewFinding> for StoredReviewFinding {
+    fn from(finding: hl_core::ReviewFinding) -> Self {
+        Self {
+            title: CompressedText::new(finding.title),
+            body: CompressedText::new(finding.body),
+            priority: finding.priority,
+            confidence_pct: finding.confidence_pct,
+            path: finding.path,
+            line_start: finding.line_start,
+            line_end: finding.line_end,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredReviewResult {
+    findings: Vec<StoredReviewFinding>,
+    overall_correctness: CompressedText,
+    overall_explanation: CompressedText,
+    overall_confidence_pct: Option<u8>,
+}
+
+impl StoredReviewResult {
+    fn correctness(&self) -> Cow<'_, str> {
+        self.overall_correctness.text()
+    }
+
+    fn explanation(&self) -> Cow<'_, str> {
+        self.overall_explanation.text()
+    }
+
+    fn findings_len(&self) -> usize {
+        self.findings.len()
+    }
+
+    pub fn to_core(&self) -> ReviewResult {
+        ReviewResult {
+            findings: self
+                .findings
+                .iter()
+                .cloned()
+                .map(StoredReviewFinding::into_core)
+                .collect(),
+            overall_correctness: self.overall_correctness.text().into_owned(),
+            overall_explanation: self.overall_explanation.text().into_owned(),
+            overall_confidence_pct: self.overall_confidence_pct,
+        }
+    }
+}
+
+impl From<ReviewResult> for StoredReviewResult {
+    fn from(result: ReviewResult) -> Self {
+        Self {
+            findings: result.findings.into_iter().map(Into::into).collect(),
+            overall_correctness: CompressedText::new(result.overall_correctness),
+            overall_explanation: CompressedText::new(result.overall_explanation),
+            overall_confidence_pct: result.overall_confidence_pct,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,13 +517,15 @@ pub struct PlanProposalItem {
     pub decision: Option<PlanDecision>,
 }
 
-fn review_export_text(result: &ReviewResult) -> String {
+fn review_export_text(result: &StoredReviewResult) -> String {
     let mut out = String::new();
-    if !result.overall_correctness.is_empty() {
-        out.push_str(&format!("Correctness: {}\n", result.overall_correctness));
+    let correctness = result.correctness();
+    let explanation = result.explanation();
+    if !correctness.is_empty() {
+        out.push_str(&format!("Correctness: {}\n", correctness));
     }
-    if !result.overall_explanation.is_empty() {
-        out.push_str(result.overall_explanation.trim());
+    if !explanation.is_empty() {
+        out.push_str(explanation.trim());
         out.push('\n');
     }
     if !out.is_empty() && !result.findings.is_empty() {
@@ -242,11 +545,12 @@ fn review_export_text(result: &ReviewResult) -> String {
             "- [P{} · {}] {} — {}:{}\n",
             finding.priority,
             confidence,
-            finding.title,
+            finding.title(),
             finding.path.display(),
             lines
         ));
-        for line in finding.body.lines() {
+        let body = finding.body();
+        for line in body.lines() {
             out.push_str(&format!("  {line}\n"));
         }
     }
@@ -284,15 +588,19 @@ impl Transcript {
             AgentEvent::TextItemStarted => {}
             AgentEvent::TextDelta(text) => match self.items.last_mut() {
                 Some(Item::Assistant(existing)) => existing.push_str(text),
-                _ => self.items.push(Item::Assistant(text.clone())),
+                _ => self
+                    .items
+                    .push(Item::Assistant(CompressedText::new(text.clone()))),
             },
             AgentEvent::ThoughtDelta(text) => match self.items.last_mut() {
                 Some(Item::Thought(existing)) => existing.push_str(text),
-                _ => self.items.push(Item::Thought(text.clone())),
+                _ => self
+                    .items
+                    .push(Item::Thought(CompressedText::new(text.clone()))),
             },
             AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
-                Some(existing) => *existing = call.clone(),
-                None => self.items.push(Item::Tool(call.clone())),
+                Some(existing) => *existing = call.into(),
+                None => self.items.push(Item::Tool(call.into())),
             },
             AgentEvent::ToolUpdate(update) => {
                 if let Some(call) = self.tool_mut(&update.id) {
@@ -303,11 +611,11 @@ impl Transcript {
                         call.title = title.clone();
                     }
                     if let Some(content) = &update.content {
-                        call.content = content.clone();
+                        call.content = content.iter().map(Into::into).collect();
                     }
                 }
             }
-            AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff.clone())),
+            AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff.clone().into())),
             AgentEvent::Plan(plan) => {
                 let turn_start = self
                     .items
@@ -352,16 +660,18 @@ impl Transcript {
                 answers: None,
             })),
             AgentEvent::SubagentUpdate(info) => match self.subagent_mut(&info.id) {
-                Some(existing) => *existing = info.clone(),
-                None => self.items.push(Item::Subagent(info.clone())),
+                Some(existing) => *existing = info.clone().into(),
+                None => self.items.push(Item::Subagent(info.clone().into())),
             },
-            AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result.clone())),
+            AgentEvent::ReviewResult(result) => {
+                self.items.push(Item::Review(result.clone().into()))
+            }
             AgentEvent::Compacted {
                 summary,
                 before_tokens,
                 after_tokens,
             } => self.items.push(Item::Compacted {
-                summary: summary.clone(),
+                summary: CompressedText::new(summary.clone()),
                 before_tokens: *before_tokens,
                 after_tokens: *after_tokens,
             }),
@@ -393,7 +703,7 @@ impl Transcript {
                 for item in &mut self.items[turn_start..] {
                     match item {
                         Item::Assistant(text) | Item::Thought(text) => {
-                            shrink_completed_string(text);
+                            text.compress();
                         }
                         _ => {}
                     }
@@ -409,8 +719,8 @@ impl Transcript {
             AgentEvent::ToolCall(call) => {
                 self.revision += 1;
                 match self.tool_mut(&call.id) {
-                    Some(existing) => *existing = call,
-                    None => self.items.push(Item::Tool(call)),
+                    Some(existing) => *existing = call.into(),
+                    None => self.items.push(Item::Tool(call.into())),
                 }
             }
             AgentEvent::ToolUpdate(update) => {
@@ -423,13 +733,13 @@ impl Transcript {
                         call.title = title;
                     }
                     if let Some(content) = update.content {
-                        call.content = content;
+                        call.content = content.into_iter().map(Into::into).collect();
                     }
                 }
             }
             AgentEvent::Diff(diff) => {
                 self.revision += 1;
-                self.items.push(Item::Diff(diff));
+                self.items.push(Item::Diff(diff.into()));
             }
             AgentEvent::Plan(plan) => {
                 self.revision += 1;
@@ -484,13 +794,13 @@ impl Transcript {
             AgentEvent::SubagentUpdate(info) => {
                 self.revision += 1;
                 match self.subagent_mut(&info.id) {
-                    Some(existing) => *existing = info,
-                    None => self.items.push(Item::Subagent(info)),
+                    Some(existing) => *existing = info.into(),
+                    None => self.items.push(Item::Subagent(info.into())),
                 }
             }
             AgentEvent::ReviewResult(result) => {
                 self.revision += 1;
-                self.items.push(Item::Review(result));
+                self.items.push(Item::Review(result.into()));
             }
             AgentEvent::Compacted {
                 summary,
@@ -499,7 +809,7 @@ impl Transcript {
             } => {
                 self.revision += 1;
                 self.items.push(Item::Compacted {
-                    summary,
+                    summary: CompressedText::new(summary),
                     before_tokens,
                     after_tokens,
                 });
@@ -545,21 +855,39 @@ impl Transcript {
 
     pub fn push_user(&mut self, text: &str) {
         self.revision += 1;
-        self.items.push(Item::User(text.to_owned()));
+        self.items
+            .push(Item::User(CompressedText::new(text.to_owned())));
     }
 
-    pub(crate) fn user_messages(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn user_messages(&self) -> impl Iterator<Item = Cow<'_, str>> {
         self.items.iter().rev().filter_map(|item| match item {
-            Item::User(text) => Some(text.as_str()),
+            Item::User(text) => Some(text.text()),
             _ => None,
         })
     }
 
-    pub fn checkpoints(&self) -> Vec<(usize, &str)> {
+    pub fn checkpoint_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| matches!(item, Item::User(_)))
+            .count()
+    }
+
+    pub fn checkpoint(&self, turn: usize) -> Option<Cow<'_, str>> {
         self.items
             .iter()
             .filter_map(|item| match item {
-                Item::User(text) => Some(text.as_str()),
+                Item::User(text) => Some(text.text()),
+                _ => None,
+            })
+            .nth(turn)
+    }
+
+    pub fn checkpoints(&self) -> Vec<(usize, Cow<'_, str>)> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User(text) => Some(text.text()),
                 _ => None,
             })
             .enumerate()
@@ -590,9 +918,12 @@ impl Transcript {
         self.revision += 1;
     }
 
-    pub fn last_assistant_message(&self) -> Option<&str> {
+    pub fn last_assistant_message(&self) -> Option<Cow<'_, str>> {
         self.items.iter().rev().find_map(|item| match item {
-            Item::Assistant(text) if !text.trim().is_empty() => Some(text.as_str()),
+            Item::Assistant(text) => {
+                let text = text.text();
+                (!text.trim().is_empty()).then_some(text)
+            }
             _ => None,
         })
     }
@@ -641,17 +972,17 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             match item {
                 Item::User(text) => {
                     out.push_str("<div class=\"user\"><strong>User</strong><pre>");
-                    push_html_escaped(&mut out, text);
+                    push_html_escaped(&mut out, text.text().as_ref());
                     out.push_str("</pre></div>\n");
                 }
                 Item::Assistant(text) => {
                     out.push_str("<div class=\"assistant\"><pre>");
-                    push_html_escaped(&mut out, text);
+                    push_html_escaped(&mut out, text.text().as_ref());
                     out.push_str("</pre></div>\n");
                 }
                 Item::Thought(text) => {
                     out.push_str("<p class=\"thought\">Thinking: ");
-                    push_html_escaped(&mut out, text);
+                    push_html_escaped(&mut out, text.text().as_ref());
                     out.push_str("</p>\n");
                 }
                 Item::Review(result) => {
@@ -692,7 +1023,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 }
                 Item::Compacted { summary, .. } => {
                     out.push_str("<hr><p><em>Compacted: ");
-                    push_html_escaped(&mut out, summary);
+                    push_html_escaped(&mut out, summary.text().as_ref());
                     out.push_str("</em></p><hr>\n");
                 }
                 Item::Error(err) => {
@@ -719,11 +1050,15 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         );
         for item in &self.items {
             let value = match item {
-                Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
-                Item::Assistant(text) => serde_json::json!({ "role": "assistant", "text": text }),
-                Item::Thought(text) => serde_json::json!({ "role": "thought", "text": text }),
+                Item::User(text) => serde_json::json!({ "role": "user", "text": text.text() }),
+                Item::Assistant(text) => {
+                    serde_json::json!({ "role": "assistant", "text": text.text() })
+                }
+                Item::Thought(text) => {
+                    serde_json::json!({ "role": "thought", "text": text.text() })
+                }
                 Item::Review(result) => {
-                    serde_json::json!({ "role": "review", "review": result })
+                    serde_json::json!({ "role": "review", "review": result.to_core() })
                 }
                 Item::Shell {
                     command,
@@ -745,7 +1080,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     after_tokens,
                 } => serde_json::json!({
                     "role": "compacted",
-                    "summary": summary,
+                    "summary": summary.text(),
                     "before_tokens": before_tokens,
                     "after_tokens": after_tokens,
                 }),
@@ -847,14 +1182,93 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         (title, cwd, events)
     }
 
-    pub fn diffs(&self) -> Vec<&FileDiff> {
+    pub fn estimated_memory_bytes(&self) -> usize {
+        fn string(text: &String) -> usize {
+            text.capacity()
+        }
+        fn diff_size(diff: &StoredFileDiff) -> usize {
+            diff.path.as_os_str().len()
+                + diff
+                    .old_text
+                    .as_ref()
+                    .map_or(0, CompressedText::memory_bytes)
+                + diff.new_text.memory_bytes()
+        }
+        fn tool_content(content: &StoredToolContent) -> usize {
+            match content {
+                StoredToolContent::Text(text) => text.memory_bytes(),
+                StoredToolContent::Diff(diff) => diff_size(diff),
+                StoredToolContent::Terminal(terminal) => {
+                    string(&terminal.command) + terminal.output.memory_bytes()
+                }
+            }
+        }
+        fn review(review: &StoredReviewResult) -> usize {
+            review.overall_correctness.memory_bytes()
+                + review.overall_explanation.memory_bytes()
+                + review
+                    .findings
+                    .iter()
+                    .map(|finding| {
+                        finding.title.memory_bytes()
+                            + finding.body.memory_bytes()
+                            + finding.path.as_os_str().len()
+                    })
+                    .sum::<usize>()
+        }
+        let dynamic = self
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::User(text) => text.memory_bytes(),
+                Item::StatusNote(text) => string(text),
+                Item::Assistant(text) | Item::Thought(text) => text.memory_bytes(),
+                Item::Tool(call) => {
+                    string(&call.title) + call.content.iter().map(tool_content).sum::<usize>()
+                }
+                Item::Diff(diff) => diff_size(diff),
+                Item::Plan(items) => items.iter().map(|item| string(&item.content)).sum(),
+                Item::PlanProposal(proposal) => {
+                    string(&proposal.proposal.title)
+                        + string(&proposal.proposal.summary)
+                        + proposal
+                            .proposal
+                            .steps
+                            .iter()
+                            .map(|item| string(&item.content))
+                            .sum::<usize>()
+                }
+                Item::Permission(prompt) => string(&prompt.title),
+                Item::Question(prompt) => {
+                    string(&prompt.title)
+                        + prompt
+                            .questions
+                            .iter()
+                            .map(|question| string(&question.question))
+                            .sum::<usize>()
+                }
+                Item::Subagent(info) => {
+                    string(&info.title) + string(&info.kind) + info.summary.memory_bytes()
+                }
+                Item::Review(result) => review(result),
+                Item::Compacted { summary, .. } => summary.memory_bytes(),
+                Item::Shell {
+                    command, output, ..
+                } => string(command) + output.memory_bytes(),
+                Item::Error(_) | Item::TurnEnd(_) => 0,
+            })
+            .sum::<usize>();
+        std::mem::size_of::<Self>() + self.items.capacity() * std::mem::size_of::<Item>() + dynamic
+    }
+
+    pub fn diffs(&self) -> Vec<&StoredFileDiff> {
         let mut out = Vec::new();
         for item in &self.items {
             match item {
                 Item::Diff(diff) => out.push(diff),
                 Item::Tool(call) => {
                     for part in &call.content {
-                        if let ToolContent::Diff(diff) = part {
+                        if let StoredToolContent::Diff(diff) = part {
                             out.push(diff);
                         }
                     }
@@ -865,9 +1279,9 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         out
     }
 
-    pub fn latest_review(&self) -> Option<&ReviewResult> {
+    pub fn latest_review(&self) -> Option<ReviewResult> {
         self.items.iter().rev().find_map(|item| match item {
-            Item::Review(result) => Some(result),
+            Item::Review(result) => Some(result.to_core()),
             _ => None,
         })
     }
@@ -892,7 +1306,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                         && call
                             .content
                             .iter()
-                            .any(|part| matches!(part, ToolContent::Diff(_)))
+                            .any(|part| matches!(part, StoredToolContent::Diff(_)))
                 }
                 _ => false,
             };
@@ -931,7 +1345,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             })
     }
 
-    pub fn subagents(&self) -> Vec<&SubagentInfo> {
+    pub fn subagents(&self) -> Vec<&StoredSubagentInfo> {
         self.items
             .iter()
             .filter_map(|item| match item {
@@ -946,7 +1360,8 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             .items
             .iter()
             .map(|item| match item {
-                Item::User(text) | Item::Assistant(text) | Item::Thought(text) => text.len() + 24,
+                Item::User(text) => text.len() + 24,
+                Item::Assistant(text) | Item::Thought(text) => text.len() + 24,
                 Item::Shell {
                     command, output, ..
                 } => command.len() + output.len() + 48,
@@ -965,17 +1380,17 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             match item {
                 Item::User(text) => {
                     out.push_str("## User\n\n");
-                    out.push_str(text);
+                    out.push_str(text.text().as_ref());
                     out.push_str("\n\n");
                 }
                 Item::Assistant(text) => {
                     out.push_str("## Assistant\n\n");
-                    out.push_str(text);
+                    out.push_str(text.text().as_ref());
                     out.push_str("\n\n");
                 }
                 Item::Thought(text) => {
                     out.push_str("> Thinking: ");
-                    out.push_str(text);
+                    out.push_str(text.text().as_ref());
                     out.push_str("\n\n");
                 }
                 Item::Review(result) => {
@@ -1004,7 +1419,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     out.push_str("\n\n");
                 }
                 Item::Compacted { summary, .. } => {
-                    out.push_str(&format!("---\n*Compacted: {summary}*\n---\n\n"));
+                    out.push_str(&format!("---\n*Compacted: {}*\n---\n\n", summary.text()));
                 }
                 Item::StatusNote(note) => {
                     out.push_str(&format!("*{note}*\n\n"));
@@ -1110,14 +1525,14 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         }
     }
 
-    fn tool_mut(&mut self, id: &ToolCallId) -> Option<&mut ToolCall> {
+    fn tool_mut(&mut self, id: &ToolCallId) -> Option<&mut StoredToolCall> {
         self.items.iter_mut().rev().find_map(|item| match item {
             Item::Tool(call) if call.id == *id => Some(call),
             _ => None,
         })
     }
 
-    fn subagent_mut(&mut self, id: &str) -> Option<&mut SubagentInfo> {
+    fn subagent_mut(&mut self, id: &str) -> Option<&mut StoredSubagentInfo> {
         self.items.iter_mut().rev().find_map(|item| match item {
             Item::Subagent(info) if info.id == id => Some(info),
             _ => None,
@@ -2079,12 +2494,12 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                         let preview: String = last
                             .lines()
                             .next()
-                            .unwrap_or(last)
+                            .unwrap_or(&last)
                             .chars()
                             .take(48)
                             .collect();
                         items.push(
-                            picker::Item::new(last.to_owned(), "Last assistant response")
+                            picker::Item::new(last.into_owned(), "Last assistant response")
                                 .detail(preview),
                         );
                     }
@@ -2138,7 +2553,7 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     })];
                 };
                 return vec![
-                    Action::Effect(Effect::CopyText(text.to_owned())),
+                    Action::Effect(Effect::CopyText(text.into_owned())),
                     Action::Notify(Notice {
                         level: NoticeLevel::Success,
                         text: "Copied last assistant response.".into(),
@@ -2553,6 +2968,215 @@ mod tests {
     }
 
     #[test]
+    fn large_tool_outputs_are_compressed_and_rendered() {
+        let output = format!(
+            "{}UNIQUE_TOOL_OUTPUT",
+            "compiler diagnostic context repeated\n".repeat(180)
+        );
+        let terminal_output = format!(
+            "{}UNIQUE_TERMINAL_OUTPUT",
+            "build log line with repeated context\n".repeat(180)
+        );
+        let id = hl_core::ToolCallId::new("tool");
+        let transcript = replay(&[
+            AgentEvent::ToolCall(hl_core::ToolCall {
+                id: id.clone(),
+                kind: hl_core::ToolKind::Execute,
+                title: "build".into(),
+                status: hl_core::ToolStatus::InProgress,
+                content: Vec::new(),
+            }),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id,
+                status: Some(hl_core::ToolStatus::Completed),
+                title: None,
+                content: Some(vec![
+                    hl_core::ToolContent::Text(output.clone()),
+                    hl_core::ToolContent::Terminal(Box::new(hl_core::TerminalOutput {
+                        command: "cargo build".into(),
+                        output: terminal_output.clone(),
+                        exit_code: Some(0),
+                    })),
+                ]),
+            }),
+        ]);
+        let Some(Item::Tool(call)) = transcript.items.first() else {
+            panic!("missing tool call");
+        };
+        let Some(StoredToolContent::Text(text)) = call.content.first() else {
+            panic!("missing text output");
+        };
+        let Some(StoredToolContent::Terminal(terminal)) = call.content.get(1) else {
+            panic!("missing terminal output");
+        };
+        assert!(text.compressed_len().is_some());
+        assert!(terminal.output.compressed_len().is_some());
+        assert!(text.compressed_len().unwrap() < output.len() / 2);
+        assert!(terminal.output.compressed_len().unwrap() < terminal_output.len() / 2);
+
+        let state = State {
+            verbose: true,
+            ..State::default()
+        };
+        let (rows, _) = render::rows(
+            &state,
+            &transcript,
+            &crate::theme::Theme::dark(),
+            100,
+            0,
+            Vec::new(),
+            0,
+        );
+        let rendered = rows
+            .iter()
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("UNIQUE_TOOL_OUTPUT"));
+        assert!(rendered.contains("UNIQUE_TERMINAL_OUTPUT"));
+    }
+
+    #[test]
+    fn large_diffs_are_compressed_and_preserve_rendering() {
+        let old_text = format!(
+            "{}OLD_DIFF_SENTINEL\n",
+            "unchanged repeated diff context\n".repeat(180)
+        );
+        let new_text = format!(
+            "{}NEW_DIFF_SENTINEL\n",
+            "unchanged repeated diff context\n".repeat(180)
+        );
+        let transcript = replay(&[AgentEvent::Diff(hl_core::FileDiff {
+            path: "src/lib.rs".into(),
+            old_text: Some(old_text.clone()),
+            new_text: new_text.clone(),
+        })]);
+        let Some(Item::Diff(diff)) = transcript.items.first() else {
+            panic!("missing diff");
+        };
+        assert!(diff.old_text.as_ref().unwrap().compressed_len().is_some());
+        assert!(diff.new_text.compressed_len().is_some());
+        assert_eq!(diff.old_text().as_deref(), Some(old_text.as_str()));
+        assert_eq!(diff.new_text().as_ref(), new_text);
+
+        let state = State {
+            verbose: true,
+            ..State::default()
+        };
+        let (rows, _) = render::rows(
+            &state,
+            &transcript,
+            &crate::theme::Theme::dark(),
+            100,
+            0,
+            Vec::new(),
+            0,
+        );
+        let rendered = rows
+            .iter()
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("OLD_DIFF_SENTINEL"));
+        assert!(rendered.contains("NEW_DIFF_SENTINEL"));
+    }
+
+    #[test]
+    fn large_compacted_and_subagent_summaries_are_compressed() {
+        let compacted = "compaction context repeated\n".repeat(180);
+        let agent_summary = "subagent result repeated\n".repeat(180);
+        let transcript = replay(&[
+            AgentEvent::Compacted {
+                summary: compacted.clone(),
+                before_tokens: Some(1000),
+                after_tokens: Some(100),
+            },
+            AgentEvent::SubagentUpdate(hl_core::SubagentInfo {
+                id: "agent".into(),
+                title: "investigate".into(),
+                kind: "explorer".into(),
+                status: hl_core::ToolStatus::Completed,
+                summary: agent_summary.clone(),
+            }),
+        ]);
+        let Some(Item::Compacted { summary, .. }) = transcript.items.first() else {
+            panic!("missing compaction");
+        };
+        assert!(summary.compressed_len().is_some());
+        assert_eq!(summary.text(), compacted);
+        let Some(Item::Subagent(info)) = transcript.items.get(1) else {
+            panic!("missing subagent");
+        };
+        assert!(info.summary.compressed_len().is_some());
+        assert_eq!(info.summary(), agent_summary);
+        assert!(transcript.to_markdown("Demo").contains(&compacted));
+        assert!(
+            transcript
+                .to_jsonl_with_cwd("Demo", None)
+                .contains("compaction context")
+        );
+    }
+
+    #[test]
+    fn large_review_text_is_compressed_and_round_trips() {
+        let explanation = "review explanation repeated\n".repeat(180);
+        let body = "finding body repeated\n".repeat(240);
+        let transcript = replay(&[AgentEvent::ReviewResult(hl_core::ReviewResult {
+            findings: vec![hl_core::ReviewFinding {
+                title: "large finding".into(),
+                body: body.clone(),
+                priority: 1,
+                confidence_pct: Some(90),
+                path: "src/lib.rs".into(),
+                line_start: 1,
+                line_end: 2,
+            }],
+            overall_correctness: "incorrect".into(),
+            overall_explanation: explanation.clone(),
+            overall_confidence_pct: Some(80),
+        })]);
+        let Some(Item::Review(result)) = transcript.items.first() else {
+            panic!("missing review");
+        };
+        assert!(result.overall_explanation.compressed_len().is_some());
+        assert!(result.findings[0].body.compressed_len().is_some());
+        let core = result.to_core();
+        assert_eq!(core.overall_explanation, explanation);
+        assert_eq!(core.findings[0].body, body);
+        assert!(transcript.to_markdown("Demo").contains(&explanation));
+    }
+
+    #[test]
+    fn large_user_messages_are_compressed_and_round_trip() {
+        let prompt = "pasted diagnostic context repeated\n".repeat(220);
+        let mut transcript = Transcript::default();
+        transcript.push_user(&prompt);
+        let Some(Item::User(text)) = transcript.items.first() else {
+            panic!("missing user message");
+        };
+        assert!(text.compressed_len().is_some());
+        assert!(text.compressed_len().unwrap() < prompt.len() / 2);
+        assert_eq!(text.text(), prompt);
+        assert_eq!(
+            transcript.user_messages().next().as_deref(),
+            Some(prompt.as_str())
+        );
+        assert_eq!(transcript.checkpoints()[0].1, prompt);
+        assert!(transcript.to_markdown("Demo").contains(&prompt));
+        assert!(transcript.to_html("Demo").contains("pasted diagnostic"));
+    }
+
+    #[test]
+    fn reading_compressed_text_does_not_retain_plaintext() {
+        let original = "plaintext cache check repeated\n".repeat(220);
+        let text = CompressedText::new(original.clone());
+        assert!(text.compressed_len().is_some());
+        let before = text.memory_bytes();
+        assert_eq!(text.text(), original);
+        assert_eq!(text.memory_bytes(), before);
+    }
+
+    #[test]
     fn text_deltas_join_into_one_assistant_item() {
         let transcript = replay(&[
             AgentEvent::TextDelta("Hello ".into()),
@@ -2640,7 +3264,7 @@ mod tests {
         let mut events = turn_events("add retry", 1);
         events.extend(after_permission(true, 1));
         let transcript = replay(&events);
-        let tools: Vec<&ToolCall> = transcript
+        let tools: Vec<&StoredToolCall> = transcript
             .items
             .iter()
             .filter_map(|item| match item {
@@ -3061,7 +3685,7 @@ mod tests {
             .active_transcript()
             .and_then(Transcript::last_assistant_message)
             .unwrap()
-            .to_owned();
+            .into_owned();
 
         crate::testing::type_text(&mut state, "/copy-last");
         let effects = press(&mut state, "enter");
@@ -3143,6 +3767,34 @@ mod tests {
 #[cfg(test)]
 mod turn_memory_tests {
     use super::*;
+
+    #[test]
+    fn turn_end_compresses_large_completed_text_and_preserves_behavior() {
+        let expected = format!(
+            "# Investigation\n\n{}
+```rust\nfn main() {{ println!(\"done\"); }}\n```\n",
+            "Detailed compiler diagnostic with repeated context.\n".repeat(150)
+        );
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::UserMessage("investigate".into()));
+        for chunk in expected.as_bytes().chunks(113) {
+            transcript.apply(&AgentEvent::TextDelta(
+                std::str::from_utf8(chunk).unwrap().to_owned(),
+            ));
+        }
+        transcript.apply(&AgentEvent::ThoughtDelta(
+            "checking compressed transcript behavior".into(),
+        ));
+        transcript.apply(&AgentEvent::TurnEnded(StopReason::EndTurn));
+        let Some(Item::Assistant(text)) = transcript.items.get(1) else {
+            panic!("missing assistant item");
+        };
+        assert!(text.compressed_len().is_some());
+        assert!(text.compressed_len().unwrap() < expected.len() / 2);
+        assert_eq!(transcript.last_assistant_message().unwrap(), expected);
+        assert!(transcript.to_markdown("Demo").contains(&expected));
+        assert!(transcript.to_html("Demo").contains("Investigation"));
+    }
 
     #[test]
     fn turn_end_releases_excess_streaming_capacity() {

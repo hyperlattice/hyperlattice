@@ -1,7 +1,7 @@
-use super::{Fold, Item, State, Transcript, math};
+use super::{Fold, Item, State, StoredFileDiff, StoredToolContent, Transcript, math};
 use crate::theme::{Role, Theme};
 use hashbrown::HashMap;
-use hl_core::{FileDiff, PlanStatus, ToolContent, ToolKind, ToolStatus};
+use hl_core::{PlanStatus, ToolKind, ToolStatus};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -460,7 +460,7 @@ fn prewarm_assistant_rows(
     skip: usize,
     stable_items: usize,
 ) -> HashMap<usize, super::MarkdownEntry> {
-    let jobs: Vec<(usize, &str)> = transcript.items[skip..]
+    let jobs: Vec<(usize, std::borrow::Cow<'_, str>)> = transcript.items[skip..]
         .iter()
         .enumerate()
         .filter_map(|(offset, item)| {
@@ -472,12 +472,13 @@ fn prewarm_assistant_rows(
             if streaming || text.len() < 4 * 1024 {
                 return None;
             }
+            let text = text.text();
             let cached = state
                 .markdown_cache
                 .borrow_mut()
                 .lookup((transcript.generation, index), theme, width)
-                .is_some_and(|entry| entry.source.as_ref() == text);
-            (!cached).then_some((index, text.as_str()))
+                .is_some_and(|entry| entry.source.as_ref() == text.as_ref());
+            (!cached).then_some((index, text))
         })
         .collect();
     if jobs.len() < 2 || jobs.iter().map(|(_, text)| text.len()).sum::<usize>() < 96 * 1024 {
@@ -488,7 +489,7 @@ fn prewarm_assistant_rows(
         .map(|(index, text)| {
             let worker = State::default();
             let (rows, stable_len, stable_rows) =
-                markdown_append_rows(&worker, text, theme, width, None);
+                markdown_append_rows(&worker, text.as_ref(), theme, width, None);
             (*index, rows, stable_len, stable_rows)
         })
         .collect();
@@ -498,12 +499,13 @@ fn prewarm_assistant_rows(
             let Item::Assistant(text) = &transcript.items[index] else {
                 return None;
             };
+            let text = text.text();
             Some((
                 index,
                 super::MarkdownEntry {
                     theme: theme.clone(),
                     width,
-                    source: Arc::from(text.as_str()),
+                    source: Arc::from(text.as_ref()),
                     rows: Arc::new(rows),
                     stable_len,
                     stable_rows,
@@ -574,6 +576,7 @@ pub(super) fn rows(
             match item {
                 Item::User(text) => {
                     let start = rows.len();
+                    let text = text.text();
                     plain(
                         &mut rows,
                         &format!("› {}", text.replace('\n', "\n  ")),
@@ -588,12 +591,13 @@ pub(super) fn rows(
                     if let Some(entry) = prewarmed.get(&index) {
                         rows.extend(entry.rows.iter().cloned());
                     } else {
+                        let text = text.text();
                         rows.extend(
                             markdown_rows(
                                 state,
                                 transcript,
                                 index,
-                                text,
+                                text.as_ref(),
                                 theme,
                                 width,
                                 index + 1 == transcript.items.len() && index >= stable_items,
@@ -607,6 +611,7 @@ pub(super) fn rows(
                     if !state.show_thinking && !state.verbose {
                         continue;
                     }
+                    let text = text.text();
                     plain(
                         &mut rows,
                         &format!("thinking  {text}"),
@@ -658,16 +663,17 @@ pub(super) fn rows(
                     );
                 }
                 Item::Review(result) => {
-                    let verdict = if result.overall_correctness.is_empty() {
+                    let correctness = result.correctness();
+                    let verdict = if correctness.is_empty() {
                         "complete".to_owned()
                     } else {
-                        result.overall_correctness.clone()
+                        correctness.into_owned()
                     };
                     plain(
                         &mut rows,
                         &format!(
                             "  ✓ Review {verdict}: {} finding(s)  ·  /fix-review",
-                            result.findings.len()
+                            result.findings_len()
                         ),
                         theme.fg(Role::Accent),
                         width,
@@ -687,15 +693,15 @@ pub(super) fn rows(
                                 "  [P{} · {}%] {}  —  {}:{}",
                                 finding.priority,
                                 confidence,
-                                finding.title,
+                                finding.title(),
                                 finding.path.display(),
                                 lines
                             ),
                             theme.fg(Role::Text),
                             width,
                         );
-                        if let Some(body) =
-                            finding.body.lines().next().filter(|line| !line.is_empty())
+                        let body_text = finding.body();
+                        if let Some(body) = body_text.lines().next().filter(|line| !line.is_empty())
                         {
                             plain(
                                 &mut rows,
@@ -717,7 +723,7 @@ pub(super) fn rows(
                     };
                     plain(
                         &mut rows,
-                        &format!("── Context compacted{counts}: {summary} ──"),
+                        &format!("── Context compacted{counts}: {} ──", summary.text()),
                         theme.fg(Role::TextMuted),
                         width,
                     );
@@ -1035,13 +1041,17 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
         Item::Tool(call) => {
             for part in &call.content {
                 match part {
-                    ToolContent::Text(text) => body.extend(
-                        text.lines()
-                            .map(|line| Line::styled(format!("    {line}"), theme.fg(Role::Text))),
-                    ),
-                    ToolContent::Diff(diff) => body.extend(diff_lines(diff, theme)),
-                    ToolContent::Terminal(terminal) => {
-                        let hl_core::TerminalOutput {
+                    StoredToolContent::Text(text) => {
+                        let text = text.text();
+                        body.extend(
+                            text.lines().map(|line| {
+                                Line::styled(format!("    {line}"), theme.fg(Role::Text))
+                            }),
+                        );
+                    }
+                    StoredToolContent::Diff(diff) => body.extend(diff_lines(diff, theme)),
+                    StoredToolContent::Terminal(terminal) => {
+                        let crate::transcript::StoredTerminalOutput {
                             command,
                             output,
                             exit_code,
@@ -1051,7 +1061,7 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                             theme.fg(Role::MarkdownCode),
                         ));
                         body.extend(
-                            output.lines().map(|line| {
+                            output.text().lines().map(|line| {
                                 Line::styled(format!("    {line}"), theme.fg(Role::Text))
                             }),
                         );
@@ -1076,9 +1086,9 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                 Line::styled(format!("    {mark} {}", item.content), theme.fg(role))
             }));
         }
-        Item::Subagent(agent) if !agent.summary.is_empty() => {
+        Item::Subagent(agent) if agent.summary_len() > 0 => {
             body.push(Line::styled(
-                format!("    {}", agent.summary),
+                format!("    {}", agent.summary()),
                 theme.fg(Role::Text),
             ));
         }
@@ -1120,9 +1130,10 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
     body
 }
 
-fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
-    let changes =
-        TextDiff::from_lines(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text);
+fn diff_lines(diff: &StoredFileDiff, theme: &Theme) -> Vec<Line<'static>> {
+    let old_text = diff.old_text();
+    let new_text = diff.new_text();
+    let changes = TextDiff::from_lines(old_text.as_deref().unwrap_or_default(), new_text.as_ref());
     changes
         .unified_diff()
         .to_string()
