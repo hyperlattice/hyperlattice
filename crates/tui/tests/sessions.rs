@@ -176,6 +176,24 @@ fn sessions_filters_by_recency_and_limit() {
         .collect();
     assert_eq!(rows.len(), 1, "{stdout}");
     assert_eq!(rows[0]["title"], "Workspace");
+
+    let output = sessions(dir.path(), &["--json", "--since", "2h", "--before", "30m"]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "refactor-db");
+
+    let output = sessions(dir.path(), &["--since", "30m", "--before", "2h"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("--since must not be after --before")
+    );
 }
 
 #[test]

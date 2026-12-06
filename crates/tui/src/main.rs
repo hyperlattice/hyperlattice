@@ -154,6 +154,11 @@ enum CliCommand {
             help = "Only list sessions updated since an RFC3339 time or relative age like 30m, 24h, or 7d"
         )]
         since: Option<String>,
+        #[arg(
+            long,
+            help = "Only list sessions updated before an RFC3339 time or relative age like 30m, 24h, or 7d"
+        )]
+        before: Option<String>,
         #[arg(long, help = "Maximum number of sessions to print")]
         limit: Option<usize>,
         #[arg(long = "tag", help = "Only list sessions with this tag (repeatable)")]
@@ -271,6 +276,11 @@ enum CliCommand {
             help = "Only export sessions updated since an RFC3339 time or relative age like 30m, 24h, or 7d"
         )]
         since: Option<String>,
+        #[arg(
+            long,
+            help = "Only export sessions updated before an RFC3339 time or relative age like 30m, 24h, or 7d"
+        )]
+        before: Option<String>,
         #[arg(long, help = "Maximum number of sessions to export")]
         limit: Option<usize>,
         #[arg(long = "tag", help = "Only export sessions with this tag (repeatable)")]
@@ -540,6 +550,7 @@ async fn run_cli(args: Args) -> Result<()> {
             search,
             jobs,
             since,
+            before,
             limit,
             tag,
             pinned,
@@ -558,6 +569,16 @@ async fn run_cli(args: Args) -> Result<()> {
                 .map(parse_since)
                 .transpose()
                 .map_err(|error| eyre!("invalid --since: {error}"))?;
+            let before = before
+                .as_deref()
+                .map(parse_since)
+                .transpose()
+                .map_err(|error| eyre!("invalid --before: {error}"))?;
+            if let (Some(since), Some(before)) = (since, before)
+                && since > before
+            {
+                bail!("--since must not be after --before");
+            }
             if limit == Some(0) {
                 bail!("--limit must be at least 1");
             }
@@ -676,6 +697,9 @@ async fn run_cli(args: Args) -> Result<()> {
             sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             if let Some(since) = since {
                 sessions.retain(|session| session.updated_at >= since);
+            }
+            if let Some(before) = before {
+                sessions.retain(|session| session.updated_at <= before);
             }
             if !tag_filters.is_empty() {
                 sessions.retain(|session| {
@@ -1184,6 +1208,7 @@ async fn run_cli(args: Args) -> Result<()> {
             json,
             jobs,
             since,
+            before,
             limit,
             tag,
             pinned,
@@ -1210,6 +1235,16 @@ async fn run_cli(args: Args) -> Result<()> {
                 .map(parse_since)
                 .transpose()
                 .map_err(|error| eyre!("invalid --since: {error}"))?;
+            let before = before
+                .as_deref()
+                .map(parse_since)
+                .transpose()
+                .map_err(|error| eyre!("invalid --before: {error}"))?;
+            if let (Some(since), Some(before)) = (since, before)
+                && since > before
+            {
+                bail!("--since must not be after --before");
+            }
             if limit == Some(0) {
                 bail!("--limit must be at least 1");
             }
@@ -1322,6 +1357,9 @@ async fn run_cli(args: Args) -> Result<()> {
             selected.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             if let Some(since) = since {
                 selected.retain(|session| session.updated_at >= since);
+            }
+            if let Some(before) = before {
+                selected.retain(|session| session.updated_at <= before);
             }
             if let Some(limit) = limit {
                 selected.truncate(limit);
