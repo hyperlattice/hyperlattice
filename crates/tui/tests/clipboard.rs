@@ -126,3 +126,37 @@ fn clipboard_rejects_empty_input_and_zero_limit() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("--limit must be at least 1"), "{stderr}");
 }
+
+#[test]
+fn clipboard_search_filters_lists_and_selects_paste_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in ["plain note", "release checklist", "second release note"] {
+        assert_eq!(
+            clipboard(dir.path(), &["copy", text], None).status.code(),
+            Some(0)
+        );
+    }
+
+    let output = clipboard(dir.path(), &["list", "--json", "--search", "RELEASE"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert_eq!(rows[0]["text"], "second release note");
+    assert_eq!(rows[1]["text"], "release checklist");
+
+    let output = clipboard(dir.path(), &["paste", "--search", "release check"], None);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"release checklist");
+
+    let output = clipboard(dir.path(), &["paste", "--search", "missing"], None);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("no clipboard history entry matches"),
+        "{stderr}"
+    );
+}

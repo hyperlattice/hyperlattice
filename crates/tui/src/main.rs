@@ -270,8 +270,14 @@ enum ClipboardCommand {
     Copy { text: Option<String> },
     #[command(about = "Print an entry from shared clipboard history")]
     Paste {
-        #[arg(long, default_value_t = 1, help = "1-based entry number, newest first")]
-        index: usize,
+        #[arg(
+            long,
+            conflicts_with = "search",
+            help = "1-based entry number, newest first"
+        )]
+        index: Option<usize>,
+        #[arg(long, help = "Paste the newest entry containing this text")]
+        search: Option<String>,
         #[arg(long, help = "Also copy the entry to the system clipboard")]
         system: bool,
     },
@@ -279,6 +285,8 @@ enum ClipboardCommand {
     List {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
+        #[arg(long, help = "Only list entries containing this text")]
+        search: Option<String>,
         #[arg(long, help = "Maximum number of entries to print")]
         limit: Option<usize>,
     },
@@ -2021,27 +2029,56 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 println!("Copied to the system clipboard.");
             }
         }
-        ClipboardCommand::Paste { index, system } => {
-            if index == 0 {
+        ClipboardCommand::Paste {
+            index,
+            search,
+            system,
+        } => {
+            if index == Some(0) {
                 bail!("--index must be at least 1");
             }
+            if search.as_deref().is_some_and(str::is_empty) {
+                bail!("--search cannot be empty");
+            }
             let entries = clipboard_entries(&data);
-            let entry = entries
-                .get(index - 1)
-                .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))?;
+            let entry = if let Some(search) = search {
+                let needle = search.to_lowercase();
+                entries
+                    .iter()
+                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
+            } else {
+                let index = index.unwrap_or(1);
+                entries
+                    .get(index - 1)
+                    .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
+            }?;
             print!("{}", entry.text);
             stdout().flush()?;
             if system && let Err(error) = clipboard::copy_text(&entry.text) {
                 eprintln!("warning: system clipboard unavailable: {error}");
             }
         }
-        ClipboardCommand::List { json, limit } => {
+        ClipboardCommand::List {
+            json,
+            search,
+            limit,
+        } => {
             if limit == Some(0) {
                 bail!("--limit must be at least 1");
             }
+            if search.as_deref().is_some_and(str::is_empty) {
+                bail!("--search cannot be empty");
+            }
             let entries = clipboard_entries(&data);
+            let needle = search.as_deref().map(str::to_lowercase);
             let entries = entries
                 .iter()
+                .filter(|entry| {
+                    needle
+                        .as_ref()
+                        .is_none_or(|needle| entry.text.to_lowercase().contains(needle.as_str()))
+                })
                 .take(limit.unwrap_or(entries.len()))
                 .collect::<Vec<_>>();
             let stdout = stdout();

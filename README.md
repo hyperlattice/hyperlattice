@@ -190,7 +190,8 @@ The same store is scriptable without opening the interface:
 hyperlattice clipboard copy "text to keep"
 printf 'build output' | hyperlattice clipboard copy
 hyperlattice clipboard list
-hyperlattice clipboard list --json --limit 20
+hyperlattice clipboard list --json --limit 20 --search "build output"
+hyperlattice clipboard paste --search "build output"
 hyperlattice clipboard paste --index 2
 hyperlattice clipboard clear
 ```
