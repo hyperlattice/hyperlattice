@@ -205,3 +205,220 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn moving_a_pane_to_another_session_preserves_live_state() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(source) = client
+        .request(Request::NewSession {
+            label: Some("source".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::CreatedSession(destination) = client
+        .request(Request::NewSession {
+            label: Some("destination".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let source_session = source.session_id.to_string();
+    let destination_session = destination.session_id.to_string();
+    let moving = source.pane_ids[0].to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(source_session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let remaining = split.pane_ids[0].to_string();
+
+    client
+        .request(Request::Input {
+            pane: moving.clone(),
+            session: Some(source_session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo cross-session-marker\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(moving.clone()),
+                session: Some(source_session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("cross-session-marker") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "marker did not appear: {text}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let Response::MovedPane(moved) = client
+        .request(Request::MovePane {
+            pane: moving.clone(),
+            session: Some(source_session.clone()),
+            target_session: destination_session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(moved.session_id, destination.session_id);
+    assert_eq!(moved.pane_id.to_string(), moving);
+
+    let Response::Pane(inspected) = client
+        .request(Request::InspectPane {
+            target: moving.clone(),
+            session: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspected.session, destination.session_id);
+    assert_eq!(inspected.window, Some(moved.window_id.clone()));
+    assert_eq!(inspected.rows, 24);
+    assert_eq!(inspected.cols, 80);
+
+    let Response::Panes(source_panes) = client
+        .request(Request::ListPanes {
+            session: Some(source_session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(source_panes.len(), 1);
+    assert_eq!(source_panes[0].id.to_string(), remaining);
+
+    let Response::Windows(windows) = client
+        .request(Request::ListWindows {
+            session: Some(destination_session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(windows.len(), 2);
+    let active = windows.iter().find(|window| window.active).unwrap();
+    assert_eq!(active.id, moved.window_id);
+    assert!(active.panes.iter().any(|pane| pane.to_string() == moving));
+
+    let Response::Capture(capture) = client
+        .request(Request::Capture {
+            pane: Some(moving),
+            session: Some(destination_session),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &capture.bytes_base64,
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("cross-session-marker"));
+}
+
+#[tokio::test]
+async fn moving_the_last_pane_removes_the_empty_source_session() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(source) = client
+        .request(Request::NewSession {
+            label: Some("empty-source".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::CreatedSession(destination) = client
+        .request(Request::NewSession {
+            label: Some("receiving".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = source.pane_ids[0].to_string();
+    let Response::MovedPane(moved) = client
+        .request(Request::MovePane {
+            pane,
+            session: Some(source.session_id.to_string()),
+            target_session: destination.session_id.to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(moved.session_id, destination.session_id);
+    let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert!(
+        !sessions
+            .iter()
+            .any(|session| session.id == source.session_id)
+    );
+    assert!(
+        sessions
+            .iter()
+            .any(|session| session.id == destination.session_id)
+    );
+}

@@ -224,7 +224,7 @@ struct PaneCore {
 
 struct PaneHandle {
     id: PaneId,
-    session: SessionId,
+    session: RwLock<SessionId>,
     label: RwLock<Option<String>>,
     cwd: Option<String>,
     argv: Vec<String>,
@@ -236,11 +236,19 @@ struct PaneHandle {
 }
 
 impl PaneHandle {
+    fn session(&self) -> SessionId {
+        self.session.read().unwrap().clone()
+    }
+
+    fn set_session(&self, session: SessionId) {
+        *self.session.write().unwrap() = session;
+    }
+
     fn info(&self, window: Option<WindowId>) -> PaneInfo {
         let core = self.core.lock().unwrap();
         PaneInfo {
             id: self.id.clone(),
-            session: self.session.clone(),
+            session: self.session(),
             window,
             label: self.label.read().unwrap().clone(),
             status: core.status.clone(),
@@ -363,6 +371,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec!["move_pane".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -498,6 +507,11 @@ async fn handle_request(
             kill_sessions(&state, &targets)?;
             Ok(Response::Done)
         }
+        Request::MovePane {
+            pane,
+            session,
+            target_session,
+        } => move_pane_to_session(&state, &pane, session, &target_session).map(Response::MovedPane),
         Request::CreatePane {
             session,
             window,
@@ -659,7 +673,7 @@ fn spawn_process(
     });
     let handle = Arc::new(PaneHandle {
         id: id.clone(),
-        session: session.clone(),
+        session: RwLock::new(session.clone()),
         label: RwLock::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
         argv: spawn.argv.clone(),
@@ -719,9 +733,11 @@ fn spawn_process(
             }
             dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
+                let event_session = current_pane_session(&state_for_read, &pane_for_read)
+                    .unwrap_or_else(|| session_for_read.clone());
                 state_for_read.event_for(
                     "pane_title_changed",
-                    Some(&session_for_read),
+                    Some(&event_session),
                     None,
                     Some(&pane_for_read),
                     serde_json::json!({"title": String::from_utf8_lossy(&title)}),
@@ -745,9 +761,10 @@ fn spawn_process(
             }
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
+        let event_session = current_pane_session(&exit_state, &exit_pane).unwrap_or(exit_session);
         exit_state.event_for(
             "pane_exited",
-            Some(&exit_session),
+            Some(&event_session),
             None,
             Some(&exit_pane),
             serde_json::json!({"exit_status": code}),
@@ -757,6 +774,16 @@ fn spawn_process(
         }
     });
     Ok(handle)
+}
+
+fn current_pane_session(state: &Arc<ServerState>, pane: &PaneId) -> Option<SessionId> {
+    state
+        .inner
+        .read()
+        .unwrap()
+        .panes
+        .get(pane)
+        .map(|pane| pane.session())
 }
 
 fn shell_quote(value: &str) -> String {
@@ -986,7 +1013,7 @@ fn resolve_pane(
         .values()
         .filter(|pane| {
             if let Some(session) = session_filter.as_ref()
-                && pane.session != *session
+                && pane.session() != *session
             {
                 return false;
             }
@@ -1174,6 +1201,130 @@ fn create_pane(
     })
 }
 
+fn move_pane_to_session(
+    state: &Arc<ServerState>,
+    pane_target: &str,
+    session_target: Option<String>,
+    target_session: &str,
+) -> Result<wire::MovedPane> {
+    let pane = resolve_pane(state, Some(pane_target), session_target.as_deref())?;
+    let pane_id = pane.id.clone();
+    let source_id = pane.session();
+    let destination_id = resolve_session(state, Some(target_session))?;
+    if source_id == destination_id {
+        bail!("pane is already in the target session");
+    }
+
+    let (window_id, revision, rows, cols, resize_window, source_destroyed) = {
+        let mut inner = state.inner.write().unwrap();
+        if !inner.panes.contains_key(&pane_id) {
+            bail!("pane is closed");
+        }
+        if !inner.sessions.contains_key(&destination_id) {
+            bail!("target session not found");
+        }
+        let mut resize_window = None;
+        let source_destroyed;
+        {
+            let source = inner
+                .sessions
+                .get_mut(&source_id)
+                .ok_or_else(|| eyre!("source session not found"))?;
+            let mut source_window = None;
+            let mut remove_window = None;
+            for (window_index, window) in source.windows.iter_mut().enumerate() {
+                if window.layout.contains(&pane_id) {
+                    source_window = Some(window.id.clone());
+                    if matches!(&window.layout, Layout::Pane(id) if id == &pane_id) {
+                        remove_window = Some(window_index);
+                    } else {
+                        window.layout.remove(&pane_id);
+                        if window.focused == pane_id {
+                            window.focused = window.layout.first_pane().unwrap();
+                        }
+                        if window.zoomed.as_ref() == Some(&pane_id) {
+                            window.zoomed = None;
+                        }
+                    }
+                    break;
+                }
+            }
+            if source_window.is_none() {
+                bail!("pane is not placed in the source session");
+            }
+            if let Some(index) = remove_window {
+                source.windows.remove(index);
+                if source.active_window >= source.windows.len() {
+                    source.active_window = source.windows.len().saturating_sub(1);
+                }
+            } else {
+                resize_window = source_window;
+            }
+            source.revision += 1;
+            source_destroyed = source.windows.is_empty();
+        }
+        if source_destroyed {
+            inner.sessions.remove(&source_id);
+        }
+
+        let window_id = WindowId::new();
+        let label = pane.label.read().unwrap().clone();
+        let (revision, rows, cols) = {
+            let destination = inner
+                .sessions
+                .get_mut(&destination_id)
+                .ok_or_else(|| eyre!("target session not found"))?;
+            destination.windows.push(Window {
+                id: window_id.clone(),
+                label,
+                layout: Layout::Pane(pane_id.clone()),
+                focused: pane_id.clone(),
+                zoomed: None,
+            });
+            destination.active_window = destination.windows.len() - 1;
+            destination.revision += 1;
+            (destination.revision, destination.rows, destination.cols)
+        };
+        pane.set_session(destination_id.clone());
+        pane.dirty.fetch_add(1, Ordering::Relaxed);
+        (
+            window_id,
+            revision,
+            rows,
+            cols,
+            resize_window,
+            source_destroyed,
+        )
+    };
+
+    if let Some(window_id) = resize_window.as_ref() {
+        resize_window_panes(state, &source_id, window_id);
+    }
+    let _ = pane.resize(rows, cols);
+    if source_destroyed {
+        state.event_for(
+            "session_destroyed",
+            Some(&source_id),
+            None,
+            None,
+            serde_json::Value::Null,
+        );
+    }
+    state.event_for(
+        "pane_moved",
+        Some(&destination_id),
+        Some(&window_id),
+        Some(&pane_id),
+        serde_json::json!({"from": source_id}),
+    );
+    Ok(wire::MovedPane {
+        session_id: destination_id,
+        window_id,
+        pane_id,
+        revision,
+    })
+}
+
 fn list_windows(
     state: &Arc<ServerState>,
     session_target: Option<String>,
@@ -1207,12 +1358,12 @@ fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Resul
     };
     let mut out = Vec::new();
     for pane in inner.panes.values() {
-        if session_id.as_ref().is_some_and(|id| pane.session != *id) {
+        if session_id.as_ref().is_some_and(|id| pane.session() != *id) {
             continue;
         }
         let window = inner
             .sessions
-            .get(&pane.session)
+            .get(&pane.session())
             .and_then(|session| {
                 session
                     .windows
@@ -1235,7 +1386,7 @@ fn inspect_pane(
     let inner = state.inner.read().unwrap();
     let window = inner
         .sessions
-        .get(&pane.session)
+        .get(&pane.session())
         .and_then(|session| {
             session
                 .windows
@@ -1292,7 +1443,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     let Some(handle) = handle else { return };
     let (session_id, window_id) = {
         let mut inner = state.inner.write().unwrap();
-        let session_id = handle.session.clone();
+        let session_id = handle.session();
         let mut window_id = None;
         let mut close_session = false;
         if let Some(session) = inner.sessions.get_mut(&session_id) {
@@ -1406,7 +1557,7 @@ fn resize_split(
     let mut inner = state.inner.write().unwrap();
     let session = inner
         .sessions
-        .get_mut(&pane.session)
+        .get_mut(&pane.session())
         .ok_or_else(|| eyre!("session not found"))?;
     let mut resized_window = None;
     for window in &mut session.windows {
@@ -1420,7 +1571,7 @@ fn resize_split(
         bail!("pane is not in a split");
     };
     drop(inner);
-    resize_window_panes(state, &pane.session, &window_id);
+    resize_window_panes(state, &pane.session(), &window_id);
     Ok(())
 }
 
@@ -1479,7 +1630,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
     drop(inner);
     let pane = resolve_pane(state, Some(target), session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
-    let session = inner.sessions.get_mut(&pane.session).unwrap();
+    let session = inner.sessions.get_mut(&pane.session()).unwrap();
     for (window_index, window) in session.windows.iter().enumerate() {
         if window.layout.contains(&pane.id) {
             session.active_window = window_index;
@@ -1501,7 +1652,7 @@ fn zoom(
     let mut inner = state.inner.write().unwrap();
     let session = inner
         .sessions
-        .get_mut(&pane.session)
+        .get_mut(&pane.session())
         .ok_or_else(|| eyre!("session not found"))?;
     for window in &mut session.windows {
         if window.layout.contains(&pane.id) {
@@ -1710,7 +1861,7 @@ fn target_state(
             || pane.label.read().unwrap().as_deref() == Some(target)
         {
             if let Some(session) = session_filter.as_ref()
-                && pane.session != *session
+                && pane.session() != *session
             {
                 continue;
             }

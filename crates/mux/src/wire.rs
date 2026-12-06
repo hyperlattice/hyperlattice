@@ -78,6 +78,11 @@ pub enum Request {
     KillSessions {
         targets: Vec<String>,
     },
+    MovePane {
+        pane: String,
+        session: Option<String>,
+        target_session: String,
+    },
     CreatePane {
         session: Option<String>,
         window: Option<String>,
@@ -200,6 +205,14 @@ pub struct CreatedPane {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MovedPane {
+    pub session_id: SessionId,
+    pub window_id: WindowId,
+    pub pane_id: PaneId,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
@@ -209,6 +222,8 @@ pub struct CaptureResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub pid: u32,
     pub endpoint: String,
     pub sessions: usize,
@@ -240,6 +255,7 @@ pub enum Response {
     Sessions(Vec<SessionInfo>),
     Session(SessionInspection),
     CreatedPane(CreatedPane),
+    MovedPane(MovedPane),
     Windows(Vec<WindowInfo>),
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),

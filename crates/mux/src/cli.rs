@@ -297,6 +297,16 @@ pub enum PaneCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Move a live pane into a new window in another session")]
+    Move {
+        target: String,
+        #[arg(long, short, help = "Source session used to disambiguate the pane")]
+        session: Option<String>,
+        #[arg(long, help = "Destination session")]
+        to: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -901,6 +911,50 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 .request(Request::ClosePanes { targets, session })
                 .await?;
         }
+        PaneCommand::Move {
+            target,
+            session,
+            to,
+            json,
+        } => {
+            require_capability(client, "move_pane").await?;
+            let Response::MovedPane(moved) = client
+                .request(Request::MovePane {
+                    pane: target,
+                    session,
+                    target_session: to,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&moved)?);
+            } else {
+                println!("{}", moved.pane_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result<()> {
+    let supported = client
+        .request(Request::ServerStatus)
+        .await
+        .ok()
+        .and_then(|response| match response {
+            Response::ServerStatus(status) => Some(status),
+            _ => None,
+        })
+        .is_some_and(|status| {
+            status
+                .capabilities
+                .iter()
+                .any(|available| available == capability)
+        });
+    if !supported {
+        bail!("mux server does not support {capability}; restart the mux server");
     }
     Ok(())
 }
