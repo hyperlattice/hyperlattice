@@ -6,6 +6,7 @@ pub struct WrappedScreen<CB: crate::callbacks::Callbacks = ()> {
     pub screen: crate::screen::Screen,
     pub callbacks: CB,
     printable: Vec<u8>,
+    repeatable: Option<char>,
 }
 
 impl WrappedScreen<()> {
@@ -28,6 +29,7 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
             ),
             callbacks,
             printable: Vec::with_capacity(4096),
+            repeatable: None,
         }
     }
 }
@@ -46,6 +48,9 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
 
 impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn print_ascii(&mut self, text: &str) {
+        if let Some(&byte) = text.as_bytes().last() {
+            self.repeatable = Some(char::from(byte));
+        }
         if self.printable.len() + text.len() > self.printable.capacity() {
             self.flush_printable();
         }
@@ -53,6 +58,9 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     }
 
     fn print_ascii_large(&mut self, text: &str) {
+        if let Some(&byte) = text.as_bytes().last() {
+            self.repeatable = Some(char::from(byte));
+        }
         self.flush_printable();
         self.screen.text_ascii_batch(text.as_bytes());
     }
@@ -68,6 +76,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             if c == '\u{fffd}' || ('\u{80}'..'\u{a0}').contains(&c) {
                 self.callbacks.unhandled_char(&mut self.screen, c);
             } else {
+                self.repeatable = Some(c);
                 self.screen.text(c);
             }
         }
@@ -75,6 +84,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
 
     fn execute(&mut self, b: u8) {
         self.flush_printable();
+        self.repeatable = None;
         match b {
             7 => self.callbacks.audible_bell(&mut self.screen),
             8 => self.screen.bs(),
@@ -142,6 +152,12 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 '@' => self.screen.ich(canonicalize_params_1(params, 1)),
                 'A' => self.screen.cuu(canonicalize_params_1(params, 1)),
                 'B' => self.screen.cud(canonicalize_params_1(params, 1)),
+                'b' => {
+                    if let Some(repeatable) = self.repeatable {
+                        self.screen
+                            .rep(canonicalize_params_1(params, 1), repeatable);
+                    }
+                }
                 'C' => self.screen.cuf(canonicalize_params_1(params, 1)),
                 'D' => self.screen.cub(canonicalize_params_1(params, 1)),
                 'E' => self.screen.cnl(canonicalize_params_1(params, 1)),

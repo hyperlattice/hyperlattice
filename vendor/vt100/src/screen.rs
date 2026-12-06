@@ -1146,6 +1146,13 @@ impl Screen {
         self.grid_mut().insert_cells(count);
     }
 
+    // CSI b
+    pub(crate) fn rep(&mut self, count: u16, c: char) {
+        for _ in 0..count {
+            self.text(c);
+        }
+    }
+
     // CSI A
     pub(crate) fn cuu(&mut self, offset: u16) {
         self.grid_mut().row_dec_clamp(offset);
