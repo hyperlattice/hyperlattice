@@ -1792,10 +1792,16 @@ struct WebhookRequest {
 async fn read_webhook_request(stream: &mut TcpStream) -> Result<Option<WebhookRequest>> {
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 4096];
+    let mut scan_from = 0usize;
     let header_end = loop {
-        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            break position + 4;
+        if bytes.len() >= 4
+            && let Some(position) = bytes[scan_from..]
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+        {
+            break scan_from + position + 4;
         }
+        scan_from = bytes.len().saturating_sub(3);
         if bytes.len() > WEBHOOK_MAX_HEAD_BYTES {
             bail!("webhook request headers are too large");
         }
@@ -1863,7 +1869,8 @@ fn webhook_authorized(request: &WebhookRequest, token: &str) -> bool {
     request
         .headers
         .get("authorization")
-        .is_some_and(|value| value == &format!("Bearer {token}"))
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|value| value == token)
         || request
             .headers
             .get("x-hyperlattice-token")
