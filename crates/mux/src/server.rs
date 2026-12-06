@@ -14,6 +14,7 @@ use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::hash::{Hash as _, Hasher as _};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -1930,13 +1931,15 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
     };
     let rects = layout_rects(&layout, area);
     let mut panes = Vec::new();
-    let mut dirty_version = revision;
+    let mut version = std::collections::hash_map::DefaultHasher::new();
+    revision.hash(&mut version);
     for (pane_id, mut rect) in rects {
         let handle = {
             let inner = state.inner.read().unwrap();
             inner.panes.get(&pane_id).cloned()
         }?;
-        dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+        pane_id.as_str().hash(&mut version);
+        handle.dirty.load(Ordering::Relaxed).hash(&mut version);
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
@@ -1962,7 +1965,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
         });
     }
     Some((
-        dirty_version,
+        version.finish(),
         Snapshot {
             revision,
             cols: area.cols,
