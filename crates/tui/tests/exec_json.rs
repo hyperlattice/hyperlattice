@@ -667,3 +667,45 @@ fn context_chars_validates_the_total_context_budget() {
             .contains("--context-chars must be between 100 and 100000")
     );
 }
+
+#[test]
+fn context_recent_automatically_reuses_workspace_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--context-recent",
+            "3",
+            "--context-query",
+            "backoff",
+            "use relevant prior workspace context",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = lines(&output);
+    assert_eq!(rows.last().unwrap()["type"], "result");
+    assert_eq!(rows.last().unwrap()["success"], true);
+}
+
+#[test]
+fn context_recent_validates_workspace_availability_and_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &["--json", "--context-recent", "5", "use prior context"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let rows = lines(&output);
+    assert!(
+        rows.last().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("--context-recent must be between 1 and 4")
+    );
+}

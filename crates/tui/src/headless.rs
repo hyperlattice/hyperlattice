@@ -25,6 +25,7 @@ pub struct ExecOptions {
     pub attachments: Vec<Attachment>,
     pub session: Option<SessionId>,
     pub context_session: Vec<String>,
+    pub context_recent: Option<usize>,
     pub context_query: Option<String>,
     pub context_chars: Option<usize>,
     pub last: bool,
@@ -250,6 +251,7 @@ async fn load_session_context(
     selector: &str,
     max_chars: usize,
     query: Option<&str>,
+    allow_empty: bool,
 ) -> Result<(hl_core::SessionMeta, String)> {
     let meta = if selector == "@last" {
         snapshot
@@ -278,6 +280,9 @@ async fn load_session_context(
             Ok(Some(EngineEvent::History { session, events })) if session == meta.id => {
                 let excerpt = context_excerpt(&events, max_chars, query);
                 if excerpt.is_empty() {
+                    if allow_empty {
+                        return Ok((meta, excerpt));
+                    }
                     if query.is_some() {
                         bail!(
                             "the context session has no transcript text matching --context-query"
@@ -361,8 +366,65 @@ async fn execute(
         })
     };
     let mut prompt = options.prompt;
-    if !options.context_session.is_empty() {
-        if options.context_session.len() > 4 {
+    let mut context_selectors: Vec<(String, bool)> = options
+        .context_session
+        .iter()
+        .map(|selector| (selector.clone(), false))
+        .collect();
+    if let Some(count) = options.context_recent {
+        if !(1..=4).contains(&count) {
+            bail!("--context-recent must be between 1 and 4");
+        }
+        let latest = snapshot
+            .sessions
+            .iter()
+            .max_by_key(|session| session.updated_at)
+            .map(|session| session.id);
+        let explicit: std::collections::HashSet<SessionId> = options
+            .context_session
+            .iter()
+            .filter_map(|selector| {
+                if selector == "@last" {
+                    latest
+                } else {
+                    selector.parse::<SessionId>().ok()
+                }
+            })
+            .collect();
+        let mut recent: Vec<_> = snapshot
+            .sessions
+            .iter()
+            .filter(|session| !session.archived)
+            .filter(|session| Some(session.id) != options.session)
+            .filter(|session| !explicit.contains(&session.id))
+            .filter(|session| {
+                wanted.as_ref().is_none_or(|wanted| {
+                    snapshot
+                        .accounts
+                        .iter()
+                        .find(|account| account.id == session.account)
+                        .is_some_and(|account| account_matches(account, wanted))
+                })
+            })
+            .filter(|session| {
+                session.cwd == options.cwd
+                    || options.cwd.starts_with(&session.cwd)
+                    || session.cwd.starts_with(&options.cwd)
+            })
+            .collect();
+        recent.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        recent.truncate(count);
+        if recent.is_empty() {
+            bail!("--context-recent found no sessions in this workspace");
+        }
+        context_selectors.extend(
+            recent
+                .into_iter()
+                .map(|session| (session.id.to_string(), true)),
+        );
+    }
+    if !context_selectors.is_empty() {
+        if context_selectors.len() > 4 {
             bail!("at most four --context sessions can be used");
         }
         let mut sections = Vec::new();
@@ -371,8 +433,8 @@ async fn execute(
             bail!("--context-chars must be between 100 and 100000");
         }
         let mut remaining = max_chars;
-        let count = options.context_session.len();
-        for (index, selector) in options.context_session.iter().enumerate() {
+        let count = context_selectors.len();
+        for (index, (selector, automatic)) in context_selectors.iter().enumerate() {
             let allowance = (remaining / (count - index)).max(1);
             let (meta, excerpt) = load_session_context(
                 &mut engine,
@@ -380,8 +442,12 @@ async fn execute(
                 selector,
                 allowance,
                 options.context_query.as_deref(),
+                *automatic,
             )
             .await?;
+            if excerpt.is_empty() {
+                continue;
+            }
             let title = meta.title.as_str().trim();
             let title = if title.is_empty() { "untitled" } else { title };
             let used = excerpt.len().min(allowance);
