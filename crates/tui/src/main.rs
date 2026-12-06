@@ -512,8 +512,26 @@ enum RemoteCommand {
         )]
         timeout: Option<u64>,
     },
+    #[command(about = "Download a detached remote job's metadata and output artifacts")]
+    JobDownload {
+        name: String,
+        job: String,
+        output: PathBuf,
+        #[arg(long, help = "Reuse a non-empty output folder")]
+        force: bool,
+        #[arg(
+            long,
+            help = "Stop downloading after this many seconds with exit status 124"
+        )]
+        timeout: Option<u64>,
+    },
     #[command(about = "Start another copy of a detached remote job")]
-    JobRerun { name: String, job: String },
+    JobRerun {
+        name: String,
+        job: String,
+        #[arg(long, help = "Use a stable id for the rerun job")]
+        job_name: Option<String>,
+    },
     #[command(about = "Stop a detached remote job")]
     JobStop {
         name: String,
@@ -1139,9 +1157,27 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::job_wait(&item, &job, timeout)?;
                     std::process::exit(code);
                 }
-                RemoteCommand::JobRerun { name, job } => {
+                RemoteCommand::JobDownload {
+                    name,
+                    job,
+                    output,
+                    force,
+                    timeout,
+                } => {
+                    if timeout.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
+                        bail!("--timeout must be between 1 and 86400 seconds");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let (code, new_job) = remote::job_rerun(&item, &job)?;
+                    let code = remote::job_download(&item, &job, &output, force, timeout)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::JobRerun {
+                    name,
+                    job,
+                    job_name,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let (code, new_job) = remote::job_rerun(&item, &job, job_name.as_deref())?;
                     if code == 0 {
                         println!("Started remote job {new_job} from {job}");
                     }
