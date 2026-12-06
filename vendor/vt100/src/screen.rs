@@ -1134,6 +1134,22 @@ impl Screen {
         self.grid_mut().row_dec_scroll(1);
     }
 
+    // ESC # 8
+    pub(crate) fn decaln(&mut self) {
+        let attrs = self.attrs;
+        let size = self.grid.size();
+        for row_index in 0..size.rows {
+            if let Some(row) = self.grid_mut().drawing_row_mut(row_index) {
+                row.clear(attrs);
+                for col in 0..size.cols {
+                    if let Some(cell) = row.get_mut(col) {
+                        cell.set_ascii(b'E', attrs);
+                    }
+                }
+            }
+        }
+    }
+
     // ESC c
     pub(crate) fn ris(&mut self) {
         *self = Self::new(self.grid.size(), self.grid.scrollback_len());
