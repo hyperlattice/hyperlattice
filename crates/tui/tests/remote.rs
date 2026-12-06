@@ -1012,3 +1012,61 @@ fn tunnel_background_requests_ssh_detached_forwarding() {
     assert!(log.contains("ExitOnForwardFailure=yes"), "{log}");
     assert!(log.contains("-L 3000:localhost:3000"), "{log}");
 }
+
+#[test]
+fn sync_files_from_passes_upload_file_lists_to_rsync() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("sync-list-log");
+    for tool in ["ssh", "rsync"] {
+        std::fs::write(
+            bin.join(tool),
+            format!("#!/bin/sh\necho {tool} \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let list = dir.path().join("deploy-files.txt");
+    std::fs::write(&list, "src/main.rs\nREADME.md\n").unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "sync",
+            "builder",
+            "--files-from",
+            list.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains(&format!("--files-from={}", list.display())),
+        "{log}"
+    );
+}

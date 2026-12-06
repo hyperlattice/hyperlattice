@@ -321,6 +321,12 @@ enum RemoteCommand {
         partial: bool,
         #[arg(long, help = "Print rsync transfer statistics")]
         stats: bool,
+        #[arg(
+            long,
+            conflicts_with = "download",
+            help = "Read upload file list entries from this newline-delimited file"
+        )]
+        files_from: Vec<PathBuf>,
     },
     #[command(about = "Copy a local file or folder into an SSH workspace")]
     Push {
@@ -611,14 +617,30 @@ async fn run_cli(args: Args) -> Result<()> {
                     checksum,
                     partial,
                     stats,
+                    files_from,
                 } => {
+                    if files_from
+                        .iter()
+                        .any(|path| path.as_os_str().is_empty() || !path.is_file())
+                    {
+                        bail!("--files-from paths must be existing files");
+                    }
                     if bwlimit == Some(0) {
                         bail!("--bwlimit must be at least 1 KiB/s");
                     }
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::sync(
-                        &item, &local, delete, &exclude, dry_run, download, bwlimit, checksum,
-                        partial, stats,
+                        &item,
+                        &local,
+                        delete,
+                        &exclude,
+                        dry_run,
+                        download,
+                        bwlimit,
+                        checksum,
+                        partial,
+                        stats,
+                        &files_from,
                     )?;
                     std::process::exit(code);
                 }

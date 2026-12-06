@@ -260,6 +260,7 @@ pub fn sync(
     checksum: bool,
     partial: bool,
     stats: bool,
+    files_from: &[PathBuf],
 ) -> Result<i32> {
     if download {
         std::fs::create_dir_all(local)?;
@@ -312,6 +313,9 @@ pub fn sync(
     }
     if stats {
         command.arg("--stats");
+    }
+    for list in files_from {
+        command.arg(format!("--files-from={}", list.display()));
     }
     let remote_root = format!("{}:{}/", remote.destination(), remote_path(&remote.path));
     command.arg("-e").arg(ssh_shell_string(remote));
@@ -698,6 +702,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             false,
             false,
             false,
+            &[],
         )?;
         if code != 0 {
             return Ok(code);
@@ -738,6 +743,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             false,
             false,
             false,
+            &[],
         )?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
@@ -770,6 +776,7 @@ pub fn agent(
             false,
             false,
             false,
+            &[],
         )?;
         if code != 0 {
             return Ok(code);
@@ -812,6 +819,7 @@ pub fn agent(
             false,
             false,
             false,
+            &[],
         )?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
