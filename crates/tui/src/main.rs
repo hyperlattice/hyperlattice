@@ -866,12 +866,21 @@ async fn run_cli(args: Args) -> Result<()> {
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
-            for account in accounts {
+            for account in accounts.iter().copied() {
                 let state = usage
                     .get(&account.id)
                     .cloned()
                     .unwrap_or_else(|| UsageState::Unavailable("Usage unavailable".into()));
-                let spend = token_spend.get(&account.id);
+                let spend = token_spend.get(&account.id).or_else(|| {
+                    accounts
+                        .iter()
+                        .filter(|other| {
+                            other.id != account.id
+                                && other.provider == account.provider
+                                && other.profile == account.profile
+                        })
+                        .find_map(|other| token_spend.get(&other.id))
+                });
                 let account_over_budget = spend.is_some_and(|spend| {
                     budget_five_hours.is_some_and(|budget| spend.five_hours > budget)
                         || budget_week.is_some_and(|budget| spend.week > budget)
