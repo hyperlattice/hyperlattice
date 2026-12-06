@@ -24,6 +24,7 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
 
 const INPUT_QUEUE_MESSAGES: usize = 64;
+const INPUT_REPLY_MESSAGES: usize = 4;
 const INPUT_CHUNK_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -216,6 +217,22 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 }
 
+enum PaneInput {
+    Data {
+        bytes: Vec<u8>,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    },
+    Reply(Vec<u8>),
+}
+
+impl PaneInput {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Data { bytes, .. } | Self::Reply(bytes) => bytes,
+        }
+    }
+}
+
 struct PaneCore {
     parser: vt100::Parser<PaneCallbacks>,
     status: PaneStatus,
@@ -232,8 +249,9 @@ struct PaneHandle {
     cwd: Option<String>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
-    input_write: tokio::sync::Mutex<()>,
+    input: Mutex<Option<tokio::sync::mpsc::Sender<PaneInput>>>,
+    input_write: Mutex<()>,
+    input_permits: Arc<tokio::sync::Semaphore>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     dirty: Arc<AtomicU64>,
@@ -257,17 +275,34 @@ impl PaneHandle {
         }
     }
 
-    async fn write_input(&self, bytes: &[u8]) -> Result<()> {
-        let _write = self.input_write.lock().await;
+    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let _write = self.input_write.lock().unwrap();
         let input = self.input.lock().unwrap().clone();
         let Some(input) = input else {
             bail!("pane {} is closed", self.id);
         };
-        for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
-            input
-                .send(chunk.to_vec())
-                .await
-                .map_err(|_| eyre!("pane {} input is closed", self.id))?;
+        let chunks = bytes.chunks(INPUT_CHUNK_BYTES);
+        let mut user_permits = Arc::clone(&self.input_permits)
+            .try_acquire_many_owned(chunks.len() as u32)
+            .map_err(|_| eyre!("pane {} input queue is full", self.id))?;
+        let mut channel_permits = input.try_reserve_many(chunks.len()).map_err(|error| {
+            if matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(())) {
+                eyre!("pane {} input is closed", self.id)
+            } else {
+                eyre!("pane {} input queue is full", self.id)
+            }
+        })?;
+        for chunk in chunks {
+            channel_permits
+                .next()
+                .expect("reserved input channel capacity")
+                .send(PaneInput::Data {
+                    bytes: chunk.to_vec(),
+                    _permit: user_permits.split(1).expect("reserved input capacity"),
+                });
         }
         Ok(())
     }
@@ -450,7 +485,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                         inner.panes.get(&pane_id).cloned()
                     };
                     if let Some(handle) = handle {
-                        let _ = handle.write_input(bytes).await;
+                        let _ = handle.write_input(bytes);
                     }
                 }
             }
@@ -540,7 +575,7 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.write_input(&bytes).await?;
+            pane.write_input(&bytes)?;
             Ok(Response::Done)
         }
         Request::Capture {
@@ -654,11 +689,12 @@ fn spawn_process(
         .map_err(|err| eyre!(err.to_string()))?;
     drop(pty.slave);
     let killer = child.clone_killer();
-    let (input, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(INPUT_QUEUE_MESSAGES);
+    let (input, mut input_rx) =
+        tokio::sync::mpsc::channel::<PaneInput>(INPUT_QUEUE_MESSAGES + INPUT_REPLY_MESSAGES);
     std::thread::spawn(move || {
-        while let Some(bytes) = input_rx.blocking_recv() {
+        while let Some(input) = input_rx.blocking_recv() {
             if writer
-                .write_all(&bytes)
+                .write_all(input.bytes())
                 .and_then(|()| writer.flush())
                 .is_err()
             {
@@ -686,13 +722,13 @@ fn spawn_process(
             title: None,
         })),
         input: Mutex::new(Some(input.clone())),
-        input_write: tokio::sync::Mutex::new(()),
+        input_write: Mutex::new(()),
+        input_permits: Arc::new(tokio::sync::Semaphore::new(INPUT_QUEUE_MESSAGES)),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
-    let read_handle = Arc::clone(&handle);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
     let pane_for_read = id.clone();
@@ -720,8 +756,7 @@ fn spawn_process(
                 (replies, title, resize)
             };
             if !replies.is_empty() {
-                let _write = read_handle.input_write.blocking_lock();
-                let _ = read_input.blocking_send(replies);
+                let _ = read_input.try_send(PaneInput::Reply(replies));
             }
             if let Some((rows, cols)) = resize {
                 let mut core = read_core.lock().unwrap();

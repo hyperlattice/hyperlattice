@@ -267,3 +267,39 @@ async fn large_input_writes_are_chunked_in_order() {
         input.len() as u64
     );
 }
+
+#[tokio::test]
+async fn input_larger_than_the_bounded_queue_is_rejected() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        argv: vec!["/bin/bash".into(), "-lc".into(), "sleep 5".into()],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: Some("input-limit".into()),
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let input = vec![b'x'; 64 * 16 * 1024 + 1];
+    let error = client
+        .request(Request::Input {
+            pane: created.pane_ids[0].to_string(),
+            session: Some(created.session_id.to_string()),
+            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &input),
+        })
+        .await
+        .expect_err("oversized input should be rejected");
+    assert!(error.to_string().contains("input queue is full"));
+}
