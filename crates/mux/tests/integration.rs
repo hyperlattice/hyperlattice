@@ -205,3 +205,94 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn session_environment_defaults_apply_to_new_panes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("environment".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    client
+        .request(Request::SetEnvironment {
+            session: Some(session.clone()),
+            name: "HL_ENV_TEST".into(),
+            value: Some("session-value".into()),
+        })
+        .await
+        .unwrap();
+    let Response::Environment(environment) = client
+        .request(Request::ListEnvironment {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(
+        environment.get("HL_ENV_TEST").map(String::as_str),
+        Some("session-value")
+    );
+
+    let output = _temp.path().join("pane-env");
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: false,
+            spawn: SpawnRequest {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("printf '%s' \"$HL_ENV_TEST\" > '{}'", output.display()),
+                ],
+                cwd: None,
+                keep_open: false,
+                shell: None,
+                shell_none: true,
+                interactive: false,
+                env: Vec::new(),
+                label: None,
+            },
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !output.exists() {
+        assert!(Instant::now() < deadline, "pane did not write environment");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "session-value");
+
+    client
+        .request(Request::SetEnvironment {
+            session: Some(session.clone()),
+            name: "HL_ENV_TEST".into(),
+            value: None,
+        })
+        .await
+        .unwrap();
+    let Response::Environment(environment) = client
+        .request(Request::ListEnvironment {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!environment.contains_key("HL_ENV_TEST"));
+}

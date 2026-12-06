@@ -146,6 +146,14 @@ pub enum MuxCommand {
         #[arg(long, help = "Target pane size as a percentage of its split")]
         ratio: Option<u8>,
     },
+    #[command(
+        visible_alias = "environment",
+        about = "Manage session environment defaults"
+    )]
+    Env {
+        #[command(subcommand)]
+        command: EnvironmentCommand,
+    },
     #[command(about = "Manage multiplexor windows")]
     Window {
         #[command(subcommand)]
@@ -160,6 +168,30 @@ pub enum MuxCommand {
     Server {
         #[command(subcommand)]
         command: ServerCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnvironmentCommand {
+    #[command(about = "Set a default environment variable for future panes")]
+    Set {
+        name: String,
+        value: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
+    #[command(about = "Remove default environment variables")]
+    Unset {
+        names: Vec<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
+    #[command(visible_alias = "list", about = "Print session environment defaults")]
+    Ls {
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -592,9 +624,64 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     .await?;
             }
         }
+        MuxCommand::Env { command } => environment_command(&client, command).await?,
         MuxCommand::Window { command } => window_command(&client, command).await?,
         MuxCommand::Pane { command } => pane_command(&client, command).await?,
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
+    }
+    Ok(())
+}
+
+async fn environment_command(client: &Arc<MuxClient>, command: EnvironmentCommand) -> Result<()> {
+    match command {
+        EnvironmentCommand::Set {
+            name,
+            value,
+            session,
+        } => {
+            let (name, value) = if let Some(value) = value {
+                (name, value)
+            } else if let Some((name, value)) = name.split_once('=') {
+                (name.to_owned(), value.to_owned())
+            } else {
+                bail!("pass VALUE or use NAME=VALUE");
+            };
+            client
+                .request(Request::SetEnvironment {
+                    session,
+                    name,
+                    value: Some(value),
+                })
+                .await?;
+        }
+        EnvironmentCommand::Unset { names, session } => {
+            if names.is_empty() {
+                bail!("pass at least one environment variable name");
+            }
+            for name in names {
+                client
+                    .request(Request::SetEnvironment {
+                        session: session.clone(),
+                        name,
+                        value: None,
+                    })
+                    .await?;
+            }
+        }
+        EnvironmentCommand::Ls { session, json } => {
+            let Response::Environment(environment) =
+                client.request(Request::ListEnvironment { session }).await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&environment)?);
+            } else {
+                for (name, value) in environment {
+                    println!("{name}={value}");
+                }
+            }
+        }
     }
     Ok(())
 }

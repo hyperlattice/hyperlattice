@@ -13,7 +13,7 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -165,6 +165,7 @@ struct Session {
     revision: u64,
     rows: u16,
     cols: u16,
+    environment: BTreeMap<String, String>,
 }
 
 struct Window {
@@ -511,6 +512,17 @@ async fn handle_request(
             &state, session, window, anchor, direction, ratio, new_window, focus, spawn,
         )
         .map(Response::CreatedPane),
+        Request::SetEnvironment {
+            session,
+            name,
+            value,
+        } => {
+            set_environment(&state, session, &name, value)?;
+            Ok(Response::Done)
+        }
+        Request::ListEnvironment { session } => {
+            list_environment(&state, session).map(Response::Environment)
+        }
         Request::ListWindows { session } => list_windows(&state, session).map(Response::Windows),
         Request::ListPanes { session } => list_panes(&state, session).map(Response::Panes),
         Request::InspectPane { target, session } => {
@@ -612,6 +624,7 @@ fn spawn_process(
     state: &Arc<ServerState>,
     session: &SessionId,
     spawn: &crate::wire::SpawnRequest,
+    session_environment: &BTreeMap<String, String>,
     rows: u16,
     cols: u16,
 ) -> Result<Arc<PaneHandle>> {
@@ -632,7 +645,7 @@ fn spawn_process(
         .master
         .take_writer()
         .map_err(|err| eyre!(err.to_string()))?;
-    let mut command = build_command(&spawn.command_spec())?;
+    let mut command = build_command(&spawn.command_spec(), session_environment)?;
     command.env("TERM", "xterm-256color");
     command.env("HL_MUX_SESSION", session.as_str());
     command.env("HL_MUX_PANE", id.as_str());
@@ -773,7 +786,10 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
-fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
+fn build_command(
+    spec: &crate::model::CommandSpec,
+    session_environment: &BTreeMap<String, String>,
+) -> Result<CommandBuilder> {
     let shell_env = if cfg!(windows) { "COMSPEC" } else { "SHELL" };
     let fallback = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
     let shell = spec
@@ -810,6 +826,9 @@ fn build_command(spec: &crate::model::CommandSpec) -> Result<CommandBuilder> {
         command.arg(joined);
         command
     };
+    for (name, value) in session_environment {
+        command.env(name, value);
+    }
     for entry in &spec.env {
         if let Some((name, value)) = entry.split_once('=') {
             command.env(name, value);
@@ -828,7 +847,15 @@ fn new_session(
 ) -> Result<CreatedSession> {
     let session_id = SessionId::new();
     let window_id = WindowId::new();
-    let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
+    let environment = BTreeMap::new();
+    let pane = spawn_process(
+        state,
+        &session_id,
+        &spawn,
+        &environment,
+        DEFAULT_ROWS,
+        DEFAULT_COLS,
+    )?;
     let pane_id = pane.id.clone();
     let window = Window {
         id: window_id.clone(),
@@ -845,6 +872,7 @@ fn new_session(
         revision: 1,
         rows: DEFAULT_ROWS,
         cols: DEFAULT_COLS,
+        environment,
     };
     {
         let mut inner = state.inner.write().unwrap();
@@ -1102,7 +1130,22 @@ fn create_pane(
         bail!("--ratio must be between 1 and 99");
     }
     let session_id = resolve_session(state, session_target.as_deref())?;
-    let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
+    let environment = {
+        let inner = state.inner.read().unwrap();
+        inner
+            .sessions
+            .get(&session_id)
+            .map(|session| session.environment.clone())
+            .unwrap_or_default()
+    };
+    let pane = spawn_process(
+        state,
+        &session_id,
+        &spawn,
+        &environment,
+        DEFAULT_ROWS,
+        DEFAULT_COLS,
+    )?;
     let pane_id = pane.id.clone();
     let (window_id, revision) = {
         let mut inner = state.inner.write().unwrap();
@@ -1172,6 +1215,56 @@ fn create_pane(
         pane_ids: vec![pane_id],
         revision,
     })
+}
+
+fn validate_environment_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains(['=', '\0']) {
+        bail!("environment variable names must be nonempty and cannot contain '=' or NUL");
+    }
+    Ok(())
+}
+
+fn set_environment(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+    name: &str,
+    value: Option<String>,
+) -> Result<()> {
+    validate_environment_name(name)?;
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        if let Some(value) = &value {
+            session.environment.insert(name.into(), value.clone());
+        } else {
+            session.environment.remove(name);
+        }
+    }
+    state.event_for(
+        "session_environment_changed",
+        Some(&session_id),
+        None,
+        None,
+        serde_json::json!({"name": name, "value": value}),
+    );
+    Ok(())
+}
+
+fn list_environment(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+) -> Result<BTreeMap<String, String>> {
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    let inner = state.inner.read().unwrap();
+    let session = inner
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    Ok(session.environment.clone())
 }
 
 fn list_windows(

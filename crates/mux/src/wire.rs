@@ -88,6 +88,14 @@ pub enum Request {
         focus: bool,
         spawn: SpawnRequest,
     },
+    SetEnvironment {
+        session: Option<String>,
+        name: String,
+        value: Option<String>,
+    },
+    ListEnvironment {
+        session: Option<String>,
+    },
     ListWindows {
         session: Option<String>,
     },
@@ -240,6 +248,7 @@ pub enum Response {
     Sessions(Vec<SessionInfo>),
     Session(SessionInspection),
     CreatedPane(CreatedPane),
+    Environment(std::collections::BTreeMap<String, String>),
     Windows(Vec<WindowInfo>),
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
