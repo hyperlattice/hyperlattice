@@ -158,7 +158,7 @@ fn current_session_snapshot(snapshot: &Snapshot, session: &str) -> bool {
     snapshot
         .session_id
         .as_ref()
-        .map_or(true, |id| id.as_str() == session)
+        .is_none_or(|id| id.as_str() == session)
 }
 
 fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
