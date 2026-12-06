@@ -93,6 +93,12 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    #[command(about = "Drop a pane's retained scrollback memory")]
+    ClearHistory {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
@@ -492,6 +498,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::ClearHistory { target, session } => {
+            client
+                .request(Request::ClearScrollback {
+                    pane: target,
+                    session,
+                })
+                .await?;
         }
         MuxCommand::Kill { sessions } => {
             client

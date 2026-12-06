@@ -210,6 +210,12 @@ impl Grid {
         self.scrollback_row_count
     }
 
+    pub fn clear_scrollback(&mut self) {
+        self.scrollback.clear();
+        self.scrollback_row_count = 0;
+        self.scrollback_offset = 0;
+    }
+
     pub fn scrollback_row_iter(&self) -> impl Iterator<Item = &crate::row::Row> {
         self.scrollback.iter().flat_map(|row| {
             std::iter::repeat(row).take(row.scrollback_run_len())

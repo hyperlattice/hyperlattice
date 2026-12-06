@@ -119,6 +119,10 @@ pub enum Request {
         trim: bool,
         unwrap: bool,
     },
+    ClearScrollback {
+        pane: Option<String>,
+        session: Option<String>,
+    },
     ResizePane {
         pane: String,
         session: Option<String>,

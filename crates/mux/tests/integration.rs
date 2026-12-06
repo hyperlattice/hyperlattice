@@ -205,3 +205,77 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn clear_scrollback_drops_history_but_keeps_the_visible_screen() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        argv: vec![
+            "/bin/bash".into(),
+            "-lc".into(),
+            "for i in $(seq 1 80); do echo line-$i-end; done; sleep 60".into(),
+        ],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let pane = created.pane_ids[0].to_string();
+    async fn capture(client: &MuxClient, pane: &str) -> String {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.into()),
+                session: None,
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: false,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response")
+        };
+        String::from_utf8(
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                capture.bytes_base64,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !capture(&client, &pane).await.contains("80") {
+        assert!(Instant::now() < deadline, "output did not arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(capture(&client, &pane).await.contains("line-1-end"));
+    client
+        .request(Request::ClearScrollback {
+            pane: Some(pane.clone()),
+            session: None,
+        })
+        .await
+        .unwrap();
+    let after = capture(&client, &pane).await;
+    assert!(
+        !after.contains("line-1-end"),
+        "scrollback remained: {after}"
+    );
+    assert!(after.contains("80"), "visible output disappeared: {after}");
+}

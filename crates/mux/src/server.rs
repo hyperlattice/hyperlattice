@@ -542,6 +542,23 @@ async fn handle_request(
             trim,
             unwrap,
         } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        Request::ClearScrollback { pane, session } => {
+            let pane = resolve_pane(&state, pane.as_deref(), session.as_deref())?;
+            pane.core
+                .lock()
+                .unwrap()
+                .parser
+                .screen_mut()
+                .clear_scrollback();
+            state.event_for(
+                "pane_scrollback_cleared",
+                Some(&pane.session),
+                None,
+                Some(&pane.id),
+                serde_json::Value::Null,
+            );
+            Ok(Response::Done)
+        }
         Request::ResizePane {
             pane,
             session,
