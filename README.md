@@ -236,6 +236,15 @@ hyperlattice clipboard clear
 
 `clipboard copy` also mirrors text to the operating-system clipboard when one is available. `clipboard paste` prints the exact stored text, so it works in pipes and on machines without a desktop clipboard; add `--system` to mirror it back to the operating-system clipboard. Entries are numbered newest first.
 
+## Session deletion
+
+Delete a session from Hyperlattice without opening the interface. Native agent CLI history remains intact.
+
+```sh
+hyperlattice delete <session-id>
+hyperlattice delete @last
+```
+
 ## Connect usage accounts
 
 Hyperlattice has five built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt and Claude Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir`, `--home`, `HYPERLATTICE_DATA_DIR` or `HYPERLATTICE_HOME` starts with separate profiles.
