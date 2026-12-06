@@ -177,6 +177,13 @@ enum CliCommand {
         #[arg(long, help = "Include tokens spent in the last 5 hours and 7 days")]
         spend: bool,
     },
+    #[command(about = "Fork a session transcript")]
+    Fork {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        #[arg(long, help = "Fork before this zero-based turn")]
+        at_turn: Option<usize>,
+    },
     #[command(about = "Export an imported session transcript")]
     Export {
         #[arg(help = "Session id, or @last for the most recently updated session")]
@@ -286,6 +293,77 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
     })
+}
+
+async fn fork_session(
+    paths: Paths,
+    engine_kind: EngineKind,
+    adopt_defaults: bool,
+    session: &str,
+    at_turn: Option<usize>,
+) -> Result<()> {
+    let last = session == "@last";
+    let wanted = (!last)
+        .then(|| {
+            session
+                .parse::<SessionId>()
+                .map_err(|_| eyre!("invalid session id {session}"))
+        })
+        .transpose()?;
+    let workspace = std::env::current_dir().ok();
+    let mut engine = match engine_kind {
+        EngineKind::Live => live::spawn(LiveOptions {
+            data: paths.data.clone(),
+            adopt: adopt_defaults,
+            workspace,
+            scan_history: true,
+            startup_usage: false,
+            startup_spend: false,
+        }),
+        EngineKind::Fake => fake::spawn(FakeOptions {
+            fixture_root: workspace,
+            ..FakeOptions::default()
+        }),
+    };
+    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+        Ok(None) => bail!("engine stopped before startup completed"),
+        Err(_) => bail!("engine startup timed out"),
+    };
+    let meta = if last {
+        snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
+    } else {
+        snapshot
+            .sessions
+            .iter()
+            .find(|meta| Some(meta.id) == wanted)
+    };
+    let Some(meta) = meta else {
+        let _ = engine.commands.send(EngineCommand::Shutdown);
+        if last {
+            bail!("no sessions are available");
+        }
+        bail!("no session matches {}", wanted.unwrap());
+    };
+    let id = meta.id;
+    engine.commands.send(EngineCommand::ForkSession {
+        session: id,
+        at_turn,
+    })?;
+    loop {
+        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+            Ok(Some(EngineEvent::SessionUpserted(forked))) if forked.parent == Some(id) => {
+                println!("Forked {id} to {} {}", forked.id, forked.title);
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while forking the session"),
+            Err(_) => bail!("forking the session timed out"),
+        }
+    }
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+    Ok(())
 }
 
 async fn run_cli(args: Args) -> Result<()> {
@@ -1222,6 +1300,10 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             out.flush()?;
             return Ok(());
+        }
+        Some(CliCommand::Fork { session, at_turn }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return fork_session(paths, args.engine, adopt_defaults, &session, at_turn).await;
         }
         Some(CliCommand::Export {
             session,
