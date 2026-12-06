@@ -146,17 +146,17 @@ pub(crate) fn review_export_text(result: &ReviewResult) -> String {
 }
 
 pub(crate) fn push_html_escaped(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
     let mut copied = 0;
-    for (index, character) in text.char_indices() {
-        let escaped = match character {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            _ => continue,
-        };
+    while let Some(position) = memchr::memchr3(b'&', b'<', b'>', &bytes[copied..]) {
+        let index = copied + position;
         out.push_str(&text[copied..index]);
-        out.push_str(escaped);
-        copied = index + character.len_utf8();
+        out.push_str(match bytes[index] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        copied = index + 1;
     }
     out.push_str(&text[copied..]);
 }

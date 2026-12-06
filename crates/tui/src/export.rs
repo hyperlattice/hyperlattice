@@ -538,19 +538,20 @@ pub fn write_markdown<W: Write>(events: &[AgentEvent], title: &str, out: W) -> s
 }
 
 fn push_html_escaped_writer<W: Write>(out: &mut W, text: &str) -> std::io::Result<()> {
+    let bytes = text.as_bytes();
     let mut copied = 0;
-    for (index, character) in text.char_indices() {
-        let escaped = match character {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            _ => continue,
+    while let Some(position) = memchr::memchr3(b'&', b'<', b'>', &bytes[copied..]) {
+        let index = copied + position;
+        out.write_all(&bytes[copied..index])?;
+        let escaped = match bytes[index] {
+            b'&' => b"&amp;".as_slice(),
+            b'<' => b"&lt;".as_slice(),
+            _ => b"&gt;".as_slice(),
         };
-        out.write_all(&text.as_bytes()[copied..index])?;
-        out.write_all(escaped.as_bytes())?;
-        copied = index + character.len_utf8();
+        out.write_all(escaped)?;
+        copied = index + 1;
     }
-    out.write_all(&text.as_bytes()[copied..])
+    out.write_all(&bytes[copied..])
 }
 
 struct HtmlExportWriter<'a, W: Write> {
