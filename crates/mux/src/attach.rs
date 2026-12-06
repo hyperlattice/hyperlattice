@@ -66,6 +66,7 @@ struct ScrollbackView {
     lines: Vec<String>,
     offset: usize,
     search: String,
+    search_match: Option<usize>,
     searching: bool,
     cols: u16,
     rows: u16,
@@ -142,23 +143,36 @@ fn set_scrollback_top_line(view: &mut ScrollbackView, line: usize) {
 fn jump_search(view: &mut ScrollbackView, backwards: bool) {
     let matches = search_matches(&view.lines, &view.search);
     if matches.is_empty() {
+        view.search_match = None;
         return;
     }
-    let current = scrollback_top_line(view);
-    let target = if backwards {
-        matches
-            .iter()
-            .rev()
-            .copied()
-            .find(|index| *index < current)
-            .unwrap_or(*matches.last().unwrap())
+    let target = if let Some(current) = view.search_match
+        && let Some(position) = matches.iter().position(|index| *index == current)
+    {
+        let len = matches.len();
+        if backwards {
+            matches[(position + len - 1) % len]
+        } else {
+            matches[(position + 1) % len]
+        }
     } else {
-        matches
-            .iter()
-            .copied()
-            .find(|index| *index > current)
-            .unwrap_or(matches[0])
+        let current = scrollback_top_line(view);
+        if backwards {
+            matches
+                .iter()
+                .rev()
+                .copied()
+                .find(|index| *index < current)
+                .unwrap_or(*matches.last().unwrap())
+        } else {
+            matches
+                .iter()
+                .copied()
+                .find(|index| *index > current)
+                .unwrap_or(matches[0])
+        }
     };
+    view.search_match = Some(target);
     set_scrollback_top_line(view, target);
 }
 
@@ -196,6 +210,7 @@ async fn capture_scrollback(
         lines: text.lines().map(str::to_owned).collect(),
         offset: 0,
         search: String::new(),
+        search_match: None,
         searching: false,
         cols,
         rows,
@@ -300,9 +315,11 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                                     KeyCode::Esc => view.searching = false,
                                     KeyCode::Backspace => {
                                         view.search.pop();
+                                        view.search_match = None;
                                     }
                                     KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                                         view.search.push(ch);
+                                        view.search_match = None;
                                     }
                                     _ => {}
                                 }
@@ -333,6 +350,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                                     match capture_scrollback(&client, session, view.pane.clone()).await {
                                         Ok(mut refreshed) => {
                                             refreshed.offset = view.offset;
+                                            refreshed.search = view.search.clone();
+                                            refreshed.searching = view.searching;
                                             refreshed.clamp();
                                             *view = refreshed;
                                         }
@@ -371,6 +390,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                                                 lines: vec![format!("could not read scrollback: {error}")],
                                                 offset: 0,
                                                 search: String::new(),
+                                                search_match: None,
                                                 searching: false,
                                                 cols,
                                                 rows,
@@ -416,6 +436,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                         if let Some(view) = scrollback.as_mut() {
                             if view.searching {
                                 view.search.push_str(&text);
+                                view.search_match = None;
                                 draw_scrollback(view)?;
                             }
                             continue;
@@ -673,6 +694,7 @@ mod tests {
             lines: (0..10).map(|line| line.to_string()).collect(),
             offset: 0,
             search: String::new(),
+            search_match: None,
             searching: false,
             cols: 80,
             rows: 6,
@@ -697,6 +719,7 @@ mod tests {
             lines: (0..10).map(|line| line.to_string()).collect(),
             offset: 2,
             search: String::new(),
+            search_match: None,
             searching: false,
             cols: 80,
             rows: 5,
@@ -710,7 +733,7 @@ mod tests {
             pane: crate::model::PaneId::new(),
             lines: (0..20)
                 .map(|line| {
-                    if line == 3 || line == 12 {
+                    if line == 3 || line == 18 {
                         format!("needle {line}")
                     } else {
                         line.to_string()
@@ -719,17 +742,18 @@ mod tests {
                 .collect(),
             offset: 0,
             search: "needle".into(),
+            search_match: None,
             searching: false,
             cols: 80,
             rows: 6,
         };
         jump_search(&mut view, false);
-        assert_eq!(scrollback_top_line(&view), 3);
-        jump_search(&mut view, false);
-        assert_eq!(scrollback_top_line(&view), 12);
+        assert_eq!(scrollback_top_line(&view), 15);
         jump_search(&mut view, false);
         assert_eq!(scrollback_top_line(&view), 3);
+        jump_search(&mut view, false);
+        assert_eq!(scrollback_top_line(&view), 15);
         jump_search(&mut view, true);
-        assert_eq!(scrollback_top_line(&view), 12);
+        assert_eq!(scrollback_top_line(&view), 3);
     }
 }
