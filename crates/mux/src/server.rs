@@ -179,6 +179,8 @@ struct Window {
 struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
+    current_title: Option<Vec<u8>>,
+    title_stack: Vec<Option<Vec<u8>>>,
     resize: Option<(u16, u16)>,
 }
 
@@ -214,6 +216,19 @@ impl vt100::Callbacks for PaneCallbacks {
             } else if matches!(params, [[19]]) {
                 self.replies
                     .extend_from_slice(format!("\x1b[9;{rows};{cols}t").as_bytes());
+            } else if matches!(params, [[21]]) {
+                self.replies.extend_from_slice(b"\x1b]l");
+                if let Some(title) = &self.current_title {
+                    self.replies.extend_from_slice(title);
+                }
+                self.replies.extend_from_slice(b"\x1b\\");
+            } else if matches!(params, [[22], [0..=2]]) {
+                self.title_stack.push(self.current_title.clone());
+            } else if matches!(params, [[23], [0..=2]])
+                && let Some(title) = self.title_stack.pop()
+            {
+                self.current_title = title;
+                self.title = Some(self.current_title.clone().unwrap_or_default());
             }
         } else if first.is_none()
             && second.is_none()
@@ -231,6 +246,7 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.current_title = Some(title.to_vec());
         self.title = Some(title.to_vec());
     }
 
@@ -1968,5 +1984,22 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
         parser.process(b"\x1b[2;3r\x1b[?6h\x1b[1;1H\x1b[?6n");
         assert_eq!(parser.callbacks().replies, b"\x1b[?1;1R".to_vec());
+    }
+
+    #[test]
+    fn window_title_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]0;build shell\x07\x1b[21t");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b]lbuild shell\x1b\\".to_vec()
+        );
+    }
+
+    #[test]
+    fn window_titles_can_be_pushed_and_restored() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]0;first\x07\x1b[22;2t\x1b]0;second\x07\x1b[23;2t");
+        assert_eq!(parser.callbacks().title, b"first".to_vec().into());
     }
 }
