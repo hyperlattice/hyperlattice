@@ -71,6 +71,8 @@ pub struct Screen {
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
     xt_saved_modes: [Option<bool>; XT_SAVED_MODES.len()],
+    xt_saved_mouse_mode: Option<MouseProtocolMode>,
+    xt_saved_mouse_encoding: Option<MouseProtocolEncoding>,
 }
 
 impl Screen {
@@ -91,6 +93,8 @@ impl Screen {
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
             xt_saved_modes: [None; XT_SAVED_MODES.len()],
+            xt_saved_mouse_mode: None,
+            xt_saved_mouse_encoding: None,
         }
     }
 
@@ -1358,7 +1362,11 @@ impl Screen {
     pub(crate) fn xtsave(&mut self, params: &vte::Params) {
         for param in params.iter() {
             if let [mode] = param {
-                if let Some(index) = xt_saved_mode_index(*mode) {
+                if matches!(mode, 9 | 1000 | 1002 | 1003) {
+                    self.xt_saved_mouse_mode = Some(self.mouse_protocol_mode);
+                } else if matches!(mode, 1005 | 1006) {
+                    self.xt_saved_mouse_encoding = Some(self.mouse_protocol_encoding);
+                } else if let Some(index) = xt_saved_mode_index(*mode) {
                     self.xt_saved_modes[index] = self.dec_private_mode_enabled(*mode);
                 }
             }
@@ -1369,7 +1377,15 @@ impl Screen {
     pub(crate) fn xtrestore(&mut self, params: &vte::Params) {
         for param in params.iter() {
             if let [mode] = param {
-                if let Some(index) = xt_saved_mode_index(*mode) {
+                if matches!(mode, 9 | 1000 | 1002 | 1003) {
+                    if let Some(saved) = self.xt_saved_mouse_mode {
+                        self.mouse_protocol_mode = saved;
+                    }
+                } else if matches!(mode, 1005 | 1006) {
+                    if let Some(saved) = self.xt_saved_mouse_encoding {
+                        self.mouse_protocol_encoding = saved;
+                    }
+                } else if let Some(index) = xt_saved_mode_index(*mode) {
                     if let Some(enabled) = self.xt_saved_modes[index] {
                         self.set_dec_private_mode(*mode, enabled);
                     }

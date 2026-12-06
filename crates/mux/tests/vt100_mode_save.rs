@@ -37,3 +37,23 @@ fn restoring_inactive_alternate_screen_does_not_restore_cursor() {
     parser.process(b"\x1b[2;5H\x1b[?1049s\x1b[3;7H\x1b[?1049r");
     assert_eq!(parser.screen().cursor_position(), (2, 6));
 }
+
+#[test]
+fn mouse_mode_saves_restore_the_complete_tracking_mode() {
+    let mut parser = vt100::Parser::new(2, 10, 0);
+    parser.process(b"\x1b[?1002h\x1b[?1000s\x1b[?1003h\x1b[?1000r");
+    assert_eq!(
+        parser.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::ButtonMotion
+    );
+}
+
+#[test]
+fn mouse_encoding_saves_restore_the_complete_encoding() {
+    let mut parser = vt100::Parser::new(2, 10, 0);
+    parser.process(b"\x1b[?1006h\x1b[?1005s\x1b[?1005l\x1b[?1005r");
+    assert_eq!(
+        parser.screen().mouse_protocol_encoding(),
+        vt100::MouseProtocolEncoding::Sgr
+    );
+}
