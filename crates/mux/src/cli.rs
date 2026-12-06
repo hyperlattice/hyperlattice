@@ -156,6 +156,13 @@ pub enum MuxCommand {
         #[command(subcommand)]
         command: PaneCommand,
     },
+    #[command(about = "Measure mux server round-trip latency")]
+    Ping {
+        #[arg(long, short, default_value_t = 1)]
+        count: usize,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Manage the multiplexor server")]
     Server {
         #[command(subcommand)]
@@ -610,6 +617,24 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         }
         MuxCommand::Window { command } => window_command(&client, command).await?,
         MuxCommand::Pane { command } => pane_command(&client, command).await?,
+        MuxCommand::Ping { count, json } => {
+            let mut samples = Vec::new();
+            for _ in 0..count {
+                let started = std::time::Instant::now();
+                client.request(Request::Ping).await?;
+                samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"latency_ms": samples}))?
+                );
+            } else {
+                for sample in samples {
+                    println!("mux server rtt: {sample:.3} ms");
+                }
+            }
+        }
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
     }
     Ok(())
