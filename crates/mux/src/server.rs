@@ -560,6 +560,14 @@ async fn handle_request(
             resize_split(&state, &pane, session, ratio)?;
             Ok(Response::Done)
         }
+        Request::SwapPanes {
+            first,
+            second,
+            session,
+        } => {
+            swap_panes(&state, &first, &second, session)?;
+            Ok(Response::Done)
+        }
         Request::Focus { session, target } => {
             focus(&state, session, &target)?;
             Ok(Response::Done)
@@ -1521,6 +1529,60 @@ fn zoom(
         }
     }
     bail!("pane is not placed in a window")
+}
+
+fn swap_panes(
+    state: &Arc<ServerState>,
+    first_target: &str,
+    second_target: &str,
+    session_target: Option<String>,
+) -> Result<()> {
+    let first = resolve_pane(state, Some(first_target), session_target.as_deref())?;
+    let second = resolve_pane(state, Some(second_target), session_target.as_deref())?;
+    if first.session != second.session {
+        bail!("panes belong to different sessions");
+    }
+    if first.id == second.id {
+        return Ok(());
+    }
+    let mut resized_windows = Vec::new();
+    {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&first.session)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let placed_first = session
+            .windows
+            .iter()
+            .any(|window| window.layout.contains(&first.id));
+        let placed_second = session
+            .windows
+            .iter()
+            .any(|window| window.layout.contains(&second.id));
+        if !placed_first || !placed_second {
+            bail!("panes are not placed in this session");
+        }
+        let temporary = PaneId::new();
+        for (target, replacement) in [
+            (first.id.clone(), temporary.clone()),
+            (second.id.clone(), first.id.clone()),
+            (temporary, second.id.clone()),
+        ] {
+            for window in &mut session.windows {
+                if window.layout.replace_pane(&target, replacement.clone())
+                    && !resized_windows.contains(&window.id)
+                {
+                    resized_windows.push(window.id.clone());
+                }
+            }
+        }
+        session.revision += 1;
+    }
+    for window_id in resized_windows {
+        resize_window_panes(state, &first.session, &window_id);
+    }
+    Ok(())
 }
 
 fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_id: &WindowId) {

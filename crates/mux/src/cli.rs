@@ -297,6 +297,13 @@ pub enum PaneCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Swap two pane positions, including across windows")]
+    Swap {
+        first: String,
+        second: String,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -899,6 +906,19 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
         PaneCommand::Close { targets, session } => {
             client
                 .request(Request::ClosePanes { targets, session })
+                .await?;
+        }
+        PaneCommand::Swap {
+            first,
+            second,
+            session,
+        } => {
+            client
+                .request(Request::SwapPanes {
+                    first,
+                    second,
+                    session,
+                })
                 .await?;
         }
     }

@@ -191,6 +191,34 @@ impl Layout {
         }
     }
 
+    pub fn swap(&mut self, first: &PaneId, second: &PaneId) -> bool {
+        if first == second {
+            return self.contains(first);
+        }
+        if !self.contains(first) || !self.contains(second) {
+            return false;
+        }
+        let temporary = PaneId::new();
+        self.replace_pane(first, temporary.clone());
+        self.replace_pane(second, first.clone());
+        self.replace_pane(&temporary, second.clone());
+        true
+    }
+
+    pub fn replace_pane(&mut self, target: &PaneId, replacement: PaneId) -> bool {
+        match self {
+            Self::Pane(id) if id == target => {
+                *id = replacement;
+                true
+            }
+            Self::Pane(_) => false,
+            Self::Split { first, second, .. } => {
+                first.replace_pane(target, replacement.clone())
+                    || second.replace_pane(target, replacement)
+            }
+        }
+    }
+
     pub fn remove(&mut self, target: &PaneId) -> bool {
         if matches!(self, Self::Pane(id) if id == target) {
             return true;
@@ -490,6 +518,22 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swap_layout_panes() {
+        let a = PaneId::new();
+        let b = PaneId::new();
+        let c = PaneId::new();
+        let mut layout = Layout::Pane(a.clone());
+        assert!(layout.split(&a, b.clone(), SplitDirection::Right, 50));
+        assert!(layout.split(&b, c.clone(), SplitDirection::Below, 50));
+        assert!(layout.swap(&a, &c));
+        assert_eq!(layout.first_pane(), Some(c.clone()));
+        let mut flat = Vec::new();
+        layout.collect_panes(&mut flat);
+        assert_eq!(flat, vec![c, b, a.clone()]);
+        assert!(!layout.swap(&a, &PaneId::new()));
+    }
 
     #[test]
     fn split_and_remove_layout() {

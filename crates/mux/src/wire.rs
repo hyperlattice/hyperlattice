@@ -130,6 +130,11 @@ pub enum Request {
         session: Option<String>,
         ratio: u8,
     },
+    SwapPanes {
+        first: String,
+        second: String,
+        session: Option<String>,
+    },
     Focus {
         session: Option<String>,
         target: String,
