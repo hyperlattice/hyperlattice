@@ -288,6 +288,8 @@ enum RemoteCommand {
         keepalive: Option<u16>,
         #[arg(long, help = "Reuse SSH connections for this many seconds")]
         control_persist: Option<u16>,
+        #[arg(long, help = "Forward the local SSH agent to this trusted workspace")]
+        forward_agent: bool,
         #[arg(long)]
         force: bool,
     },
@@ -477,6 +479,8 @@ enum RemoteVmCommand {
         bootstrap: bool,
         #[arg(long, help = "Run a local setup script after bootstrapping each VM")]
         script: Option<PathBuf>,
+        #[arg(long, help = "Forward the local SSH agent to these trusted VMs")]
+        forward_agent: bool,
     },
     #[command(about = "Clone a stopped registered VM into a new cloud workspace")]
     Clone {
@@ -624,6 +628,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             count,
                             bootstrap,
                             script,
+                            forward_agent,
                         } => {
                             let created = remote_vm::create_fleet(
                                 &paths.config,
@@ -637,6 +642,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                     workspace_path: path,
                                     bootstrap,
                                     bootstrap_script: script,
+                                    forward_agent,
                                     force,
                                     reuse,
                                     timeout_seconds: timeout,
@@ -736,6 +742,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     jump,
                     keepalive,
                     control_persist,
+                    forward_agent,
                     force,
                 } => {
                     if control_persist == Some(0) {
@@ -753,6 +760,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             jump,
                             keepalive,
                             control_persist,
+                            forward_agent,
                         },
                         force,
                     )?;
@@ -777,6 +785,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                     "jump": item.jump,
                                     "keepalive": item.keepalive,
                                     "control_persist": item.control_persist,
+                                    "forward_agent": item.forward_agent,
                                     "destination": item.destination(),
                                 }),
                             )?;

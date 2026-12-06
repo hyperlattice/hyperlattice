@@ -23,6 +23,8 @@ pub struct Remote {
     pub jump: Option<String>,
     pub keepalive: Option<u16>,
     pub control_persist: Option<u16>,
+    #[serde(default)]
+    pub forward_agent: bool,
 }
 
 impl Remote {
@@ -114,12 +116,17 @@ fn remote_path(path: &str) -> String {
     }
 }
 
-fn control_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".ssh").join("hyperlattice-%C"))
+fn control_path(forward_agent: bool) -> Option<PathBuf> {
+    let name = if forward_agent {
+        "hyperlattice-agent-%C"
+    } else {
+        "hyperlattice-%C"
+    };
+    dirs::home_dir().map(|home| home.join(".ssh").join(name))
 }
 
 fn ensure_control_dir() {
-    if let Some(path) = control_path().and_then(|path| path.parent().map(Path::to_owned)) {
+    if let Some(path) = control_path(false).and_then(|path| path.parent().map(Path::to_owned)) {
         let _ = std::fs::create_dir_all(&path);
         #[cfg(unix)]
         {
@@ -144,6 +151,9 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
     if let Some(jump) = &remote.jump {
         command.arg("-J").arg(jump);
     }
+    if remote.forward_agent {
+        command.arg("-A");
+    }
     command.arg("-o").arg("BatchMode=yes");
     if let Some(keepalive) = remote.keepalive {
         command
@@ -154,7 +164,7 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
         ensure_control_dir();
         command.arg("-o").arg("ControlMaster=auto");
         command.arg("-o").arg(format!("ControlPersist={persist}"));
-        if let Some(path) = control_path() {
+        if let Some(path) = control_path(remote.forward_agent) {
             command
                 .arg("-o")
                 .arg(format!("ControlPath={}", path.display()));
@@ -170,6 +180,9 @@ fn ssh_shell_string(remote: &Remote) -> String {
         ensure_control_dir();
     }
     let mut parts = vec![SSH.to_owned(), "-o".into(), "BatchMode=yes".into()];
+    if remote.forward_agent {
+        parts.push("-A".into());
+    }
     if let Some(port) = remote.port {
         parts.push("-p".into());
         parts.push(port.to_string());
@@ -191,7 +204,7 @@ fn ssh_shell_string(remote: &Remote) -> String {
         parts.push("ControlMaster=auto".into());
         parts.push("-o".into());
         parts.push(format!("ControlPersist={persist}"));
-        if let Some(path) = control_path() {
+        if let Some(path) = control_path(remote.forward_agent) {
             parts.push("-o".into());
             parts.push(format!("ControlPath={}", path.display()));
         }
@@ -826,6 +839,7 @@ mod tests {
             jump: Some("bastion.example".into()),
             keepalive: Some(30),
             control_persist: Some(60),
+            forward_agent: false,
         };
         add(dir.path(), "builder", remote.clone(), false).unwrap();
         assert_eq!(get(dir.path(), "builder").unwrap(), remote);
@@ -847,6 +861,7 @@ mod tests {
             jump: Some("user@bastion.example".into()),
             keepalive: Some(30),
             control_persist: Some(60),
+            forward_agent: false,
         };
         let shell = ssh_shell_string(&remote);
         assert!(shell.contains("'-J'"));
@@ -854,6 +869,39 @@ mod tests {
         assert!(shell.contains("'ServerAliveInterval=30'"));
         assert!(shell.contains("'ControlMaster=auto'"));
         assert!(shell.contains("'ControlPersist=60'"));
+    }
+
+    #[test]
+    fn remotes_without_agent_forwarding_default_to_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(dir.path()),
+            "[remotes.builder]\nhost = 'builder.example'\npath = 'workspace'\n",
+        )
+        .unwrap();
+        assert!(!get(dir.path(), "builder").unwrap().forward_agent);
+    }
+
+    #[test]
+    fn ssh_commands_can_forward_agents() {
+        let remote = Remote {
+            host: "internal.example".into(),
+            user: None,
+            port: None,
+            path: "workspace".into(),
+            identity: None,
+            jump: None,
+            keepalive: None,
+            control_persist: None,
+            forward_agent: true,
+        };
+        assert!(ssh_shell_string(&remote).contains("'-A'"));
+        assert!(
+            control_path(true)
+                .unwrap()
+                .to_string_lossy()
+                .contains("agent")
+        );
     }
 
     #[test]

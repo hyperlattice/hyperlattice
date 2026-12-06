@@ -38,6 +38,7 @@ pub struct CreateOptions {
     pub workspace_path: String,
     pub bootstrap: bool,
     pub bootstrap_script: Option<PathBuf>,
+    pub forward_agent: bool,
     pub force: bool,
     pub reuse: bool,
     pub timeout_seconds: u64,
@@ -136,6 +137,7 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         jump: None,
         keepalive: Some(30),
         control_persist: Some(300),
+        forward_agent: options.forward_agent,
     };
     remote::add(config, &options.name, remote.clone(), options.force)?;
     if options.bootstrap || options.bootstrap_script.is_some() {
