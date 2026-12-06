@@ -1,6 +1,6 @@
 use crate::model::{Event, PaneId};
 use crate::server::{connect_stream, read_server_file, start_detached};
-use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
+use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope, WaitResult};
 use bytes::Bytes;
 use eyre::{Result, bail, eyre};
 use std::collections::HashMap;
@@ -115,6 +115,34 @@ impl MuxClient {
             .await
             .map_err(|_| eyre!("mux response task stopped"))?
             .map_err(|error| eyre!(error))
+    }
+
+    pub async fn wait_all(
+        &self,
+        targets: Vec<String>,
+        session: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> Result<Vec<WaitResult>> {
+        let waits = targets.into_iter().map(|target| {
+            let session = session.clone();
+            async move {
+                let Response::Wait(result) = self
+                    .request(Request::Wait {
+                        target,
+                        session,
+                        timeout_ms,
+                    })
+                    .await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                Ok(result)
+            }
+        });
+        futures_util::future::join_all(waits)
+            .await
+            .into_iter()
+            .collect()
     }
 
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {

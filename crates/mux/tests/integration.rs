@@ -389,6 +389,35 @@ async fn killed_session_wait_does_not_report_stale_success() {
 }
 
 #[tokio::test]
+async fn wait_all_collects_every_target_in_input_order() {
+    let (_temp, client) = server_client().await;
+    let mut panes = Vec::new();
+    for (label, command) in [("slow", "sleep 0.2; exit 3"), ("fast", "sleep 0.1; exit 0")] {
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(label.into()),
+                window_label: None,
+                spawn: command_spawn(command),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        panes.push(created.pane_ids[0].to_string());
+    }
+    let results = client
+        .wait_all(panes.clone(), None, Some(3_000))
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].target, panes[0]);
+    assert_eq!(results[0].exit_status, Some(3));
+    assert_eq!(results[1].target, panes[1]);
+    assert_eq!(results[1].exit_status, Some(0));
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {

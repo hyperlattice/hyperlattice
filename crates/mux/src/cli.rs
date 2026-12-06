@@ -107,6 +107,8 @@ pub enum MuxCommand {
             help = "Give up after a duration such as 10s or 5m"
         )]
         timeout: Option<String>,
+        #[arg(long, help = "Wait for every target instead of the first completion")]
+        all: bool,
         #[arg(long)]
         json: bool,
     },
@@ -503,9 +505,32 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             targets,
             session,
             timeout,
+            all,
             json,
         } => {
             let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
+            if all {
+                let target_count = targets.len();
+                let waits = client.wait_all(targets, session, timeout_ms).await?;
+                if json {
+                    println!("{}", serde_json::json!({"results": waits}));
+                }
+                let failure = waits
+                    .iter()
+                    .filter_map(|wait| wait.exit_status)
+                    .find(|status| *status != 0);
+                if let Some(failure) = failure {
+                    std::process::exit((failure % 256 + 256) % 256);
+                }
+                if target_count == 0
+                    || waits
+                        .iter()
+                        .any(|wait| wait.timed_out || wait.exit_status.is_none())
+                {
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
+            }
             let request = if targets.len() == 1 {
                 Request::Wait {
                     target: targets.into_iter().next().unwrap(),
