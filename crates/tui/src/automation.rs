@@ -193,6 +193,21 @@ pub fn parse_interval(value: &str) -> Result<Duration> {
     Ok(duration)
 }
 
+pub fn parse_env(value: &str) -> Result<(String, String)> {
+    let Some((name, text)) = value.split_once('=') else {
+        bail!("automation environment variables use NAME=value");
+    };
+    let mut chars = name.chars();
+    if !chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        || !chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    {
+        bail!("invalid automation environment variable name {name}");
+    }
+    Ok((name.to_owned(), text.to_owned()))
+}
+
 pub fn parse_variable(value: &str) -> Result<(String, String)> {
     let Some((name, text)) = value.split_once('=') else {
         bail!("automation variables use name=value");
@@ -384,6 +399,7 @@ async fn execute_step(
     step: &Step,
     base: &Path,
     defaults: &StepDefaults,
+    env: &[(String, String)],
 ) -> StepResult {
     let started = Instant::now();
     let kind = step_kind(step);
@@ -428,6 +444,9 @@ async fn execute_step(
             }
             command
         };
+        for (name, value) in env {
+            command.env(name, value);
+        }
         command.current_dir(&cwd);
         command.kill_on_drop(true);
         let output = command_output(command, merged.timeout).await?;
@@ -546,7 +565,7 @@ fn save_report(data: &Path, report: &RunReport) -> Result<PathBuf> {
 }
 
 pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
-    run_file_with_variables(runner, path, json, &[]).await
+    run_file_with_variables(runner, path, json, &[], &[]).await
 }
 
 pub fn plan_file(path: &Path, variables: &[(String, String)]) -> Result<(Automation, String)> {
@@ -560,6 +579,7 @@ pub async fn run_file_with_variables(
     path: &Path,
     json: bool,
     variables: &[(String, String)],
+    env: &[(String, String)],
 ) -> Result<i32> {
     let started = Instant::now();
     let (automation, name) = plan_file(path, variables)?;
@@ -603,7 +623,7 @@ pub async fn run_file_with_variables(
         } else {
             println!("run\t{}", step.name);
         }
-        let result = execute_step(runner, step, base, &automation.defaults).await;
+        let result = execute_step(runner, step, base, &automation.defaults, env).await;
         if result.status == StepStatus::Failed {
             failed_before = true;
         }

@@ -278,6 +278,8 @@ enum AutomationCommand {
         var: Vec<String>,
         #[arg(long, help = "Print the rendered plan without running steps")]
         dry_run: bool,
+        #[arg(long = "env", help = "Set a step environment variable as NAME=value")]
+        env: Vec<String>,
     },
     #[command(about = "Validate an automation file or installed automation name")]
     Validate { automation: String },
@@ -380,11 +382,16 @@ async fn run_cli(args: Args) -> Result<()> {
                     json,
                     var,
                     dry_run,
+                    env,
                 } => {
                     let path = automation::automation_path(&paths.config, &name)?;
                     let variables = var
                         .iter()
                         .map(|value| automation::parse_variable(value))
+                        .collect::<Result<Vec<_>>>()?;
+                    let env = env
+                        .iter()
+                        .map(|value| automation::parse_env(value))
                         .collect::<Result<Vec<_>>>()?;
                     if dry_run {
                         let (spec, name) = automation::plan_file(&path, &variables)?;
@@ -414,7 +421,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         return Ok(());
                     }
                     let code =
-                        automation::run_file_with_variables(&runner, &path, json, &variables)
+                        automation::run_file_with_variables(&runner, &path, json, &variables, &env)
                             .await?;
                     std::process::exit(code);
                 }

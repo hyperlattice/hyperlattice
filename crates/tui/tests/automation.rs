@@ -246,6 +246,52 @@ prompt = "inspect {{target}}"
 }
 
 #[test]
+fn run_passes_runtime_environment_variables_to_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("env.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "env"
+[[step]]
+name = "write"
+command = "printf \"$AUTOMATION_VALUE\" > env-output.txt"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--env",
+            "AUTOMATION_VALUE=runtime secret",
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("env-output.txt")).unwrap(),
+        "runtime secret"
+    );
+
+    let bad = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--env", "1BAD=value"],
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    let stderr = String::from_utf8(bad.stderr).unwrap();
+    assert!(
+        stderr.contains("invalid automation environment variable name"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn validation_rejects_conflicting_step_types() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("bad.toml");
