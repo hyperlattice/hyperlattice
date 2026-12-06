@@ -313,6 +313,14 @@ enum RemoteCommand {
         remote: String,
         local: PathBuf,
     },
+    #[command(about = "Forward ports through an SSH workspace")]
+    Tunnel {
+        name: String,
+        #[arg(long, help = "Local forwarding rule such as 3000:localhost:3000")]
+        local: Vec<String>,
+        #[arg(long, help = "Reverse forwarding rule such as 8080:localhost:3000")]
+        remote: Vec<String>,
+    },
     #[command(about = "Open an interactive shell in an SSH workspace")]
     Shell { name: String },
     #[command(about = "Check local and remote SSH workspace requirements")]
@@ -488,6 +496,15 @@ async fn run_cli(args: Args) -> Result<()> {
                 } => {
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::pull(&item, &source, &local)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::Tunnel {
+                    name,
+                    local,
+                    remote: reverse,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::tunnel(&item, &local, &reverse)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::Shell { name } => {

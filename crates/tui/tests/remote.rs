@@ -256,3 +256,65 @@ fn push_and_pull_transfer_workspace_paths_with_rsync() {
         "{transfer_log}"
     );
 }
+
+#[test]
+fn tunnel_passes_local_and_reverse_forwarding_to_ssh() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("tunnel-log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!("#!/bin/sh\necho ssh \"$@\" >> {}\n", log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        remote(dir.path(), &["add", "builder", "example.com"])
+            .status
+            .code(),
+        Some(0)
+    );
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "tunnel",
+            "builder",
+            "--local",
+            "3000:localhost:3000",
+            "--remote",
+            "8080:localhost:3000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let tunnel_log = std::fs::read_to_string(&log).unwrap();
+    assert!(tunnel_log.contains("-N"), "{tunnel_log}");
+    assert!(
+        tunnel_log.contains("-L 3000:localhost:3000"),
+        "{tunnel_log}"
+    );
+    assert!(
+        tunnel_log.contains("-R 8080:localhost:3000"),
+        "{tunnel_log}"
+    );
+
+    let output = remote(dir.path(), &["tunnel", "builder"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("forwarding rule"), "{stderr}");
+}

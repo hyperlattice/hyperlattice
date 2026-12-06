@@ -303,6 +303,20 @@ pub fn pull(remote: &Remote, source: &str, local: &Path) -> Result<i32> {
     run_status(&mut command, "rsync")
 }
 
+pub fn tunnel(remote: &Remote, local: &[String], reverse: &[String]) -> Result<i32> {
+    if local.is_empty() && reverse.is_empty() {
+        bail!("remote tunnel needs at least one --local or --remote forwarding rule");
+    }
+    let mut command = ssh_command_with_options(remote, &["-N"]);
+    for spec in local {
+        command.arg("-L").arg(spec);
+    }
+    for spec in reverse {
+        command.arg("-R").arg(spec);
+    }
+    run_status(&mut command, "ssh")
+}
+
 pub fn shell(remote: &Remote) -> Result<i32> {
     let mut command = ssh_command_with_options(remote, &["-t"]);
     command.arg(format!(
