@@ -1203,14 +1203,8 @@ impl Row {
         self.wrapped = false;
     }
 
-    pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
-        self.materialize();
-        let wide = self.cells_vec()[usize::from(i)].is_wide();
-        self.clear_wide(i);
-        self.cells_vec_mut()[usize::from(i)].clear(attrs);
-        if i == self.cols() - if wide { 2 } else { 1 } {
-            self.wrapped = false;
-        }
+    pub fn erase(&mut self, col: u16, attrs: crate::attrs::Attrs) {
+        self.erase_range(col, col.saturating_add(1), attrs);
     }
 
     pub fn erase_range(&mut self, start: u16, end: u16, attrs: crate::attrs::Attrs) {
