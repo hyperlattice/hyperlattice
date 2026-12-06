@@ -1411,6 +1411,21 @@ impl Screen {
                 [27] => self.attrs.set_inverse(false),
                 [53] => self.attrs.set_overline(true),
                 [55] => self.attrs.set_overline(false),
+                [58] => match next_param!() {
+                    [2] => {
+                        let _ = next_param_u8!();
+                        let _ = next_param_u8!();
+                        let _ = next_param_u8!();
+                    }
+                    [5] => {
+                        let _ = next_param_u8!();
+                    }
+                    _ => {
+                        unhandled(self);
+                        return;
+                    }
+                },
+                [58, 2, _, _, _] | [58, 5, _] | [59] => {}
                 [n] if (30..=37).contains(n) => {
                     self.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 30);
                 }

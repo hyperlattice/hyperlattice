@@ -22,3 +22,9 @@ fn mux_vt_captures_include_overline_attributes() {
     assert!(capture.windows(5).any(|window| window == b"\x1b[53m"));
 }
 
+#[test]
+fn underline_color_parameters_do_not_change_overline_state() {
+    let mut parser = vt100::Parser::new(1, 10, 0);
+    parser.process(b"\x1b[58;5;53mx");
+    assert!(!parser.screen().cell(0, 0).unwrap().overline());
+}
