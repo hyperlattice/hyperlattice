@@ -164,6 +164,8 @@ pub enum Request {
         session: Option<String>,
         once: bool,
         #[serde(default)]
+        no_overlap: bool,
+        #[serde(default)]
         every_secs: Option<u64>,
         command: Vec<String>,
     },
@@ -229,6 +231,8 @@ pub struct AutomationInfo {
     pub event: String,
     pub session: Option<String>,
     pub once: bool,
+    #[serde(default)]
+    pub no_overlap: bool,
     #[serde(default)]
     pub every_secs: Option<u64>,
     pub command: Vec<String>,

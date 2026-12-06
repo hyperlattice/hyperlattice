@@ -220,6 +220,7 @@ async fn server_automation_runs_for_matching_events() {
             event: "session_created".into(),
             session: None,
             once: false,
+            no_overlap: false,
             every_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
@@ -297,6 +298,7 @@ async fn automations_survive_server_restart() {
             event: "pane_exited".into(),
             session: None,
             once: false,
+            no_overlap: false,
             every_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
         })
@@ -344,6 +346,7 @@ async fn scheduled_automation_runs_without_an_event() {
             event: "automation_scheduled".into(),
             session: None,
             once: false,
+            no_overlap: false,
             every_secs: Some(1),
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
@@ -403,6 +406,7 @@ async fn automation_can_be_triggered_manually() {
             event: "never_matches".into(),
             session: None,
             once: false,
+            no_overlap: false,
             every_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
@@ -422,4 +426,34 @@ async fn automation_can_be_triggered_manually() {
         assert!(Instant::now() < deadline, "manual automation did not run");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[tokio::test]
+async fn no_overlap_automation_skips_concurrent_runs() {
+    let (temp, client) = server_client().await;
+    let output = temp.path().join("no-overlap.out");
+    let script = format!("echo run >> '{}'; sleep 1", output.display());
+    client
+        .request(Request::AutomationAdd {
+            name: "exclusive".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: true,
+            every_secs: None,
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        client
+            .request(Request::AutomationTrigger {
+                targets: vec!["exclusive".into()],
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let text = std::fs::read_to_string(&output).unwrap_or_default();
+    assert_eq!(text.lines().count(), 1, "unexpected runs: {text}");
 }

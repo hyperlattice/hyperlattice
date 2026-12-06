@@ -261,6 +261,8 @@ pub enum AutomationCommand {
         session: Option<String>,
         #[arg(long, help = "Remove the automation after its first match")]
         once: bool,
+        #[arg(long, help = "Skip a run while a previous run is still executing")]
+        no_overlap: bool,
         #[arg(
             long,
             value_name = "DURATION",
@@ -789,6 +791,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             event,
             session,
             once,
+            no_overlap,
             every,
             mut command,
         } => {
@@ -817,6 +820,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                     event,
                     session,
                     once,
+                    no_overlap,
                     every_secs,
                     command,
                 })

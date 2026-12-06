@@ -13,7 +13,7 @@ use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -322,6 +322,17 @@ const MAX_AUTOMATION_PROCESSES: usize = 16;
 
 struct AutomationInflightGuard(Arc<AtomicUsize>);
 
+struct AutomationRunningGuard {
+    running: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for AutomationRunningGuard {
+    fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.id);
+    }
+}
+
 impl Drop for AutomationInflightGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
@@ -340,6 +351,7 @@ pub struct ServerState {
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     automation_schedule: Mutex<HashMap<String, std::time::Instant>>,
     automation_inflight: Arc<AtomicUsize>,
+    automation_running: Arc<Mutex<HashSet<String>>>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     endpoint: String,
@@ -402,6 +414,7 @@ impl ServerState {
             automations: Arc::new(RwLock::new(automations)),
             automation_schedule: Mutex::new(automation_schedule),
             automation_inflight: Arc::new(AtomicUsize::new(0)),
+            automation_running: Arc::new(Mutex::new(HashSet::new())),
             events,
             shutdown: Arc::new(Notify::new()),
             endpoint,
@@ -510,6 +523,19 @@ impl ServerState {
             inflight.fetch_sub(1, Ordering::Relaxed);
             return;
         }
+        let running_guard = if automation.no_overlap {
+            let mut running = self.automation_running.lock().unwrap();
+            if !running.insert(automation.id.clone()) {
+                inflight.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            Some(AutomationRunningGuard {
+                running: Arc::clone(&self.automation_running),
+                id: automation.id.clone(),
+            })
+        } else {
+            None
+        };
         let mut removed_once = false;
         {
             let mut stored_automations = self.automations.write().unwrap();
@@ -538,6 +564,7 @@ impl ServerState {
         let event_pane = event.pane.as_ref().map(ToString::to_string);
         std::thread::spawn(move || {
             let _guard = guard;
+            let _running_guard = running_guard;
             let Some((program, args)) = automation.command.split_first() else {
                 return;
             };
@@ -821,6 +848,7 @@ async fn handle_request(
             event,
             session,
             once,
+            no_overlap,
             every_secs,
             command,
         } => {
@@ -847,6 +875,7 @@ async fn handle_request(
                 event,
                 session,
                 once,
+                no_overlap,
                 every_secs,
                 command,
                 runs: 0,
