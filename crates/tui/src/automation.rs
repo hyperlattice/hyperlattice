@@ -108,6 +108,37 @@ pub struct StoredReport {
     pub failed_steps: usize,
 }
 
+fn stored_report_json(path: &Path) -> Option<serde_json::Value> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let report = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    if report["automation"].is_string()
+        && report["success"].is_boolean()
+        && report["duration_ms"].is_u64()
+        && report["steps"].is_array()
+    {
+        Some(report)
+    } else {
+        None
+    }
+}
+
+fn report_filename_time(path: &Path) -> Option<std::time::SystemTime> {
+    let name = path.file_name()?.to_str()?;
+    let prefix = name.get(..20)?;
+    if !prefix.ends_with('Z') {
+        return None;
+    }
+    let time = chrono::NaiveDateTime::parse_from_str(&prefix[..19], "%Y%m%dT%H%M%S%.3f").ok()?;
+    let millis = time.and_utc().timestamp_millis();
+    if millis < 0 {
+        return None;
+    }
+    Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(millis as u64))
+}
+
 pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     let dir = data.join("automation-runs");
     if !dir.is_dir() {
@@ -126,10 +157,7 @@ pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     paths.sort_by_key(|path| std::cmp::Reverse(path.file_name().map(|name| name.to_owned())));
     let mut reports = Vec::new();
     for path in paths {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let Some(report) = stored_report_json(&path) else {
             continue;
         };
         let Some(automation) = report["automation"].as_str() else {
@@ -176,10 +204,14 @@ pub fn prune_reports(
         {
             continue;
         }
-        let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()) else {
+        if stored_report_json(&path).is_none() {
             continue;
-        };
-        reports.push((modified, path));
+        }
+        let modified = path
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        reports.push((report_filename_time(&path).unwrap_or(modified), path));
     }
     reports.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     let cutoff = std::time::SystemTime::now()

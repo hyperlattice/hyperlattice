@@ -1096,7 +1096,11 @@ fn prune_reports_removes_old_files_and_supports_dry_run() {
         ("old-three.json", 10),
     ] {
         let path = reports.join(name);
-        std::fs::write(&path, "{}").unwrap();
+        std::fs::write(
+            &path,
+            r#"{"automation":"nightly","success":true,"duration_ms":1,"steps":[]}"#,
+        )
+        .unwrap();
         let file = std::fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(now - std::time::Duration::from_secs(age_days * 24 * 3600))
             .unwrap();
@@ -1124,4 +1128,46 @@ fn prune_reports_removes_old_files_and_supports_dry_run() {
     assert!(!reports.join("old-one.json").exists());
     assert!(!reports.join("old-two.json").exists());
     assert!(!reports.join("old-three.json").exists());
+}
+
+#[test]
+fn prune_reports_ignores_nonreports_and_uses_report_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("data/automation-runs");
+    std::fs::create_dir_all(&reports).unwrap();
+    let report = r#"{"automation":"nightly","success":true,"duration_ms":1,"steps":[]}"#;
+    let older = reports.join("20261120T000000.000Z-older.json");
+    let newer = reports.join("20261121T000000.000Z-newer.json");
+    std::fs::write(&older, report).unwrap();
+    std::fs::write(&newer, report).unwrap();
+    std::fs::write(reports.join("index.json"), r#"{"artifacts":[]}"#).unwrap();
+    std::fs::create_dir(reports.join("folder.json")).unwrap();
+
+    let now = std::time::SystemTime::now();
+    // Restore order is deliberately backwards from report time: the older report
+    // looks newest by modification time but must not displace the newer report.
+    std::fs::File::options()
+        .write(true)
+        .open(&newer)
+        .unwrap()
+        .set_modified(now - std::time::Duration::from_secs(10 * 24 * 3600))
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&older)
+        .unwrap()
+        .set_modified(now)
+        .unwrap();
+
+    let run = automation(dir.path(), &["prune", "--older-than", "7d", "--keep", "1"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(newer.is_file());
+    assert!(!older.exists());
+    assert!(reports.join("index.json").is_file());
+    assert!(reports.join("folder.json").is_dir());
 }
