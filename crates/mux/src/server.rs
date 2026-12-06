@@ -222,7 +222,7 @@ struct PaneCore {
     title: Option<String>,
 }
 
-struct PaneLog {
+struct PaneOutputWriter {
     id: u64,
     sender: std::sync::mpsc::SyncSender<Vec<u8>>,
     finished: std::sync::mpsc::Receiver<()>,
@@ -238,7 +238,8 @@ struct PaneHandle {
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
-    log: Arc<Mutex<Option<PaneLog>>>,
+    log: Arc<Mutex<Option<PaneOutputWriter>>>,
+    recording: Arc<Mutex<Option<PaneOutputWriter>>>,
     dirty: Arc<AtomicU64>,
 }
 
@@ -557,6 +558,14 @@ async fn handle_request(
             set_pane_log(&state, pane, session, path).await?;
             Ok(Response::Done)
         }
+        Request::SetPaneRecording {
+            pane,
+            session,
+            path,
+        } => {
+            set_pane_recording(&state, pane, session, path).await?;
+            Ok(Response::Done)
+        }
         Request::ResizePane {
             pane,
             session,
@@ -695,10 +704,12 @@ fn spawn_process(
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
         log: Arc::new(Mutex::new(None)),
+        recording: Arc::new(Mutex::new(None)),
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
     let read_log = Arc::clone(&handle.log);
+    let read_recording = Arc::clone(&handle.recording);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
     let pane_for_read = id.clone();
@@ -725,29 +736,25 @@ fn spawn_process(
                 }
                 (replies, title, resize)
             };
-            let logger = {
-                read_log
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|logger| (logger.id, logger.sender.clone()))
-            };
-            let log_error = if let Some((logger_id, sender)) = logger {
-                if sender.send(bytes[..count].to_vec()).is_err() {
-                    let mut log = read_log.lock().unwrap();
-                    if log.as_ref().is_some_and(|logger| logger.id == logger_id) {
-                        *log = None;
-                    }
-                    Some("pane log writer is closed".to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let log_error =
+                queue_output_writer(&read_log, &bytes[..count], "pane log writer is closed");
+            let recording_error = queue_output_writer(
+                &read_recording,
+                &bytes[..count],
+                "pane recording writer is closed",
+            );
             if let Some(error) = log_error {
                 state_for_read.event_for(
                     "pane_log_stopped",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    serde_json::json!({"error": error}),
+                );
+            }
+            if let Some(error) = recording_error {
+                state_for_read.event_for(
+                    "pane_recording_stopped",
                     Some(&session_for_read),
                     None,
                     Some(&pane_for_read),
@@ -1419,7 +1426,30 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     );
 }
 
-static LOG_WRITER_ID: AtomicU64 = AtomicU64::new(1);
+fn queue_output_writer(
+    slot: &Arc<Mutex<Option<PaneOutputWriter>>>,
+    bytes: &[u8],
+    closed_message: &str,
+) -> Option<String> {
+    let logger = {
+        slot.lock()
+            .unwrap()
+            .as_ref()
+            .map(|logger| (logger.id, logger.sender.clone()))
+    };
+    if let Some((logger_id, sender)) = logger
+        && sender.send(bytes.to_vec()).is_err()
+    {
+        let mut guard = slot.lock().unwrap();
+        if guard.as_ref().is_some_and(|logger| logger.id == logger_id) {
+            *guard = None;
+        }
+        return Some(closed_message.to_string());
+    }
+    None
+}
+
+static OUTPUT_WRITER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn write_log_batch(
     writer: &mut std::io::BufWriter<std::fs::File>,
@@ -1437,8 +1467,8 @@ fn spawn_log_writer(
     file: std::fs::File,
     pane: &Arc<PaneHandle>,
     state: Arc<ServerState>,
-) -> PaneLog {
-    let id = LOG_WRITER_ID.fetch_add(1, Ordering::Relaxed);
+) -> PaneOutputWriter {
+    let id = OUTPUT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
     let (sender, receiver) = std::sync::mpsc::sync_channel(8);
     let (finished, finish_receiver) = std::sync::mpsc::channel();
     let weak = Arc::downgrade(pane);
@@ -1480,16 +1510,168 @@ fn spawn_log_writer(
             );
         }
     });
-    PaneLog {
+    PaneOutputWriter {
         id,
         sender,
         finished: finish_receiver,
     }
 }
 
-async fn finish_pane_log(log: PaneLog) {
+fn write_recording_event(
+    writer: &mut std::io::BufWriter<std::fs::File>,
+    started: std::time::Instant,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let elapsed = started.elapsed().as_secs_f64();
+    let text = String::from_utf8_lossy(bytes);
+    write!(writer, "[{:.6},\"o\",", elapsed)?;
+    serde_json::to_writer(&mut *writer, &text).map_err(std::io::Error::other)?;
+    writeln!(writer, "]")
+}
+
+fn write_recording_batch(
+    writer: &mut std::io::BufWriter<std::fs::File>,
+    started: std::time::Instant,
+    first: Vec<u8>,
+    receiver: &std::sync::mpsc::Receiver<Vec<u8>>,
+) -> std::io::Result<()> {
+    write_recording_event(writer, started, &first)?;
+    while let Ok(bytes) = receiver.try_recv() {
+        write_recording_event(writer, started, &bytes)?;
+    }
+    writer.flush()
+}
+
+fn spawn_recording_writer(
+    file: std::fs::File,
+    pane: &Arc<PaneHandle>,
+    state: Arc<ServerState>,
+) -> PaneOutputWriter {
+    let id = OUTPUT_WRITER_ID.fetch_add(1, Ordering::Relaxed);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+    let (finished, finish_receiver) = std::sync::mpsc::channel();
+    let weak = Arc::downgrade(pane);
+    let session = pane.session.clone();
+    let pane_id = pane.id.clone();
+    let (rows, cols) = {
+        let core = pane.core.lock().unwrap();
+        (core.rows, core.cols)
+    };
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let header = serde_json::json!({
+            "version": 2,
+            "width": cols,
+            "height": rows,
+            "timestamp": timestamp,
+            "env": {"TERM": "xterm-256color"},
+        });
+        let mut error = writeln!(writer, "{}", header)
+            .err()
+            .map(|err| err.to_string());
+        while error.is_none() {
+            match receiver.recv() {
+                Ok(first) => {
+                    if let Err(err) = write_recording_batch(&mut writer, started, first, &receiver)
+                    {
+                        error = Some(err.to_string());
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if let Err(err) = writer.flush() {
+                        error = Some(err.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        drop(finished);
+        if let Some(error) = error {
+            if let Some(pane) = weak.upgrade() {
+                let mut recording = pane.recording.lock().unwrap();
+                if recording
+                    .as_ref()
+                    .is_some_and(|recording| recording.id == id)
+                {
+                    *recording = None;
+                }
+            }
+            state.event_for(
+                "pane_recording_stopped",
+                Some(&session),
+                None,
+                Some(&pane_id),
+                serde_json::json!({"error": error}),
+            );
+        }
+    });
+    PaneOutputWriter {
+        id,
+        sender,
+        finished: finish_receiver,
+    }
+}
+
+async fn set_pane_recording(
+    state: &Arc<ServerState>,
+    pane_target: Option<String>,
+    session: Option<String>,
+    path: Option<String>,
+) -> Result<()> {
+    let pane = resolve_pane(state, pane_target.as_deref(), session.as_deref())?;
+    if let Some(path) = path {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&path)
+            .with_context(|| format!("could not open pane recording {path}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        let recording = spawn_recording_writer(file, &pane, Arc::clone(state));
+        let previous = pane.recording.lock().unwrap().replace(recording);
+        if let Some(previous) = previous {
+            tokio::spawn(finish_output_writer(previous));
+        }
+        state.event_for(
+            "pane_recording_started",
+            Some(&pane.session),
+            None,
+            Some(&pane.id),
+            serde_json::json!({"path": path}),
+        );
+    } else {
+        let recording = { pane.recording.lock().unwrap().take() };
+        if let Some(recording) = recording {
+            finish_output_writer(recording).await;
+        }
+        state.event_for(
+            "pane_recording_stopped",
+            Some(&pane.session),
+            None,
+            Some(&pane.id),
+            serde_json::Value::Null,
+        );
+    }
+    Ok(())
+}
+
+async fn finish_output_writer(log: PaneOutputWriter) {
     let _ = tokio::task::spawn_blocking(move || {
-        let PaneLog {
+        let PaneOutputWriter {
             sender, finished, ..
         } = log;
         drop(sender);
@@ -1514,7 +1696,7 @@ async fn set_pane_log(
         let logger = spawn_log_writer(file, &pane, Arc::clone(state));
         let previous = pane.log.lock().unwrap().replace(logger);
         if let Some(previous) = previous {
-            tokio::spawn(finish_pane_log(previous));
+            tokio::spawn(finish_output_writer(previous));
         }
         state.event_for(
             "pane_log_started",
@@ -1526,7 +1708,7 @@ async fn set_pane_log(
     } else {
         let log = { pane.log.lock().unwrap().take() };
         if let Some(log) = log {
-            finish_pane_log(log).await;
+            finish_output_writer(log).await;
         }
         state.event_for(
             "pane_log_stopped",

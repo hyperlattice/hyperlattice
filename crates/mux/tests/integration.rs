@@ -252,3 +252,67 @@ async fn pane_log_appends_raw_output_until_stopped() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn pane_recording_writes_asciinema_events_until_stopped() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let path = temp.path().join("pane.cast");
+    client
+        .request(Request::SetPaneRecording {
+            pane: Some(pane.clone()),
+            session: None,
+            path: Some(path.display().to_string()),
+        })
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    client
+        .input(&created.pane_ids[0], b"echo mux-record-integration\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.contains("mux-record-integration") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recording did not contain output"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client
+        .request(Request::SetPaneRecording {
+            pane: Some(pane),
+            session: None,
+            path: None,
+        })
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines = text.lines();
+    let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(header["version"], 2);
+    assert_eq!(header["width"], 80);
+    assert!(lines.any(|line| line.contains("mux-record-integration")));
+}

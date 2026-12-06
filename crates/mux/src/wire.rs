@@ -124,6 +124,11 @@ pub enum Request {
         session: Option<String>,
         path: Option<String>,
     },
+    SetPaneRecording {
+        pane: Option<String>,
+        session: Option<String>,
+        path: Option<String>,
+    },
     ResizePane {
         pane: String,
         session: Option<String>,
