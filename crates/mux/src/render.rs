@@ -539,6 +539,17 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_rows_preserves_visible_rows_in_scrollback() {
+        let mut parser = vt100::Parser::new(3, 8, 10);
+        parser.process(b"one\x1b[2;1Htwo\x1b[3;1Hthree");
+        parser.screen_mut().set_size(2, 8);
+        let text = capture_text(parser.screen(), false, false);
+        assert!(text.contains("one"));
+        assert!(text.contains("two"));
+        assert!(text.contains("three"));
+    }
+
+    #[test]
     fn capture_preserves_scrollback() {
         let mut parser = vt100::Parser::new(3, 8, 10);
         parser.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");

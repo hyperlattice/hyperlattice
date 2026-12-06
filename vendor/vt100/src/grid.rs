@@ -80,6 +80,14 @@ impl Grid {
         for row in &mut self.rows {
             row.resize(size.cols, crate::Cell::new());
         }
+        while self.rows.len() > usize::from(size.rows) {
+            let Some(archived) = self.rows.pop_front() else {
+                break;
+            };
+            if self.scrollback_len > 0 {
+                self.push_compressed_scrollback(archived);
+            }
+        }
         self.rows.resize(usize::from(size.rows), self.new_row());
 
         if self.scroll_bottom >= size.rows {
