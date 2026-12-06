@@ -330,15 +330,22 @@ impl Inner {
             },
         );
         if self.tombstones.len() > 1024 {
-            let mut entries: Vec<_> = self
+            let mut sequences: Vec<_> = self
                 .tombstones
-                .iter()
-                .map(|(id, tombstone)| (tombstone.sequence, id.clone()))
+                .values()
+                .map(|tombstone| tombstone.sequence)
                 .collect();
-            entries.sort_unstable();
-            for (_, id) in entries.into_iter().take(256) {
-                self.tombstones.remove(&id);
-            }
+            sequences.select_nth_unstable(255);
+            let cutoff = sequences[255];
+            let mut evicted = 0;
+            self.tombstones.retain(|_, tombstone| {
+                if evicted < 256 && tombstone.sequence <= cutoff {
+                    evicted += 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 }
