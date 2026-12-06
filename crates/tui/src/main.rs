@@ -2039,6 +2039,17 @@ fn clipboard_preview(text: &str) -> String {
     preview
 }
 
+fn parse_exclusion_file(contents: &str) -> Vec<String> {
+    contents
+        .strip_prefix('\u{feff}')
+        .unwrap_or(contents)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
     match command {
         ClipboardCommand::Copy {
@@ -2185,13 +2196,7 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             if let Some(path) = exclude_file {
                 let contents = std::fs::read_to_string(&path)
                     .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
-                exclusions.extend(
-                    contents
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                        .map(str::to_owned),
-                );
+                exclusions.extend(parse_exclusion_file(&contents));
             }
             exclusions.retain(|exclusion| !exclusion.trim().is_empty());
             let report = clipboard::watch_system_text(
@@ -2348,6 +2353,14 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+    }
+
+    #[test]
+    fn exclusion_files_preserve_hash_text_and_ignore_boms() {
+        assert_eq!(
+            parse_exclusion_file("\u{feff}#secret\n\n  token  \n"),
+            vec!["#secret".to_owned(), "token".to_owned()]
+        );
     }
 
     #[test]

@@ -157,11 +157,15 @@ pub struct WatchReport {
     pub skipped: u64,
 }
 
+fn lowercase_independent(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
 pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
-    let text = text.to_lowercase();
+    let text = lowercase_independent(text);
     exclusions
         .iter()
-        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+        .any(|exclusion| text.contains(&lowercase_independent(exclusion)))
 }
 
 pub fn watch_system_text(
@@ -266,6 +270,8 @@ mod tests {
         assert!(clipboard_text_excluded(" bearer TOKEN value", &exclusions));
         assert!(!clipboard_text_excluded("ordinary note", &exclusions));
         assert!(!clipboard_text_excluded("token", &[]));
+        assert!(clipboard_text_excluded("ΟΣΑ", &["ΟΣ".to_owned()]));
+        assert!(clipboard_text_excluded("οσα", &["ΟΣ".to_owned()]));
     }
 
     #[test]
