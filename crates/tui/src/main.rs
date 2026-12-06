@@ -223,8 +223,11 @@ enum CliCommand {
         prompt: String,
         #[arg(long, help = "Continue an existing session instead of creating one")]
         session: Option<String>,
-        #[arg(long, help = "Include recent context from another session")]
-        context: Option<String>,
+        #[arg(
+            long,
+            help = "Include recent context from another session (repeatable, up to 4)"
+        )]
+        context: Vec<String>,
         #[arg(
             long,
             conflicts_with = "session",
@@ -1391,7 +1394,10 @@ async fn run_cli(args: Args) -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
-                    scan_history: session.is_some() || context.is_some() || last || fork.is_some(),
+                    scan_history: session.is_some()
+                        || !context.is_empty()
+                        || last
+                        || fork.is_some(),
                     startup_usage: false,
                     startup_spend: false,
                 }),

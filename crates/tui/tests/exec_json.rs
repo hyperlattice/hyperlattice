@@ -160,6 +160,51 @@ fn context_option_reuses_prior_session_transcript() {
 }
 
 #[test]
+fn repeated_context_options_combine_prior_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = "00000000-0000-0000-0000-000000000c04";
+    let failed_preview = "00000000-0000-0000-0000-000000000c05";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--context",
+            plan,
+            "--context",
+            failed_preview,
+            "combine the prior plans",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let lines = lines(&output);
+    assert_eq!(lines[0]["type"], "turn_started");
+    assert_eq!(lines.last().unwrap()["success"], false);
+
+    let output = exec(
+        dir.path(),
+        &[
+            "--context",
+            plan,
+            "--context",
+            plan,
+            "--context",
+            plan,
+            "--context",
+            plan,
+            "--context",
+            plan,
+            "too much context",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("at most four --context sessions")
+    );
+}
+
+#[test]
 fn context_option_rejects_unknown_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let output = exec(
