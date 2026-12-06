@@ -363,3 +363,15 @@ esac
     assert!(ssh_log.contains("clipboard copy --no-system"), "{ssh_log}");
     assert!(ssh_log.contains("clipboard paste"), "{ssh_log}");
 }
+
+#[test]
+fn clipboard_clear_rejects_invalid_age_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = clipboard(dir.path(), &["clear", "--older-than", "0d"], None);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("invalid --older-than")
+    );
+}

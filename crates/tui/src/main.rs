@@ -313,8 +313,10 @@ enum ClipboardCommand {
     },
     #[command(about = "Clear shared clipboard history")]
     Clear {
-        #[arg(long, default_value_t = 0, help = "Keep this many newest entries")]
-        keep: usize,
+        #[arg(long, help = "Keep this many newest entries")]
+        keep: Option<usize>,
+        #[arg(long, help = "Only remove entries older than an age like 24h or 7d")]
+        older_than: Option<String>,
     },
     #[command(about = "Send a clipboard history entry to another machine over SSH")]
     Send {
@@ -2192,9 +2194,16 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             };
             println!("Removed clipboard entry {}", entry.id);
         }
-        ClipboardCommand::Clear { keep } => {
-            let count = clipboard::clear_history(&data, keep)
-                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+        ClipboardCommand::Clear { keep, older_than } => {
+            let count = if let Some(age) = older_than {
+                let age = clipboard::parse_age(&age)
+                    .map_err(|error| eyre!("invalid --older-than value: {error}"))?;
+                clipboard::clear_history_before(&data, Utc::now() - age, keep.unwrap_or(usize::MAX))
+                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+            } else {
+                clipboard::clear_history(&data, keep.unwrap_or(0))
+                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+            };
             println!("Cleared {count} clipboard history entries.");
         }
         ClipboardCommand::Send {

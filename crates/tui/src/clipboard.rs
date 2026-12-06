@@ -167,6 +167,52 @@ pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
         .any(|exclusion| text.contains(&exclusion.to_lowercase()))
 }
 
+pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(value.len());
+    let amount: i64 = value[..split]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid age {value}"))?;
+    let unit = value[split..].trim();
+    let multiplier = match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => 24 * 3600,
+        _ => return Err(format!("invalid age unit in {value}")),
+    };
+    let seconds = amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("age {value} is too large"))?;
+    if seconds <= 0 {
+        return Err("age must be greater than zero".to_owned());
+    }
+    Ok(chrono::Duration::seconds(seconds))
+}
+
+pub fn clear_history_before(
+    data: &Path,
+    cutoff: DateTime<Utc>,
+    keep: usize,
+) -> Result<usize, String> {
+    let entries = load_history(&history_path(data));
+    let mut retained: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.created_at >= cutoff)
+        .cloned()
+        .collect();
+    let keep = keep.min(retained.len());
+    if retained.len() > keep {
+        retained.drain(..retained.len() - keep);
+    }
+    let removed = entries.len() - retained.len();
+    replace_history(data, &retained)?;
+    Ok(removed)
+}
+
 pub fn watch_system_text(
     data: &Path,
     interval: std::time::Duration,
@@ -355,6 +401,63 @@ mod tests {
         assert!(clipboard_text_excluded(" bearer TOKEN value", &exclusions));
         assert!(!clipboard_text_excluded("ordinary note", &exclusions));
         assert!(!clipboard_text_excluded("token", &[]));
+    }
+
+    #[test]
+    fn age_cleanup_removes_old_entries_and_preserves_requested_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let now = Utc::now();
+        let entries = vec![
+            ClipboardEntry {
+                id: "old".into(),
+                created_at: now - chrono::Duration::days(8),
+                text: "old".into(),
+            },
+            ClipboardEntry {
+                id: "middle".into(),
+                created_at: now - chrono::Duration::days(2),
+                text: "middle".into(),
+            },
+            ClipboardEntry {
+                id: "new".into(),
+                created_at: now,
+                text: "new".into(),
+            },
+        ];
+        write_history(&history_path(data), &entries).unwrap();
+        let removed = clear_history_before(data, now - chrono::Duration::days(7), 1).unwrap();
+        assert_eq!(removed, 2);
+        let entries = load_history(&history_path(data));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "new");
+        assert_eq!(parse_age("7d").unwrap(), chrono::Duration::days(7));
+        assert!(parse_age("0d").is_err());
+    }
+
+    #[test]
+    fn age_cleanup_without_a_keep_limit_retains_all_new_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let now = Utc::now();
+        let entries = vec![
+            ClipboardEntry {
+                id: "old".into(),
+                created_at: now - chrono::Duration::days(8),
+                text: "old".into(),
+            },
+            ClipboardEntry {
+                id: "new".into(),
+                created_at: now,
+                text: "new".into(),
+            },
+        ];
+        write_history(&history_path(data), &entries).unwrap();
+        assert_eq!(
+            clear_history_before(data, now - chrono::Duration::days(7), usize::MAX).unwrap(),
+            1
+        );
+        assert_eq!(load_history(&history_path(data)).len(), 1);
     }
 
     #[test]
