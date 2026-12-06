@@ -226,6 +226,8 @@ async fn server_automation_runs_for_matching_events() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: false,
+            cwd: None,
+            env: Vec::new(),
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -308,6 +310,8 @@ async fn automations_survive_server_restart() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: false,
+            cwd: None,
+            env: Vec::new(),
             command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
         })
         .await
@@ -360,6 +364,8 @@ async fn scheduled_automation_runs_without_an_event() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: false,
+            cwd: None,
+            env: Vec::new(),
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -424,6 +430,8 @@ async fn automation_can_be_triggered_manually() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: false,
+            cwd: None,
+            env: Vec::new(),
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -461,6 +469,8 @@ async fn no_overlap_automation_skips_concurrent_runs() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: false,
+            cwd: None,
+            env: Vec::new(),
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -493,6 +503,8 @@ async fn automation_timeout_stops_runaway_command() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: false,
+            cwd: None,
+            env: Vec::new(),
             command: vec!["sleep".into(), "30".into()],
         })
         .await
@@ -548,6 +560,8 @@ async fn automation_timeout_kills_process_group_children() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: false,
+            cwd: None,
+            env: Vec::new(),
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -617,6 +631,8 @@ async fn automation_retries_failed_commands() {
             retries: 2,
             retry_delay_secs: Some(0),
             capture_output: false,
+            cwd: None,
+            env: Vec::new(),
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -670,6 +686,8 @@ async fn automation_captures_stdout_and_stderr() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: true,
+            cwd: None,
+            env: Vec::new(),
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -724,6 +742,8 @@ async fn automation_output_is_bounded_to_the_tail() {
             retries: 0,
             retry_delay_secs: None,
             capture_output: true,
+            cwd: None,
+            env: Vec::new(),
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -758,6 +778,53 @@ async fn automation_output_is_bounded_to_the_tail() {
         assert!(
             Instant::now() < deadline,
             "automation did not bound output: {automation:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn automation_uses_configured_cwd_and_environment() {
+    let (temp, client) = server_client().await;
+    let cwd = temp.path().join("automation-cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    client
+        .request(Request::AutomationAdd {
+            name: "context".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cwd: Some(cwd.display().to_string()),
+            env: vec!["HL_CONTEXT_TEST=configured".into()],
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '%s' \"$HL_CONTEXT_TEST\" > relative.out".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["context".into()],
+        })
+        .await
+        .unwrap();
+    let output = cwd.join("relative.out");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&output).ok().as_deref() == Some("configured") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation did not use its cwd and environment"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

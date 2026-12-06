@@ -175,6 +175,10 @@ pub enum Request {
         retry_delay_secs: Option<u64>,
         #[serde(default)]
         capture_output: bool,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: Vec<String>,
         command: Vec<String>,
     },
     AutomationList,
@@ -251,6 +255,10 @@ pub struct AutomationInfo {
     pub retry_delay_secs: Option<u64>,
     #[serde(default)]
     pub capture_output: bool,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
     pub command: Vec<String>,
     pub runs: u64,
     #[serde(default)]

@@ -673,6 +673,14 @@ impl ServerState {
                 use std::os::unix::process::CommandExt as _;
                 command.process_group(0);
             }
+            if let Some(cwd) = &automation.cwd {
+                command.current_dir(cwd);
+            }
+            for assignment in &automation.env {
+                if let Some((name, value)) = assignment.split_once('=') {
+                    command.env(name, value);
+                }
+            }
             if automation.capture_output {
                 command.stdout(std::process::Stdio::piped());
                 command.stderr(std::process::Stdio::piped());
@@ -1004,6 +1012,8 @@ async fn handle_request(
             retries,
             retry_delay_secs,
             capture_output,
+            cwd,
+            env,
             command,
         } => {
             if name.trim().is_empty() {
@@ -1020,6 +1030,17 @@ async fn handle_request(
             }
             if timeout_secs == Some(0) {
                 bail!("automation timeout must be positive");
+            }
+            if cwd.as_deref().is_some_and(str::is_empty) {
+                bail!("automation working directory cannot be empty");
+            }
+            for assignment in &env {
+                let Some((name, _)) = assignment.split_once('=') else {
+                    bail!("automation environment assignment must be NAME=VALUE: {assignment}");
+                };
+                if name.is_empty() {
+                    bail!("automation environment name cannot be empty");
+                }
             }
             let session = session
                 .map(|target| {
@@ -1038,6 +1059,8 @@ async fn handle_request(
                 retries,
                 retry_delay_secs,
                 capture_output,
+                cwd,
+                env,
                 command,
                 runs: 0,
                 last_attempts: 0,

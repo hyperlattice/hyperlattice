@@ -288,6 +288,14 @@ pub enum AutomationCommand {
             help = "Capture bounded stdout and stderr for `automation output` and JSON listings"
         )]
         capture_output: bool,
+        #[arg(long, value_name = "PATH", help = "Run commands in this directory")]
+        cwd: Option<String>,
+        #[arg(
+            long = "env",
+            value_name = "NAME=VALUE",
+            help = "Add an environment variable to automation commands"
+        )]
+        env: Vec<String>,
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
@@ -822,6 +830,8 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             retries,
             retry_delay,
             capture_output,
+            cwd,
+            env,
             mut command,
         } => {
             if command.first().is_some_and(|arg| arg == "--") {
@@ -859,6 +869,17 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             if retries > 0 && retry_delay_secs.is_none() {
                 retry_delay_secs = Some(1);
             }
+            let cwd = cwd
+                .map(|path| {
+                    let path = PathBuf::from(path);
+                    if path.is_absolute() {
+                        Ok(path)
+                    } else {
+                        std::env::current_dir().map(|cwd| cwd.join(path))
+                    }
+                })
+                .transpose()?
+                .map(|path| path.display().to_string());
             let event = event
                 .or_else(|| every_secs.map(|_| "automation_scheduled".into()))
                 .ok_or_else(|| eyre!("pass --event or --every"))?;
@@ -874,6 +895,8 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                     retries,
                     retry_delay_secs,
                     capture_output,
+                    cwd,
+                    env,
                     command,
                 })
                 .await?
