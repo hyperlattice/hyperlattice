@@ -1672,9 +1672,37 @@ async fn wait_targets(
     };
     let timeout_target = targets.join(",");
     let wait = async {
+        let mut lagged_remaining: Option<usize> = None;
         loop {
+            if lagged_remaining == Some(0) {
+                lagged_remaining = None;
+                for (kind, status, canonical_target) in &pending {
+                    match target_state(&state, canonical_target, None) {
+                        Some((current_kind, current_status, true, _)) if current_kind == *kind => {
+                            return Ok(WaitResult {
+                                target: canonical_target.clone(),
+                                kind: kind.clone(),
+                                exit_status: current_status.or(*status),
+                                timed_out: false,
+                            });
+                        }
+                        Some(_) => {}
+                        None => {
+                            return Ok(WaitResult {
+                                target: canonical_target.clone(),
+                                kind: kind.clone(),
+                                exit_status: *status,
+                                timed_out: false,
+                            });
+                        }
+                    }
+                }
+            }
             match events.recv().await {
                 Ok(event) => {
+                    if let Some(remaining) = lagged_remaining.as_mut() {
+                        *remaining = remaining.saturating_sub(1);
+                    }
                     for (kind, status, canonical_target) in &pending {
                         let matches = match kind.as_str() {
                             "pane" => event
@@ -1715,29 +1743,7 @@ async fn wait_targets(
                     return Err(eyre!("server event stream closed"));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    for (kind, status, canonical_target) in &pending {
-                        match target_state(&state, canonical_target, None) {
-                            Some((current_kind, current_status, true, _))
-                                if current_kind == *kind =>
-                            {
-                                return Ok(WaitResult {
-                                    target: canonical_target.clone(),
-                                    kind: kind.clone(),
-                                    exit_status: current_status.or(*status),
-                                    timed_out: false,
-                                });
-                            }
-                            Some(_) => {}
-                            None => {
-                                return Ok(WaitResult {
-                                    target: canonical_target.clone(),
-                                    kind: kind.clone(),
-                                    exit_status: *status,
-                                    timed_out: false,
-                                });
-                            }
-                        }
-                    }
+                    lagged_remaining = Some(events.len());
                 }
             }
         }
@@ -1962,4 +1968,130 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_window(id: WindowId, focused: PaneId) -> Window {
+        Window {
+            id,
+            label: None,
+            layout: Layout::Pane(focused.clone()),
+            focused,
+            zoomed: None,
+        }
+    }
+
+    fn test_state_with_windows(window_ids: &[WindowId]) -> (Arc<ServerState>, SessionId) {
+        let state = Arc::new(ServerState::new(
+            "tcp://127.0.0.1:1".into(),
+            "token".into(),
+            10,
+            chrono::Utc::now(),
+        ));
+        let session_id = SessionId::new();
+        let windows = window_ids
+            .iter()
+            .cloned()
+            .map(|id| test_window(id, PaneId::new()))
+            .collect();
+        state.inner.write().unwrap().sessions.insert(
+            session_id.clone(),
+            Session {
+                id: session_id.clone(),
+                label: None,
+                windows,
+                active_window: 0,
+                revision: 0,
+                rows: 24,
+                cols: 80,
+            },
+        );
+        (state, session_id)
+    }
+
+    fn noise_events(state: &ServerState) {
+        for _ in 0..1_025 {
+            state.event_for("noise", None, None, None, serde_json::Value::Null);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lagged_wait_preserves_queued_completion_order() {
+        let first = WindowId::new();
+        let second = WindowId::new();
+        let (state, session_id) = test_state_with_windows(&[first.clone(), second.clone()]);
+        let wait_state = Arc::clone(&state);
+        let first_target = first.to_string();
+        let second_target = second.to_string();
+        let waiter = tokio::spawn(async move {
+            wait_targets(
+                wait_state,
+                vec![first_target, second_target],
+                None,
+                Some(2_000),
+            )
+            .await
+            .unwrap()
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(state.events.receiver_count(), 1);
+
+        noise_events(&state);
+        state.event_for(
+            "window_closed",
+            Some(&session_id),
+            Some(&second),
+            None,
+            serde_json::Value::Null,
+        );
+        state.event_for(
+            "window_closed",
+            Some(&session_id),
+            Some(&first),
+            None,
+            serde_json::Value::Null,
+        );
+        state
+            .inner
+            .write()
+            .unwrap()
+            .sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .windows
+            .clear();
+
+        let result = waiter.await.unwrap();
+        assert_eq!(result.target, second.to_string());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lagged_session_wait_uses_queued_exit_status() {
+        let (state, session_id) = test_state_with_windows(&[WindowId::new()]);
+        let wait_state = Arc::clone(&state);
+        let target = session_id.to_string();
+        let waiter = tokio::spawn(async move {
+            wait_targets(wait_state, vec![target], None, Some(2_000))
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(state.events.receiver_count(), 1);
+
+        noise_events(&state);
+        state.event_for(
+            "session_destroyed",
+            Some(&session_id),
+            None,
+            None,
+            serde_json::json!({"exit_status": 0}),
+        );
+        state.inner.write().unwrap().sessions.remove(&session_id);
+
+        let result = waiter.await.unwrap();
+        assert_eq!(result.exit_status, Some(0));
+    }
 }
