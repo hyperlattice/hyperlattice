@@ -1,7 +1,7 @@
 use crate::model::{PaneId, PaneStatus, Rect};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX5";
+pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX6";
 
 #[derive(Clone, Debug)]
 pub struct SnapshotPane {
@@ -17,6 +17,8 @@ pub struct SnapshotPane {
     pub application_cursor: bool,
     pub mouse_mode: vt100::MouseProtocolMode,
     pub mouse_encoding: vt100::MouseProtocolEncoding,
+    pub label: String,
+    pub title: String,
     pub rows: Vec<Bytes>,
 }
 
@@ -69,6 +71,8 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
             vt100::MouseProtocolEncoding::Utf8 => 1,
             vt100::MouseProtocolEncoding::Sgr => 2,
         });
+        put_string(&mut out, &pane.label);
+        put_string(&mut out, &pane.title);
         out.put_u16_le(pane.rows.len() as u16);
         for row in &pane.rows {
             out.put_u32_le(row.len() as u32);
@@ -148,6 +152,8 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             2 => vt100::MouseProtocolEncoding::Sgr,
             _ => vt100::MouseProtocolEncoding::Default,
         };
+        let label = take_string(&mut bytes)?;
+        let title = take_string(&mut bytes)?;
         if bytes.remaining() < 2 {
             return None;
         }
@@ -176,6 +182,8 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             application_cursor,
             mouse_mode,
             mouse_encoding,
+            label,
+            title,
             rows,
         });
     }
@@ -567,6 +575,8 @@ mod tests {
             application_cursor: true,
             mouse_mode: vt100::MouseProtocolMode::AnyMotion,
             mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
+            label: "worker".into(),
+            title: "build output".into(),
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {
@@ -591,6 +601,8 @@ mod tests {
             decoded.panes[0].mouse_encoding,
             vt100::MouseProtocolEncoding::Sgr
         );
+        assert_eq!(decoded.panes[0].label, "worker");
+        assert_eq!(decoded.panes[0].title, "build output");
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
     }
 

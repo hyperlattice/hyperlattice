@@ -708,11 +708,15 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     let status_y = snapshot.rows;
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
+    let pane = focused_pane(snapshot)
+        .and_then(pane_display_name)
+        .map(|name| format!(" / {name}"))
+        .unwrap_or_default();
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close  [ scroll ",
+        " {} / {}{pane}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close  [ scroll ",
         snapshot.session_label, snapshot.window_label
     );
-    out.write_all(status.as_bytes())?;
+    out.write_all(truncate_display(&status, usize::from(snapshot.cols)).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     if let Some(pane) = snapshot
         .panes
@@ -731,6 +735,39 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+fn display_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn pane_display_name(pane: &crate::render::SnapshotPane) -> Option<String> {
+    let label = display_text(&pane.label);
+    let title = display_text(&pane.title);
+    match (label.is_empty(), title.is_empty()) {
+        (false, false) if label != title => Some(format!("{label}: {title}")),
+        (false, _) => Some(label),
+        (_, false) => Some(title),
+        _ => None,
+    }
+}
+
+fn truncate_display(value: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar as _;
+    let mut used = 0;
+    let mut end = value.len();
+    for (index, ch) in value.char_indices() {
+        let ch_width = ch.width().unwrap_or(0);
+        if used + ch_width > width {
+            end = index;
+            break;
+        }
+        used += ch_width;
+    }
+    value[..end].to_owned()
 }
 
 fn write_move(out: &mut impl std::io::Write, x: u16, y: u16) -> std::io::Result<()> {
@@ -938,6 +975,8 @@ mod tests {
             application_cursor: false,
             mouse_mode: mode,
             mouse_encoding: encoding,
+            label: String::new(),
+            title: String::new(),
             rows: Vec::new(),
         }
     }
@@ -1049,6 +1088,27 @@ mod tests {
             vt100::MouseProtocolEncoding::Sgr,
         );
         assert!(encode_mouse(mouse(MouseEventKind::Moved), &any).is_some());
+    }
+
+    #[test]
+    fn display_truncation_respects_terminal_width() {
+        assert_eq!(truncate_display("abcdef", 3), "abc");
+        assert_eq!(truncate_display("a中b", 3), "a中");
+        assert_eq!(truncate_display("a中b", 2), "a");
+    }
+
+    #[test]
+    fn pane_display_prefers_label_and_title() {
+        let mut snapshot_pane = pane(
+            vt100::MouseProtocolMode::None,
+            vt100::MouseProtocolEncoding::Default,
+        );
+        snapshot_pane.label = "worker".into();
+        snapshot_pane.title = "tests".into();
+        assert_eq!(
+            pane_display_name(&snapshot_pane).as_deref(),
+            Some("worker: tests")
+        );
     }
 
     #[test]
