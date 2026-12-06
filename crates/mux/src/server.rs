@@ -1851,7 +1851,10 @@ pub async fn render_attached(
     }
 }
 
-fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
+fn build_snapshot(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+) -> Option<((u64, u64), Snapshot)> {
     let (revision, session_label, window_label, layout, focused, zoomed, area) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
@@ -1879,7 +1882,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
     };
     let rects = layout_rects(&layout, area);
     let mut panes = Vec::new();
-    let mut dirty_version = revision;
+    let mut dirty_version = 0_u64;
     for (pane_id, mut rect) in rects {
         let handle = {
             let inner = state.inner.read().unwrap();
@@ -1911,7 +1914,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
         });
     }
     Some((
-        dirty_version,
+        (revision, dirty_version),
         Snapshot {
             revision,
             cols: area.cols,
