@@ -1,5 +1,7 @@
 use crate::transcript::Transcript;
 use hl_core::{AgentEvent, SessionId};
+use std::collections::HashSet;
+use std::io::Write;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -115,11 +117,324 @@ pub fn content(events: &[AgentEvent], title: &str, cwd: Option<&Path>, path: &Pa
     content_as(events, title, cwd, ExportFormat::from_path(path))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextRole {
+    Assistant,
+    Thought,
+}
+
+impl TextRole {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Assistant => "assistant",
+            Self::Thought => "thought",
+        }
+    }
+}
+
+struct JsonlExportWriter<W: Write> {
+    out: W,
+    open_text: Option<TextRole>,
+    tools: HashSet<hl_core::ToolCallId>,
+    subagents: HashSet<String>,
+    plan_in_turn: bool,
+}
+
+fn write_json_string<W: Write>(out: &mut W, text: &str) -> std::io::Result<()> {
+    out.write_all(b"\"")?;
+    let mut copied = 0;
+    for (index, character) in text.char_indices() {
+        let escaped: &[u8] = match character {
+            '"' => b"\\\"",
+            '\\' => b"\\\\",
+            '\n' => b"\\n",
+            '\r' => b"\\r",
+            '\t' => b"\\t",
+            '\u{08}' => b"\\b",
+            '\u{0c}' => b"\\f",
+            c if c <= '\u{1f}' => {
+                out.write_all(&text.as_bytes()[copied..index])?;
+                write!(out, "\\u{:04x}", c as u32)?;
+                copied = index + c.len_utf8();
+                continue;
+            }
+            _ => continue,
+        };
+        out.write_all(&text.as_bytes()[copied..index])?;
+        out.write_all(escaped)?;
+        copied = index + character.len_utf8();
+    }
+    out.write_all(&text.as_bytes()[copied..])?;
+    out.write_all(b"\"")
+}
+
+fn write_json_value<W: Write, T: serde::Serialize>(out: &mut W, value: &T) -> std::io::Result<()> {
+    serde_json::to_writer(&mut *out, value).map_err(Into::into)
+}
+
+impl<W: Write> JsonlExportWriter<W> {
+    fn new(out: W, title: &str, cwd: Option<&Path>) -> std::io::Result<Self> {
+        let mut writer = Self {
+            out,
+            open_text: None,
+            tools: HashSet::new(),
+            subagents: HashSet::new(),
+            plan_in_turn: false,
+        };
+        writer.out.write_all(b"{\"cwd\":")?;
+        match cwd {
+            Some(path) => write_json_string(&mut writer.out, &path.to_string_lossy())?,
+            None => writer.out.write_all(b"null")?,
+        }
+        writer.out.write_all(b",\"title\":")?;
+        write_json_string(&mut writer.out, title)?;
+        writer.out.write_all(b",\"type\":\"session\"}\n")?;
+        Ok(writer)
+    }
+
+    fn finish_text(&mut self) -> std::io::Result<()> {
+        if self.open_text.take().is_some() {
+            self.out.write_all(b"\"}\n")?;
+        }
+        Ok(())
+    }
+
+    fn break_item(&mut self) -> std::io::Result<()> {
+        self.finish_text()
+    }
+
+    fn text_delta(&mut self, role: TextRole, text: &str) -> std::io::Result<()> {
+        if self.open_text != Some(role) {
+            self.finish_text()?;
+            write!(self.out, "{{\"role\":\"{}\",\"text\":", role.name())?;
+            self.out.write_all(b"\"")?;
+            self.open_text = Some(role);
+        }
+        write_json_string_content(&mut self.out, text)
+    }
+
+    fn text_line(&mut self, role: &str, text: &str) -> std::io::Result<()> {
+        self.break_item()?;
+        write!(self.out, "{{\"role\":\"{role}\",\"text\":")?;
+        write_json_string(&mut self.out, text)?;
+        self.out.write_all(b"}\n")?;
+        Ok(())
+    }
+
+    fn write_object_line(&mut self, value: &serde_json::Value) -> std::io::Result<()> {
+        self.break_item()?;
+        serde_json::to_writer(&mut self.out, value)?;
+        self.out.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn shell(
+        &mut self,
+        command: &str,
+        output: &str,
+        exit_code: Option<i32>,
+        local_only: bool,
+        verification: bool,
+    ) -> std::io::Result<()> {
+        self.break_item()?;
+        self.out.write_all(b"{\"command\":")?;
+        write_json_string(&mut self.out, command)?;
+        self.out.write_all(b",\"exit_code\":")?;
+        write_json_value(&mut self.out, &exit_code)?;
+        write!(self.out, ",\"local_only\":{local_only},\"output\":")?;
+        write_json_string(&mut self.out, output)?;
+        write!(
+            self.out,
+            ",\"role\":\"shell\",\"verification\":{verification}}}"
+        )?;
+        self.out.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn compacted(
+        &mut self,
+        summary: &str,
+        before_tokens: Option<u64>,
+        after_tokens: Option<u64>,
+    ) -> std::io::Result<()> {
+        self.break_item()?;
+        self.out.write_all(b"{\"after_tokens\":")?;
+        write_json_value(&mut self.out, &after_tokens)?;
+        self.out.write_all(b",\"before_tokens\":")?;
+        write_json_value(&mut self.out, &before_tokens)?;
+        self.out
+            .write_all(b",\"role\":\"compacted\",\"summary\":")?;
+        write_json_string(&mut self.out, summary)?;
+        self.out.write_all(b"}\n")?;
+        Ok(())
+    }
+
+    fn event(&mut self, event: AgentEvent) -> std::io::Result<()> {
+        match event {
+            AgentEvent::UserMessage(text) => {
+                self.plan_in_turn = false;
+                self.text_line("user", &text)
+            }
+            AgentEvent::TextItemStarted => Ok(()),
+            AgentEvent::TextDelta(text) => self.text_delta(TextRole::Assistant, &text),
+            AgentEvent::ThoughtDelta(text) => self.text_delta(TextRole::Thought, &text),
+            AgentEvent::ToolCall(call) => {
+                if self.tools.insert(call.id) {
+                    self.break_item()?;
+                }
+                Ok(())
+            }
+            AgentEvent::ToolUpdate(_) => Ok(()),
+            AgentEvent::Diff(_) => self.break_item(),
+            AgentEvent::Plan(_) => {
+                if !self.plan_in_turn {
+                    self.plan_in_turn = true;
+                    self.break_item()?;
+                }
+                Ok(())
+            }
+            AgentEvent::PlanProposal(_) => self.break_item(),
+            AgentEvent::PermissionRequest { .. } => self.break_item(),
+            AgentEvent::PermissionResolved { .. } => Ok(()),
+            AgentEvent::QuestionRequest { .. } => self.break_item(),
+            AgentEvent::SubagentUpdate(info) => {
+                if self.subagents.insert(info.id) {
+                    self.break_item()?;
+                }
+                Ok(())
+            }
+            AgentEvent::ReviewResult(result) => {
+                self.write_object_line(&serde_json::json!({ "role": "review", "review": result }))
+            }
+            AgentEvent::Compacted {
+                summary,
+                before_tokens,
+                after_tokens,
+            } => self.compacted(&summary, before_tokens, after_tokens),
+            AgentEvent::ShellOutput {
+                command,
+                output,
+                exit_code,
+                local_only,
+                verification,
+            } => self.shell(&command, &output, exit_code, local_only, verification),
+            AgentEvent::StatusNote(note) => self.text_line("note", &note),
+            AgentEvent::TurnEnded(_) | AgentEvent::Error(_) => self.break_item(),
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.finish_text()?;
+        self.out.flush()
+    }
+}
+
+fn write_json_string_content<W: Write>(out: &mut W, text: &str) -> std::io::Result<()> {
+    let mut copied = 0;
+    for (index, character) in text.char_indices() {
+        let escaped: &[u8] = match character {
+            '"' => b"\\\"",
+            '\\' => b"\\\\",
+            '\n' => b"\\n",
+            '\r' => b"\\r",
+            '\t' => b"\\t",
+            '\u{08}' => b"\\b",
+            '\u{0c}' => b"\\f",
+            c if c <= '\u{1f}' => {
+                out.write_all(&text.as_bytes()[copied..index])?;
+                write!(out, "\\u{:04x}", c as u32)?;
+                copied = index + c.len_utf8();
+                continue;
+            }
+            _ => continue,
+        };
+        out.write_all(&text.as_bytes()[copied..index])?;
+        out.write_all(escaped)?;
+        copied = index + character.len_utf8();
+    }
+    out.write_all(&text.as_bytes()[copied..])
+}
+
+pub fn write_jsonl_as_owned<W: Write>(
+    events: Vec<AgentEvent>,
+    title: &str,
+    cwd: Option<&Path>,
+    out: W,
+) -> std::io::Result<()> {
+    let mut writer = JsonlExportWriter::new(out, title, cwd)?;
+    for event in events {
+        writer.event(event)?;
+    }
+    writer.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::content;
     use hl_core::{AgentEvent, SessionId};
     use std::path::Path;
+
+    #[test]
+    fn streaming_jsonl_matches_transcript_jsonl_exactly() {
+        let call = hl_core::ToolCall {
+            id: hl_core::ToolCallId::new("tool"),
+            kind: hl_core::ToolKind::Execute,
+            title: "run".into(),
+            status: hl_core::ToolStatus::InProgress,
+            content: Vec::new(),
+        };
+        let events = vec![
+            AgentEvent::UserMessage("first user text with \"quotes\" and unicode é".into()),
+            AgentEvent::TextDelta("assistant one".into()),
+            AgentEvent::TextDelta(" continues\n".into()),
+            AgentEvent::ToolCall(call.clone()),
+            AgentEvent::TextDelta("assistant after tool".into()),
+            AgentEvent::ToolUpdate(hl_core::ToolUpdate {
+                id: call.id.clone(),
+                status: Some(hl_core::ToolStatus::Completed),
+                title: None,
+                content: None,
+            }),
+            AgentEvent::TextDelta(" grouped after update".into()),
+            AgentEvent::ThoughtDelta("thought".into()),
+            AgentEvent::TurnEnded(hl_core::StopReason::EndTurn),
+            AgentEvent::TextDelta("next turn assistant".into()),
+            AgentEvent::ShellOutput {
+                command: "printf hi".into(),
+                output: "hi\n".into(),
+                exit_code: Some(0),
+                local_only: false,
+                verification: false,
+            },
+            AgentEvent::Compacted {
+                summary: "summary".into(),
+                before_tokens: Some(10),
+                after_tokens: None,
+            },
+            AgentEvent::StatusNote("note".into()),
+        ];
+        let expected = super::content_as_owned(
+            events.clone(),
+            "Demo",
+            Some(Path::new("/tmp/demo")),
+            super::ExportFormat::Jsonl,
+        );
+        let mut streamed = Vec::new();
+        super::write_jsonl_as_owned(events, "Demo", Some(Path::new("/tmp/demo")), &mut streamed)
+            .unwrap();
+        assert_eq!(String::from_utf8(streamed).unwrap(), expected);
+    }
+
+    #[test]
+    fn json_string_escaping_matches_serde_json() {
+        let text = "quote\" backslash\\ controls\n\r\t\u{8}\u{c}\u{1f} unicode é";
+        let mut streamed = Vec::new();
+        super::write_json_string(&mut streamed, text).unwrap();
+        assert_eq!(
+            String::from_utf8(streamed).unwrap(),
+            serde_json::to_string(text).unwrap()
+        );
+    }
 
     #[test]
     fn export_content_follows_the_output_extension() {

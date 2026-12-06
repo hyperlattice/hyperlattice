@@ -1,0 +1,128 @@
+use serde_json::Value;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn clipboard(dir: &Path, args: &[&str], input: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    command
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("clipboard")
+        .args(args);
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(input) = input {
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn clipboard_copy_list_and_paste_share_entries_across_invocations() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = clipboard(dir.path(), &["copy", "first entry"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let output = clipboard(dir.path(), &["copy"], Some("second\nentry\n"));
+    assert_eq!(output.status.code(), Some(0));
+
+    let output = clipboard(dir.path(), &["list", "--json"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert_eq!(rows[0]["text"], "second\nentry\n");
+    assert_eq!(rows[1]["text"], "first entry");
+    assert!(rows.iter().all(|row| row["id"].is_string()));
+    assert!(rows.iter().all(|row| row["created_at"].is_string()));
+
+    let output = clipboard(dir.path(), &["paste"], None);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"second\nentry\n");
+    let output = clipboard(dir.path(), &["paste", "--index", "2"], None);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"first entry");
+}
+
+#[test]
+fn clipboard_list_human_output_is_tab_separated_and_single_line() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "alpha\n beta  gamma"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let output = clipboard(dir.path(), &["list"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let row = stdout.lines().next().unwrap();
+    let columns = row.split('\t').collect::<Vec<_>>();
+    assert_eq!(columns.len(), 3, "{row}");
+    assert_eq!(columns[2], "alpha beta gamma");
+}
+
+#[test]
+fn clipboard_deduplicates_clears_and_validates_indices() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "same"], None).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "same"], None).status.code(),
+        Some(0)
+    );
+    let output = clipboard(dir.path(), &["list", "--json"], None);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+
+    let output = clipboard(dir.path(), &["paste", "--index", "0"], None);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--index must be at least 1"), "{stderr}");
+
+    let output = clipboard(dir.path(), &["clear"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("Cleared 1 clipboard history entries"),
+        "{stdout}"
+    );
+    let output = clipboard(dir.path(), &["list"], None);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn clipboard_rejects_empty_input_and_zero_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = clipboard(dir.path(), &["copy"], Some(""));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("clipboard text cannot be empty"),
+        "{stderr}"
+    );
+
+    let output = clipboard(dir.path(), &["list", "--limit", "0"], None);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--limit must be at least 1"), "{stderr}");
+}

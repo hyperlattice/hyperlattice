@@ -181,6 +181,8 @@ pub struct SpawnRequest {
     pub interactive: bool,
     pub env: Vec<String>,
     pub label: Option<String>,
+    #[serde(default)]
+    pub scrollback: Option<usize>,
 }
 
 impl SpawnRequest {

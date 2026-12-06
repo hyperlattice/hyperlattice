@@ -60,7 +60,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
-        draw(&snapshot)?;
+        draw(&snapshot, latest.as_ref())?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -77,7 +77,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     break;
                 };
                 if let Some(snapshot) = decode_snapshot(&payload) {
-                    draw(&snapshot)?;
+                    draw(&snapshot, latest.as_ref())?;
                     latest = Some(snapshot);
                 }
             }
@@ -163,6 +163,7 @@ async fn handle_prefix(
                         interactive: false,
                         env: Vec::new(),
                         label: None,
+                        scrollback: None,
                     },
                 })
                 .await?;
@@ -206,18 +207,58 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot) -> Result<()> {
+fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>) -> Result<()> {
+    let frame = render_frame(snapshot, previous)?;
     let mut out = std::io::stdout().lock();
+    out.write_all(&frame)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Result<Vec<u8>> {
+    let structural_change = previous.is_none_or(|previous| {
+        previous.cols != snapshot.cols
+            || previous.rows != snapshot.rows
+            || previous.panes.len() != snapshot.panes.len()
+            || previous
+                .panes
+                .iter()
+                .zip(&snapshot.panes)
+                .any(|(old, new)| old.id != new.id || old.rect != new.rect)
+    });
+    let capacity = snapshot
+        .panes
+        .iter()
+        .flat_map(|pane| &pane.rows)
+        .map(bytes::Bytes::len)
+        .sum::<usize>()
+        + 1024;
+    let mut out = Vec::with_capacity(capacity);
     out.write_all(b"\x1b[?25l")?;
-    for pane in &snapshot.panes {
+    if structural_change {
+        out.write_all(b"\x1b[2J")?;
+    }
+    for (pane_index, pane) in snapshot.panes.iter().enumerate() {
         if pane.rect.is_empty() {
             continue;
         }
+        let previous_pane = if structural_change {
+            None
+        } else {
+            previous.and_then(|previous| previous.panes.get(pane_index))
+        };
         for row in 0..pane.rect.rows {
+            let bytes = pane.rows.get(usize::from(row));
+            let unchanged = !structural_change
+                && previous_pane
+                    .is_some_and(|previous| previous.rows.get(usize::from(row)) == bytes);
+            if unchanged {
+                continue;
+            }
             let y = pane.rect.y + row;
             write_move(&mut out, pane.rect.x, y)?;
             out.write_all(b"\x1b[K")?;
-            if let Some(bytes) = pane.rows.get(usize::from(row)) {
+            if let Some(bytes) = bytes {
                 out.write_all(bytes)?;
             }
         }
@@ -247,8 +288,7 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
         )?;
         out.write_all(b"\x1b[?25h")?;
     }
-    out.flush()?;
-    Ok(())
+    Ok(out)
 }
 
 fn write_move(out: &mut impl std::io::Write, x: u16, y: u16) -> std::io::Result<()> {
@@ -339,4 +379,63 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PaneStatus, Rect};
+
+    fn snapshot(row_zero: &str) -> Snapshot {
+        let pane_id = crate::model::PaneId::new();
+        Snapshot {
+            revision: 1,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![crate::render::SnapshotPane {
+                id: pane_id,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+                focused: true,
+                status: PaneStatus::Running,
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: true,
+                rows: vec![
+                    bytes::Bytes::copy_from_slice(row_zero.as_bytes()),
+                    bytes::Bytes::copy_from_slice(b"stable"),
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn repeat_frames_only_repaint_changed_rows() {
+        let before = snapshot("first");
+        let mut after = snapshot("second");
+        after.panes[0].id = before.panes[0].id.clone();
+        let first = render_frame(&before, None).unwrap();
+        let second = render_frame(&after, Some(&before)).unwrap();
+        let clear_count = |frame: &[u8]| String::from_utf8_lossy(frame).matches("\x1b[K").count();
+        assert_eq!(clear_count(&first), 24);
+        assert_eq!(clear_count(&second), 1);
+        assert!(!String::from_utf8_lossy(&second).contains("stable"));
+        assert!(String::from_utf8_lossy(&second).contains("second"));
+    }
+
+    #[test]
+    fn layout_changes_force_a_full_repaint() {
+        let before = snapshot("first");
+        let mut after = snapshot("first");
+        after.panes[0].id = before.panes[0].id.clone();
+        after.panes[0].rect.cols = 40;
+        let frame = render_frame(&after, Some(&before)).unwrap();
+        assert!(frame.windows(4).any(|bytes| bytes == b"\x1b[2J"));
+    }
 }
