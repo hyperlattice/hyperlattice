@@ -764,6 +764,7 @@ fn spawn_process(
         );
         if !keep_open {
             close_pane_by_id(&exit_state, &exit_pane, false);
+            exit_state.mark_dirty();
         }
     });
     Ok(handle)
