@@ -2195,6 +2195,18 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             no_history,
         } => {
             if let Some(path) = file {
+                if !no_history {
+                    let size = std::fs::metadata(&path)
+                        .map_err(|error| eyre!("could not read {}: {error}", path.display()))?
+                        .len();
+                    let encoded_len = size.div_ceil(3) * 4;
+                    if encoded_len > clipboard::MAX_HISTORY_IMAGE_BYTES as u64 {
+                        bail!(
+                            "file is too large for clipboard history ({encoded_len} encoded bytes, limit {})",
+                            clipboard::MAX_HISTORY_IMAGE_BYTES
+                        );
+                    }
+                }
                 let bytes = std::fs::read(&path)
                     .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
                 let entry = if no_history {

@@ -126,13 +126,13 @@ pub fn record_file(
     mime: &str,
     name: &str,
 ) -> Result<Option<ClipboardEntry>, String> {
-    let encoded = STANDARD.encode(bytes);
-    if encoded.len() > MAX_HISTORY_IMAGE_BYTES {
+    let encoded_len = bytes.len().div_ceil(3) * 4;
+    if encoded_len > MAX_HISTORY_IMAGE_BYTES {
         return Err(format!(
-            "file is too large for clipboard history ({} encoded bytes, limit {MAX_HISTORY_IMAGE_BYTES})",
-            encoded.len()
+            "file is too large for clipboard history ({encoded_len} encoded bytes, limit {MAX_HISTORY_IMAGE_BYTES})"
         ));
     }
+    let encoded = STANDARD.encode(bytes);
     let now = Utc::now();
     store_entry(
         data,
