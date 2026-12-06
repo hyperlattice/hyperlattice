@@ -127,6 +127,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "prefs.rs",
             "prompt_history.rs",
             "runtime.rs",
+            "session_notes.rs",
             "session_pins.rs",
             "session_tags.rs",
             "settings_transfer.rs",

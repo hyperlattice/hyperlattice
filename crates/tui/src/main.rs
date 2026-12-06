@@ -10,6 +10,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
+use hyperlattice::session_notes;
 use hyperlattice::session_pins;
 use hyperlattice::session_tags;
 use hyperlattice::settings_transfer;
@@ -147,6 +148,19 @@ enum CliCommand {
         tag: Vec<String>,
         #[arg(long, help = "Only list pinned sessions")]
         pinned: bool,
+        #[arg(long, help = "Only list sessions with notes containing this text")]
+        note: Option<String>,
+    },
+    #[command(about = "Attach a searchable note to a session")]
+    Note {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        note: String,
+    },
+    #[command(about = "Remove a session note")]
+    Unnote {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
     },
     #[command(about = "Pin a session to the top of session lists")]
     Pin {
@@ -441,6 +455,23 @@ async fn run_cli(args: Args) -> Result<()> {
             )
             .await;
         }
+        Some(CliCommand::Note { session, note }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let meta = resolve_session_meta(&paths, args.engine, adopt_defaults, &session).await?;
+            session_notes::set(&paths.data, meta.id, &note)?;
+            println!("Noted {}", meta.id);
+            return Ok(());
+        }
+        Some(CliCommand::Unnote { session }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let meta = resolve_session_meta(&paths, args.engine, adopt_defaults, &session).await?;
+            if session_notes::remove(&paths.data, meta.id)? {
+                println!("Removed note from {}", meta.id);
+            } else {
+                println!("Session {} has no note", meta.id);
+            }
+            return Ok(());
+        }
         Some(CliCommand::Pin { session }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let meta = resolve_session_meta(&paths, args.engine, adopt_defaults, &session).await?;
@@ -492,6 +523,7 @@ async fn run_cli(args: Args) -> Result<()> {
             limit,
             tag,
             pinned,
+            note,
         }) => {
             for (flag, value) in [("--account", &account), ("--project", &project)] {
                 if value
@@ -586,6 +618,8 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             let tags_by_session = session_tags::load(&paths.data);
             let pinned_sessions = session_pins::load(&paths.data);
+            let notes_by_session = session_notes::load(&paths.data);
+            let note_filter = note.as_deref().map(str::to_lowercase);
             let mut sessions: Vec<_> = snapshot
                 .sessions
                 .iter()
@@ -628,6 +662,13 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             if pinned {
                 sessions.retain(|session| pinned_sessions.contains(&session.id));
+            }
+            if let Some(needle) = &note_filter {
+                sessions.retain(|session| {
+                    notes_by_session
+                        .get(&session.id)
+                        .is_some_and(|note| note.to_lowercase().contains(needle))
+                });
             }
             let search_arg_empty = search
                 .as_deref()
@@ -706,6 +747,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         "parent": session.parent,
                         "tags": tags_by_session.get(&session.id).cloned().unwrap_or_default(),
                         "pinned": pinned_sessions.contains(&session.id),
+                        "note": notes_by_session.get(&session.id),
                         "matches": match_counts.get(&session.id),
                     });
                     serde_json::to_writer(&mut out, &row)?;
