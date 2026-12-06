@@ -154,6 +154,8 @@ enum CliCommand {
         project: Option<String>,
         #[arg(long, help = "Search transcript contents")]
         search: Option<String>,
+        #[arg(long, help = "Include transcript snippets in search results")]
+        snippets: bool,
         #[arg(
             long,
             default_value_t = 8,
@@ -485,6 +487,7 @@ async fn run_cli(args: Args) -> Result<()> {
             account,
             project,
             search,
+            snippets,
             jobs,
             since,
             limit,
@@ -608,11 +611,15 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
-                .map(str::to_ascii_lowercase);
+                .map(str::to_lowercase);
             if search.is_none() && search_arg_empty {
                 bail!("--search cannot be empty");
             }
+            if snippets && search.is_none() {
+                bail!("--snippets requires --search");
+            }
             let mut match_counts = std::collections::HashMap::new();
+            let mut search_hits = std::collections::HashMap::new();
             if let Some(query) = search {
                 if !(1..=32).contains(&jobs) {
                     bail!("--jobs must be between 1 and 32");
@@ -647,6 +654,35 @@ async fn run_cli(args: Args) -> Result<()> {
                     write_session_search_cache(&paths.data, &cache_key, &match_counts);
                 }
                 sessions.retain(|session| match_counts.contains_key(&session.id));
+                if snippets && !sessions.is_empty() {
+                    let mut pending: std::collections::HashSet<_> =
+                        sessions.iter().map(|session| session.id).collect();
+                    engine.commands.send(EngineCommand::LoadHistoryBatch {
+                        sessions: pending.iter().copied().collect(),
+                        tool_content: true,
+                    })?;
+                    while !pending.is_empty() {
+                        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                            Ok(Some(EngineEvent::History { session, events })) => {
+                                pending.remove(&session);
+                                let title_match = sessions
+                                    .iter()
+                                    .find(|meta| meta.id == session)
+                                    .is_some_and(|meta| meta.title.to_lowercase().contains(&query));
+                                let snippet = transcript_snippet(&events, &query);
+                                search_hits.insert(session, (title_match, snippet));
+                            }
+                            Ok(Some(EngineEvent::HistoryError { session, error }))
+                                if pending.contains(&session) =>
+                            {
+                                bail!("failed to load history for {session}: {error}");
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => bail!("engine stopped while loading search snippets"),
+                            Err(_) => bail!("loading search snippets timed out"),
+                        }
+                    }
+                }
             }
             if let Some(limit) = limit {
                 sessions.truncate(limit);
@@ -681,17 +717,37 @@ async fn run_cli(args: Args) -> Result<()> {
                         "worktree": session.worktree,
                         "parent": session.parent,
                         "matches": match_counts.get(&session.id),
+                        "title_match": search_hits
+                            .get(&session.id)
+                            .is_some_and(|hit| hit.0),
+                        "snippet": search_hits
+                            .get(&session.id)
+                            .and_then(|hit| hit.1.clone()),
                     });
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;
                 } else {
-                    writeln!(
-                        out,
-                        "{}\t{}\t{}",
-                        session.id,
-                        account.map_or_else(|| "unknown".into(), |account| account.slug()),
-                        session.title
-                    )?;
+                    if snippets {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}",
+                            session.id,
+                            account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                            session.title,
+                            search_hits
+                                .get(&session.id)
+                                .and_then(|hit| hit.1.as_deref())
+                                .unwrap_or("")
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}",
+                            session.id,
+                            account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                            session.title
+                        )?;
+                    }
                 }
             }
             out.flush()?;
@@ -2095,6 +2151,69 @@ struct SessionSearchCache {
     matches: std::collections::BTreeMap<String, usize>,
 }
 
+fn transcript_snippet(events: &[hl_core::AgentEvent], query: &str) -> Option<String> {
+    events
+        .iter()
+        .map(hl_core::event_search_text)
+        .find_map(|text| snippet_at(&text, query))
+}
+
+fn snippet_at(text: &str, query: &str) -> Option<String> {
+    let query = query.to_lowercase();
+    let mut folded = String::new();
+    let mut original_starts = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((original_start, ch)) = chars.next() {
+        original_starts.push((folded.len(), original_start));
+        if ch == 'Σ' && !chars.peek().is_some_and(|(_, next)| next.is_alphabetic()) {
+            folded.push('ς');
+        } else {
+            folded.extend(ch.to_lowercase());
+        }
+    }
+    let at = folded.find(&query)?;
+    let bytes = folded.as_bytes();
+    let line_start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |index| index + 1);
+    let end = at + query.len();
+    let line_end = memchr::memchr(b'\n', &bytes[end..]).map_or(folded.len(), |index| end + index);
+    let mut start = at.saturating_sub(48).max(line_start);
+    while !folded.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut stop = (end + 48).min(line_end);
+    while !folded.is_char_boundary(stop) {
+        stop += 1;
+    }
+    let original_start = original_starts
+        .iter()
+        .rev()
+        .find(|(folded_start, _)| *folded_start <= start)
+        .map_or(0, |(_, original_start)| *original_start);
+    let original_end = original_starts
+        .iter()
+        .find(|(folded_start, _)| *folded_start >= stop)
+        .map_or(text.len(), |(_, original_start)| *original_start);
+    let body: String = text[original_start..original_end]
+        .chars()
+        .map(|ch| {
+            if ch.is_whitespace() {
+                ' '
+            } else if ch.is_control() {
+                '\u{fffd}'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let body = body.trim();
+    Some(match (start > line_start, stop < line_end) {
+        (true, true) => format!("…{body}…"),
+        (true, false) => format!("…{body}"),
+        (false, true) => format!("{body}…"),
+        (false, false) => body.to_owned(),
+    })
+}
+
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
     hash.update(b"hyperlattice-session-search-v2\0");
@@ -2856,6 +2975,30 @@ mod tests {
         let other: eyre::Report =
             std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
         assert!(!is_broken_pipe(&other));
+    }
+
+    #[test]
+    fn transcript_snippets_replace_terminal_controls() {
+        let event = hl_core::AgentEvent::UserMessage("before \x1b[2J retry after".into());
+        let snippet = transcript_snippet(&[event], "retry").unwrap();
+        assert!(!snippet.chars().any(char::is_control));
+        assert!(snippet.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn transcript_snippets_preserve_case_and_match_unicode_case() {
+        assert_eq!(
+            snippet_at("open src/RequestHandler.rs now", "requesthandler").as_deref(),
+            Some("open src/RequestHandler.rs now")
+        );
+        assert_eq!(
+            snippet_at("aller au CAFÉ maintenant", "café").as_deref(),
+            Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("status ΟΣ complete", "ος").as_deref(),
+            Some("status ΟΣ complete")
+        );
     }
 
     #[test]
