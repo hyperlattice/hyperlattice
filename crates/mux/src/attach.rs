@@ -1,7 +1,9 @@
 use crate::client::MuxClient;
 use crate::render::{Snapshot, decode_snapshot};
 use crate::wire::{Request, Response, SpawnRequest};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
 use std::io::Write as _;
@@ -56,12 +58,14 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
+    let mut mouse_capture = false;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
+        sync_mouse_capture(&snapshot, &mut mouse_capture)?;
         draw(&snapshot)?;
         latest = Some(snapshot);
     }
@@ -77,6 +81,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
+                        sync_mouse_capture(&snapshot, &mut mouse_capture)?;
                         draw(&snapshot)?;
                         latest = Some(snapshot);
                     }
@@ -112,6 +117,28 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                                 .await;
                         });
                     }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        if let Some(snapshot) = latest.as_ref()
+                            && let Some(pane) = snapshot.panes.iter().find(|pane| {
+                                mouse.column >= pane.rect.x
+                                    && mouse.column < pane.rect.x + pane.rect.cols
+                                    && mouse.row >= pane.rect.y
+                                    && mouse.row < pane.rect.y + pane.rect.rows
+                            })
+                        {
+                            if !pane.focused {
+                                let _ = client
+                                    .request(Request::Focus {
+                                        session: Some(session.to_owned()),
+                                        target: pane.id.to_string(),
+                                    })
+                                    .await;
+                            }
+                            if let Some(bytes) = encode_mouse(mouse, pane) {
+                                client.input(&pane.id, &bytes).await?;
+                            }
+                        }
+                    }
                     Some(Ok(Event::Paste(text))) => {
                         if let Some(pane) = latest.as_ref().and_then(focused_pane) {
                             let bytes = paste_bytes(&text, pane.bracketed_paste);
@@ -137,6 +164,104 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     bytes.extend_from_slice(text.as_bytes());
     bytes.extend_from_slice(b"\x1b[201~");
     bytes
+}
+
+fn sync_mouse_capture(snapshot: &Snapshot, enabled: &mut bool) -> Result<()> {
+    let needed = snapshot
+        .panes
+        .iter()
+        .any(|pane| !pane.rect.is_empty() && pane.mouse_mode != vt100::MouseProtocolMode::None);
+    if needed == *enabled {
+        return Ok(());
+    }
+    if needed {
+        execute!(std::io::stdout(), event::EnableMouseCapture)?;
+    } else {
+        execute!(std::io::stdout(), event::DisableMouseCapture)?;
+    }
+    *enabled = needed;
+    Ok(())
+}
+
+fn mouse_button_bits(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+fn encode_mouse(mouse: MouseEvent, pane: &crate::render::SnapshotPane) -> Option<Vec<u8>> {
+    let mode = pane.mouse_mode;
+    let kind = mouse.kind;
+    let scroll = matches!(
+        kind,
+        MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight
+    );
+    let allowed = match mode {
+        vt100::MouseProtocolMode::None => false,
+        vt100::MouseProtocolMode::Press => matches!(kind, MouseEventKind::Down(_)) || scroll,
+        vt100::MouseProtocolMode::PressRelease => {
+            !matches!(kind, MouseEventKind::Drag(_) | MouseEventKind::Moved)
+        }
+        vt100::MouseProtocolMode::ButtonMotion => !matches!(kind, MouseEventKind::Moved),
+        vt100::MouseProtocolMode::AnyMotion => true,
+    };
+    if !allowed {
+        return None;
+    }
+
+    let (mut bits, release) = match kind {
+        MouseEventKind::Down(button) => (mouse_button_bits(button), false),
+        MouseEventKind::Up(button) => (mouse_button_bits(button), true),
+        MouseEventKind::Drag(button) => (mouse_button_bits(button) + 32, false),
+        MouseEventKind::Moved => (3 + 32, false),
+        MouseEventKind::ScrollUp => (64, false),
+        MouseEventKind::ScrollDown => (65, false),
+        MouseEventKind::ScrollLeft => (66, false),
+        MouseEventKind::ScrollRight => (67, false),
+    };
+    let mut modifier_bits = 0;
+    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+        modifier_bits += 4;
+    }
+    if mouse.modifiers.contains(KeyModifiers::ALT) {
+        modifier_bits += 8;
+    }
+    if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+        modifier_bits += 16;
+    }
+    bits += modifier_bits;
+
+    let x = mouse.column - pane.rect.x + 1;
+    let y = mouse.row - pane.rect.y + 1;
+    if pane.mouse_encoding == vt100::MouseProtocolEncoding::Sgr {
+        let mut out = format!("\x1b[<{bits};{x};{y}").into_bytes();
+        out.push(if release { b'm' } else { b'M' });
+        return Some(out);
+    }
+
+    if release {
+        bits = 3 + modifier_bits;
+    }
+    if pane.mouse_encoding == vt100::MouseProtocolEncoding::Default {
+        let mut out = b"\x1b[M".to_vec();
+        for value in [u16::from(bits), x, y] {
+            out.push(u8::try_from(value).ok()?.checked_add(32)?);
+        }
+        return Some(out);
+    }
+
+    let mut out = b"\x1b[M".to_vec();
+    for value in [u32::from(bits), u32::from(x), u32::from(y)] {
+        let encoded = char::from_u32(value + 32)?;
+        let mut bytes = [0; 4];
+        out.extend_from_slice(encoded.encode_utf8(&mut bytes).as_bytes());
+    }
+    Some(out)
 }
 
 fn focused_pane(snapshot: &Snapshot) -> Option<&crate::render::SnapshotPane> {
@@ -354,11 +479,87 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::paste_bytes;
+    use super::*;
+    use crate::model::{PaneId, PaneStatus, Rect};
+
+    fn pane(
+        mode: vt100::MouseProtocolMode,
+        encoding: vt100::MouseProtocolEncoding,
+    ) -> crate::render::SnapshotPane {
+        crate::render::SnapshotPane {
+            id: PaneId::new(),
+            rect: Rect {
+                x: 10,
+                y: 5,
+                cols: 20,
+                rows: 10,
+            },
+            focused: true,
+            status: PaneStatus::Running,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            bracketed_paste: false,
+            mouse_mode: mode,
+            mouse_encoding: encoding,
+            rows: Vec::new(),
+        }
+    }
+
+    fn mouse(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 12,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
 
     #[test]
     fn paste_is_wrapped_only_when_the_pane_requests_it() {
         assert_eq!(paste_bytes("abc", false), b"abc");
         assert_eq!(paste_bytes("abc", true), b"\x1b[200~abc\x1b[201~");
+    }
+
+    #[test]
+    fn sgr_mouse_events_use_local_pane_coordinates() {
+        let pane = pane(
+            vt100::MouseProtocolMode::AnyMotion,
+            vt100::MouseProtocolEncoding::Sgr,
+        );
+        assert_eq!(
+            encode_mouse(mouse(MouseEventKind::Down(MouseButton::Left)), &pane),
+            Some(b"\x1b[<0;3;4M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse(mouse(MouseEventKind::Up(MouseButton::Left)), &pane),
+            Some(b"\x1b[<0;3;4m".to_vec())
+        );
+    }
+
+    #[test]
+    fn legacy_mouse_events_use_offset_bytes() {
+        let pane = pane(
+            vt100::MouseProtocolMode::PressRelease,
+            vt100::MouseProtocolEncoding::Default,
+        );
+        assert_eq!(
+            encode_mouse(mouse(MouseEventKind::Down(MouseButton::Left)), &pane),
+            Some(b"\x1b[M #$".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_mode_filters_motion_events() {
+        let press = pane(
+            vt100::MouseProtocolMode::Press,
+            vt100::MouseProtocolEncoding::Sgr,
+        );
+        assert_eq!(encode_mouse(mouse(MouseEventKind::Moved), &press), None);
+        let any = pane(
+            vt100::MouseProtocolMode::AnyMotion,
+            vt100::MouseProtocolEncoding::Sgr,
+        );
+        assert!(encode_mouse(mouse(MouseEventKind::Moved), &any).is_some());
     }
 }
