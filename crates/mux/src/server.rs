@@ -221,6 +221,9 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 
     fn resize(&mut self, screen: &mut vt100::Screen, request: (u16, u16)) {
+        if request.0 == 0 || request.1 == 0 {
+            return;
+        }
         screen.set_size(request.0, request.1);
         self.resize = Some(request);
     }
@@ -1939,5 +1942,12 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
         parser.process(b"\x1b[8;10;20t\x1b[18t");
         assert_eq!(parser.callbacks_mut().replies, b"\x1b[8;10;20t");
+    }
+    #[test]
+    fn zero_sized_resize_requests_are_ignored() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[8;0;20tabc\x1b[8;10;20t\x1b[18t");
+        assert_eq!(parser.callbacks_mut().replies, b"\x1b[8;10;20t");
+        assert_eq!(parser.screen().size(), (10, 20));
     }
 }
