@@ -85,6 +85,75 @@ pub fn add(config: &Path, name: &str, remote: Remote, force: bool) -> Result<()>
     save(config, &config_file)
 }
 
+fn ssh_config_quote(value: &str) -> String {
+    if value
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte == b'"' || byte == b'\\')
+    {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        value.to_owned()
+    }
+}
+
+pub fn ssh_config(config: &RemoteConfig, names: &[String]) -> Result<String> {
+    let selected: Vec<(&String, &Remote)> = if names.is_empty() {
+        config.remotes.iter().collect()
+    } else {
+        names
+            .iter()
+            .map(|name| {
+                config
+                    .remotes
+                    .get_key_value(name)
+                    .ok_or_else(|| eyre::eyre!("no remote named {name}"))
+            })
+            .collect::<Result<_>>()?
+    };
+    let mut output = String::new();
+    for (name, remote) in selected {
+        output.push_str(&format!("Host {}\n", ssh_config_quote(name)));
+        output.push_str(&format!("  HostName {}\n", ssh_config_quote(&remote.host)));
+        if let Some(user) = &remote.user {
+            output.push_str(&format!("  User {}\n", ssh_config_quote(user)));
+        }
+        if let Some(port) = remote.port {
+            output.push_str(&format!("  Port {port}\n"));
+        }
+        if let Some(identity) = &remote.identity {
+            output.push_str(&format!(
+                "  IdentityFile {}\n",
+                ssh_config_quote(&identity.display().to_string())
+            ));
+        }
+        if let Some(jump) = &remote.jump {
+            output.push_str(&format!("  ProxyJump {}\n", ssh_config_quote(jump)));
+        }
+        if remote.forward_agent {
+            output.push_str("  ForwardAgent yes\n");
+        }
+        if let Some(keepalive) = remote.keepalive {
+            output.push_str(&format!("  ServerAliveInterval {keepalive}\n"));
+        }
+        if remote.control_persist.is_some() {
+            output.push_str("  ControlMaster auto\n");
+            output.push_str(&format!(
+                "  ControlPersist {}\n",
+                remote.control_persist.unwrap_or_default()
+            ));
+            let kind = if remote.forward_agent {
+                "hyperlattice-agent-%C"
+            } else {
+                "hyperlattice-%C"
+            };
+            output.push_str(&format!("  ControlPath ~/.ssh/{kind}\n"));
+        }
+        output.push('\n');
+    }
+    Ok(output)
+}
+
 pub fn remove(config: &Path, name: &str) -> Result<bool> {
     let mut config_file = load(config)?;
     let removed = config_file.remotes.remove(name).is_some();
@@ -915,5 +984,39 @@ mod tests {
         );
         assert!(env_assignment("BAD-NAME=x").is_err());
         assert!(env_assignment("MISSING").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ssh_config_tests {
+    use super::*;
+
+    #[test]
+    fn ssh_config_exports_selected_remotes() {
+        let mut config = RemoteConfig::default();
+        config.remotes.insert(
+            "builder".into(),
+            Remote {
+                host: "example.com".into(),
+                user: Some("ubuntu".into()),
+                port: Some(2222),
+                path: "workspace".into(),
+                identity: Some(PathBuf::from("/tmp/key with space")),
+                jump: Some("bastion".into()),
+                keepalive: Some(30),
+                control_persist: Some(300),
+                forward_agent: true,
+            },
+        );
+        let text = ssh_config(&config, &["builder".into()]).unwrap();
+        assert!(text.contains("Host builder\n"));
+        assert!(text.contains("  HostName example.com\n"));
+        assert!(text.contains("  User ubuntu\n"));
+        assert!(text.contains("  Port 2222\n"));
+        assert!(text.contains("  IdentityFile \"/tmp/key with space\"\n"));
+        assert!(text.contains("  ProxyJump bastion\n"));
+        assert!(text.contains("  ForwardAgent yes\n"));
+        assert!(text.contains("  ControlPath ~/.ssh/hyperlattice-agent-%C\n"));
+        assert!(ssh_config(&config, &["missing".into()]).is_err());
     }
 }

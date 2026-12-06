@@ -293,6 +293,14 @@ enum RemoteCommand {
         #[arg(long)]
         force: bool,
     },
+    #[command(about = "Export OpenSSH configuration for SSH workspaces")]
+    SshConfig {
+        names: Vec<String>,
+        #[arg(long, help = "Write configuration to a file instead of stdout")]
+        output: Option<PathBuf>,
+        #[arg(long, help = "Replace an existing output file")]
+        force: bool,
+    },
     #[command(about = "List configured SSH workspaces")]
     List {
         #[arg(long)]
@@ -765,6 +773,24 @@ async fn run_cli(args: Args) -> Result<()> {
                         force,
                     )?;
                     println!("Added remote {name}");
+                    return Ok(());
+                }
+                RemoteCommand::SshConfig {
+                    names,
+                    output,
+                    force,
+                } => {
+                    let config = remote::load(&paths.config)?;
+                    let text = remote::ssh_config(&config, &names)?;
+                    if let Some(output) = output {
+                        if output.exists() && !force {
+                            bail!("{} exists; pass --force to replace it", output.display());
+                        }
+                        std::fs::write(&output, text)?;
+                        println!("Wrote SSH config {}", output.display());
+                    } else {
+                        print!("{text}");
+                    }
                     return Ok(());
                 }
                 RemoteCommand::List { json } => {
