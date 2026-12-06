@@ -55,6 +55,12 @@ macro_rules! id_type {
                 Ok(Self(value.to_owned()))
             }
         }
+
+        impl std::borrow::Borrow<str> for $ty {
+            fn borrow(&self) -> &str {
+                &self.0
+            }
+        }
     };
 }
 

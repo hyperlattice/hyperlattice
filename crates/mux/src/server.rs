@@ -901,6 +901,9 @@ fn matches_id(id: &str, target: &str) -> bool {
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
     let inner = state.inner.read().unwrap();
     if let Some(target) = target {
+        if let Some(session) = inner.sessions.get(target) {
+            return Ok(session.id.clone());
+        }
         let matches: Vec<_> = inner
             .sessions
             .values()
@@ -981,6 +984,16 @@ fn resolve_pane(
     }
     let target = target.unwrap();
     let inner = state.inner.read().unwrap();
+    if let Some(pane) = inner.panes.get(target) {
+        return if session_filter
+            .as_ref()
+            .is_some_and(|session| pane.session != *session)
+        {
+            Err(eyre!("pane not found: {target}"))
+        } else {
+            Ok(pane.clone())
+        };
+    }
     let matches: Vec<_> = inner
         .panes
         .values()
@@ -1704,6 +1717,24 @@ fn target_state(
     let session_filter =
         session_target.and_then(|target| resolve_session(state, Some(target)).ok());
     let inner = state.inner.read().unwrap();
+    if let Some(pane) = inner.panes.get(target) {
+        if session_filter
+            .as_ref()
+            .is_some_and(|session| pane.session != *session)
+        {
+            return None;
+        }
+        let status = pane.core.lock().unwrap().status.clone();
+        return Some((
+            "pane".into(),
+            match status {
+                PaneStatus::Exited(code) => Some(code),
+                _ => None,
+            },
+            !matches!(status, PaneStatus::Running),
+            pane.id.as_str().to_owned(),
+        ));
+    }
     for pane in inner.panes.values() {
         if pane.id.as_str() == target
             || matches_id(pane.id.as_str(), target)
@@ -1730,6 +1761,14 @@ fn target_state(
         if matches_id(id, target) {
             return Some((kind.clone(), *status, true, id.clone()));
         }
+    }
+    if let Some(session) = inner.sessions.get(target) {
+        return Some((
+            "session".into(),
+            None,
+            false,
+            session.id.as_str().to_owned(),
+        ));
     }
     for session in inner.sessions.values() {
         if session.id.as_str() == target
