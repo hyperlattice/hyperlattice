@@ -54,7 +54,9 @@ disk = "10G"
 workspace_path = "hyperlattice-workspace"
 count = 1
 timeout_seconds = 90
-bootstrap = true
+# Installs the local Hyperlattice binary; enable only when the host OS and
+# architecture match the Ubuntu VM (or provide a matching bootstrap_script).
+# bootstrap = true
 # identity = "keys/builder"
 # bootstrap_script = "setup.sh"
 # forward_agent = true  # requires passing --forward-agent for confirmation
@@ -1130,7 +1132,7 @@ mod spec_init_tests {
         let spec = load_spec(&path).unwrap();
         assert_eq!(spec.cpus, Some(2));
         assert_eq!(spec.count, Some(1));
-        assert!(spec.bootstrap.unwrap_or(false));
+        assert!(!spec.bootstrap.unwrap_or(false));
         write_spec(&path, true).unwrap();
     }
 }
