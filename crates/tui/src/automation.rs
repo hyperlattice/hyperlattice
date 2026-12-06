@@ -15,6 +15,7 @@ pub struct Runner {
     pub engine: String,
     pub config: PathBuf,
     pub data: PathBuf,
+    pub default_paths: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -94,15 +95,18 @@ pub struct RunReport {
 
 pub fn automation_path(config: &Path, value: &str) -> Result<PathBuf> {
     let direct = PathBuf::from(value);
+    let simple_name = !value.ends_with(".toml") && !value.contains('/') && !value.contains('\\');
+    if simple_name {
+        let path = config.join("automations").join(format!("{value}.toml"));
+        if path.is_file() {
+            return path.canonicalize().map_err(Into::into);
+        }
+    }
     if direct.is_file() {
         return direct.canonicalize().map_err(Into::into);
     }
-    if value.ends_with(".toml") || value.contains('/') || value.contains('\\') {
+    if !simple_name {
         bail!("automation file {value} does not exist");
-    }
-    let path = config.join("automations").join(format!("{value}.toml"));
-    if path.is_file() {
-        return path.canonicalize().map_err(Into::into);
     }
     bail!("no automation named {value}")
 }
@@ -316,13 +320,15 @@ async fn execute_step(
         } else {
             let prompt = step.prompt.as_deref().unwrap_or_default();
             let mut command = Command::new(&runner.executable);
+            command.arg("--engine").arg(&runner.engine);
+            if !runner.default_paths {
+                command
+                    .arg("--config-dir")
+                    .arg(&runner.config)
+                    .arg("--data-dir")
+                    .arg(&runner.data);
+            }
             command
-                .arg("--engine")
-                .arg(&runner.engine)
-                .arg("--config-dir")
-                .arg(&runner.config)
-                .arg("--data-dir")
-                .arg(&runner.data)
                 .arg("exec")
                 .arg(prompt)
                 .arg("--cwd")
@@ -451,10 +457,20 @@ fn save_report(data: &Path, report: &RunReport) -> Result<PathBuf> {
         })
         .collect();
     let path = dir.join(format!(
-        "{}-{slug}.json",
-        Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
+        "{}-{slug}-{}.json",
+        Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+        uuid::Uuid::new_v4().simple()
     ));
     let bytes = serde_json::to_vec_pretty(report)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true).mode(0o600);
+        std::io::Write::write_all(&mut options.open(&path)?, &bytes)?;
+    }
+    #[cfg(not(unix))]
     std::fs::write(&path, bytes)?;
     Ok(path)
 }
@@ -614,9 +630,17 @@ pub async fn serve(runner: &Runner, json: bool) -> Result<()> {
     for (path, interval) in automations {
         let runner = runner.clone();
         tasks.spawn(async move {
+            let mut interval = interval;
             loop {
                 let started = Instant::now();
-                let _ = run_file(&runner, &path, json).await;
+                let current = load(&path)
+                    .ok()
+                    .and_then(|automation| automation.every)
+                    .and_then(|every| parse_interval(&every).ok());
+                if let Some(current) = current {
+                    interval = current;
+                    let _ = run_file(&runner, &path, json).await;
+                }
                 let elapsed = started.elapsed();
                 if elapsed < interval {
                     tokio::time::sleep(interval - elapsed).await;
@@ -674,5 +698,26 @@ when = "failure"
         assert_eq!(parse_interval("2h").unwrap(), Duration::from_secs(7200));
         assert!(parse_interval("1s").is_err());
         assert!(parse_interval("forever").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_are_private_and_unique() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let report = RunReport {
+            automation: "release".into(),
+            path: PathBuf::from("release.toml"),
+            success: true,
+            duration_ms: 0,
+            steps: Vec::new(),
+        };
+        let first = save_report(dir.path(), &report).unwrap();
+        let second = save_report(dir.path(), &report).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -367,8 +367,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     EngineKind::Live => "live".into(),
                     EngineKind::Fake => "fake".into(),
                 },
-                config: paths.config.clone(),
-                data: paths.data.clone(),
+                config: paths.config.canonicalize()?,
+                data: paths.data.canonicalize()?,
+                default_paths,
             };
             match command {
                 AutomationCommand::Run {
