@@ -168,14 +168,12 @@ pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
     let mut text = String::new();
     screen.write_scrollback_rows_text(&mut text, 0, cols, unwrap);
     screen.write_rows_text(&mut text, 0, cols, unwrap);
-    while text.ends_with('\n') {
-        text.pop();
-    }
-    if trim {
-        while text.ends_with(['\n', ' ']) {
-            text.pop();
-        }
-    }
+    let trailing = if trim {
+        text.trim_end_matches(['\n', ' ']).len()
+    } else {
+        text.trim_end_matches('\n').len()
+    };
+    text.truncate(trailing);
     text.push('\n');
     text
 }
