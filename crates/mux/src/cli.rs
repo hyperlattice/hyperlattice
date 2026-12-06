@@ -481,7 +481,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let panes = input_panes(&client, block, session.clone(), window, all).await?;
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
-                send_input(&client, &panes, session.clone(), &bytes).await?;
+                send_input(&client, &panes, all, session.clone(), &bytes).await?;
             }
         }
         MuxCommand::Capture {
@@ -678,7 +678,7 @@ async fn input(
     bytes: &[u8],
 ) -> Result<()> {
     let panes = input_panes(client, block, session.clone(), window, all).await?;
-    send_input(client, &panes, session, bytes).await
+    send_input(client, &panes, all, session, bytes).await
 }
 
 async fn input_panes(
@@ -737,17 +737,32 @@ async fn input_panes(
 async fn send_input(
     client: &Arc<MuxClient>,
     panes: &[String],
+    best_effort: bool,
     session: Option<String>,
     bytes: &[u8],
 ) -> Result<()> {
+    let mut delivered = 0_usize;
+    let mut first_error = None;
     for pane in panes {
-        client
+        let result = client
             .request(Request::Input {
                 pane: pane.clone(),
                 session: session.clone(),
                 data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             })
-            .await?;
+            .await;
+        match result {
+            Ok(_) => delivered += 1,
+            Err(error) if best_effort => {
+                first_error.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if delivered == 0
+        && let Some(error) = first_error
+    {
+        return Err(error);
     }
     Ok(())
 }
