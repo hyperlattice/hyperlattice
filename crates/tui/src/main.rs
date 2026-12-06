@@ -436,8 +436,12 @@ async fn run_cli(args: Args) -> Result<()> {
                                 } else {
                                     "agent"
                                 };
-                                let action =
-                                    step.command.as_ref().or(step.prompt.as_ref()).unwrap();
+                                let action = step
+                                    .command
+                                    .as_ref()
+                                    .or(step.prompt.as_ref())
+                                    .map(String::as_str)
+                                    .unwrap_or_else(|| step.prompt_file.as_deref().unwrap_or(""));
                                 println!("plan	{}	{kind}	{action}", step.name);
                             }
                         }

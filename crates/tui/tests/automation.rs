@@ -596,6 +596,59 @@ session = "00000000-0000-0000-0000-000000000000"
 }
 
 #[test]
+fn agent_steps_can_load_and_render_prompt_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("prompt-file.toml");
+    std::fs::create_dir_all(dir.path().join("prompts")).unwrap();
+    std::fs::write(
+        dir.path().join("prompts/review.txt"),
+        "check {{steps.select.stdout_tail}}",
+    )
+    .unwrap();
+    std::fs::write(
+        &spec,
+        r##"
+name = "prompt-file"
+[[step]]
+name = "select"
+command = "printf fail"
+[[step]]
+name = "review"
+prompt_file = "prompts/review.txt"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(1));
+    let events = json_lines(&run);
+    let review = events
+        .iter()
+        .find(|event| event["type"] == "step_finished" && event["step"]["name"] == "review")
+        .unwrap();
+    assert_eq!(review["step"]["kind"], "agent");
+    assert_eq!(review["step"]["status"], "failed");
+
+    let conflicting = dir.path().join("conflicting.toml");
+    std::fs::write(
+        &conflicting,
+        r##"
+[[step]]
+name = "bad"
+command = "true"
+prompt_file = "prompts/review.txt"
+"##,
+    )
+    .unwrap();
+    let validate = automation(dir.path(), &["validate", conflicting.to_str().unwrap()]);
+    assert_eq!(validate.status.code(), Some(1));
+    assert!(
+        String::from_utf8(validate.stderr)
+            .unwrap()
+            .contains("more than one of command, prompt, or prompt_file")
+    );
+}
+
+#[test]
 fn run_can_write_the_report_to_a_requested_path() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("report.toml");
