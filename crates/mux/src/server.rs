@@ -369,6 +369,18 @@ impl vt100::Callbacks for PaneCallbacks {
         params: &[&[u16]],
         final_char: char,
     ) {
+        if first.is_none() && second.is_none() && final_char == 't' && params == [[18]] {
+            let (rows, cols) = screen.size();
+            self.replies
+                .extend_from_slice(format!("\x1b[8;{};{}t", rows, cols).as_bytes());
+        }
+        if final_char == 'c' {
+            match (first, second, params) {
+                (None, None, [] | [[0]]) => self.replies.extend_from_slice(b"\x1b[?1;2c"),
+                (Some(b'>'), None, [] | [[0]]) => self.replies.extend_from_slice(b"\x1b[>0;0;0c"),
+                _ => {}
+            }
+        }
         if first.is_none() && second.is_none() && final_char == 'x' && matches!(params, [[0 | 1]]) {
             let response_mode = params[0][0] + 2;
             self.replies
@@ -490,7 +502,11 @@ impl vt100::Callbacks for PaneCallbacks {
         self.title = Some(Some(title.to_vec()));
     }
 
-    fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
+    fn resize(&mut self, screen: &mut vt100::Screen, request: (u16, u16)) {
+        if request.0 == 0 || request.1 == 0 {
+            return;
+        }
+        screen.set_size(request.0, request.1);
         self.resize = Some(request);
     }
 
@@ -3596,6 +3612,7 @@ mod tests {
     use super::{Layout, Window};
     use crate::model::{PaneId, WindowId};
     use super::matches_id;
+    use super::PaneCallbacks;
 
     #[test]
     fn device_attribute_queries_receive_replies() {
@@ -3804,5 +3821,45 @@ mod tests {
         assert!(matches_id(id, "123e4567e89b"));
         assert!(!matches_id(id, "123e-4567"));
         assert!(!matches_id(id, "999"));
+    }
+
+    #[test]
+    fn terminal_information_queries_have_replies() {
+        for (query, reply) in [
+            (b"\x1b[c".as_slice(), b"\x1b[?1;2c".as_slice()),
+            (b"\x1b[0c".as_slice(), b"\x1b[?1;2c".as_slice()),
+            (b"\x1b[>c".as_slice(), b"\x1b[>0;0;0c".as_slice()),
+            (b"\x1b[>0c".as_slice(), b"\x1b[>0;0;0c".as_slice()),
+            (b"\x1b[18t".as_slice(), b"\x1b[8;24;80t".as_slice()),
+        ] {
+            let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+            parser.process(query);
+            assert_eq!(parser.callbacks_mut().replies, reply);
+        }
+    }
+
+    #[test]
+    fn resize_requests_apply_before_later_size_queries() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[8;10;20t\x1b[18t");
+        assert_eq!(parser.callbacks_mut().replies, b"\x1b[8;10;20t");
+    }
+
+    #[test]
+    fn zero_sized_resize_requests_are_ignored() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[8;0;20tabc\x1b[8;10;20t\x1b[18t");
+        assert_eq!(parser.callbacks_mut().replies, b"\x1b[8;10;20t");
+        assert_eq!(parser.screen().size(), (10, 20));
+    }
+
+    #[test]
+    fn repeated_same_size_resize_preserves_pending_wraps() {
+        let mut parser = vt100::Parser::new_with_callbacks(2, 3, 0, PaneCallbacks::default());
+        parser.process(b"abc\x1b[8;2;3t");
+        parser.screen_mut().set_size(2, 3);
+        parser.process(b"d");
+        assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "c");
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "d");
     }
 }
