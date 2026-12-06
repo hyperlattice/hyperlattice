@@ -111,6 +111,70 @@ fn clipboard_deduplicates_clears_and_validates_indices() {
 }
 
 #[test]
+fn clipboard_labels_are_recorded_searchable_and_deduplicated() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(
+            dir.path(),
+            &["copy", "shared token", "--no-system", "--label", "laptop"],
+            None
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        clipboard(
+            dir.path(),
+            &["copy", "shared token", "--no-system", "--label", "desktop"],
+            None
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        clipboard(
+            dir.path(),
+            &["copy", "shared token", "--no-system", "--label", "desktop"],
+            None
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let output = clipboard(dir.path(), &["list", "--json"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["label"], "desktop");
+    assert_eq!(rows[1]["label"], "laptop");
+
+    let output = clipboard(dir.path(), &["list", "--search", "lap"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("[laptop] shared token"), "{stdout}");
+    assert!(!stdout.contains("[desktop]"), "{stdout}");
+
+    let invalid = clipboard(
+        dir.path(),
+        &["copy", "bad", "--no-system", "--label", "bad\tlabel"],
+        None,
+    );
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("clipboard labels")
+    );
+}
+
+#[test]
 fn clipboard_rejects_empty_input_and_zero_limit() {
     let dir = tempfile::tempdir().unwrap();
     let output = clipboard(dir.path(), &["copy"], Some(""));
@@ -263,6 +327,22 @@ fn clipboard_watch_validates_its_interval_before_touching_the_system_clipboard()
                 .contains("--interval-ms must be between 50 and 60000")
         );
     }
+}
+
+#[test]
+fn clipboard_watch_validates_labels_before_touching_the_system_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = clipboard(
+        dir.path(),
+        &["watch", "--once", "--label", "bad\tlabel"],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("clipboard labels")
+    );
 }
 
 #[test]

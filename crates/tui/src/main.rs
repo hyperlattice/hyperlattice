@@ -289,6 +289,11 @@ enum ClipboardCommand {
             help = "Write the system clipboard without recording history"
         )]
         no_history: bool,
+        #[arg(
+            long,
+            help = "Attach a short source label such as a machine or device name"
+        )]
+        label: Option<String>,
     },
     #[command(about = "Print an entry from shared clipboard history")]
     Paste {
@@ -424,6 +429,11 @@ enum ClipboardCommand {
         exclude: Vec<String>,
         #[arg(long, help = "Read newline-delimited exclusion text from a file")]
         exclude_file: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Attach a short source label such as a machine or device name"
+        )]
+        label: Option<String>,
     },
 }
 
@@ -2220,7 +2230,16 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             image,
             no_system,
             no_history,
+            label,
         } => {
+            if let Some(label) = &label
+                && (label.trim().is_empty()
+                    || label.chars().count() > 100
+                    || label.chars().any(char::is_control))
+            {
+                bail!("clipboard labels must be 1-100 characters without control characters");
+            }
+            let label = label.as_deref();
             if let Some(path) = file {
                 let bytes = std::fs::read(&path)
                     .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
@@ -2228,11 +2247,12 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                     None
                 } else {
                     Some(
-                        clipboard::record_file(
+                        clipboard::record_file_with_label(
                             &data,
                             &bytes,
                             "application/octet-stream",
                             &clipboard_file_label(&path),
+                            label,
                         )
                         .map_err(|error| eyre!("could not update clipboard history: {error}"))?
                         .ok_or_else(|| eyre!("could not record file in clipboard history"))?,
@@ -2272,7 +2292,7 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 let entry = if no_history {
                     None
                 } else {
-                    clipboard::record_image(&data, &bytes, "image/png")
+                    clipboard::record_image_with_label(&data, &bytes, "image/png", label)
                         .map_err(|error| eyre!("could not update clipboard history: {error}"))?
                 };
                 if !no_system && let Err(error) = clipboard::copy_image(&bytes) {
@@ -2301,7 +2321,7 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             let entry = if no_history {
                 None
             } else {
-                clipboard::record_text(&data, &text)
+                clipboard::record_text_with_label(&data, &text, label)
                     .map_err(|error| eyre!("could not update clipboard history: {error}"))?
             };
             if !no_system && let Err(error) = clipboard::copy_text(&text) {
@@ -2396,9 +2416,13 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             let entries = entries
                 .iter()
                 .filter(|entry| {
-                    needle
-                        .as_ref()
-                        .is_none_or(|needle| entry.text.to_lowercase().contains(needle.as_str()))
+                    needle.as_ref().is_none_or(|needle| {
+                        entry.text.to_lowercase().contains(needle.as_str())
+                            || entry
+                                .label
+                                .as_deref()
+                                .is_some_and(|label| label.to_lowercase().contains(needle.as_str()))
+                    })
                 })
                 .take(limit.unwrap_or(entries.len()))
                 .collect::<Vec<_>>();
@@ -2416,7 +2440,10 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                         "{}\t{}\t{}",
                         entry.id,
                         entry.created_at.to_rfc3339(),
-                        clipboard_preview(&entry.text)
+                        entry.label.as_deref().map_or_else(
+                            || clipboard_preview(&entry.text),
+                            |label| format!("[{label}] {}", clipboard_preview(&entry.text))
+                        )
                     )?;
                 }
             }
@@ -2652,7 +2679,15 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             once,
             exclude,
             exclude_file,
+            label,
         } => {
+            if let Some(label) = &label
+                && (label.trim().is_empty()
+                    || label.chars().count() > 100
+                    || label.chars().any(char::is_control))
+            {
+                bail!("clipboard labels must be 1-100 characters without control characters");
+            }
             if !(50..=60_000).contains(&interval_ms) {
                 bail!("--interval-ms must be between 50 and 60000");
             }
@@ -2674,6 +2709,7 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 Duration::from_millis(interval_ms),
                 once,
                 &exclusions,
+                label.as_deref(),
                 |entry| println!("Recorded clipboard entry {}", entry.id),
             )
             .map_err(|error| eyre!("could not watch the system clipboard: {error}"))?;
