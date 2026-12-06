@@ -662,10 +662,10 @@ fn find_forward(view: &ScrollbackView, query: &str, start: usize) -> Option<usiz
 fn byte_index_at_display(line: &str, column: usize) -> usize {
     let mut used = 0;
     for (index, ch) in line.char_indices() {
-        if used >= column {
+        let width = display_width(ch);
+        if used >= column && width > 0 {
             return index;
         }
-        let width = display_width(ch);
         if used + width > column {
             return index;
         }
@@ -1421,6 +1421,12 @@ mod tests {
         view.begin_selection(TextPosition { line: 0, col: 2 });
         view.extend_selection(TextPosition { line: 2, col: 4 });
         assert_eq!(view.selected_text().as_deref(), Some("pha\nbeta\ngamm"));
+    }
+
+    #[test]
+    fn scrollback_display_boundaries_include_combining_marks() {
+        assert_eq!(byte_index_at_display("e\u{301}x", 1), 3);
+        assert_eq!(&"e\u{301}x"[..3], "e\u{301}");
     }
 
     #[test]
