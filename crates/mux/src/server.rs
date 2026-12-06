@@ -17,11 +17,125 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListenTransport {
+    #[default]
+    Tcp,
+    Unix,
+}
+
+pub enum MuxStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl MuxStream {
+    pub fn set_nodelay(&self, nodelay: bool) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_nodelay(nodelay),
+            #[cfg(unix)]
+            Self::Unix(_) => Ok(()),
+        }
+    }
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::Unix(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(stream) => stream.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.is_write_vectored(),
+        }
+    }
+}
+
+enum MuxListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+impl MuxListener {
+    async fn accept(&self) -> std::io::Result<MuxStream> {
+        match self {
+            Self::Tcp(listener) => listener
+                .accept()
+                .await
+                .map(|(stream, _)| MuxStream::Tcp(stream)),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener
+                .accept()
+                .await
+                .map(|(stream, _)| MuxStream::Unix(stream)),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerFile {
@@ -45,10 +159,56 @@ pub fn read_server_file(root: &Path) -> Option<ServerFile> {
 }
 
 pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
+    run_server_with_transport(root, scrollback, ListenTransport::Tcp).await
+}
+
+pub async fn run_server_with_transport(
+    root: PathBuf,
+    scrollback: usize,
+    transport: ListenTransport,
+) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let endpoint = format!("tcp://{}", listener.local_addr()?);
+    let (listener, endpoint, socket_path) = match transport {
+        ListenTransport::Tcp => {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            let endpoint = format!("tcp://{}", listener.local_addr()?);
+            (MuxListener::Tcp(listener), endpoint, None)
+        }
+        ListenTransport::Unix => {
+            #[cfg(unix)]
+            {
+                let socket_root = root
+                    .canonicalize()
+                    .with_context(|| format!("could not resolve mux root {}", root.display()))?;
+                let path = socket_root.join("mux.sock");
+                if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                    use std::os::unix::fs::FileTypeExt as _;
+                    if metadata.file_type().is_socket() {
+                        std::fs::remove_file(&path).with_context(|| {
+                            format!("could not remove stale mux socket {}", path.display())
+                        })?;
+                    } else {
+                        bail!("mux socket path {} already exists", path.display());
+                    }
+                }
+                let listener = tokio::net::UnixListener::bind(&path)
+                    .with_context(|| format!("could not bind mux socket {}", path.display()))?;
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                let endpoint = format!(
+                    "unix://{}",
+                    path.to_str()
+                        .ok_or_else(|| eyre!("mux socket path is not valid UTF-8"))?
+                );
+                (MuxListener::Unix(listener), endpoint, Some(path))
+            }
+            #[cfg(not(unix))]
+            {
+                bail!("Unix socket mux transport is not available on this platform");
+            }
+        }
+    };
     let file = ServerFile {
         pid: std::process::id(),
         endpoint: endpoint.clone(),
@@ -68,12 +228,15 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
     tokio::spawn(async move {
         shutdown.notified().await;
         let _ = std::fs::remove_file(server_file(&root));
+        if let Some(path) = socket_path {
+            let _ = std::fs::remove_file(path);
+        }
         drop(accept_state);
     });
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let stream = accepted?;
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     if let Err(error) = handle_connection(stream, state).await {
@@ -372,7 +535,7 @@ impl ServerState {
     }
 }
 
-async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
+async fn handle_connection(stream: MuxStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let hello_frame = wire::read_frame(&mut reader)
@@ -1895,10 +2058,21 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
     ))
 }
 
-pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
+pub async fn connect_stream(endpoint: &str) -> Result<MuxStream> {
+    if let Some(path) = endpoint.strip_prefix("unix://") {
+        #[cfg(unix)]
+        {
+            return Ok(MuxStream::Unix(UnixStream::connect(path).await?));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            bail!("Unix socket mux transport is not available on this platform");
+        }
+    }
     let address = endpoint
         .strip_prefix("tcp://")
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
-    Ok(TcpStream::connect(address).await?)
+    Ok(MuxStream::Tcp(TcpStream::connect(address).await?))
 }

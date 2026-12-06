@@ -2,7 +2,7 @@ use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
-    read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
+    read_server_file, server_executable, server_executable_is_companion, start_detached,
 };
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
@@ -306,6 +306,11 @@ pub enum ServerCommand {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = crate::model::DEFAULT_SCROLLBACK)]
         scrollback: usize,
+        #[arg(
+            long,
+            help = "Listen on a Unix socket inside the mux root instead of TCP"
+        )]
+        unix_socket: bool,
     },
     Start,
     Status {
@@ -321,6 +326,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             ServerCommand::Run {
                 root: server_root,
                 scrollback,
+                unix_socket,
             },
     } = command
     {
@@ -333,10 +339,16 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 .arg(&root)
                 .arg("--scrollback")
                 .arg(scrollback.to_string())
+                .args(unix_socket.then_some("--unix-socket"))
                 .exec();
             return Err(error.into());
         }
-        return run_server(root, scrollback).await;
+        let transport = if unix_socket {
+            crate::server::ListenTransport::Unix
+        } else {
+            crate::server::ListenTransport::Tcp
+        };
+        return crate::server::run_server_with_transport(root, scrollback, transport).await;
     }
     if matches!(
         command,

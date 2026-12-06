@@ -1,5 +1,5 @@
 use hl_mux::client::MuxClient;
-use hl_mux::server::run_server;
+use hl_mux::server::{ListenTransport, run_server, run_server_with_transport};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -29,6 +29,50 @@ async fn server_client() -> (TempDir, MuxClient) {
         assert!(Instant::now() < deadline, "server did not start");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_transport_connects_clients() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(run_server_with_transport(
+        root.clone(),
+        100,
+        ListenTransport::Unix,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unix socket server did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let file = hl_mux::server::read_server_file(&root).unwrap();
+    assert!(file.endpoint.starts_with("unix://"));
+    use std::os::unix::fs::FileTypeExt as _;
+    assert!(
+        std::fs::symlink_metadata(root.join("mux.sock"))
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("unix-transport".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!created.pane_ids.is_empty());
 }
 
 #[tokio::test]

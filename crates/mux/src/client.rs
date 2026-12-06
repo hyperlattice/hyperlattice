@@ -1,5 +1,5 @@
 use crate::model::{Event, PaneId};
-use crate::server::{connect_stream, read_server_file, start_detached};
+use crate::server::{MuxStream, connect_stream, read_server_file, start_detached};
 use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
 use bytes::Bytes;
 use eyre::{Result, bail, eyre};
@@ -12,7 +12,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
 
 pub struct MuxClient {
-    writer: tokio::sync::Mutex<tokio::io::WriteHalf<tokio::net::TcpStream>>,
+    writer: tokio::sync::Mutex<tokio::io::WriteHalf<MuxStream>>,
     pending: PendingRequests,
     next: AtomicU64,
     events: broadcast::Sender<Event>,
