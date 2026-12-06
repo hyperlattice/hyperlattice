@@ -385,7 +385,12 @@ pub fn bootstrap(remote: &Remote) -> Result<i32> {
         );
     }
     let install_dir = remote_path("~/.local/bin");
-    let target = format!("{}/hyperlattice", install_dir);
+    let target = format!("{install_dir}/hyperlattice");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let temporary_name = format!(".hyperlattice-{}-{unique:x}.new", std::process::id());
+    let temporary = format!("{install_dir}/{temporary_name}");
     let mut mkdir = ssh_command(remote);
     mkdir.arg(format!("mkdir -p {install_dir}"));
     let code = run_status(&mut mkdir, "ssh")?;
@@ -393,15 +398,17 @@ pub fn bootstrap(remote: &Remote) -> Result<i32> {
         return Ok(code);
     }
     let mut copy = rsync_command(remote);
-    copy.arg(&executable)
-        .arg(format!("{}:{target}", remote.destination()));
+    copy.arg(&executable).arg(format!(
+        "{}:.local/bin/{temporary_name}",
+        remote.destination()
+    ));
     let code = run_status(&mut copy, "rsync")?;
     if code != 0 {
         return Ok(code);
     }
     let mut chmod = ssh_command(remote);
     chmod.arg(format!(
-        "chmod 755 {target} && {target} --version >/dev/null"
+        "chmod 755 {temporary} && {temporary} --version >/dev/null && mv -f {temporary} {target}; rc=$?; rm -f {temporary}; exit $rc"
     ));
     run_status(&mut chmod, "ssh")
 }
