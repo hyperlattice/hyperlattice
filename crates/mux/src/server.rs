@@ -1595,6 +1595,7 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
         };
         layout_rects(&window.layout, area)
             .into_iter()
+            .filter(|(_, rect)| !rect.is_empty())
             .map(|(pane, rect)| (pane, rect.rows.max(1), rect.cols.max(1)))
             .collect::<Vec<_>>()
     };
