@@ -360,21 +360,32 @@ fn env_assignment(value: &str) -> Result<String> {
     Ok(format!("{name}={}", shell_quote(text)))
 }
 
-pub fn run(
-    remote: &Remote,
-    local: Option<&Path>,
-    sync_first: bool,
-    delete: bool,
-    excludes: &[String],
-    env: &[String],
-    args: &[String],
-) -> Result<i32> {
+#[derive(Default)]
+pub struct RunOptions<'a> {
+    pub local: Option<&'a Path>,
+    pub sync_first: bool,
+    pub download_back: bool,
+    pub delete: bool,
+    pub excludes: &'a [String],
+    pub env: &'a [String],
+}
+
+pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<i32> {
     if args.is_empty() {
         bail!("remote run needs a command after --");
     }
-    if sync_first {
-        let local = local.ok_or_else(|| eyre::eyre!("--sync needs a local workspace path"))?;
-        let code = sync(remote, local, delete, excludes, false, false)?;
+    if options.sync_first {
+        let local = options
+            .local
+            .ok_or_else(|| eyre::eyre!("--sync needs a local workspace path"))?;
+        let code = sync(
+            remote,
+            local,
+            options.delete,
+            options.excludes,
+            false,
+            false,
+        )?;
         if code != 0 {
             return Ok(code);
         }
@@ -384,7 +395,8 @@ pub fn run(
         .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ");
-    let env = env
+    let env = options
+        .env
         .iter()
         .map(|value| env_assignment(value))
         .collect::<Result<Vec<_>>>()?
@@ -397,7 +409,17 @@ pub fn run(
     let remote_command = format!("cd {} && {env}{joined}", remote_path(&remote.path));
     let mut command = ssh_command(remote);
     command.arg(remote_command);
-    run_status(&mut command, "ssh")
+    let code = run_status(&mut command, "ssh")?;
+    if options.download_back {
+        let local = options
+            .local
+            .ok_or_else(|| eyre::eyre!("--download needs a local workspace path"))?;
+        let sync_code = sync(remote, local, options.delete, options.excludes, false, true)?;
+        if code == 0 && sync_code != 0 {
+            return Ok(sync_code);
+        }
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
