@@ -316,13 +316,13 @@ fn fleet_names(base: &str, count: u8) -> Result<Vec<String>> {
     Ok((1..=count).map(|index| format!("{base}-{index}")).collect())
 }
 
-pub fn run_ephemeral(
+fn with_ephemeral<T>(
     config: &Path,
     options: &CreateOptions,
-    run_options: remote::RunOptions<'_>,
     purge: bool,
-    args: &[String],
-) -> Result<i32> {
+    operation_name: &str,
+    operation: impl FnOnce(&remote::Remote) -> Result<T>,
+) -> Result<T> {
     validate_create_options(options)?;
     let name = options.name.clone();
     if remote::load(config)?.remotes.contains_key(&name) {
@@ -343,23 +343,60 @@ pub fn run_ephemeral(
 
     let run_result = (|| {
         let remote = remote::get(config, &name)?;
-        let prepare_code = remote::ensure_workspace(&remote)?;
-        if prepare_code != 0 {
-            return Ok(prepare_code);
-        }
-        remote::run(&remote, run_options, args)
+        operation(&remote)
     })();
     let cleanup_result = cleanup_ephemeral(config, &name, purge);
     match (run_result, cleanup_result) {
-        (Ok(code), Ok(())) => Ok(code),
+        (Ok(value), Ok(())) => Ok(value),
         (Err(run_error), Ok(())) => Err(run_error),
-        (Ok(code), Err(cleanup_error)) => {
-            bail!("ephemeral VM command exited with {code}, but cleanup failed: {cleanup_error}")
+        (Ok(_), Err(cleanup_error)) => {
+            bail!("ephemeral VM {operation_name} finished, but cleanup failed: {cleanup_error}")
         }
         (Err(run_error), Err(cleanup_error)) => {
-            bail!("ephemeral VM command failed: {run_error}; cleanup also failed: {cleanup_error}")
+            bail!(
+                "ephemeral VM {operation_name} failed: {run_error}; cleanup also failed: {cleanup_error}"
+            )
         }
     }
+}
+
+pub fn run_ephemeral(
+    config: &Path,
+    options: &CreateOptions,
+    run_options: remote::RunOptions<'_>,
+    purge: bool,
+    args: &[String],
+) -> Result<i32> {
+    if args.is_empty() {
+        bail!("remote vm run needs a command after --");
+    }
+    with_ephemeral(config, options, purge, "command", |remote| {
+        let prepare_code = remote::ensure_workspace(remote)?;
+        if prepare_code != 0 {
+            return Ok(prepare_code);
+        }
+        remote::run(remote, run_options, args)
+    })
+}
+
+pub fn agent_ephemeral(
+    config: &Path,
+    options: &CreateOptions,
+    run_options: remote::RunOptions<'_>,
+    purge: bool,
+    prompt: &str,
+    exec_args: &[String],
+) -> Result<i32> {
+    if prompt.trim().is_empty() {
+        bail!("--agent prompt cannot be empty");
+    }
+    with_ephemeral(config, options, purge, "agent", |remote| {
+        let prepare_code = remote::ensure_workspace(remote)?;
+        if prepare_code != 0 {
+            return Ok(prepare_code);
+        }
+        remote::agent(remote, run_options, prompt, exec_args)
+    })
 }
 
 fn cleanup_ephemeral(config: &Path, name: &str, purge: bool) -> Result<()> {
@@ -1107,6 +1144,33 @@ mod tests {
     fn fleet_jobs_must_be_positive() {
         let dir = tempfile::tempdir().unwrap();
         assert!(create_fleet(dir.path(), &create_options(), 1, 0).is_err());
+    }
+
+    #[test]
+    fn ephemeral_commands_validate_before_contacting_multipass() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = create_options();
+        assert!(
+            run_ephemeral(
+                dir.path(),
+                &options,
+                remote::RunOptions::default(),
+                false,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            agent_ephemeral(
+                dir.path(),
+                &options,
+                remote::RunOptions::default(),
+                false,
+                "  ",
+                &[],
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -555,9 +555,14 @@ enum RemoteVmCommand {
         env_file: Vec<PathBuf>,
         #[arg(long, help = "Maximum remote command runtime in seconds")]
         timeout: Option<u64>,
+        #[arg(
+            long,
+            help = "Run a Hyperlattice agent prompt; trailing arguments become exec options"
+        )]
+        agent: Option<String>,
         #[arg(long, help = "Purge deleted Multipass VMs after cleanup")]
         purge: bool,
-        #[arg(last = true, required = true)]
+        #[arg(last = true)]
         command: Vec<String>,
     },
     #[command(about = "Clone a stopped registered VM into a new cloud workspace")]
@@ -773,11 +778,15 @@ async fn run_cli(args: Args) -> Result<()> {
                             env,
                             env_file,
                             timeout,
+                            agent,
                             purge,
                             command,
                         } => {
                             if timeout == Some(0) {
                                 bail!("--timeout must be at least 1 second");
+                            }
+                            if agent.is_none() && command.is_empty() {
+                                bail!("remote vm run needs a command after --");
                             }
                             let spec = spec
                                 .as_deref()
@@ -805,7 +814,9 @@ async fn run_cli(args: Args) -> Result<()> {
                                 workspace_path: path
                                     .or(spec.workspace_path)
                                     .unwrap_or_else(|| "hyperlattice-workspace".into()),
-                                bootstrap: bootstrap || spec.bootstrap.unwrap_or(false),
+                                bootstrap: bootstrap
+                                    || spec.bootstrap.unwrap_or(false)
+                                    || agent.is_some(),
                                 bootstrap_script: script.or(spec.bootstrap_script),
                                 forward_agent: remote_vm::resolve_forward_agent(
                                     forward_agent,
@@ -821,21 +832,33 @@ async fn run_cli(args: Args) -> Result<()> {
                                     .unwrap_or(90),
                             };
                             let env = load_remote_env(&env_file, env)?;
-                            let code = remote_vm::run_ephemeral(
-                                &paths.config,
-                                &options,
-                                remote::RunOptions {
-                                    local: Some(&local),
-                                    sync_first: sync,
-                                    download_back: download,
-                                    delete,
-                                    excludes: &exclude,
-                                    env: &env,
-                                    timeout_seconds: timeout,
-                                },
-                                purge,
-                                &command,
-                            )?;
+                            let run_options = remote::RunOptions {
+                                local: Some(&local),
+                                sync_first: sync,
+                                download_back: download,
+                                delete,
+                                excludes: &exclude,
+                                env: &env,
+                                timeout_seconds: timeout,
+                            };
+                            let code = if let Some(prompt) = agent.as_deref() {
+                                remote_vm::agent_ephemeral(
+                                    &paths.config,
+                                    &options,
+                                    run_options,
+                                    purge,
+                                    prompt,
+                                    &command,
+                                )?
+                            } else {
+                                remote_vm::run_ephemeral(
+                                    &paths.config,
+                                    &options,
+                                    run_options,
+                                    purge,
+                                    &command,
+                                )?
+                            };
                             std::process::exit(code);
                         }
                         RemoteVmCommand::Create {
@@ -3181,6 +3204,36 @@ mod tests {
         assert!(download);
         assert_eq!(timeout, Some(30));
         assert_eq!(command, ["cargo", "test"]);
+    }
+
+    #[test]
+    fn disposable_vm_agent_cli_accepts_exec_arguments() {
+        let args = Args::try_parse_from([
+            "hyperlattice",
+            "remote",
+            "vm",
+            "run",
+            "--agent",
+            "repair the test failure",
+            "--sync",
+            "--",
+            "--permission",
+            "auto",
+        ])
+        .unwrap();
+        let Some(CliCommand::Remote {
+            command: RemoteCommand::Vm {
+                command: vm_command,
+            },
+        }) = args.command
+        else {
+            panic!("expected remote vm command");
+        };
+        let RemoteVmCommand::Run { agent, command, .. } = *vm_command else {
+            panic!("expected remote vm run command");
+        };
+        assert_eq!(agent.as_deref(), Some("repair the test failure"));
+        assert_eq!(command, ["--permission", "auto"]);
     }
 
     #[test]
