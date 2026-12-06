@@ -69,6 +69,26 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     partial_utf8_len: usize,
 }
 
+fn printable_ascii_len(bytes: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGHS: u64 = ONES * 0x80;
+    const SPACES: u64 = ONES * 0x20;
+    let mut index = 0;
+    while index + 8 <= bytes.len() {
+        let word = u64::from_ne_bytes(bytes[index..index + 8].try_into().unwrap());
+        let below_space = word.wrapping_sub(SPACES) & !word & HIGHS;
+        let above_tilde = (word.wrapping_add(ONES) | word) & HIGHS;
+        if (below_space | above_tilde) != 0 {
+            break;
+        }
+        index += 8;
+    }
+    while index < bytes.len() && (0x20..0x7f).contains(&bytes[index]) {
+        index += 1;
+    }
+    index
+}
+
 impl Parser {
     /// Create a new Parser
     pub fn new() -> Parser {
@@ -734,7 +754,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while index < bytes.len() {
             let byte = bytes[index];
             if (0x20..0x7f).contains(&byte) {
-                index += 1;
+                index += printable_ascii_len(&bytes[index..]);
                 continue;
             }
 
@@ -1571,6 +1591,14 @@ mod tests {
         assert_eq!(dispatcher.dispatched[8], Sequence::Execute(158));
         assert_eq!(dispatcher.dispatched[9], Sequence::Execute(159));
         assert_eq!(dispatcher.dispatched[10], Sequence::Print('a'));
+    }
+
+    #[test]
+    fn printable_ascii_len_stops_at_control_del_and_utf8() {
+        assert_eq!(printable_ascii_len(b"abcdefghijklmnopqrstu\nnext"), 21);
+        assert_eq!(printable_ascii_len(b"abc\x7f"), 3);
+        assert_eq!(printable_ascii_len("abcĸ".as_bytes()), 3);
+        assert_eq!(printable_ascii_len(b"abc"), 3);
     }
 
     #[test]
