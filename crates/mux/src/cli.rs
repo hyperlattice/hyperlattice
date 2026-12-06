@@ -4,7 +4,7 @@ use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
-use crate::wire::{Request, Response, SpawnRequest};
+use crate::wire::{MAX_CLIPBOARD_BYTES, Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
@@ -537,10 +537,15 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     Some(text) => text.into_bytes(),
                     None => {
                         let mut bytes = Vec::new();
-                        std::io::stdin().read_to_end(&mut bytes)?;
+                        std::io::stdin()
+                            .take((MAX_CLIPBOARD_BYTES + 1) as u64)
+                            .read_to_end(&mut bytes)?;
                         bytes
                     }
                 };
+                if bytes.len() > MAX_CLIPBOARD_BYTES {
+                    bail!("clipboard payload exceeds {MAX_CLIPBOARD_BYTES} bytes");
+                }
                 client
                     .request(Request::SetClipboard {
                         selection,
