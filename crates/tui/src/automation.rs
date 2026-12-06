@@ -23,6 +23,7 @@ pub struct Automation {
     pub name: Option<String>,
     pub every: Option<String>,
     pub parallel_limit: Option<usize>,
+    pub output_tail_bytes: Option<usize>,
     #[serde(default)]
     pub defaults: StepDefaults,
     #[serde(rename = "step")]
@@ -40,6 +41,7 @@ pub struct StepDefaults {
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
     pub retry_backoff: Option<bool>,
+    pub retry_jitter: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -60,6 +62,7 @@ pub struct Step {
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
     pub retry_backoff: Option<bool>,
+    pub retry_jitter: Option<bool>,
     #[serde(default)]
     pub parallel: bool,
     pub env: Option<std::collections::BTreeMap<String, String>>,
@@ -272,6 +275,12 @@ pub fn validate(automation: &Automation) -> Result<()> {
         .is_some_and(|limit| !(1..=32).contains(&limit))
     {
         bail!("parallel_limit must be between 1 and 32");
+    }
+    if automation
+        .output_tail_bytes
+        .is_some_and(|bytes| !(1..=65_536).contains(&bytes))
+    {
+        bail!("output_tail_bytes must be between 1 and 65536");
     }
     if let Some(permission) = &automation.defaults.permission {
         validate_permission(permission)?;
@@ -594,11 +603,11 @@ fn automation_name(automation: &Automation, path: &Path) -> String {
     })
 }
 
-fn tail(text: &str) -> String {
-    if text.len() <= OUTPUT_TAIL_BYTES {
+fn tail(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
         return text.to_owned();
     }
-    let mut start = text.len() - OUTPUT_TAIL_BYTES;
+    let mut start = text.len() - bytes;
     while !text.is_char_boundary(start) {
         start += 1;
     }
@@ -624,6 +633,7 @@ fn merged<'a>(step: &'a Step, defaults: &'a StepDefaults) -> MergedStep<'a> {
         retries: step.retries.or(defaults.retries),
         retry_delay: step.retry_delay.or(defaults.retry_delay),
         retry_backoff: step.retry_backoff.or(defaults.retry_backoff),
+        retry_jitter: step.retry_jitter.or(defaults.retry_jitter),
     }
 }
 
@@ -637,6 +647,7 @@ struct MergedStep<'a> {
     retries: Option<u32>,
     retry_delay: Option<u64>,
     retry_backoff: Option<bool>,
+    retry_jitter: Option<bool>,
 }
 
 fn step_cwd(step: &Step, merged: &MergedStep, base: &Path) -> Result<PathBuf> {
@@ -688,36 +699,117 @@ fn file_tail(path: &Path, bytes: usize) -> std::io::Result<Vec<u8>> {
     Ok(tail)
 }
 
-async fn wait_with_timeout(
-    output: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
-    timeout_seconds: Option<u64>,
-) -> Result<std::process::ExitStatus> {
-    match timeout_seconds {
-        Some(seconds) => match tokio::time::timeout(Duration::from_secs(seconds), output).await {
-            Ok(status) => Ok(status?),
-            Err(_) => bail!("step timed out after {seconds}s"),
-        },
-        None => Ok(output.await?),
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pid: Option<rustix::process::Pid>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        let pid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
     }
 }
 
-fn tail_reader<R>(mut reader: R) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ProcessGroupGuard;
+
+#[cfg(not(unix))]
+impl ProcessGroupGuard {
+    fn new(_child: &tokio::process::Child) -> Self {
+        Self
+    }
+
+    fn disarm(&mut self) {}
+}
+
+fn terminate_process_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+    let _ = child.start_kill();
+}
+
+async fn wait_child(
+    mut child: tokio::process::Child,
+    timeout_seconds: Option<u64>,
+) -> Result<std::process::ExitStatus> {
+    match timeout_seconds {
+        Some(seconds) => {
+            match tokio::time::timeout(Duration::from_secs(seconds), child.wait()).await {
+                Ok(status) => Ok(status?),
+                Err(_) => {
+                    terminate_process_group(&mut child);
+                    let _ = child.wait().await;
+                    bail!("step timed out after {seconds}s")
+                }
+            }
+        }
+        None => Ok(child.wait().await?),
+    }
+}
+
+fn tail_reader<R>(
+    mut reader: R,
+    tail_bytes: usize,
+) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut tail = Vec::new();
+        let mut tail = Vec::with_capacity(tail_bytes);
         let mut buffer = [0u8; 8192];
         loop {
             let count = reader.read(&mut buffer).await?;
             if count == 0 {
                 return Ok(tail);
             }
-            tail.extend_from_slice(&buffer[..count]);
-            if tail.len() > OUTPUT_TAIL_BYTES {
-                tail.drain(..tail.len() - OUTPUT_TAIL_BYTES);
+            if count >= tail_bytes {
+                tail.clear();
+                tail.extend_from_slice(&buffer[count - tail_bytes..count]);
+                continue;
             }
+            let overflow = (tail.len() + count).saturating_sub(tail_bytes);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(&buffer[..count]);
         }
+    })
+}
+
+fn full_reader<R>(mut reader: R) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).await?;
+        Ok(output)
     })
 }
 
@@ -726,49 +818,51 @@ async fn command_output(
     timeout_seconds: Option<u64>,
     bounded: bool,
     artifact_files: Option<(&Path, &Path)>,
+    output_tail_bytes: usize,
 ) -> Result<std::process::Output> {
-    if !bounded {
-        let output = command.output();
-        return match timeout_seconds {
-            Some(seconds) => {
-                match tokio::time::timeout(Duration::from_secs(seconds), output).await {
-                    Ok(output) => Ok(output?),
-                    Err(_) => bail!("step timed out after {seconds}s"),
-                }
-            }
-            None => Ok(output.await?),
-        };
-    }
+    #[cfg(unix)]
+    command.process_group(0);
+    command.stdin(std::process::Stdio::null());
     if let Some((stdout_path, stderr_path)) = artifact_files {
         if let Some(parent) = stdout_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         command.stdout(std::fs::File::create(stdout_path)?);
         command.stderr(std::fs::File::create(stderr_path)?);
-        let mut child = command.spawn()?;
-        let status = wait_with_timeout(child.wait(), timeout_seconds).await?;
+        let child = command.spawn()?;
+        let mut guard = ProcessGroupGuard::new(&child);
+        let status = wait_child(child, timeout_seconds).await?;
+        guard.disarm();
         return Ok(std::process::Output {
             status,
-            stdout: file_tail(stdout_path, OUTPUT_TAIL_BYTES)?,
-            stderr: file_tail(stderr_path, OUTPUT_TAIL_BYTES)?,
+            stdout: file_tail(stdout_path, output_tail_bytes)?,
+            stderr: file_tail(stderr_path, output_tail_bytes)?,
         });
     }
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
     let mut child = command.spawn()?;
-    let stdout = tail_reader(
-        child
-            .stdout
-            .take()
-            .ok_or_else(|| eyre!("could not capture step stdout"))?,
-    );
-    let stderr = tail_reader(
-        child
-            .stderr
-            .take()
-            .ok_or_else(|| eyre!("could not capture step stderr"))?,
-    );
-    let status = wait_with_timeout(child.wait(), timeout_seconds).await?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| eyre!("could not capture step stdout"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| eyre!("could not capture step stderr"))?;
+    let stdout = if bounded {
+        tail_reader(stdout_pipe, output_tail_bytes)
+    } else {
+        full_reader(stdout_pipe)
+    };
+    let stderr = if bounded {
+        tail_reader(stderr_pipe, output_tail_bytes)
+    } else {
+        full_reader(stderr_pipe)
+    };
+    let mut guard = ProcessGroupGuard::new(&child);
+    let status = wait_child(child, timeout_seconds).await?;
+    guard.disarm();
     let stdout = stdout.await??;
     let stderr = stderr.await??;
     Ok(std::process::Output {
@@ -786,6 +880,7 @@ struct StepExecution<'a> {
     env: &'a [(String, String)],
     variables: &'a [(String, String)],
     artifact_dir: Option<&'a Path>,
+    output_tail_bytes: usize,
 }
 
 async fn execute_step_once(
@@ -801,6 +896,7 @@ async fn execute_step_once(
         env,
         variables,
         artifact_dir,
+        output_tail_bytes,
     } = context;
     let started = Instant::now();
     let kind = step_kind(step);
@@ -897,6 +993,7 @@ async fn execute_step_once(
             stream_artifact_files
                 .as_ref()
                 .map(|(stdout, stderr)| (stdout.as_path(), stderr.as_path())),
+            output_tail_bytes,
         )
         .await?;
         Ok::<_, eyre::Report>((output, step.command.is_none()))
@@ -950,7 +1047,7 @@ async fn execute_step_once(
             }
             let mut error = agent_error.or_else(|| {
                 (!output.status.success()).then(|| {
-                    let detail = tail(stderr.trim());
+                    let detail = tail(stderr.trim(), output_tail_bytes);
                     if detail.is_empty() {
                         format!("command exited with {}", output.status)
                     } else {
@@ -976,8 +1073,8 @@ async fn execute_step_once(
                 exit_code: output.status.code(),
                 duration_ms: started.elapsed().as_millis(),
                 attempts: 1,
-                stdout_tail: tail(stdout.trim()),
-                stderr_tail: tail(stderr.trim()),
+                stdout_tail: tail(stdout.trim(), output_tail_bytes),
+                stderr_tail: tail(stderr.trim(), output_tail_bytes),
                 response,
                 session,
                 error,
@@ -1007,17 +1104,30 @@ fn retry_delay_for(base: u64, backoff: bool, attempt: u32) -> u64 {
     base.saturating_mul(1u64 << shift).min(300)
 }
 
+fn jitter_retry_delay(delay: u64, seed: u64) -> u64 {
+    if delay <= 1 {
+        return delay;
+    }
+    let minimum = delay.div_ceil(2);
+    let range = delay - minimum + 1;
+    minimum + seed % range
+}
+
 async fn execute_step(context: StepExecution<'_>, step: &Step, ordinal: usize) -> StepResult {
     let defaults = context.defaults;
     let merged = merged(step, defaults);
     let retries = merged.retries.unwrap_or(0).min(10);
     let retry_delay = merged.retry_delay.unwrap_or(0).min(300);
     let retry_backoff = merged.retry_backoff.unwrap_or(false);
+    let retry_jitter = merged.retry_jitter.unwrap_or(false);
     let mut result = execute_step_once(context, step, ordinal, 1).await;
     let mut attempts = 1;
     while result.status == StepStatus::Failed && attempts <= retries {
         attempts += 1;
-        let delay = retry_delay_for(retry_delay, retry_backoff, attempts);
+        let mut delay = retry_delay_for(retry_delay, retry_backoff, attempts);
+        if retry_jitter {
+            delay = jitter_retry_delay(delay, random_seed());
+        }
         if delay > 0 {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
@@ -1216,6 +1326,7 @@ pub async fn run_file_with_variables(
             uuid::Uuid::new_v4()
         ))
     });
+    let output_tail_bytes = automation.output_tail_bytes.unwrap_or(OUTPUT_TAIL_BYTES);
     let mut results = Vec::new();
     if let Some(resume_report) = resume_report {
         let bytes = std::fs::read(resume_report)
@@ -1310,6 +1421,7 @@ pub async fn run_file_with_variables(
                             env,
                             variables: &runtime_variables,
                             artifact_dir: artifact_dir.as_deref(),
+                            output_tail_bytes,
                         },
                         &rendered,
                         index,
@@ -1387,6 +1499,7 @@ pub async fn run_file_with_variables(
                                 env,
                                 variables: runtime_variables,
                                 artifact_dir,
+                                output_tail_bytes,
                             },
                             rendered,
                             group_start + offset,
@@ -1495,6 +1608,19 @@ when = "success"
     Ok(path)
 }
 
+fn jitter_delay(interval: Duration, percent: u8, seed: u64) -> Duration {
+    if percent == 0 {
+        return Duration::ZERO;
+    }
+    let scale = seed as f64 / u64::MAX as f64;
+    interval.mul_f64(f64::from(percent) / 100.0 * scale)
+}
+
+fn random_seed() -> u64 {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    u64::from_le_bytes(bytes[..8].try_into().expect("uuid has eight bytes"))
+}
+
 pub async fn serve_once(runner: &Runner, json: bool) -> Result<i32> {
     let mut automations = Vec::new();
     for path in list(&runner.config)? {
@@ -1520,6 +1646,7 @@ pub async fn serve(
     json: bool,
     max_runs: Option<u64>,
     skip_initial: bool,
+    jitter: u8,
 ) -> Result<()> {
     let mut automations = Vec::new();
     for path in list(&runner.config)? {
@@ -1538,6 +1665,10 @@ pub async fn serve(
     for (path, interval) in automations {
         let runner = runner.clone();
         tasks.spawn(async move {
+            let startup_jitter = jitter_delay(interval, jitter, random_seed());
+            if !startup_jitter.is_zero() {
+                tokio::time::sleep(startup_jitter).await;
+            }
             if skip_initial {
                 tokio::time::sleep(interval).await;
             }
@@ -1626,12 +1757,22 @@ when = "failure"
     }
 
     #[test]
+    fn calculates_bounded_startup_jitter() {
+        let interval = Duration::from_secs(20);
+        assert_eq!(jitter_delay(interval, 0, u64::MAX), Duration::ZERO);
+        assert!(jitter_delay(interval, 50, 0) <= Duration::from_secs(10));
+        assert!(jitter_delay(interval, 50, u64::MAX) <= Duration::from_secs(10));
+        assert!(jitter_delay(interval, 100, u64::MAX) <= interval);
+    }
+
+    #[test]
     fn parses_and_calculates_retry_backoff() {
         let automation: Automation = toml::from_str(
             r##"
 name = "backoff"
 [defaults]
 retry_backoff = true
+retry_jitter = true
 [[step]]
 name = "flaky"
 command = "test -f ready"
@@ -1642,10 +1783,17 @@ retry_delay = 5
         .unwrap();
         validate(&automation).unwrap();
         assert_eq!(automation.defaults.retry_backoff, Some(true));
+        assert_eq!(automation.defaults.retry_jitter, Some(true));
         assert_eq!(retry_delay_for(5, false, 4), 5);
         assert_eq!(retry_delay_for(5, true, 2), 5);
         assert_eq!(retry_delay_for(5, true, 3), 10);
         assert_eq!(retry_delay_for(5, true, 4), 20);
         assert_eq!(retry_delay_for(200, true, 3), 300);
+        assert_eq!(jitter_retry_delay(0, u64::MAX), 0);
+        assert_eq!(jitter_retry_delay(1, u64::MAX), 1);
+        for seed in [0, 1, u64::MAX / 2, u64::MAX] {
+            let jittered = jitter_retry_delay(10, seed);
+            assert!((5..=10).contains(&jittered), "{jittered}");
+        }
     }
 }

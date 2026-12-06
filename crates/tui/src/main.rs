@@ -274,6 +274,11 @@ enum AutomationCommand {
         automation: String,
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
+        #[arg(
+            long,
+            help = "Stop the whole automation after this many seconds with exit status 124"
+        )]
+        timeout: Option<u64>,
         #[arg(long = "var", help = "Set an automation variable as name=value")]
         var: Vec<String>,
         #[arg(
@@ -365,6 +370,12 @@ enum AutomationCommand {
             help = "Wait one interval before the first run"
         )]
         skip_initial: bool,
+        #[arg(
+            long,
+            conflicts_with = "once",
+            help = "Stagger first runs by a random delay up to this percent of each interval (0-100)"
+        )]
+        jitter: Option<u8>,
     },
 }
 
@@ -447,6 +458,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 AutomationCommand::Run {
                     automation: name,
                     json,
+                    timeout,
                     var,
                     var_file,
                     dry_run,
@@ -516,7 +528,10 @@ async fn run_cli(args: Args) -> Result<()> {
                         }
                         return Ok(());
                     }
-                    let code = automation::run_file_with_variables(
+                    if timeout.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
+                        bail!("--timeout must be between 1 and 86400 seconds");
+                    }
+                    let execution = automation::run_file_with_variables(
                         &runner,
                         &path,
                         json,
@@ -526,8 +541,32 @@ async fn run_cli(args: Args) -> Result<()> {
                         report.as_deref(),
                         resume.as_deref(),
                         artifacts,
-                    )
-                    .await?;
+                    );
+                    let code = match timeout {
+                        Some(seconds) => {
+                            match tokio::time::timeout(Duration::from_secs(seconds), execution)
+                                .await
+                            {
+                                Ok(result) => result?,
+                                Err(_) => {
+                                    if json {
+                                        println!(
+                                            "{}",
+                                            serde_json::to_string(&serde_json::json!({
+                                                "type": "automation_timeout",
+                                                "automation": name,
+                                                "timeout": seconds,
+                                            }))?
+                                        );
+                                    } else {
+                                        eprintln!("automation timed out after {seconds}s: {name}");
+                                    }
+                                    std::process::exit(124);
+                                }
+                            }
+                        }
+                        None => execution.await?,
+                    };
                     std::process::exit(code);
                 }
                 AutomationCommand::Validate {
@@ -659,6 +698,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     once,
                     max_runs,
                     skip_initial,
+                    jitter,
                 } => {
                     if once {
                         let code = automation::serve_once(&runner, json).await?;
@@ -667,7 +707,11 @@ async fn run_cli(args: Args) -> Result<()> {
                     if max_runs == Some(0) {
                         bail!("--max-runs must be at least 1");
                     }
-                    return automation::serve(&runner, json, max_runs, skip_initial).await;
+                    let jitter = jitter.unwrap_or(0);
+                    if jitter > 100 {
+                        bail!("--jitter must be between 0 and 100");
+                    }
+                    return automation::serve(&runner, json, max_runs, skip_initial, jitter).await;
                 }
             }
         }

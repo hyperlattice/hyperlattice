@@ -1352,3 +1352,153 @@ command = "yes abcdefghijklmnopqrstuvwxyz | head -c 27000"
     assert!(tail.len() <= 8192, "{}", tail.len());
     assert!(tail.ends_with("abcdefghijklmnopqrstuvwxyz"), "{tail}");
 }
+
+#[test]
+fn output_tail_bytes_configures_report_tail_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("large-output.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "large-output"
+output_tail_bytes = 16384
+[[step]]
+name = "emit"
+command = "yes abcdefghijklmnopqrstuvwxyz | head -c 27000"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let events = json_lines(&run);
+    let finished = events
+        .iter()
+        .find(|event| event["type"] == "step_finished")
+        .unwrap();
+    let tail = finished["step"]["stdout_tail"].as_str().unwrap();
+    assert!(tail.len() > 8192, "{}", tail.len());
+    assert!(tail.len() <= 16384, "{}", tail.len());
+    assert!(tail.ends_with("abcdefghijklmnopqrstuvwxyz"), "{tail}");
+
+    std::fs::write(
+        &spec,
+        r##"
+name = "invalid-output-tail"
+output_tail_bytes = 0
+[[step]]
+name = "emit"
+command = "true"
+"##,
+    )
+    .unwrap();
+    let invalid = automation(dir.path(), &["validate", spec.to_str().unwrap()]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("output_tail_bytes")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shell_timeout_terminates_process_group_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("sleeper.pid");
+    let command = format!(
+        "sleep 30 & printf '%s' \"$!\" > '{}'; wait",
+        pid_path.display()
+    );
+    let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+    let spec = dir.path().join("process-group.toml");
+    std::fs::write(
+        &spec,
+        format!(
+            r#"
+name = "process-group"
+[[step]]
+name = "spawn"
+timeout = 1
+command = "{escaped}"
+"#
+        ),
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_ne!(run.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("timed out"),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let pid = std::fs::read_to_string(pid_path).unwrap();
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    for _ in 0..20 {
+        if !proc.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!(
+        "timed-out shell child process still exists at {}",
+        proc.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_timeout_cancels_process_group_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("workflow-sleeper.pid");
+    let command = format!(
+        "sleep 30 & printf '%s' \"$!\" > '{}'; wait",
+        pid_path.display()
+    );
+    let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+    let spec = dir.path().join("workflow-timeout.toml");
+    std::fs::write(
+        &spec,
+        format!(
+            r#"
+name = "workflow-timeout"
+[[step]]
+name = "spawn"
+command = "{escaped}"
+"#
+        ),
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--json", "--timeout", "1"],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(124),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("automation_timeout"),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let pid = std::fs::read_to_string(pid_path).unwrap();
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    for _ in 0..20 {
+        if !proc.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!(
+        "timed-out workflow child process still exists at {}",
+        proc.display()
+    );
+}
