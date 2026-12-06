@@ -591,13 +591,13 @@ impl Transcript {
                 Some(Item::Assistant(existing)) => existing.push_str(text),
                 _ => self
                     .items
-                    .push(Item::Assistant(CompressedText::new(text.clone()))),
+                    .push(Item::Assistant(CompressedText::from(text.as_str()))),
             },
             AgentEvent::ThoughtDelta(text) => match self.items.last_mut() {
                 Some(Item::Thought(existing)) => existing.push_str(text),
                 _ => self
                     .items
-                    .push(Item::Thought(CompressedText::new(text.clone()))),
+                    .push(Item::Thought(CompressedText::from(text.as_str()))),
             },
             AgentEvent::ToolCall(call) => match self.tool_mut(&call.id) {
                 Some(existing) => *existing = call.clone().into(),
@@ -672,7 +672,7 @@ impl Transcript {
                 before_tokens,
                 after_tokens,
             } => self.items.push(Item::Compacted {
-                summary: CompressedText::new(summary.clone()),
+                summary: CompressedText::from(summary.as_str()),
                 before_tokens: *before_tokens,
                 after_tokens: *after_tokens,
             }),
@@ -688,7 +688,7 @@ impl Transcript {
                 }
                 self.items.push(Item::Shell {
                     command: command.clone(),
-                    output: CompressedText::new(output.clone()),
+                    output: CompressedText::from(output.as_str()),
                     exit_code: *exit_code,
                     local_only: *local_only,
                     verification: *verification,
