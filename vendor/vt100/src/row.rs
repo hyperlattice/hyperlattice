@@ -538,10 +538,17 @@ impl Row {
                     ..
                 },
             ) => {
-                !self.dirty
-                    && !other.dirty
-                    && left_bytes == right_bytes
+                if self.dirty || other.dirty {
+                    false
+                } else if left_bytes == right_bytes
                     && styled_attrs(left_cells) == styled_attrs(right_cells)
+                {
+                    true
+                } else {
+                    self.cells()
+                        .zip(other.cells())
+                        .all(|(left, right)| left == right)
+                }
             }
             (
                 RowStorage::SegmentedPlain {
@@ -554,7 +561,17 @@ impl Row {
                     spans: right_spans,
                     ..
                 },
-            ) => !self.dirty && !other.dirty && left_bytes == right_bytes && styled_spans_equal(left_spans, right_spans),
+            ) => {
+                if self.dirty || other.dirty {
+                    false
+                } else if left_bytes == right_bytes && styled_spans_equal(left_spans, right_spans) {
+                    true
+                } else {
+                    self.cells()
+                        .zip(other.cells())
+                        .all(|(left, right)| left == right)
+                }
+            }
             (
                 RowStorage::RepeatedPlain(left_byte, _),
                 RowStorage::RepeatedPlain(right_byte, _),
@@ -1816,6 +1833,30 @@ mod tests {
         let mut contents = String::new();
         row.write_contents(&mut contents, 0, 5, false);
         assert_eq!(contents, "");
+    }
+
+    #[test]
+    fn segmented_rows_compare_equivalent_blank_tail_storage() {
+        let spans = styled_spans(&[(0, red_attrs()), (2, crate::attrs::Attrs::default())]).unwrap();
+        let left = Row {
+            storage: RowStorage::SegmentedPlain {
+                bytes: b"reok".to_vec(),
+                cols: 6,
+                spans,
+            },
+            wrapped: false,
+            dirty: false,
+            fresh_len: 6,
+            plain: true,
+            scrollback_run_len: 1,
+        };
+        let mut right = left.clone();
+        let RowStorage::SegmentedPlain { bytes, .. } = &mut right.storage else {
+            unreachable!()
+        };
+        bytes.extend_from_slice(&[0, 0]);
+
+        assert!(left.same_contents(&right));
     }
 
 }
