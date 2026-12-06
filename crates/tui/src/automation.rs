@@ -781,17 +781,23 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut tail = Vec::new();
+        let mut tail = Vec::with_capacity(tail_bytes);
         let mut buffer = [0u8; 8192];
         loop {
             let count = reader.read(&mut buffer).await?;
             if count == 0 {
                 return Ok(tail);
             }
-            tail.extend_from_slice(&buffer[..count]);
-            if tail.len() > tail_bytes {
-                tail.drain(..tail.len() - tail_bytes);
+            if count >= tail_bytes {
+                tail.clear();
+                tail.extend_from_slice(&buffer[count - tail_bytes..count]);
+                continue;
             }
+            let overflow = (tail.len() + count).saturating_sub(tail_bytes);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(&buffer[..count]);
         }
     })
 }
