@@ -98,6 +98,15 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    ClonePane {
+        target: String,
+        session: Option<String>,
+        window: Option<String>,
+        direction: Option<SplitDirection>,
+        ratio: u8,
+        new_window: bool,
+        focus: bool,
+    },
     ClosePanes {
         targets: Vec<String>,
         session: Option<String>,

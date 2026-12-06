@@ -292,6 +292,23 @@ pub enum PaneCommand {
         #[arg(long)]
         json: bool,
     },
+    Clone {
+        target: String,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, short, conflicts_with = "new_window")]
+        window: Option<String>,
+        #[arg(long)]
+        direction: Option<SplitDirection>,
+        #[arg(long, default_value_t = 50)]
+        ratio: u8,
+        #[arg(long, help = "Clone into a new window")]
+        new_window: bool,
+        #[arg(long, help = "Keep focus on the source pane")]
+        background: bool,
+        #[arg(long)]
+        json: bool,
+    },
     Close {
         targets: Vec<String>,
         #[arg(long, short)]
@@ -894,6 +911,38 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
                 println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
                 println!("command: {}", pane.command.join(" "));
+            }
+        }
+        PaneCommand::Clone {
+            target,
+            session,
+            window,
+            direction,
+            ratio,
+            new_window,
+            background,
+            json,
+        } => {
+            let response = client
+                .request(Request::ClonePane {
+                    target,
+                    session,
+                    window,
+                    direction,
+                    ratio,
+                    new_window,
+                    focus: !background,
+                })
+                .await?;
+            let Response::CreatedPane(created) = response else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&created)?);
+            } else {
+                for pane in &created.pane_ids {
+                    println!("{pane}");
+                }
             }
         }
         PaneCommand::Close { targets, session } => {

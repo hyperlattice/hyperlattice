@@ -228,6 +228,7 @@ struct PaneHandle {
     label: RwLock<Option<String>>,
     cwd: Option<String>,
     argv: Vec<String>,
+    spawn: crate::wire::SpawnRequest,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -516,6 +517,24 @@ async fn handle_request(
         Request::InspectPane { target, session } => {
             inspect_pane(&state, &target, session).map(Response::Pane)
         }
+        Request::ClonePane {
+            target,
+            session,
+            window,
+            direction,
+            ratio,
+            new_window,
+            focus,
+        } => {
+            let source = resolve_pane(&state, Some(&target), session.as_deref())?;
+            let mut spawn = source.spawn.clone();
+            spawn.label = None;
+            let anchor = (!new_window && window.is_none()).then(|| source.id.to_string());
+            create_pane(
+                &state, session, window, anchor, direction, ratio, new_window, focus, spawn,
+            )
+            .map(Response::CreatedPane)
+        }
         Request::ClosePanes { targets, session } => {
             close_panes(&state, &targets, session)?;
             Ok(Response::Done)
@@ -663,6 +682,7 @@ fn spawn_process(
         label: RwLock::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
         argv: spawn.argv.clone(),
+        spawn: spawn.clone(),
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
                 rows,

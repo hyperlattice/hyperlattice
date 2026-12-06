@@ -205,3 +205,100 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn clone_copies_pane_spawn_configuration() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        argv: vec!["/bin/bash".into()],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: vec!["HL_CLONE_TEST=copied".into()],
+        label: Some("source".into()),
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("clone".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::CreatedPane(cloned) = client
+        .request(Request::ClonePane {
+            target: "source".into(),
+            session: Some(session.clone()),
+            window: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = cloned.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo clone-$HL_CLONE_TEST\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("clone-copied") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "clone did not inherit spawn environment: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane,
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(info.label, None);
+    assert_eq!(info.command, vec!["/bin/bash"]);
+}
