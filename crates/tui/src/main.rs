@@ -2168,24 +2168,40 @@ fn sync_clipboard_once(
     Ok((sent, added, skipped))
 }
 
-fn write_clipboard_output(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
+fn write_clipboard_output(
+    path: &Path,
+    force: bool,
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<()> {
     if path.as_os_str().is_empty() {
         bail!("clipboard output path cannot be empty");
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| eyre!("could not write {}: {error}", path.display()))?;
+    write(temporary.as_file_mut())
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| eyre!("could not write {}: {error}", path.display()))?;
+    let result = if force {
+        temporary.persist(path).map(|_| ())
     } else {
-        options.create_new(true);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|error| eyre!("could not write {}: {error}", path.display()))?;
-    use std::io::Write as _;
-    file.write_all(bytes)
-        .map_err(|error| eyre!("could not write {}: {error}", path.display()))?;
+        temporary.persist_noclobber(path).map(|_| ())
+    };
+    result.map_err(|error| eyre!("could not write {}: {error}", path.display()))?;
     Ok(())
+}
+
+fn write_clipboard_encoded_output(path: &Path, data: &str, force: bool) -> Result<()> {
+    write_clipboard_output(path, force, |file| {
+        let mut decoder = base64::read::DecoderReader::new(
+            data.as_bytes(),
+            &base64::engine::general_purpose::STANDARD,
+        );
+        std::io::copy(&mut decoder, file).map(|_| ())
+    })
 }
 
 fn clipboard_file_label(path: &Path) -> String {
@@ -2341,36 +2357,42 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                     .get(index - 1)
                     .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
             }?;
-            if let Some(bytes) = clipboard::entry_data_bytes(entry)
-                .map_err(|error| eyre!("could not decode clipboard data: {error}"))?
-            {
-                use std::io::Write as _;
-                let data_bytes: &[u8] = &bytes;
-                if let Some(path) = &output {
-                    write_clipboard_output(path, data_bytes, force)?;
+            if let Some(data) = &entry.data {
+                if let Some(path) = &output
+                    && !system
+                {
+                    write_clipboard_encoded_output(path, data, force)?;
                 } else {
-                    stdout().lock().write_all(data_bytes)?;
-                    stdout().flush()?;
-                }
-                if system {
-                    if entry.mime.as_deref() == Some("image/png") {
-                        if let Err(error) = clipboard::copy_image(&bytes) {
-                            eprintln!("warning: system clipboard unavailable: {error}");
-                        }
-                    } else if let Ok(text) = std::str::from_utf8(&bytes) {
-                        if let Err(error) = clipboard::copy_text(text) {
-                            eprintln!("warning: system clipboard unavailable: {error}");
-                        }
+                    let bytes = clipboard::entry_data_bytes(entry)
+                        .map_err(|error| eyre!("could not decode clipboard data: {error}"))?
+                        .expect("entry data was present");
+                    if let Some(path) = &output {
+                        write_clipboard_output(path, force, |file| file.write_all(&bytes))?;
                     } else {
-                        eprintln!(
-                            "warning: binary clipboard data has no system clipboard representation"
-                        );
+                        stdout().lock().write_all(&bytes)?;
+                        stdout().flush()?;
+                    }
+                    if system {
+                        if entry.mime.as_deref() == Some("image/png") {
+                            if let Err(error) = clipboard::copy_image(&bytes) {
+                                eprintln!("warning: system clipboard unavailable: {error}");
+                            }
+                        } else if let Ok(text) = std::str::from_utf8(&bytes) {
+                            if let Err(error) = clipboard::copy_text(text) {
+                                eprintln!("warning: system clipboard unavailable: {error}");
+                            }
+                        } else {
+                            eprintln!(
+                                "warning: binary clipboard data has no system clipboard representation"
+                            );
+                        }
                     }
                 }
             } else {
-                use std::io::Write as _;
                 if let Some(path) = &output {
-                    write_clipboard_output(path, entry.text.as_bytes(), force)?;
+                    write_clipboard_output(path, force, |file| {
+                        file.write_all(entry.text.as_bytes())
+                    })?;
                 } else {
                     print!("{}", entry.text);
                     stdout().flush()?;
@@ -2823,6 +2845,31 @@ mod tests {
     fn transcript_search_normalizes_unicode_case_on_both_sides() {
         let event = hl_core::AgentEvent::UserMessage("une école publique".into());
         assert!(hl_core::event_matches_search(&event, "ÉCOLE"));
+    }
+
+    #[test]
+    fn failed_clipboard_output_preserves_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clipboard.bin");
+        std::fs::write(&path, b"original").unwrap();
+        let result = write_clipboard_output(&path, true, |file| {
+            file.write_all(b"replacement")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn failed_clipboard_output_leaves_no_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clipboard.bin");
+        let result = write_clipboard_output(&path, false, |file| {
+            file.write_all(b"replacement")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        assert!(!path.exists());
     }
 
     #[test]
