@@ -286,6 +286,38 @@ where
     write_frame_with_compression(writer, frame, false).await
 }
 
+fn compressed_frame_payload(frame: &Frame) -> Vec<u8> {
+    use miniz_oxide::deflate::core::{
+        CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output,
+        create_comp_flags_from_zip_params,
+    };
+
+    let mut wrapped = Vec::with_capacity(frame.payload.len() / 8 + 64);
+    wrapped.push(frame.kind);
+    wrapped.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
+    let flags = create_comp_flags_from_zip_params(1, 0, 0);
+    let mut compressor = CompressorOxide::new(flags);
+    let (status, consumed) = compress_to_output(
+        &mut compressor,
+        &frame.payload,
+        TDEFLFlush::Finish,
+        |bytes| {
+            wrapped.extend_from_slice(bytes);
+            true
+        },
+    );
+    if status == TDEFLStatus::Done && consumed == frame.payload.len() {
+        return wrapped;
+    }
+
+    let data = miniz_oxide::deflate::compress_to_vec(&frame.payload, 1);
+    let mut wrapped = Vec::with_capacity(data.len() + 5);
+    wrapped.push(frame.kind);
+    wrapped.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
+    wrapped.extend_from_slice(&data);
+    wrapped
+}
+
 pub async fn write_frame_with_compression<W>(
     writer: &mut W,
     frame: &Frame,
@@ -298,16 +330,8 @@ where
         && frame.payload.len() >= COMPRESSION_THRESHOLD
         && frame.kind != FRAME_COMPRESSED;
     let compressed_payload = if compress {
-        let data = miniz_oxide::deflate::compress_to_vec(&frame.payload, 1);
-        if data.len() + 5 < frame.payload.len() {
-            let mut wrapped = Vec::with_capacity(data.len() + 5);
-            wrapped.push(frame.kind);
-            wrapped.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
-            wrapped.extend_from_slice(&data);
-            Some(wrapped)
-        } else {
-            None
-        }
+        let wrapped = compressed_frame_payload(frame);
+        (wrapped.len() < frame.payload.len()).then_some(wrapped)
     } else {
         None
     };
