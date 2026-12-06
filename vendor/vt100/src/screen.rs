@@ -576,6 +576,17 @@ impl Screen {
         // straightforward.
     }
 
+    /// Writes a visible row as inline terminal contents into `contents`.
+    ///
+    /// The caller is responsible for positioning the cursor and clearing the
+    /// row first. Cursor movement and erasure are intentionally omitted, while
+    /// styling is emitted inline and trailing default empty cells are omitted.
+    pub fn write_inline_row(&self, row: u16, width: u16, contents: &mut Vec<u8>) {
+        if let Some(row) = self.grid().visible_row(row) {
+            row.write_inline_contents(contents, width);
+        }
+    }
+
     /// Returns the [`Cell`](crate::Cell) object at the given location in the
     /// terminal, if it exists.
     #[must_use]
