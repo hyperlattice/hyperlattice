@@ -446,9 +446,11 @@ async fn run_cli(args: Args) -> Result<()> {
             let project_matches = |project: &hl_core::Project, wanted: &str| {
                 project.id.to_string().eq_ignore_ascii_case(wanted)
                     || project.name.eq_ignore_ascii_case(wanted)
-                    || wanted_project_path
-                        .as_ref()
-                        .is_some_and(|path| project.root == *path)
+                    || wanted_project_path.as_ref().is_some_and(|path| {
+                        std::fs::canonicalize(&project.root)
+                            .unwrap_or_else(|_| project.root.clone())
+                            == *path
+                    })
             };
             if let Some(wanted) = &wanted_project
                 && !snapshot
@@ -678,7 +680,7 @@ async fn run_cli(args: Args) -> Result<()> {
             let now = Utc::now();
             let mut providers: std::collections::BTreeMap<String, usize> =
                 std::collections::BTreeMap::new();
-            let mut projects: std::collections::BTreeMap<String, usize> =
+            let mut projects: std::collections::BTreeMap<String, (String, usize)> =
                 std::collections::BTreeMap::new();
             let mut project_ids = std::collections::BTreeSet::new();
             let mut account_ids = std::collections::BTreeSet::new();
@@ -698,7 +700,10 @@ async fn run_cli(args: Args) -> Result<()> {
                     .find(|project| project.id == session.project)
                     .map(|project| project.name.clone())
                     .unwrap_or_else(|| session.project.to_string());
-                *projects.entry(project).or_default() += 1;
+                projects
+                    .entry(session.project.to_string())
+                    .or_insert_with(|| (project, 0))
+                    .1 += 1;
             }
             let latest = sessions.iter().map(|session| session.updated_at).max();
             let last_24h = sessions
@@ -719,15 +724,18 @@ async fn run_cli(args: Args) -> Result<()> {
                         "total": sessions.len(),
                         "unarchived": sessions.iter().filter(|session| !session.archived).count(),
                         "archived": sessions.iter().filter(|session| session.archived).count(),
-                        "worktrees": sessions.iter().filter(|session| session.worktree).count(),
-                        "forks": sessions.iter().filter(|session| session.parent.is_some()).count(),
                         "accounts": account_ids.len(),
                         "projects": project_ids.len(),
                         "last_24h": last_24h,
                         "last_7d": last_7d,
                         "latest_updated_at": latest,
                         "by_provider": providers,
-                        "by_project": projects,
+                        "by_project": projects
+                            .iter()
+                            .map(|(id, (name, count))| {
+                                serde_json::json!({"project": id, "name": name, "sessions": count})
+                            })
+                            .collect::<Vec<_>>(),
                     }),
                 )?;
                 out.write_all(b"\n")?;
@@ -756,7 +764,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 for (provider, count) in providers {
                     writeln!(out, "provider\t{provider}\t{count}")?;
                 }
-                for (project, count) in projects {
+                for (_, (project, count)) in projects {
                     writeln!(out, "project\t{}\t{count}", terminal_safe(&project))?;
                 }
             }

@@ -33,7 +33,9 @@ fn stats_json_summarizes_cross_session_activity() {
     assert!(row["latest_updated_at"].is_string());
     assert!(row["by_provider"]["codex"].as_u64().unwrap() > 0);
     assert!(row["by_provider"]["claude"].as_u64().unwrap() > 0);
-    assert!(row["by_project"]["hyperlattice"].as_u64().unwrap() > 0);
+    assert!(row["by_project"].as_array().unwrap().iter().any(|project| {
+        project["name"] == "hyperlattice" && project["sessions"].as_u64().unwrap() > 0
+    }));
 }
 
 #[test]
