@@ -131,10 +131,12 @@ pub fn export_history_writer(data: &Path, mut writer: impl Write) -> Result<usiz
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<ClipboardEntry>(&line) else {
+        if serde_json::from_str::<ClipboardEntry>(&line).is_err() {
             continue;
-        };
-        serde_json::to_writer(&mut writer, &entry).map_err(|error| error.to_string())?;
+        }
+        writer
+            .write_all(line.as_bytes())
+            .map_err(|error| error.to_string())?;
         writer.write_all(b"\n").map_err(|error| error.to_string())?;
         count += 1;
     }
