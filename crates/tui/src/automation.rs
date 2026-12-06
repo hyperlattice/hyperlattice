@@ -609,25 +609,16 @@ fn pid_alive(pid: u32) -> bool {
 fn stop_process_tree(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        let group = std::process::Command::new("kill")
-            .arg("-TERM")
-            .arg(format!("-{pid}"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if group {
+        let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return false;
+        };
+        if rustix::process::kill_process_group(pid, rustix::process::Signal::TERM).is_ok() {
             return true;
         }
-        std::process::Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).is_ok()
     }
     #[cfg(windows)]
     {
