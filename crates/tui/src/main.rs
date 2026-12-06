@@ -298,6 +298,13 @@ enum AutomationCommand {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
+    #[command(about = "List stored automation run reports, newest first")]
+    Reports {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Maximum number of reports to print")]
+        limit: Option<usize>,
+    },
     #[command(about = "Create an example automation")]
     Init {
         name: String,
@@ -504,6 +511,33 @@ async fn run_cli(args: Args) -> Result<()> {
                             out.write_all(b"\n")?;
                         } else {
                             writeln!(out, "{}\t{}", name, path.display())?;
+                        }
+                    }
+                    out.flush()?;
+                    return Ok(());
+                }
+                AutomationCommand::Reports { json, limit } => {
+                    if limit == Some(0) {
+                        bail!("--limit must be at least 1");
+                    }
+                    let reports = automation::reports(&paths.data, limit)?;
+                    let stdout = stdout();
+                    let mut out = std::io::BufWriter::new(stdout.lock());
+                    for report in reports {
+                        if json {
+                            serde_json::to_writer(&mut out, &report)?;
+                            out.write_all(b"\n")?;
+                        } else {
+                            writeln!(
+                                out,
+                                "{}\t{}\t{}ms\t{}/{} failed\t{}",
+                                report.automation,
+                                report.success,
+                                report.duration_ms,
+                                report.failed_steps,
+                                report.steps,
+                                report.path.display()
+                            )?;
                         }
                     }
                     out.flush()?;
