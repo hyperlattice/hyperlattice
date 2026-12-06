@@ -176,6 +176,10 @@ enum CliCommand {
         account: Option<String>,
         #[arg(long, help = "Include tokens spent in the last 5 hours and 7 days")]
         spend: bool,
+        #[arg(long, help = "Fail if an account used more than N tokens in 5 hours")]
+        budget_five_hours: Option<u64>,
+        #[arg(long, help = "Fail if an account used more than N tokens in 7 days")]
+        budget_week: Option<u64>,
     },
     #[command(about = "Export an imported session transcript")]
     Export {
@@ -747,8 +751,11 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Usage {
             json,
             account,
-            spend: include_spend,
+            spend,
+            budget_five_hours,
+            budget_week,
         }) => {
+            let include_spend = spend || budget_five_hours.is_some() || budget_week.is_some();
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {
@@ -810,6 +817,7 @@ async fn run_cli(args: Args) -> Result<()> {
             let spend_deadline = Instant::now() + Duration::from_secs(10);
             let mut spend_complete = !collect_spend;
             let mut token_spend = std::collections::HashMap::new();
+            let mut over_budget = false;
             loop {
                 let now = Instant::now();
                 let waiting_for_spend = !spend_complete && now < spend_deadline;
@@ -854,6 +862,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     .get(&account.id)
                     .cloned()
                     .unwrap_or_else(|| UsageState::Unavailable("Usage unavailable".into()));
+                let spend = token_spend.get(&account.id);
+                let account_over_budget = spend.is_some_and(|spend| {
+                    budget_five_hours.is_some_and(|budget| spend.five_hours > budget)
+                        || budget_week.is_some_and(|budget| spend.week > budget)
+                });
+                over_budget |= account_over_budget;
                 if json {
                     let (state_name, as_of, error) = match &state {
                         UsageState::Fresh(_) => ("fresh", None, None),
@@ -882,12 +896,21 @@ async fn run_cli(args: Args) -> Result<()> {
                         "error": error,
                     });
                     if include_spend {
-                        let spend = token_spend.get(&account.id);
                         row.as_object_mut().unwrap().insert(
                             "tokens".into(),
                             serde_json::json!({
                                 "five_hours": spend.map(|spend| spend.five_hours),
                                 "week": spend.map(|spend| spend.week),
+                            }),
+                        );
+                    }
+                    if budget_five_hours.is_some() || budget_week.is_some() {
+                        row.as_object_mut().unwrap().insert(
+                            "budget".into(),
+                            serde_json::json!({
+                                "five_hours": budget_five_hours,
+                                "week": budget_week,
+                                "over": account_over_budget,
                             }),
                         );
                     }
@@ -923,14 +946,24 @@ async fn run_cli(args: Args) -> Result<()> {
                                 format!("tokens_5h={};tokens_7d={}", spend.five_hours, spend.week)
                             },
                         );
+                        let budget = if budget_five_hours.is_some() || budget_week.is_some() {
+                            if account_over_budget {
+                                ";budget=over"
+                            } else {
+                                ";budget=within"
+                            }
+                        } else {
+                            ""
+                        };
                         writeln!(
                             out,
-                            "{}\t{}\t{}\t{}\t{}",
+                            "{}\t{}\t{}\t{}\t{}{}",
                             account.slug(),
                             account.provider.slug(),
                             state_name,
                             detail,
-                            tokens
+                            tokens,
+                            budget
                         )?;
                     } else {
                         writeln!(
@@ -945,6 +978,9 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
             }
             out.flush()?;
+            if over_budget {
+                bail!("token budget exceeded");
+            }
             return Ok(());
         }
         Some(CliCommand::ExportAll {

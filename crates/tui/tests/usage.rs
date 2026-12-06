@@ -116,3 +116,44 @@ fn usage_rejects_an_unknown_account() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("no account matches missing"), "{stderr}");
 }
+
+#[test]
+fn usage_budgets_imply_spend_and_fail_when_exceeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = usage(
+        dir.path(),
+        &["--json", "--account", "codex-work", "--budget-week", "1000"],
+    );
+    assert!(!output.status.success());
+    let rows = rows(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["tokens"]["week"], 38_900_000);
+    assert_eq!(rows[0]["budget"]["week"], 1000);
+    assert_eq!(rows[0]["budget"]["over"], true);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("token budget exceeded"), "{stderr}");
+}
+
+#[test]
+fn usage_budgets_succeed_within_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = usage(
+        dir.path(),
+        &[
+            "--account",
+            "codex-work",
+            "--budget-five-hours",
+            "1000000",
+            "--budget-week",
+            "40000000",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("tokens_5h=612000"), "{stdout}");
+    assert!(stdout.contains("budget=within"), "{stdout}");
+}
