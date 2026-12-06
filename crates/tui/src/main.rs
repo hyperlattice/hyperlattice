@@ -525,16 +525,20 @@ async fn run_cli(args: Args) -> Result<()> {
                 sessions.truncate(limit);
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
+            let accounts: std::collections::HashMap<_, _> = snapshot
+                .accounts
+                .iter()
+                .map(|account| (account.id, account))
+                .collect();
+            let projects: std::collections::HashMap<_, _> = snapshot
+                .projects
+                .iter()
+                .map(|project| (project.id, project))
+                .collect();
             for session in sessions {
-                let account = snapshot
-                    .accounts
-                    .iter()
-                    .find(|account| account.id == session.account);
+                let account = accounts.get(&session.account).copied();
                 if json {
-                    let project = snapshot
-                        .projects
-                        .iter()
-                        .find(|project| project.id == session.project);
+                    let project = projects.get(&session.project).copied();
                     let row = serde_json::json!({
                         "session": session.id,
                         "title": session.title,
