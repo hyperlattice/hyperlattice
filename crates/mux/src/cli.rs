@@ -220,6 +220,14 @@ pub enum MuxCommand {
         #[arg(long)]
         off: bool,
     },
+    #[command(about = "Arrange a window's panes with an even layout preset")]
+    Layout {
+        preset: CliLayoutPreset,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, short)]
+        window: Option<String>,
+    },
     #[command(about = "Resize a pane or its split ratio")]
     Resize {
         pane: String,
@@ -354,6 +362,21 @@ impl From<CliCaptureFormat> for CaptureFormat {
             CliCaptureFormat::Text => Self::Text,
             CliCaptureFormat::Html => Self::Html,
             CliCaptureFormat::Vt => Self::Vt,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliLayoutPreset {
+    EvenColumns,
+    EvenRows,
+}
+
+impl From<CliLayoutPreset> for crate::model::LayoutPreset {
+    fn from(value: CliLayoutPreset) -> Self {
+        match value {
+            CliLayoutPreset::EvenColumns => Self::EvenColumns,
+            CliLayoutPreset::EvenRows => Self::EvenRows,
         }
     }
 }
@@ -908,6 +931,19 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                     session,
                     pane,
                     on: on.then_some(true).or(off.then_some(false)),
+                })
+                .await?;
+        }
+        MuxCommand::Layout {
+            preset,
+            session,
+            window,
+        } => {
+            client
+                .request(Request::ApplyLayout {
+                    session,
+                    window,
+                    preset: preset.into(),
                 })
                 .await?;
         }

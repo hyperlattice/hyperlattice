@@ -1047,3 +1047,97 @@ async fn live_panes_move_across_sessions_without_restarting() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn even_layout_preset_rearranges_and_resizes_panes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("layout".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].to_string();
+    let Response::CreatedPane(second) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some(first.clone()),
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = second.pane_ids[0].to_string();
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some(second),
+            direction: Some(hl_mux::model::SplitDirection::Below),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 90,
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::ApplyLayout {
+            session: Some(session.clone()),
+            window: None,
+            preset: hl_mux::model::LayoutPreset::EvenColumns,
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Panes(panes) = client
+            .request(Request::ListPanes {
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if panes.len() == 3
+            && panes.iter().all(|pane| pane.rows == 30)
+            && panes
+                .iter()
+                .map(|pane| pane.cols)
+                .max()
+                .unwrap()
+                .saturating_sub(panes.iter().map(|pane| pane.cols).min().unwrap())
+                <= 1
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "panes did not even out: {panes:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

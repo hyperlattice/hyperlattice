@@ -1,6 +1,7 @@
 use crate::model::{
     CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
-    SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
+    SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, even_layout,
+    layout_rects,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
@@ -1052,6 +1053,14 @@ async fn handle_request(
         }
         Request::Zoom { session, pane, on } => {
             zoom(&state, session, pane, on)?;
+            Ok(Response::Done)
+        }
+        Request::ApplyLayout {
+            session,
+            window,
+            preset,
+        } => {
+            apply_layout(&state, session, window, preset)?;
             Ok(Response::Done)
         }
         Request::Attach {
@@ -2555,6 +2564,41 @@ fn zoom(
         }
     }
     bail!("pane is not placed in a window")
+}
+
+fn apply_layout(
+    state: &Arc<ServerState>,
+    session_target: Option<String>,
+    window_target: Option<String>,
+    preset: crate::model::LayoutPreset,
+) -> Result<()> {
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    let (window_id, revision) = {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let window_index = resolve_window_in(session, window_target.as_deref())?;
+        let window = &mut session.windows[window_index];
+        let panes = window.layout.pane_ids();
+        if panes.len() < 2 {
+            bail!("layout presets need at least two panes");
+        }
+        window.layout = even_layout(&panes, preset).unwrap();
+        window.zoomed = None;
+        session.revision += 1;
+        (window.id.clone(), session.revision)
+    };
+    resize_window_panes(state, &session_id, &window_id);
+    state.event_for(
+        "layout_applied",
+        Some(&session_id),
+        Some(&window_id),
+        None,
+        serde_json::json!({ "preset": preset, "revision": revision }),
+    );
+    Ok(())
 }
 
 fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_id: &WindowId) {

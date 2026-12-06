@@ -1,6 +1,6 @@
 use crate::model::{
-    CaptureFormat, CommandSpec, Event, PaneId, PaneInfo, SessionId, SessionInfo, SessionInspection,
-    SplitDirection, WindowId, WindowInfo,
+    CaptureFormat, CommandSpec, Event, LayoutPreset, PaneId, PaneInfo, SessionId, SessionInfo,
+    SessionInspection, SplitDirection, WindowId, WindowInfo,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,11 @@ pub enum Request {
         session: Option<String>,
         pane: Option<String>,
         on: Option<bool>,
+    },
+    ApplyLayout {
+        session: Option<String>,
+        window: Option<String>,
+        preset: LayoutPreset,
     },
     Attach {
         session: String,
