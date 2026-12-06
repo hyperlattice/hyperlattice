@@ -22,6 +22,7 @@ pub struct Remote {
     pub identity: Option<PathBuf>,
     pub jump: Option<String>,
     pub keepalive: Option<u16>,
+    pub control_persist: Option<u16>,
 }
 
 impl Remote {
@@ -113,6 +114,21 @@ fn remote_path(path: &str) -> String {
     }
 }
 
+fn control_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".ssh").join("hyperlattice-%C"))
+}
+
+fn ensure_control_dir() {
+    if let Some(path) = control_path().and_then(|path| path.parent().map(Path::to_owned)) {
+        let _ = std::fs::create_dir_all(&path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
 fn ssh_command(remote: &Remote) -> Command {
     ssh_command_with_options(remote, &[])
 }
@@ -134,12 +150,25 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
             .arg("-o")
             .arg(format!("ServerAliveInterval={keepalive}"));
     }
+    if let Some(persist) = remote.control_persist {
+        ensure_control_dir();
+        command.arg("-o").arg("ControlMaster=auto");
+        command.arg("-o").arg(format!("ControlPersist={persist}"));
+        if let Some(path) = control_path() {
+            command
+                .arg("-o")
+                .arg(format!("ControlPath={}", path.display()));
+        }
+    }
     command.args(options);
     command.arg(remote.destination());
     command
 }
 
 fn ssh_shell_string(remote: &Remote) -> String {
+    if remote.control_persist.is_some() {
+        ensure_control_dir();
+    }
     let mut parts = vec![SSH.to_owned(), "-o".into(), "BatchMode=yes".into()];
     if let Some(port) = remote.port {
         parts.push("-p".into());
@@ -156,6 +185,16 @@ fn ssh_shell_string(remote: &Remote) -> String {
     if let Some(keepalive) = remote.keepalive {
         parts.push("-o".into());
         parts.push(format!("ServerAliveInterval={keepalive}"));
+    }
+    if let Some(persist) = remote.control_persist {
+        parts.push("-o".into());
+        parts.push("ControlMaster=auto".into());
+        parts.push("-o".into());
+        parts.push(format!("ControlPersist={persist}"));
+        if let Some(path) = control_path() {
+            parts.push("-o".into());
+            parts.push(format!("ControlPath={}", path.display()));
+        }
     }
     parts
         .into_iter()
@@ -786,6 +825,7 @@ mod tests {
             identity: Some(PathBuf::from("/home/me/.ssh/builder")),
             jump: Some("bastion.example".into()),
             keepalive: Some(30),
+            control_persist: Some(60),
         };
         add(dir.path(), "builder", remote.clone(), false).unwrap();
         assert_eq!(get(dir.path(), "builder").unwrap(), remote);
@@ -806,11 +846,14 @@ mod tests {
             identity: None,
             jump: Some("user@bastion.example".into()),
             keepalive: Some(30),
+            control_persist: Some(60),
         };
         let shell = ssh_shell_string(&remote);
         assert!(shell.contains("'-J'"));
         assert!(shell.contains("'user@bastion.example'"));
         assert!(shell.contains("'ServerAliveInterval=30'"));
+        assert!(shell.contains("'ControlMaster=auto'"));
+        assert!(shell.contains("'ControlPersist=60'"));
     }
 
     #[test]

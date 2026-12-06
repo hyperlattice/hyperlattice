@@ -33,6 +33,8 @@ fn add_list_and_remove_remotes() {
             "ops@bastion.example.com",
             "--keepalive",
             "30",
+            "--control-persist",
+            "60",
         ],
     );
     assert_eq!(add.status.code(), Some(0));
@@ -44,6 +46,7 @@ fn add_list_and_remove_remotes() {
     assert_eq!(row["port"], 2222);
     assert_eq!(row["jump"], "ops@bastion.example.com");
     assert_eq!(row["keepalive"], 30);
+    assert_eq!(row["control_persist"], 60);
     assert_eq!(
         remote(dir.path(), &["remove", "builder"]).status.code(),
         Some(0)

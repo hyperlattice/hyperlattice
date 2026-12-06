@@ -285,6 +285,8 @@ enum RemoteCommand {
         jump: Option<String>,
         #[arg(long, help = "Send an SSH keepalive every N seconds")]
         keepalive: Option<u16>,
+        #[arg(long, help = "Reuse SSH connections for this many seconds")]
+        control_persist: Option<u16>,
         #[arg(long)]
         force: bool,
     },
@@ -512,8 +514,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     identity,
                     jump,
                     keepalive,
+                    control_persist,
                     force,
                 } => {
+                    if control_persist == Some(0) {
+                        bail!("--control-persist must be at least 1 second");
+                    }
                     remote::add(
                         &paths.config,
                         &name,
@@ -525,6 +531,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             identity,
                             jump,
                             keepalive,
+                            control_persist,
                         },
                         force,
                     )?;
@@ -548,6 +555,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                     "identity": item.identity,
                                     "jump": item.jump,
                                     "keepalive": item.keepalive,
+                                    "control_persist": item.control_persist,
                                     "destination": item.destination(),
                                 }),
                             )?;
