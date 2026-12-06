@@ -1287,7 +1287,8 @@ impl Screen {
                 [6] => self.grid_mut().set_origin_mode(true),
                 [9] => self.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.clear_mode(MODE_HIDE_CURSOR),
-                [47] => self.enter_alternate_grid(),
+                [47] | [1047] => self.enter_alternate_grid(),
+                [1048] => self.decsc(),
                 [1000] => {
                     self.set_mouse_mode(MouseProtocolMode::PressRelease);
                 }
@@ -1324,9 +1325,10 @@ impl Screen {
                 [6] => self.grid_mut().set_origin_mode(false),
                 [9] => self.clear_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.set_mode(MODE_HIDE_CURSOR),
-                [47] => {
+                [47] | [1047] => {
                     self.exit_alternate_grid();
                 }
+                [1048] => self.decrc(),
                 [1000] => {
                     self.clear_mouse_mode(MouseProtocolMode::PressRelease);
                 }

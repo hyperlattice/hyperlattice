@@ -89,3 +89,16 @@ fn alternate_screen_and_edit_controls_retain_contents() {
     assert_eq!(cell(&parser, 0, 3).contents(), "n");
     assert!(!cell(&parser, 0, 4).has_contents());
 }
+
+#[test]
+fn alternate_screen_modes_switch_and_restore_cursor() {
+    let mut parser = vt100::Parser::new(4, 12, 20);
+    parser.process(b"\x1b[2;3H\x1b[?1048h");
+    parser.process(b"\x1b[1;1H\x1b[?1048l");
+    assert_eq!(parser.screen().cursor_position(), (1, 2));
+
+    parser.process(b"\x1b[?1047h");
+    assert!(parser.screen().alternate_screen());
+    parser.process(b"\x1b[?1047l");
+    assert!(!parser.screen().alternate_screen());
+}
