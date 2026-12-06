@@ -1170,10 +1170,17 @@ async fn run_cli(args: Args) -> Result<()> {
                                     } else {
                                         events
                                     };
+                                    let cwd = if redact {
+                                        std::path::PathBuf::from(export::redact_secrets(
+                                            &meta.cwd.to_string_lossy(),
+                                        ))
+                                    } else {
+                                        meta.cwd.clone()
+                                    };
                                     let content = export::content_as_owned(
                                         events,
                                         &title,
-                                        Some(&meta.cwd),
+                                        Some(&cwd),
                                         format,
                                     );
                                     let key = export_cache_key(&meta, &cache_format);
@@ -1344,7 +1351,12 @@ async fn run_cli(args: Args) -> Result<()> {
                 } else {
                     events
                 };
-                let content = export::content_as_owned(events, &title, Some(&meta.cwd), format);
+                let cwd = if redact {
+                    PathBuf::from(export::redact_secrets(&meta.cwd.to_string_lossy()))
+                } else {
+                    meta.cwd.clone()
+                };
+                let content = export::content_as_owned(events, &title, Some(&cwd), format);
                 write_export_cache(&paths.data, &key, &content);
                 prune_cache_files(&paths.data.join("export-cache"), 256);
                 content

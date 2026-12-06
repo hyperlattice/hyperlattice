@@ -81,6 +81,16 @@ fn bearer_token_regex() -> &'static regex::Regex {
     })
 }
 
+fn explicit_bearer_token_regex() -> &'static regex::Regex {
+    static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    REGEX.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(authorization\s*:\s*bearer\s+|bearer\s*[:=]\s*)([A-Za-z0-9._~+/=-]{8,})",
+        )
+        .expect("explicit bearer token regex compiles")
+    })
+}
+
 fn quoted_double_secret_assignment_regex() -> &'static regex::Regex {
     static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     REGEX.get_or_init(|| {
@@ -112,7 +122,8 @@ fn unquoted_secret_assignment_regex() -> &'static regex::Regex {
 }
 
 pub fn redact_secrets(content: &str) -> String {
-    let content = bearer_token_regex().replace_all(content, "$1[redacted]");
+    let content = explicit_bearer_token_regex().replace_all(content, "$1[redacted]");
+    let content = bearer_token_regex().replace_all(&content, "$1[redacted]");
     let content = secret_token_regex().replace_all(&content, "[redacted]");
     let content = quoted_double_secret_assignment_regex().replace_all(&content, "$1[redacted]$3");
     let content = quoted_single_secret_assignment_regex().replace_all(&content, "$1[redacted]$3");
@@ -422,6 +433,7 @@ mod tests {
                 "Authorization: Bearer abcdef1234567890abcd",
                 "abcdef1234567890abcd",
             ),
+            ("Authorization: Bearer short123", "short123"),
         ] {
             let redacted = super::redact_secrets(input);
             assert!(!redacted.contains(secret), "{input} -> {redacted}");

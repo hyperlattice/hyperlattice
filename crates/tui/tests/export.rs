@@ -47,7 +47,7 @@ fn write_secret_codex_transcript(dir: &Path) {
     std::fs::create_dir_all(&day).unwrap();
     std::fs::write(
         day.join("rollout-2026-01-01T00-00-01.jsonl"),
-        r#"{"type":"session_meta","payload":{"id":"secret-session","cwd":"/code/api"}}
+        r#"{"type":"session_meta","payload":{"id":"secret-session","cwd":"/code/sk-ant-abcdefghijklmnopqrstuvwxyz"}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"remember sk-ant-abcdefghijklmnopqrstuvwxyz"}]}}
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"use sk-ant-abcdefghijklmnopqrstuvwxyz"}]}}
 "#,
