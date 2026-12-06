@@ -2216,8 +2216,9 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             if output.as_os_str() == "-" {
                 let (payload, _) = clipboard::export_history_text(&data)
                     .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
-                print!("{payload}");
-                stdout().flush()?;
+                let mut out = stdout().lock();
+                out.write_all(payload.as_bytes())?;
+                out.flush()?;
             } else {
                 let count = clipboard::export_history(&data, &output, force)
                     .map_err(|error| eyre!("could not export clipboard history: {error}"))?;

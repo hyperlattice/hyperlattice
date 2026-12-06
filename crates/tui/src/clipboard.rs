@@ -11,6 +11,7 @@ const SSH: &str = "ssh";
 pub const HISTORY_LIMIT: usize = 200;
 pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HISTORY_ENTRY_BYTES: usize = 1024 * 1024;
+const MAX_REMOTE_EXPORT_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Clip {
@@ -29,6 +30,28 @@ pub fn history_path(data: &Path) -> PathBuf {
     data.join("clipboard-history.jsonl")
 }
 
+fn lock_history(data: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(data).map_err(|error| error.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(data.join("clipboard-history.lock"))
+        .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+    }
+    file.lock().map_err(|error| error.to_string())?;
+    Ok(file)
+}
+
 pub fn load_history(path: &Path) -> Vec<ClipboardEntry> {
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
@@ -44,6 +67,7 @@ pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, St
     if text.is_empty() || text.len() > MAX_HISTORY_ENTRY_BYTES {
         return Ok(None);
     }
+    let _lock = lock_history(data)?;
     let path = history_path(data);
     let mut entries = load_history(&path);
     if entries.last().is_some_and(|entry| entry.text == text) {
@@ -121,7 +145,10 @@ fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String
 }
 
 pub fn export_history_text(data: &Path) -> Result<(String, usize), String> {
-    let entries = load_history(&history_path(data));
+    let entries = {
+        let _lock = lock_history(data)?;
+        load_history(&history_path(data))
+    };
     let mut payload = String::new();
     for entry in &entries {
         payload.push_str(&serde_json::to_string(entry).map_err(|error| error.to_string())?);
@@ -131,7 +158,10 @@ pub fn export_history_text(data: &Path) -> Result<(String, usize), String> {
 }
 
 pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
-    let entries = load_history(&history_path(data));
+    let entries = {
+        let _lock = lock_history(data)?;
+        load_history(&history_path(data))
+    };
     let file = if force {
         std::fs::File::create(output)
     } else {
@@ -159,7 +189,10 @@ pub fn import_counts(data: &Path, input: &Path) -> Result<(usize, usize), String
         return Err(format!("{} is not a clipboard export", input.display()));
     }
     let imported = load_history(input);
-    let existing = load_history(&history_path(data));
+    let existing = {
+        let _lock = lock_history(data)?;
+        load_history(&history_path(data))
+    };
     let existing_ids: std::collections::BTreeSet<_> =
         existing.iter().map(|entry| entry.id.as_str()).collect();
     let added = imported
@@ -186,6 +219,7 @@ pub fn import_history_text(
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
+    let _lock = lock_history(data)?;
     let existing = load_history(&history_path(data));
     let mut by_id = std::collections::BTreeMap::new();
     for entry in existing {
@@ -193,6 +227,9 @@ pub fn import_history_text(
     }
     let before = by_id.len();
     let total_before = imported.len();
+    if imported.is_empty() && !text.trim().is_empty() {
+        return Err("clipboard export did not contain valid entries".to_owned());
+    }
     for entry in imported {
         if replace {
             by_id.insert(entry.id.clone(), entry);
@@ -213,6 +250,7 @@ pub fn import_history_text(
 }
 
 pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>, String> {
+    let _lock = lock_history(data)?;
     let mut entries = load_history(&history_path(data));
     if index == 0 || index > entries.len() {
         return Ok(None);
@@ -224,6 +262,7 @@ pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>,
 
 pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntry>, String> {
     let needle = search.to_lowercase();
+    let _lock = lock_history(data)?;
     let mut entries = load_history(&history_path(data));
     let Some(index) = entries
         .iter()
@@ -237,6 +276,7 @@ pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntr
 }
 
 pub fn clear_history(data: &Path, keep: usize) -> Result<usize, String> {
+    let _lock = lock_history(data)?;
     let path = history_path(data);
     let mut entries = load_history(&path);
     let keep = keep.min(entries.len());
@@ -290,6 +330,7 @@ pub fn clear_history_before(
     cutoff: DateTime<Utc>,
     keep: usize,
 ) -> Result<usize, String> {
+    let _lock = lock_history(data)?;
     let entries = load_history(&history_path(data));
     let mut retained: Vec<_> = entries
         .iter()
@@ -485,6 +526,9 @@ pub fn receive_history_ssh(
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
+    if output.stdout.len() > MAX_REMOTE_EXPORT_BYTES {
+        return Err("remote clipboard export exceeds the 100 MiB safety limit".to_owned());
+    }
     let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
     import_history_text(data, &text, true)
 }
@@ -615,10 +659,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_nonempty_imports_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(import_history_text(dir.path(), "not json\n", true).is_err());
+    }
+
+    #[test]
     fn malformed_history_lines_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let path = history_path(dir.path());
         std::fs::write(&path, "not json\n").unwrap();
         assert!(load_history(&path).is_empty());
+    }
+
+    #[test]
+    fn concurrent_records_do_not_lose_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                scope.spawn(move || {
+                    for copy in 0..4 {
+                        record_text(data, &format!("writer {writer} copy {copy}")).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(load_history(&history_path(data)).len(), 32);
     }
 }
