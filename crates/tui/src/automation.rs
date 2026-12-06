@@ -453,6 +453,11 @@ pub fn render_variables(
         render_optional(&mut step.model, variables)?;
         render_optional(&mut step.effort, variables)?;
         render_optional(&mut step.permission, variables)?;
+        if let Some(env) = &mut step.env {
+            for value in env.values_mut() {
+                *value = render_text_inner(value, variables, true)?;
+            }
+        }
     }
     validate(&automation)?;
     Ok(automation)
@@ -637,7 +642,7 @@ async fn execute_step_once(
                 if text.trim().is_empty() {
                     bail!("prompt file {} is empty", prompt_path.display());
                 }
-                render_text_inner(&text, variables, true)?
+                render_text(&text, variables)?
             };
             let mut command = Command::new(&runner.executable);
             command
@@ -680,7 +685,7 @@ async fn execute_step_once(
                         step.name
                     )
                 })?;
-                command.env(name, render_text_inner(value, variables, true)?);
+                command.env(name, value);
             }
         }
         command.current_dir(&cwd);
@@ -835,6 +840,11 @@ fn render_runtime_step(step: &Step, variables: &[(String, String)]) -> Result<St
     render_optional(&mut step.prompt, variables)?;
     render_optional(&mut step.prompt_file, variables)?;
     render_optional(&mut step.session, variables)?;
+    if let Some(env) = &mut step.env {
+        for value in env.values_mut() {
+            *value = render_text(value, variables)?;
+        }
+    }
     Ok(step)
 }
 
