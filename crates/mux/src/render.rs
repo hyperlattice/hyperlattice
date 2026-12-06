@@ -412,6 +412,14 @@ fn style_sgr(style: HtmlCellStyle) -> Vec<u8> {
     codes.join(b";".as_slice())
 }
 
+fn push_hyperlink(out: &mut Vec<u8>, hyperlink: Option<&str>) {
+    out.extend_from_slice(b"\x1b]8;;");
+    if let Some(hyperlink) = hyperlink {
+        out.extend_from_slice(hyperlink.as_bytes());
+    }
+    out.extend_from_slice(b"\x1b\\");
+}
+
 fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) {
     let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
     let mut end = cells.len();
@@ -429,6 +437,9 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
         }
         let style = HtmlCellStyle::from_cell(cell);
         if style != active {
+            if style.hyperlink != active.hyperlink {
+                push_hyperlink(out, style.hyperlink);
+            }
             out.extend_from_slice(b"\x1b[0m");
             if !style.is_default() {
                 out.extend_from_slice(b"\x1b[");
@@ -445,6 +456,9 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
     }
     if !active.is_default() {
         out.extend_from_slice(b"\x1b[0m");
+    }
+    if active.hyperlink.is_some() {
+        push_hyperlink(out, None);
     }
 }
 

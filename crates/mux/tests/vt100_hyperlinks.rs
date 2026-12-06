@@ -36,3 +36,15 @@ fn html_captures_do_not_link_script_schemes() {
     let html = hl_mux::render::capture_html(parser.screen(), false, false);
     assert!(!html.contains("<a href=\"javascript:"));
 }
+
+#[test]
+fn mux_vt_captures_include_hyperlinks() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b]8;;https://example.com\x1b\\x");
+    let capture = hl_mux::render::capture_vt(parser.screen(), false, false);
+    assert!(
+        capture
+            .windows(b"\x1b]8;;https://example.com\x1b\\".len())
+            .any(|window| window == b"\x1b]8;;https://example.com\x1b\\")
+    );
+}
