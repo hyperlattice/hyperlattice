@@ -459,7 +459,9 @@ pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
 
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
     let (rows, cols) = screen.size();
-    let mut body = String::new();
+    let prefix =
+        "<pre class=\"terminal\" style=\"background:#111;color:#d3d7cf;line-height:1.15\">";
+    let mut body = String::from(prefix);
     for (cells, wrapped) in screen.scrollback_rows_cells() {
         render_html_row(&mut body, cells, cols);
         if !(unwrap && wrapped) {
@@ -482,15 +484,11 @@ pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
             body.pop();
         }
     }
-    if !body.is_empty() {
+    if body.len() > prefix.len() {
         body.push('\n');
     }
-    let mut html = String::from(
-        "<pre class=\"terminal\" style=\"background:#111;color:#d3d7cf;line-height:1.15\">",
-    );
-    html.push_str(&body);
-    html.push_str("</pre>\n");
-    html
+    body.push_str("</pre>\n");
+    body
 }
 
 pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
