@@ -644,9 +644,11 @@ async fn run_cli(args: Args) -> Result<()> {
             let project_matches = |project: &hl_core::Project, wanted: &str| {
                 project.id.to_string().eq_ignore_ascii_case(wanted)
                     || project.name.eq_ignore_ascii_case(wanted)
-                    || wanted_project_path
-                        .as_ref()
-                        .is_some_and(|path| project.root == *path)
+                    || wanted_project_path.as_ref().is_some_and(|path| {
+                        std::fs::canonicalize(&project.root)
+                            .unwrap_or_else(|_| project.root.clone())
+                            == *path
+                    })
             };
             if let Some(wanted) = &wanted_project
                 && !snapshot
