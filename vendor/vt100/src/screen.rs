@@ -126,7 +126,7 @@ impl Screen {
     /// Sets the maximum number of scrollback rows retained, discarding the
     /// oldest rows when the new limit is lower.
     pub fn set_scrollback_len(&mut self, rows: usize) {
-        self.grid_mut().set_scrollback_len(rows);
+        self.grid.set_scrollback_len(rows);
     }
 
     /// Returns the text contents of the terminal.
@@ -1490,5 +1490,24 @@ fn u16_to_u8(i: u16) -> Option<u8> {
     } else {
         // safe because we just ensured that the value fits in a u8
         Some(i.try_into().unwrap())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scrollback_limit_updates_primary_grid_from_alternate_screen() {
+        let mut parser = crate::Parser::new(2, 20, 20);
+        for row in 0..12 {
+            parser.process(format!("row{row}\r\n").as_bytes());
+        }
+        assert!(parser.screen().scrollback_rows() > 5);
+        parser.process(b"\x1b[?1049h");
+        assert!(parser.screen().alternate_screen());
+        parser.screen_mut().set_scrollback_len(5);
+        parser.process(b"\x1b[?1049l");
+        assert!(!parser.screen().alternate_screen());
+        assert_eq!(parser.screen().scrollback_rows(), 5);
     }
 }
