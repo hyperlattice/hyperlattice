@@ -167,6 +167,7 @@ async fn handle_prefix(
         }
         KeyCode::Char('n') | KeyCode::Right => focus(client, session, "next").await?,
         KeyCode::Char('p') | KeyCode::Left => focus(client, session, "prev").await?,
+        KeyCode::Char('l') => focus(client, session, "last").await?,
         KeyCode::Char('z') => {
             client
                 .request(Request::Zoom {
@@ -225,7 +226,7 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
+        " {} / {}  |  Ctrl-B d detach  c window  l last  n/p pane  z zoom  x close ",
         snapshot.session_label, snapshot.window_label
     );
     out.write_all(status.as_bytes())?;

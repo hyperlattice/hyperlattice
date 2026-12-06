@@ -205,3 +205,72 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn focus_last_toggles_between_windows() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("last".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+
+    async fn active_index(client: &MuxClient, session: &str) -> usize {
+        let Response::Windows(windows) = client
+            .request(Request::ListWindows {
+                session: Some(session.to_owned()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        windows.iter().position(|window| window.active).unwrap()
+    }
+
+    assert_eq!(active_index(&client, &session).await, 1);
+    client
+        .request(Request::Focus {
+            session: Some(session.clone()),
+            target: "1".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_index(&client, &session).await, 0);
+    client
+        .request(Request::Focus {
+            session: Some(session.clone()),
+            target: "last".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_index(&client, &session).await, 1);
+    client
+        .request(Request::Focus {
+            session: Some(session.clone()),
+            target: "last".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_index(&client, &session).await, 0);
+}

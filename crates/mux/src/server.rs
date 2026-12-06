@@ -162,6 +162,7 @@ struct Session {
     label: Option<String>,
     windows: Vec<Window>,
     active_window: usize,
+    previous_window: Option<WindowId>,
     revision: u64,
     rows: u16,
     cols: u16,
@@ -842,6 +843,7 @@ fn new_session(
         label,
         windows: vec![window],
         active_window: 0,
+        previous_window: None,
         revision: 1,
         rows: DEFAULT_ROWS,
         cols: DEFAULT_COLS,
@@ -896,6 +898,16 @@ fn matches_id(id: &str, target: &str) -> bool {
         || id
             .split_once(':')
             .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
+}
+
+fn activate_window(session: &mut Session, index: usize) {
+    if index == session.active_window || index >= session.windows.len() {
+        return;
+    }
+    if let Some(current) = session.windows.get(session.active_window) {
+        session.previous_window = Some(current.id.clone());
+    }
+    session.active_window = index;
 }
 
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
@@ -1120,7 +1132,7 @@ fn create_pane(
                 zoomed: None,
             });
             if focus {
-                session.active_window = session.windows.len() - 1;
+                activate_window(session, session.windows.len() - 1);
             }
             window_id
         } else {
@@ -1147,11 +1159,12 @@ fn create_pane(
             {
                 bail!("split anchor is not in the selected window");
             }
+            let window_id = window.id.clone();
             if focus {
                 window.focused = pane_id.clone();
-                session.active_window = window_index;
+                activate_window(session, window_index);
             }
-            window.id.clone()
+            window_id
         };
         session.revision += 1;
         let revision = session.revision;
@@ -1317,9 +1330,19 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             }
             if let Some(index) = remove_window {
                 let window = session.windows.remove(index);
+                if session.previous_window.as_ref() == Some(&window.id) {
+                    session.previous_window = None;
+                }
                 window_id = Some(window.id.clone());
                 if session.active_window >= session.windows.len() {
                     session.active_window = session.windows.len().saturating_sub(1);
+                }
+                if session
+                    .windows
+                    .get(session.active_window)
+                    .is_some_and(|active| session.previous_window.as_ref() == Some(&active.id))
+                {
+                    session.previous_window = None;
                 }
             }
             session.revision += 1;
@@ -1452,10 +1475,25 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         }
         return Ok(());
     }
+    if target == "last" {
+        let previous = session
+            .previous_window
+            .as_ref()
+            .ok_or_else(|| eyre!("no previous window"))?
+            .clone();
+        let index = session
+            .windows
+            .iter()
+            .position(|window| window.id == previous)
+            .ok_or_else(|| eyre!("previous window no longer exists"))?;
+        activate_window(session, index);
+        session.revision += 1;
+        return Ok(());
+    }
     if let Ok(index) = target.parse::<usize>()
         && (1..=session.windows.len()).contains(&index)
     {
-        session.active_window = index - 1;
+        activate_window(session, index - 1);
         session.revision += 1;
         return Ok(());
     }
@@ -1464,13 +1502,13 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             || window.label.as_deref() == Some(target)
             || matches_id(window.id.as_str(), target)
         {
-            session.active_window = window_index;
+            activate_window(session, window_index);
             session.revision += 1;
             return Ok(());
         }
         let panes = window.layout.pane_ids();
         if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
-            session.active_window = window_index;
+            activate_window(session, window_index);
             session.windows[window_index].focused = pane.clone();
             session.revision += 1;
             return Ok(());
@@ -1482,7 +1520,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
     let session = inner.sessions.get_mut(&pane.session).unwrap();
     for (window_index, window) in session.windows.iter().enumerate() {
         if window.layout.contains(&pane.id) {
-            session.active_window = window_index;
+            activate_window(session, window_index);
             session.windows[window_index].focused = pane.id.clone();
             session.revision += 1;
             return Ok(());
