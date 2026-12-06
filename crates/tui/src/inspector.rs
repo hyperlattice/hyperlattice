@@ -744,7 +744,9 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                 (
                     format!(
                         "{icon} [{}] {}  ·  {}",
-                        agent.kind, agent.title, agent.summary
+                        agent.kind,
+                        agent.title,
+                        agent.summary()
                     ),
                     role,
                 )

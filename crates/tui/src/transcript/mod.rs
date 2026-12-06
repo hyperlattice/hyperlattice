@@ -205,6 +205,37 @@ impl From<&str> for CompressedText {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StoredSubagentInfo {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub status: ToolStatus,
+    summary: CompressedText,
+}
+
+impl StoredSubagentInfo {
+    pub fn summary(&self) -> Cow<'_, str> {
+        self.summary.text()
+    }
+
+    pub fn summary_len(&self) -> usize {
+        self.summary.len()
+    }
+}
+
+impl From<SubagentInfo> for StoredSubagentInfo {
+    fn from(info: SubagentInfo) -> Self {
+        Self {
+            id: info.id,
+            title: info.title,
+            kind: info.kind,
+            status: info.status,
+            summary: CompressedText::new(info.summary),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoredFileDiff {
     pub path: std::path::PathBuf,
     old_text: Option<CompressedText>,
@@ -298,10 +329,10 @@ pub enum Item {
     PlanProposal(PlanProposalItem),
     Permission(PermissionPrompt),
     Question(QuestionPrompt),
-    Subagent(SubagentInfo),
+    Subagent(StoredSubagentInfo),
     Review(ReviewResult),
     Compacted {
-        summary: String,
+        summary: CompressedText,
         before_tokens: Option<u64>,
         after_tokens: Option<u64>,
     },
@@ -480,8 +511,8 @@ impl Transcript {
                 answers: None,
             })),
             AgentEvent::SubagentUpdate(info) => match self.subagent_mut(&info.id) {
-                Some(existing) => *existing = info.clone(),
-                None => self.items.push(Item::Subagent(info.clone())),
+                Some(existing) => *existing = info.clone().into(),
+                None => self.items.push(Item::Subagent(info.clone().into())),
             },
             AgentEvent::ReviewResult(result) => self.items.push(Item::Review(result.clone())),
             AgentEvent::Compacted {
@@ -489,7 +520,7 @@ impl Transcript {
                 before_tokens,
                 after_tokens,
             } => self.items.push(Item::Compacted {
-                summary: summary.clone(),
+                summary: CompressedText::new(summary.clone()),
                 before_tokens: *before_tokens,
                 after_tokens: *after_tokens,
             }),
@@ -612,8 +643,8 @@ impl Transcript {
             AgentEvent::SubagentUpdate(info) => {
                 self.revision += 1;
                 match self.subagent_mut(&info.id) {
-                    Some(existing) => *existing = info,
-                    None => self.items.push(Item::Subagent(info)),
+                    Some(existing) => *existing = info.into(),
+                    None => self.items.push(Item::Subagent(info.into())),
                 }
             }
             AgentEvent::ReviewResult(result) => {
@@ -627,7 +658,7 @@ impl Transcript {
             } => {
                 self.revision += 1;
                 self.items.push(Item::Compacted {
-                    summary,
+                    summary: CompressedText::new(summary),
                     before_tokens,
                     after_tokens,
                 });
@@ -823,7 +854,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                 }
                 Item::Compacted { summary, .. } => {
                     out.push_str("<hr><p><em>Compacted: ");
-                    push_html_escaped(&mut out, summary);
+                    push_html_escaped(&mut out, summary.text().as_ref());
                     out.push_str("</em></p><hr>\n");
                 }
                 Item::Error(err) => {
@@ -880,7 +911,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     after_tokens,
                 } => serde_json::json!({
                     "role": "compacted",
-                    "summary": summary,
+                    "summary": summary.text(),
                     "before_tokens": before_tokens,
                     "after_tokens": after_tokens,
                 }),
@@ -1066,7 +1097,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             })
     }
 
-    pub fn subagents(&self) -> Vec<&SubagentInfo> {
+    pub fn subagents(&self) -> Vec<&StoredSubagentInfo> {
         self.items
             .iter()
             .filter_map(|item| match item {
@@ -1140,7 +1171,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
                     out.push_str("\n\n");
                 }
                 Item::Compacted { summary, .. } => {
-                    out.push_str(&format!("---\n*Compacted: {summary}*\n---\n\n"));
+                    out.push_str(&format!("---\n*Compacted: {}*\n---\n\n", summary.text()));
                 }
                 Item::StatusNote(note) => {
                     out.push_str(&format!("*{note}*\n\n"));
@@ -1253,7 +1284,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         })
     }
 
-    fn subagent_mut(&mut self, id: &str) -> Option<&mut SubagentInfo> {
+    fn subagent_mut(&mut self, id: &str) -> Option<&mut StoredSubagentInfo> {
         self.items.iter_mut().rev().find_map(|item| match item {
             Item::Subagent(info) if info.id == id => Some(info),
             _ => None,
@@ -2800,6 +2831,42 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("OLD_DIFF_SENTINEL"));
         assert!(rendered.contains("NEW_DIFF_SENTINEL"));
+    }
+
+    #[test]
+    fn large_compacted_and_subagent_summaries_are_compressed() {
+        let compacted = "compaction context repeated\n".repeat(180);
+        let agent_summary = "subagent result repeated\n".repeat(180);
+        let transcript = replay(&[
+            AgentEvent::Compacted {
+                summary: compacted.clone(),
+                before_tokens: Some(1000),
+                after_tokens: Some(100),
+            },
+            AgentEvent::SubagentUpdate(hl_core::SubagentInfo {
+                id: "agent".into(),
+                title: "investigate".into(),
+                kind: "explorer".into(),
+                status: hl_core::ToolStatus::Completed,
+                summary: agent_summary.clone(),
+            }),
+        ]);
+        let Some(Item::Compacted { summary, .. }) = transcript.items.first() else {
+            panic!("missing compaction");
+        };
+        assert!(summary.compressed_len().is_some());
+        assert_eq!(summary.text(), compacted);
+        let Some(Item::Subagent(info)) = transcript.items.get(1) else {
+            panic!("missing subagent");
+        };
+        assert!(info.summary.compressed_len().is_some());
+        assert_eq!(info.summary(), agent_summary);
+        assert!(transcript.to_markdown("Demo").contains(&compacted));
+        assert!(
+            transcript
+                .to_jsonl_with_cwd("Demo", None)
+                .contains("compaction context")
+        );
     }
 
     #[test]

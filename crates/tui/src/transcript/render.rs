@@ -721,7 +721,7 @@ pub(super) fn rows(
                     };
                     plain(
                         &mut rows,
-                        &format!("── Context compacted{counts}: {summary} ──"),
+                        &format!("── Context compacted{counts}: {} ──", summary.text()),
                         theme.fg(Role::TextMuted),
                         width,
                     );
@@ -1084,9 +1084,9 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                 Line::styled(format!("    {mark} {}", item.content), theme.fg(role))
             }));
         }
-        Item::Subagent(agent) if !agent.summary.is_empty() => {
+        Item::Subagent(agent) if agent.summary_len() > 0 => {
             body.push(Line::styled(
-                format!("    {}", agent.summary),
+                format!("    {}", agent.summary()),
                 theme.fg(Role::Text),
             ));
         }

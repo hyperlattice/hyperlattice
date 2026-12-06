@@ -163,13 +163,16 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                         false,
                     )
                 }
-                Item::Compacted { summary, .. } => (
-                    NodeKind::Compacted,
-                    format!("compacted: {}", first_line(summary, 46)),
-                    summary.clone(),
-                    false,
-                    false,
-                ),
+                Item::Compacted { summary, .. } => {
+                    let summary = summary.text();
+                    (
+                        NodeKind::Compacted,
+                        format!("compacted: {}", first_line(&summary, 46)),
+                        summary.into_owned(),
+                        false,
+                        false,
+                    )
+                }
                 _ => continue,
             };
             if !is_user && state.folded_turns.contains(&current_turn) {
