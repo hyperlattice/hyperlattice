@@ -204,10 +204,11 @@ fn cursor_restore_sequence() -> &'static [u8] {
 }
 
 fn sync_mouse_capture(snapshot: &Snapshot, enabled: &mut bool) -> Result<()> {
-    let needed = snapshot
-        .panes
-        .iter()
-        .any(|pane| pane.mouse_mode != vt100::MouseProtocolMode::None && !pane.rect.is_empty());
+    let needed = snapshot.panes.iter().any(|pane| {
+        pane.status == crate::model::PaneStatus::Running
+            && pane.mouse_mode != vt100::MouseProtocolMode::None
+            && !pane.rect.is_empty()
+    });
     if needed != *enabled {
         if needed {
             execute!(std::io::stdout(), EnableMouseCapture)?;
