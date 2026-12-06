@@ -205,3 +205,67 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn semantic_command_marks_publish_pane_events() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("marks".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: true,
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"printf '\\033]133;A\\007\\033]133;D;17\\007'\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_prompt = false;
+    let mut saw_exit = false;
+    while !(saw_prompt && saw_exit) {
+        assert!(Instant::now() < deadline, "missing command mark events");
+        let event = tokio::time::timeout(Duration::from_millis(250), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind != "pane_command_mark" {
+            continue;
+        }
+        match event.data.get("mark").and_then(|value| value.as_str()) {
+            Some("A") => saw_prompt = true,
+            Some("D") => {
+                assert_eq!(
+                    event
+                        .data
+                        .get("exit_status")
+                        .and_then(|value| value.as_i64()),
+                    Some(17)
+                );
+                saw_exit = true;
+            }
+            _ => {}
+        }
+    }
+}

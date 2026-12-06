@@ -180,6 +180,7 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    marks: Vec<(u8, Option<i64>)>,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -210,6 +211,22 @@ impl vt100::Callbacks for PaneCallbacks {
 
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if params.len() < 2 || params[0] != b"133" || params[1].len() != 1 {
+            return;
+        }
+        let mark = params[1][0];
+        if !matches!(mark, b'A' | b'B' | b'C' | b'D') {
+            return;
+        }
+        let exit_status = (mark == b'D')
+            .then(|| params.get(2))
+            .flatten()
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse::<i64>().ok());
+        self.marks.push((mark, exit_status));
     }
 }
 
@@ -695,7 +712,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title, resize, marks) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -703,10 +720,11 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                let marks = std::mem::take(&mut callbacks.marks);
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                (replies, title, resize, marks)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -725,6 +743,18 @@ fn spawn_process(
                     None,
                     Some(&pane_for_read),
                     serde_json::json!({"title": String::from_utf8_lossy(&title)}),
+                );
+            }
+            for (mark, exit_status) in marks {
+                state_for_read.event_for(
+                    "pane_command_mark",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    serde_json::json!({
+                        "mark": (mark as char).to_string(),
+                        "exit_status": exit_status,
+                    }),
                 );
             }
         }
