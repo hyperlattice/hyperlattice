@@ -52,6 +52,7 @@ pub struct Prefs {
     pub palette_recent: Vec<CommandUse>,
     pub templates: Vec<Template>,
     pub session_tags: BTreeMap<SessionId, Vec<String>>,
+    pub session_notes: BTreeMap<SessionId, String>,
 }
 
 impl Default for Prefs {
@@ -78,6 +79,7 @@ impl Default for Prefs {
             palette_recent: Vec::new(),
             templates: Vec::new(),
             session_tags: BTreeMap::new(),
+            session_notes: BTreeMap::new(),
         }
     }
 }
@@ -172,6 +174,10 @@ mod tests {
             session_tags: BTreeMap::from([(
                 SessionId::from_u128(11),
                 vec!["bug".into(), "urgent".into()],
+            )]),
+            session_notes: BTreeMap::from([(
+                SessionId::from_u128(11),
+                "investigate billing regression".into(),
             )]),
         };
         prefs.save(&path).unwrap();
