@@ -69,7 +69,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
-        sync_mouse_capture(&snapshot, &mut mouse_capture)?;
+        sync_mouse_capture(&snapshot, &mut mouse_capture, false)?;
         sync_focus_change(&client, latest.as_ref(), &snapshot, host_focused).await?;
         draw(&snapshot)?;
         latest = Some(snapshot);
@@ -87,12 +87,10 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
-                        sync_mouse_capture(&snapshot, &mut mouse_capture)?;
+                        sync_mouse_capture(&snapshot, &mut mouse_capture, scrollback.is_some())?;
                         sync_focus_change(&client, latest.as_ref(), &snapshot, host_focused).await?;
                         if scrollback.is_none() {
                             draw(&snapshot)?;
-                        } else if !mouse_capture {
-                            execute!(std::io::stdout(), event::EnableMouseCapture)?;
                         }
                         latest = Some(snapshot);
                     }
@@ -115,10 +113,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                                         && key.modifiers == KeyModifiers::CONTROL))
                             {
                                 scrollback = None;
-                                if !mouse_capture {
-                                    execute!(std::io::stdout(), event::DisableMouseCapture)?;
-                                }
                                 if let Some(snapshot) = latest.as_ref() {
+                                    sync_mouse_capture(snapshot, &mut mouse_capture, false)?;
                                     draw(snapshot)?;
                                 }
                             } else if let Some(view) = scrollback.as_mut()
@@ -132,6 +128,10 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             prefix = false;
                             if handle_prefix(&client, session, key, &latest, workspace_rows, &mut scrollback).await? {
                                 break;
+                            }
+                            if scrollback.is_some() && !mouse_capture {
+                                execute!(std::io::stdout(), event::EnableMouseCapture)?;
+                                mouse_capture = true;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
                             prefix = true;
@@ -301,11 +301,12 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     bytes
 }
 
-fn sync_mouse_capture(snapshot: &Snapshot, enabled: &mut bool) -> Result<()> {
-    let needed = snapshot
-        .panes
-        .iter()
-        .any(|pane| !pane.rect.is_empty() && pane.mouse_mode != vt100::MouseProtocolMode::None);
+fn sync_mouse_capture(snapshot: &Snapshot, enabled: &mut bool, viewer_open: bool) -> Result<()> {
+    let needed = viewer_open
+        || snapshot
+            .panes
+            .iter()
+            .any(|pane| !pane.rect.is_empty() && pane.mouse_mode != vt100::MouseProtocolMode::None);
     if needed == *enabled {
         return Ok(());
     }
