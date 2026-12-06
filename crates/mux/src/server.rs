@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -232,6 +232,7 @@ struct PaneHandle {
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    input_locked: AtomicBool,
     dirty: Arc<AtomicU64>,
 }
 
@@ -250,10 +251,14 @@ impl PaneHandle {
             cwd: self.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
+            input_locked: self.input_locked.load(Ordering::Relaxed),
         }
     }
 
     fn write_input(&self, bytes: &[u8]) -> Result<()> {
+        if self.input_locked.load(Ordering::Relaxed) {
+            bail!("pane {} input is locked", self.id);
+        }
         let input = self.input.lock().unwrap().clone();
         let Some(input) = input else {
             bail!("pane {} is closed", self.id);
@@ -524,6 +529,27 @@ async fn handle_request(
             close_window(&state, &target, session)?;
             Ok(Response::Done)
         }
+        Request::SetPaneInputLock {
+            pane,
+            session,
+            locked,
+        } => {
+            let pane = resolve_pane(&state, pane.as_deref(), session.as_deref())?;
+            pane.input_locked.store(locked, Ordering::Relaxed);
+            pane.dirty.fetch_add(1, Ordering::Relaxed);
+            state.event_for(
+                if locked {
+                    "pane_input_locked"
+                } else {
+                    "pane_input_unlocked"
+                },
+                Some(&pane.session),
+                None,
+                Some(&pane.id),
+                serde_json::Value::Null,
+            );
+            Ok(Response::Done)
+        }
         Request::Input {
             pane,
             session,
@@ -679,6 +705,7 @@ fn spawn_process(
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
+        input_locked: AtomicBool::new(false),
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);

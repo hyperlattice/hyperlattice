@@ -106,6 +106,11 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    SetPaneInputLock {
+        pane: Option<String>,
+        session: Option<String>,
+        locked: bool,
+    },
     Input {
         pane: String,
         session: Option<String>,

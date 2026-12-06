@@ -297,6 +297,16 @@ pub enum PaneCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    Lock {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
+    Unlock {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -849,7 +859,7 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             if json {
                 println!("{}", serde_json::to_string_pretty(&panes)?);
             } else {
-                println!("ID\tLABEL\tSTATUS\tSIZE\tWINDOW");
+                println!("ID\tLABEL\tSTATUS\tINPUT\tSIZE\tWINDOW");
                 for pane in panes {
                     println!(
                         "{}\t{}\t{}\t{}x{}\t{}",
@@ -889,6 +899,10 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 );
                 println!("label: {}", pane.label.unwrap_or_else(|| "-".into()));
                 println!("status: {}", status_text(&pane.status));
+                println!(
+                    "input: {}",
+                    if pane.input_locked { "locked" } else { "open" }
+                );
                 println!("size: {}x{}", pane.cols, pane.rows);
                 println!("output-bytes: {}", pane.output_bytes);
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
@@ -899,6 +913,24 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
         PaneCommand::Close { targets, session } => {
             client
                 .request(Request::ClosePanes { targets, session })
+                .await?;
+        }
+        PaneCommand::Lock { target, session } => {
+            client
+                .request(Request::SetPaneInputLock {
+                    pane: target,
+                    session,
+                    locked: true,
+                })
+                .await?;
+        }
+        PaneCommand::Unlock { target, session } => {
+            client
+                .request(Request::SetPaneInputLock {
+                    pane: target,
+                    session,
+                    locked: false,
+                })
                 .await?;
         }
     }

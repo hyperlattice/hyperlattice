@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
@@ -204,4 +205,55 @@ async fn wait_reports_command_exit_status() {
     };
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
+}
+
+#[tokio::test]
+async fn pane_input_lock_rejects_input_until_unlocked() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.clone()),
+            session: None,
+            locked: true,
+        })
+        .await
+        .unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(b"echo locked\n");
+    let error = client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: None,
+            data_base64: encoded.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("input is locked"));
+    client
+        .request(Request::SetPaneInputLock {
+            pane: Some(pane.clone()),
+            session: None,
+            locked: false,
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Input {
+            pane,
+            session: None,
+            data_base64: encoded,
+        })
+        .await
+        .unwrap();
 }
