@@ -1401,7 +1401,10 @@ async fn run_cli(args: Args) -> Result<()> {
                         }
                         accounts::AccountInspection::SignedOut => {}
                         accounts::AccountInspection::Unavailable(
-                            "Codex CLI not found" | "Claude CLI not found" | "Devin CLI not found",
+                            "Codex CLI not found"
+                            | "Claude CLI not found"
+                            | "Devin CLI not found"
+                            | "Cursor CLI not found",
                         ) => {}
                         accounts::AccountInspection::Unavailable(_) => rows.push((index, account)),
                     }
@@ -1755,9 +1758,9 @@ async fn run_cli(args: Args) -> Result<()> {
                 .collect();
             let deadline = Instant::now() + Duration::from_secs(30);
             let collect_spend = include_spend
-                && accounts
-                    .iter()
-                    .any(|account| account.provider != ProviderId::Devin);
+                && accounts.iter().any(|account| {
+                    !matches!(account.provider, ProviderId::Devin | ProviderId::Cursor)
+                });
             let spend_deadline = Instant::now() + Duration::from_secs(10);
             let mut spend_complete = !collect_spend;
             let mut token_spend = std::collections::HashMap::new();
@@ -3497,7 +3500,7 @@ async fn run_cli_login(
         Some(provider)
     } else {
         bail!(
-            "Unknown account or provider \"{target}\". Pass a provider (claude, codex, devin) or an existing slug (e.g. codex-alt)."
+            "Unknown account or provider \"{target}\". Pass a provider (claude, codex, cursor, devin) or an existing slug (e.g. codex-alt)."
         );
     };
     let key = if method == LoginMethod::Token {
@@ -3520,7 +3523,7 @@ async fn run_cli_login(
         profiles.add(provider, label, checked_folder)?
     } else {
         bail!(
-            "Unknown account or provider \"{target}\". Pass a provider (claude, codex, devin) or an existing slug (e.g. codex-alt)."
+            "Unknown account or provider \"{target}\". Pass a provider (claude, codex, cursor, devin) or an existing slug (e.g. codex-alt)."
         );
     };
     let display = format!("{} {}", record.provider.name(), record.label);
@@ -3553,6 +3556,14 @@ async fn run_cli_login(
         }
         LoginMethod::Terminal if record.provider == ProviderId::Claude => {
             run_claude_cli_login(&profiles, &record, true)?;
+            println!("Connected {display}.");
+        }
+        LoginMethod::Browser if record.provider == ProviderId::Cursor => {
+            run_cursor_cli_login(false)?;
+            println!("Connected {display}.");
+        }
+        LoginMethod::Terminal if record.provider == ProviderId::Cursor => {
+            run_cursor_cli_login(true)?;
             println!("Connected {display}.");
         }
         LoginMethod::Browser => {
@@ -3598,6 +3609,58 @@ fn run_claude_cli_login(
         bail!("Claude sign-in did not finish");
     }
     Ok(())
+}
+
+fn run_cursor_cli_login(no_open_browser: bool) -> Result<()> {
+    let search_path = hl_engine::process::path_with_user_bins();
+    let dirs: Vec<PathBuf> = search_path
+        .as_ref()
+        .cloned()
+        .or_else(|| std::env::var_os("PATH"))
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    let mut last_not_found = None;
+    for program in ProviderId::Cursor.cli_binaries() {
+        let mut candidates = Vec::new();
+        if cfg!(windows) {
+            for dir in &dirs {
+                for ext in ["exe", "cmd", "bat"] {
+                    let path = dir.join(format!("{program}.{ext}"));
+                    if path.is_file() {
+                        candidates.push(path);
+                        break;
+                    }
+                }
+            }
+        }
+        candidates.push(PathBuf::from(program));
+        for candidate in candidates {
+            let mut command = std::process::Command::new(&candidate);
+            command.arg("login");
+            if let Some(path) = &search_path {
+                command.env("PATH", path);
+            }
+            if no_open_browser {
+                command.env("NO_OPEN_BROWSER", "1");
+            }
+            match command.status() {
+                Ok(status) => {
+                    if !status.success() {
+                        bail!("Cursor sign-in did not finish");
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    last_not_found = Some(error);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    if let Some(error) = last_not_found {
+        return Err(error.into());
+    }
+    bail!("Cursor CLI not found")
 }
 
 #[cfg(test)]

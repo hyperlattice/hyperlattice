@@ -4207,7 +4207,9 @@ fn account_picker_items(state: &AppState) -> Vec<picker::Item> {
             picker::Item::new(account.id.to_string(), label).detail(detail)
         })
         .collect();
-    items.push(picker::Item::new("__add__", "+ Add account…").detail("Claude, Codex, or Devin"));
+    items.push(
+        picker::Item::new("__add__", "+ Add account…").detail("Claude, Codex, Cursor, or Devin"),
+    );
     items
 }
 

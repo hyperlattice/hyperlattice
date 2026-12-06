@@ -453,6 +453,7 @@ mod tests {
             codex: vec![(account(AccountSlot::CodexMain), codex_home)],
             claude: vec![(account(AccountSlot::ClaudeMain), claude_home)],
             devin: None,
+            cursor: None,
         };
         assert_eq!(AccountSlot::ClaudeMain.provider(), ProviderId::Claude);
         let mut ledger = Ledger::default();
@@ -513,6 +514,7 @@ mod tests {
             codex: vec![(account(AccountSlot::CodexMain), codex_home)],
             claude: Vec::new(),
             devin: None,
+            cursor: None,
         };
         let cache = home.path().join("token-spend.json");
         let mut ledger = Ledger::default();
@@ -550,6 +552,7 @@ mod tests {
             codex: vec![(account(AccountSlot::CodexMain), codex_home.clone())],
             claude: Vec::new(),
             devin: None,
+            cursor: None,
         };
         let mut ledger = Ledger::default();
         let stale = codex_home.join("sessions/2025/01/01/rollout-old.jsonl");
@@ -570,6 +573,7 @@ mod tests {
             codex: vec![(account(AccountSlot::CodexMain), codex_home.clone())],
             claude: Vec::new(),
             devin: None,
+            cursor: None,
         };
         let mut ledger = Ledger::default();
         let outside = home
@@ -626,6 +630,7 @@ mod tests {
             codex: vec![(account(AccountSlot::CodexMain), codex_home)],
             claude: Vec::new(),
             devin: None,
+            cursor: None,
         };
         let mut ledger = Ledger::default();
         let spend: HashMap<_, _> = ledger.tally(&stores, now).0.into_iter().collect();

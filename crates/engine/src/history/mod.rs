@@ -1,5 +1,6 @@
 mod claude;
 mod codex;
+mod cursor;
 mod devin;
 pub mod search;
 
@@ -74,6 +75,7 @@ pub enum Source {
     Codex(PathBuf),
     Claude(PathBuf),
     Devin { db: PathBuf, id: String },
+    Cursor { db: PathBuf, id: String },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,6 +83,7 @@ pub struct Stores {
     pub codex: Vec<(AccountRef, PathBuf)>,
     pub claude: Vec<(AccountRef, PathBuf)>,
     pub devin: Option<(AccountRef, PathBuf)>,
+    pub cursor: Option<(AccountRef, PathBuf)>,
 }
 
 impl Stores {
@@ -88,6 +91,12 @@ impl Stores {
         dirs::data_dir()
             .map(|data| data.join("devin").join("cli").join("sessions.db"))
             .filter(|path| path.is_file())
+    }
+
+    pub fn default_cursor_acp_dir() -> Option<PathBuf> {
+        dirs::home_dir()
+            .map(|home| home.join(".cursor").join("acp-sessions"))
+            .filter(|path| path.is_dir())
     }
 }
 
@@ -434,6 +443,12 @@ fn scan_key(stores: &Stores) -> String {
         wal.push("-wal");
         files.push(PathBuf::from(wal));
     }
+    if let Some((account, dir)) = &stores.cursor {
+        hash.update(format!("cursor:{}:{}\n", account.id, dir.display()));
+        collect_fingerprint_tree(dir, 0, 1, &mut files, &|name| {
+            matches!(name, "meta.json" | "store.db" | "store.db-wal")
+        });
+    }
     let chunks: Vec<String> = if files.len() < 512 {
         vec![fingerprint_chunk(&files)]
     } else {
@@ -523,6 +538,9 @@ fn scan_with_cache(stores: &Stores, cache: Option<&HeaderScanCache>) -> Vec<Foun
     if let Some((account, db)) = &stores.devin {
         found.extend(devin::scan(account, db, PER_STORE));
     }
+    if let Some((account, dir)) = &stores.cursor {
+        found.extend(cursor::scan(account, dir, PER_STORE));
+    }
     found
 }
 
@@ -531,6 +549,7 @@ pub fn load(source: &Source) -> Result<Vec<AgentEvent>, String> {
         Source::Codex(path) => codex::load(path)?,
         Source::Claude(path) => claude::load(path)?,
         Source::Devin { db, id } => devin::load(db, id)?,
+        Source::Cursor { db, id } => cursor::load(db, id)?,
     };
     Ok(builder.finish())
 }
@@ -540,6 +559,7 @@ pub fn load_without_tool_outputs(source: &Source) -> Result<Vec<AgentEvent>, Str
         Source::Codex(path) => codex::load_light(path)?,
         Source::Claude(path) => claude::load_light(path)?,
         Source::Devin { db, id } => devin::load(db, id)?,
+        Source::Cursor { db, id } => cursor::load(db, id)?,
     };
     Ok(builder.finish())
 }
@@ -551,6 +571,7 @@ pub fn load_complete(source: &Source, tool_content: bool) -> Result<Vec<AgentEve
         (Source::Claude(path), true) => claude::load_complete(path)?,
         (Source::Claude(path), false) => claude::load_light_complete(path)?,
         (Source::Devin { db, id }, _) => devin::load(db, id)?,
+        (Source::Cursor { db, id }, _) => cursor::load(db, id)?,
     };
     Ok(builder.finish_unbounded())
 }
@@ -587,7 +608,7 @@ pub fn cached_events_fresh(source: &Source, cache_dir: &Path, tool_content: bool
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } => return false,
+        Source::Devin { .. } | Source::Cursor { .. } => return false,
     };
     let Some(fingerprint) = FileFingerprint::at(path) else {
         return false;
@@ -633,7 +654,7 @@ fn load_cached_inner(
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } => return load_events(),
+        Source::Devin { .. } | Source::Cursor { .. } => return load_events(),
     };
     let Some(fingerprint) = FileFingerprint::at(path) else {
         return load_events();
@@ -895,7 +916,7 @@ pub fn count_matches_cached(
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
-        Source::Devin { .. } => {
+        Source::Devin { .. } | Source::Cursor { .. } => {
             return Ok(direct_count(load_complete(source, true)?));
         }
     };
@@ -932,7 +953,7 @@ pub fn count_matches_cached(
 pub fn turn_ids(source: &Source) -> Result<(Vec<String>, usize), String> {
     match source {
         Source::Codex(path) => codex::turn_ids(path),
-        Source::Claude(_) | Source::Devin { .. } => Ok((Vec::new(), 0)),
+        Source::Claude(_) | Source::Devin { .. } | Source::Cursor { .. } => Ok((Vec::new(), 0)),
     }
 }
 
@@ -2162,6 +2183,7 @@ mod tests {
             )],
             claude: Vec::new(),
             devin: None,
+            cursor: None,
         };
         let found = scan(&stores);
         assert_eq!(found.len(), 12);
@@ -2188,6 +2210,7 @@ mod tests {
             )],
             claude: Vec::new(),
             devin: None,
+            cursor: None,
         };
         let cache = dir.path().join("cache");
         let first = scan_cached(&stores, &cache);
@@ -2231,6 +2254,7 @@ mod tests {
             )],
             claude: Vec::new(),
             devin: None,
+            cursor: None,
         };
         let cache = dir.path().join("cache");
         assert_eq!(scan_cached(&stores, &cache)[0].title, "Original name");
@@ -2265,6 +2289,7 @@ mod tests {
             )],
             claude: Vec::new(),
             devin: None,
+            cursor: None,
         };
         let found = scan(&stores);
         assert_eq!(found.len(), 1);
@@ -2281,6 +2306,7 @@ mod tests {
             codex: Vec::new(),
             claude: Vec::new(),
             devin: Some((AccountRef::from_slot(AccountSlot::DevinMain), db.clone())),
+            cursor: None,
         };
         let before = scan_key(&stores);
         std::fs::write(dir.path().join("sessions.db-wal"), "committed chat").unwrap();

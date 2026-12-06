@@ -551,5 +551,14 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             slash_commands: commands(&[("session-stats", "Show statistics for this session")]),
             ..Capabilities::default()
         },
+        ProviderId::Cursor => Capabilities {
+            images: true,
+            mentions: true,
+            mcp_status: true,
+            session_list: true,
+            modes: modes(&["agent", "plan", "ask"]),
+            permission_modes: modes(&["ask", "accept-edits", "bypass"]),
+            ..Capabilities::default()
+        },
     }
 }

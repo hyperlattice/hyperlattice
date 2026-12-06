@@ -42,6 +42,7 @@ fn main() {
         )],
         claude: Vec::new(),
         devin: None,
+        cursor: None,
     };
     let cache = root.join("token-spend.json");
     let start = Instant::now();

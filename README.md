@@ -1,6 +1,6 @@
 # Hyperlattice
 
-Hyperlattice is a terminal hub for coding agents. It lists your real Codex, Claude Code and Devin chats in one sidebar, shows each chat's history, and tracks usage for every signed-in account, including Alt accounts.
+Hyperlattice is a terminal hub for coding agents. It lists your real Codex, Claude Code, Devin and Cursor chats in one sidebar, shows each chat's history, and tracks usage for every signed-in account, including Alt accounts.
 
 When you send a message, Hyperlattice runs that account's agent in the background and streams the reply into the chat. Type `/cli` to open the chat in the agent's own CLI instead. When you exit the CLI, you come back and the chat shows the new turns.
 
@@ -42,7 +42,7 @@ cargo run -p hyperlattice
 
 Hyperlattice opens a new chat in the folder you start it from. If that folder is a system folder, such as `C:\Windows\System32` or a drive root, it opens your home folder instead and says so.
 
-On a new machine, Hyperlattice starts the setup wizard when no signed-in agent account is found. It shows where Hyperlattice keeps its per-user config and data, checks the Codex, Claude Code and Devin CLIs, prints the right install command for your operating system, and can start the official sign-in flow for your first account.
+On a new machine, Hyperlattice starts the setup wizard when no signed-in agent account is found. It shows where Hyperlattice keeps its per-user config and data, checks the Codex, Claude Code, Devin and Cursor CLIs, prints the right install command for your operating system, and can start the official sign-in flow for your first account.
 
 ```sh
 hyperlattice setup
@@ -65,6 +65,7 @@ Hyperlattice imports the 200 most recent chats from each store:
 | Codex | `sessions/` in each account's Codex home, such as `~/.codex` and `~/.codex-alt` |
 | Claude Code | `~/.claude/projects` |
 | Devin | `sessions.db` in the Devin CLI data folder |
+| Cursor | `~/.cursor/acp-sessions` |
 
 `hyperlattice --engine fake` runs the demo engine with sample chats instead.
 
@@ -251,7 +252,7 @@ hyperlattice delete @last
 
 ## Connect usage accounts
 
-Hyperlattice has five built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt and Claude Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir`, `--home`, `HYPERLATTICE_DATA_DIR` or `HYPERLATTICE_HOME` starts with separate profiles.
+Hyperlattice has six built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt, Claude Main and Cursor Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir`, `--home`, `HYPERLATTICE_DATA_DIR` or `HYPERLATTICE_HOME` starts with separate profiles.
 
 Type `/accounts`, press `Ctrl+U`, or click the usage meter to open **Accounts & usage**. To connect a signed-out slot, choose **+ Add account**. Signed-out slots are listed at the top as "Sign in to …". Choose one of these ways to connect:
 

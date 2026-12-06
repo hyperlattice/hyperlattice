@@ -64,6 +64,7 @@ roles! {
     BadgeCodex => "badge.codex",
     BadgeClaude => "badge.claude",
     BadgeDevin => "badge.devin",
+    BadgeCursor => "badge.cursor",
     MessageUser => "message.user",
     MessageUserBg => "message.user.bg",
     MessageAssistant => "message.assistant",

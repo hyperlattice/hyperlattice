@@ -308,6 +308,25 @@ async fn connect_and_initialize(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    if let Some(method_id) = spec.acp_auth_method {
+        let advertised = init_res
+            .get("authMethods")
+            .and_then(Value::as_array)
+            .map(|methods| {
+                methods
+                    .iter()
+                    .any(|method| method.get("id").and_then(Value::as_str) == Some(method_id))
+            });
+        if advertised != Some(false) {
+            client
+                .request_blocking("authenticate", json!({ "methodId": method_id }), true)
+                .await?
+                .map_err(|error| {
+                    format_rpc_error(&format!("{} authenticate failed", spec.label), &error)
+                })?;
+        }
+    }
+
     let cwd_path = if spec.cwd.is_dir() {
         spec.cwd.clone()
     } else {
@@ -1757,6 +1776,7 @@ mod tests {
             fork: None,
             config: hl_core::SessionConfig::default(),
             command: Ok(crate::agent::AgentCommand::default()),
+            acp_auth_method: None,
             warm: false,
         }
     }
@@ -2679,5 +2699,158 @@ mod tests {
             }
         }
         assert!(saw_disconnected);
+    }
+
+    #[tokio::test]
+    async fn authenticates_cursor_login_before_creating_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = test_spec(dir.path().to_owned(), None);
+        spec.account = hl_core::AccountSlot::CursorMain.id();
+        spec.label = "Cursor";
+        spec.acp_auth_method = Some("cursor_login");
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
+            let init = peer.read().await;
+            assert_eq!(init["method"], "initialize");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "authMethods": [{ "id": "cursor_login", "name": "Cursor Login" }],
+                    "agentCapabilities": { "loadSession": true }
+                }
+            }))
+            .await;
+
+            let auth = peer.read().await;
+            assert_eq!(auth["method"], "authenticate");
+            assert_eq!(auth["params"]["methodId"], "cursor_login");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": auth["id"],
+                "result": {}
+            }))
+            .await;
+
+            let created = peer.read().await;
+            assert_eq!(created["method"], "session/new");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": created["id"],
+                "result": { "sessionId": "cursor-sess-1" }
+            }))
+            .await;
+
+            let prompt = peer.read().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "hello from cursor" }
+                    }
+                }
+            }))
+            .await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn" }
+            }))
+            .await;
+        });
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
+        let handle = spawn_session(spec, connector, events_tx, notices_tx);
+        handle
+            .send(SessionControl::Prompt {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        let mut reply = String::new();
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                EngineEvent::Agent {
+                    event: AgentEvent::TextDelta(text),
+                    ..
+                } => reply.push_str(&text),
+                EngineEvent::SessionStatus {
+                    status: SessionStatus::Idle | SessionStatus::Failed,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(reply, "hello from cursor");
+    }
+
+    #[tokio::test]
+    async fn fails_session_when_cursor_authenticate_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = test_spec(dir.path().to_owned(), None);
+        spec.account = hl_core::AccountSlot::CursorMain.id();
+        spec.label = "Cursor";
+        spec.acp_auth_method = Some("cursor_login");
+        let connector = mock_connector(Vec::new(), |_, mut peer| async move {
+            let init = peer.read().await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "authMethods": [{ "id": "cursor_login" }]
+                }
+            }))
+            .await;
+            let auth = peer.read().await;
+            assert_eq!(auth["method"], "authenticate");
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": auth["id"],
+                "error": { "code": -32000, "message": "Authentication required" }
+            }))
+            .await;
+        });
+
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
+        let handle = spawn_session(spec, connector, events_tx, notices_tx);
+        handle
+            .send(SessionControl::Prompt {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+
+        let mut error_message = None;
+        let mut failed = false;
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                EngineEvent::Agent {
+                    event: AgentEvent::Error(err),
+                    ..
+                } => error_message = Some(err.message),
+                EngineEvent::SessionStatus {
+                    status: SessionStatus::Failed,
+                    ..
+                } => {
+                    failed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(failed);
+        assert!(
+            error_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Cursor authenticate failed")
+                    && msg.contains("Authentication required"))
+        );
     }
 }

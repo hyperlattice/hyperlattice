@@ -29,6 +29,7 @@
 "badge.codex" = "#086474"
 "badge.claude" = "#8b4f24"
 "badge.devin" = "#703286"
+"badge.cursor" = "#1f6f54"
 "message.user" = "#172033"
 "message.user.bg" = "#e9edf2"
 "message.assistant" = "#202735"

@@ -166,7 +166,7 @@ pub(super) fn rows(model: &Model, theme: &Theme, width: usize) -> Vec<Row> {
             Line::from(vec![
                 Span::styled("+ Add account", theme.fg(Role::Accent)),
                 Span::styled(
-                    "   ·   sign in to another Codex, Claude or Devin account",
+                    "   ·   sign in to another Codex, Claude, Devin or Cursor account",
                     theme.fg(Role::TextFaint),
                 ),
             ]),

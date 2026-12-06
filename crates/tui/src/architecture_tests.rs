@@ -160,6 +160,7 @@ fn session_ui_does_not_branch_on_provider_variants() {
         &[
             "ProviderId::Claude",
             "ProviderId::Codex",
+            "ProviderId::Cursor",
             "ProviderId::Devin",
         ],
         &["main.rs", "setup.rs"],

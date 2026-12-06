@@ -45,12 +45,13 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
         "codex",
         "claude",
         "devin",
+        "cursor",
         "git",
         "gh",
         "npx",
         "claude-agent-acp",
     ]);
-    let support = checked.split_off(3);
+    let support = checked.split_off(4);
     let tools = checked;
     let sign_ins: Vec<bool> = std::thread::scope(|scope| {
         let jobs: Vec<_> = records
@@ -75,6 +76,7 @@ pub fn collect(paths: &Paths, adopt: bool) -> SetupReport {
         AccountSlot::CodexMain.id(),
         AccountSlot::ClaudeMain.id(),
         AccountSlot::DevinMain.id(),
+        AccountSlot::CursorMain.id(),
     ];
     let accounts = records
         .into_iter()
@@ -347,6 +349,11 @@ fn install_agent(name: &str) -> Result<(), String> {
             "https://static.devin.ai/cli/setup.ps1",
             "bash",
         ),
+        "cursor" => install_script(
+            "https://cursor.com/install",
+            "https://cursor.com/install?win32=true",
+            "bash",
+        ),
         _ => return Err("unknown agent CLI".into()),
     }
     .map_err(|error| error.to_string())?;
@@ -355,7 +362,7 @@ fn install_agent(name: &str) -> Result<(), String> {
     if !output.status.success() {
         return Err(format!("the installer exited with {}", output.status));
     }
-    if find_executable(name).is_some() {
+    if find_tool_executable(name).is_some() {
         Ok(())
     } else {
         Err("the installer finished, but the CLI is still not on PATH".into())
@@ -385,7 +392,7 @@ fn install_script(
 ) -> io::Result<std::process::Output> {
     Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
-        .arg(format!("irm {windows} | iex"))
+        .arg(format!("irm '{windows}' | iex"))
         .env("CI", "1")
         .env("CODEX_NON_INTERACTIVE", "1")
         .stdin(std::process::Stdio::null())
@@ -406,7 +413,9 @@ fn strict_result(report: &SetupReport, strict: bool) -> io::Result<()> {
     let ready = report.accounts.iter().any(|account| {
         account.signed_in
             && match account.provider {
-                ProviderId::Codex | ProviderId::Devin => found(account.provider.slug()),
+                ProviderId::Codex | ProviderId::Devin | ProviderId::Cursor => {
+                    found(account.provider.slug())
+                }
                 ProviderId::Claude => found("claude-agent-acp") || found("npx"),
             }
     });
@@ -433,8 +442,15 @@ fn check_tools(names: &[&'static str]) -> Vec<ToolCheck> {
     })
 }
 
+fn find_tool_executable(name: &str) -> Option<PathBuf> {
+    if name == "cursor" {
+        return find_executable("cursor-agent").or_else(|| find_executable("agent"));
+    }
+    find_executable(name)
+}
+
 fn tool(name: &'static str) -> ToolCheck {
-    let Some(path) = find_executable(name) else {
+    let Some(path) = find_tool_executable(name) else {
         return ToolCheck {
             name,
             found: false,
@@ -561,6 +577,22 @@ fn cli_signed_in(provider: ProviderId, path: &std::path::Path) -> bool {
                     })
                     .is_some_and(|status| status["loggedIn"].as_bool() == Some(true))
         }
+        ProviderId::Cursor => {
+            std::env::var_os("CURSOR_API_KEY").is_some_and(|key| !key.is_empty())
+                || std::env::var_os("CURSOR_AUTH_TOKEN").is_some_and(|key| !key.is_empty())
+                || command_output(path, &["status", "--format", "json"]).is_some_and(|output| {
+                    if let Ok(status) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                    {
+                        status["isAuthenticated"].as_bool() == Some(true)
+                            || status["status"]
+                                .as_str()
+                                .is_some_and(|value| value.eq_ignore_ascii_case("authenticated"))
+                    } else {
+                        let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+                        text.contains("logged in") && !text.contains("not logged in")
+                    }
+                })
+        }
         ProviderId::Devin => false,
     }
 }
@@ -571,6 +603,7 @@ fn install_hint(name: &str) -> &'static str {
             "codex" => "irm https://chatgpt.com/codex/install.ps1 | iex",
             "claude" => "irm https://claude.ai/install.ps1 | iex",
             "devin" => "irm https://static.devin.ai/cli/setup.ps1 | iex",
+            "cursor" => "irm 'https://cursor.com/install?win32=true' | iex",
             "git" => "winget install Git.Git",
             "gh" => "winget install GitHub.cli",
             "npx" => "install Node.js from https://nodejs.org/",
@@ -581,6 +614,7 @@ fn install_hint(name: &str) -> &'static str {
             "codex" => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
             "claude" => "curl -fsSL https://claude.ai/install.sh | bash",
             "devin" => "curl -fsSL https://cli.devin.ai/install.sh | bash",
+            "cursor" => "curl -fsSL https://cursor.com/install | bash",
             "git" => "install Git with your OS package manager",
             "gh" => "install GitHub CLI from https://cli.github.com/",
             "npx" => "install Node.js from https://nodejs.org/",
@@ -594,12 +628,17 @@ fn sign_in_command(provider: ProviderId) -> Vec<&'static str> {
         ProviderId::Codex => vec!["codex", "login", "--device-auth"],
         ProviderId::Claude => vec!["claude", "auth", "login"],
         ProviderId::Devin => vec!["devin", "auth", "login"],
+        ProviderId::Cursor => vec!["agent", "login"],
     }
 }
 
 fn sign_in(provider: ProviderId) -> io::Result<()> {
     let args = sign_in_command(provider);
-    let Some(program) = find_executable(args[0]) else {
+    let Some(program) = provider
+        .cli_binaries()
+        .iter()
+        .find_map(|binary| find_executable(binary))
+    else {
         return Ok(());
     };
     println!("Running {}...", args.join(" "));
@@ -771,5 +810,27 @@ exit 0
             sign_in_command(ProviderId::Devin),
             ["devin", "auth", "login"]
         );
+        assert_eq!(sign_in_command(ProviderId::Cursor), ["agent", "login"]);
+    }
+
+    #[test]
+    fn strict_accepts_signed_in_cursor_with_cli_installed() {
+        let report = SetupReport {
+            version: "test",
+            os: "test",
+            arch: "test",
+            config: PathBuf::from("/tmp/config"),
+            data: PathBuf::from("/tmp/data"),
+            tools: vec![check("cursor", true)],
+            support: Vec::new(),
+            accounts: vec![AccountCheck {
+                provider: ProviderId::Cursor,
+                label: "Main".into(),
+                signed_in: true,
+                official_cli_sign_in: true,
+                detail: "using the existing CLI login".into(),
+            }],
+        };
+        assert!(strict_result(&report, true).is_ok());
     }
 }

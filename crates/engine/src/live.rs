@@ -64,10 +64,23 @@ fn load_options(data: &Path, capabilities: &mut HashMap<AccountId, Capabilities>
 
 fn lock_archived(data: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(data)?;
-    let file = std::fs::File::open(data)?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(std::io::Error::from)?;
-    Ok(file)
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(data)?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(std::io::Error::from)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(data.join(".archived.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
 }
 
 fn read_archived(data: &Path) -> std::io::Result<BTreeSet<String>> {
@@ -342,6 +355,15 @@ fn capabilities(provider: ProviderId) -> Capabilities {
             modes: modes(&["build", "plan"]),
             permission_modes: modes(&["ask", "accept-edits"]),
             slash_commands: slash(&[("session-stats", "Show session statistics")]),
+            ..Capabilities::default()
+        },
+        ProviderId::Cursor => Capabilities {
+            images: true,
+            mentions: true,
+            mcp_status: true,
+            session_list: true,
+            modes: modes(&["agent", "plan", "ask"]),
+            permission_modes: modes(&["ask", "accept-edits", "bypass"]),
             ..Capabilities::default()
         },
     }
@@ -648,7 +670,7 @@ impl Live {
                         ));
                     }
                 }
-                ProviderId::Devin => {}
+                ProviderId::Devin | ProviderId::Cursor => {}
             }
         }
         codex.retain(|(account_ref, _)| wanted(account_ref.id));
@@ -664,10 +686,22 @@ impl Live {
         } else {
             None
         };
+        let cursor_wanted = account
+            .and_then(|id| self.provider_of(id))
+            .is_none_or(|provider| provider == ProviderId::Cursor);
+        let cursor = if self.profiles.adopt && cursor_wanted {
+            Stores::default_cursor_acp_dir().and_then(|dir| {
+                self.account_ref(AccountSlot::CursorMain.id())
+                    .map(|account_ref| (account_ref, dir))
+            })
+        } else {
+            None
+        };
         Stores {
             codex,
             claude,
             devin,
+            cursor,
         }
     }
 
@@ -1280,6 +1314,7 @@ impl Live {
                         let config = match record.provider {
                             ProviderId::Claude => self.profiles.claude_store(record.id),
                             ProviderId::Codex => self.profiles.codex_store(record.id),
+                            ProviderId::Cursor => dirs::home_dir().map(|home| home.join(".cursor")),
                             ProviderId::Devin => None,
                         };
                         (record.id, record.provider, config)
@@ -1476,7 +1511,7 @@ impl Live {
         let pending_fork = entry.fork.clone();
         let mut source = entry.source.clone();
         let provider = self.provider_of(account);
-        if provider == Some(ProviderId::Devin) {
+        if matches!(provider, Some(ProviderId::Devin | ProviderId::Cursor)) {
             return self.notice(
                 NoticeLevel::Info,
                 "This provider cannot fork chats in place yet.",
@@ -1659,7 +1694,7 @@ impl Live {
                             && query.as_deref().is_some_and(|query| {
                                 let path = match &source {
                                     Source::Codex(path) | Source::Claude(path) => Some(path),
-                                    Source::Devin { .. } => None,
+                                    Source::Devin { .. } | Source::Cursor { .. } => None,
                                 };
                                 path.and_then(|path| history::ascii_file_may_contain(path, query))
                                     == Some(false)
@@ -1902,10 +1937,11 @@ impl Live {
         warm: bool,
     ) -> Option<AgentHandle> {
         let provider = self.provider_of(account)?;
-        let (label, handshake) = match provider {
-            ProviderId::Codex => ("Codex", Duration::from_secs(60)),
-            ProviderId::Claude => ("Claude Code", Duration::from_secs(600)),
-            ProviderId::Devin => ("Devin", Duration::from_secs(60)),
+        let (label, handshake, acp_auth_method) = match provider {
+            ProviderId::Codex => ("Codex", Duration::from_secs(60), None),
+            ProviderId::Claude => ("Claude Code", Duration::from_secs(600), None),
+            ProviderId::Devin => ("Devin", Duration::from_secs(60), None),
+            ProviderId::Cursor => ("Cursor", Duration::from_secs(60), Some("cursor_login")),
         };
         let spec = LaunchSpec {
             session,
@@ -1917,13 +1953,14 @@ impl Live {
             fork,
             config: self.configs.get(&session).cloned().unwrap_or_default(),
             command: agent_command(&self.profiles, account, provider),
+            acp_auth_method,
             warm,
         };
         let connector = self.connector.clone();
         let (events, notices) = (self.events.clone(), self.agent_notices.clone());
         Some(match provider {
             ProviderId::Codex => codex_app::spawn_session(spec, connector, events, notices),
-            ProviderId::Claude | ProviderId::Devin => {
+            ProviderId::Claude | ProviderId::Devin | ProviderId::Cursor => {
                 acp::spawn_session(spec, connector, events, notices)
             }
         })
@@ -1939,6 +1976,7 @@ impl Live {
                     let account = entry.account;
                     archived = entry.meta.archived.then(|| native_id.clone());
                     if account != AccountSlot::DevinMain.id()
+                        && account != AccountSlot::CursorMain.id()
                         && let Some(record) = self.profiles.get(account)
                     {
                         self.owners.insert(native_id, record.slug.clone());
@@ -2411,7 +2449,7 @@ impl Live {
         };
         let label = self.label(account);
         match method {
-            LoginMethod::Browser if provider == ProviderId::Claude => {
+            LoginMethod::Browser if matches!(provider, ProviderId::Claude | ProviderId::Cursor) => {
                 match native_login(&self.profiles, account, false) {
                     Ok((mut launch, swap)) => {
                         launch.id = self.next_id();
@@ -2784,6 +2822,14 @@ fn read_mcp_servers(
                 }
             }
         }
+        ProviderId::Cursor => {
+            if let Some(dir) = cwd {
+                push_json_file(&dir.join(".cursor").join("mcp.json"));
+            }
+            if let Some(config) = config_dir {
+                push_json_file(&config.join("mcp.json"));
+            }
+        }
         ProviderId::Devin => {}
     }
     servers
@@ -2872,6 +2918,20 @@ fn agent_command(
                     .to_vec(),
             ));
         }
+        ProviderId::Cursor => {
+            let key = profiles.cursor_api_key(account);
+            if key.is_none() && !profiles.adopted(account) {
+                return Err("Sign in to this Cursor account before sending a message.".into());
+            }
+            if let Some(key) = key {
+                command.env.push(("CURSOR_API_KEY".into(), key));
+                command.env_remove.push("CURSOR_AUTH_TOKEN".into());
+            }
+            command
+                .programs
+                .push(("cursor-agent".into(), vec!["acp".into()]));
+            command.programs.push(("agent".into(), vec!["acp".into()]));
+        }
     }
     Ok(command)
 }
@@ -2915,6 +2975,17 @@ pub fn native_session(
                 args.extend(["--".into(), prompt.into()]);
             }
             "devin"
+        }
+        ProviderId::Cursor => {
+            if let Some(key) = profiles.cursor_api_key(account) {
+                env.push(("CURSOR_API_KEY".into(), key));
+                env_remove.push("CURSOR_AUTH_TOKEN".into());
+            }
+            if let Some(native) = native {
+                args.push(format!("--resume={native}"));
+            }
+            args.extend(prompt.map(str::to_owned));
+            accounts::cursor::resolve_cli_program()
         }
     };
     Some(NativeLaunch {
@@ -3005,6 +3076,13 @@ fn native_login(
                 "in-process".into(),
             ]);
             "devin"
+        }
+        ProviderId::Cursor => {
+            if interactive_cli {
+                env.push(("NO_OPEN_BROWSER".into(), "1".into()));
+            }
+            args.push("login".into());
+            accounts::cursor::resolve_cli_program()
         }
     };
     let display = profiles
@@ -4550,5 +4628,102 @@ command = "isolated-command"
         let servers = read_mcp_servers(ProviderId::Claude, None, Some(&config));
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "legacy");
+    }
+
+    #[test]
+    fn cursor_mcp_servers_read_project_and_user_cursor_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("repo");
+        let user_cursor = dir.path().join("home-cursor");
+        std::fs::create_dir_all(project.join(".cursor")).unwrap();
+        std::fs::create_dir_all(&user_cursor).unwrap();
+        std::fs::write(
+            project.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"proj-mcp":{"command":"node","args":["server.js"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_cursor.join("mcp.json"),
+            r#"{"mcpServers":{"user-mcp":{"url":"https://mcp.example.com"}}}"#,
+        )
+        .unwrap();
+        let servers = read_mcp_servers(ProviderId::Cursor, Some(&project), Some(&user_cursor));
+        assert_eq!(servers.len(), 2);
+        assert!(
+            servers
+                .iter()
+                .any(|server| server.name == "proj-mcp" && server.transport == "stdio")
+        );
+        assert!(
+            servers
+                .iter()
+                .any(|server| server.name == "user-mcp" && server.transport == "http")
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_agent_command_and_native_launch_handle_adopted_and_api_key_profiles() {
+        let data = tempfile::tempdir().unwrap();
+        let adopted_profiles = Profiles::load(data.path().to_owned(), true);
+        let cmd = agent_command(
+            &adopted_profiles,
+            AccountSlot::CursorMain.id(),
+            ProviderId::Cursor,
+        )
+        .unwrap();
+        assert_eq!(
+            cmd.programs,
+            vec![
+                ("cursor-agent".to_owned(), vec!["acp".to_owned()]),
+                ("agent".to_owned(), vec!["acp".to_owned()]),
+            ]
+        );
+        assert!(cmd.env.is_empty());
+
+        let mut isolated_profiles = Profiles::load(data.path().to_owned(), false);
+        let custom = isolated_profiles
+            .add(ProviderId::Cursor, "Work".into(), None)
+            .unwrap();
+        assert!(agent_command(&isolated_profiles, custom.id, ProviderId::Cursor).is_err());
+
+        accounts::save_token(&isolated_profiles, custom.id, "key_cursor_secret")
+            .await
+            .unwrap();
+        let cmd = agent_command(&isolated_profiles, custom.id, ProviderId::Cursor).unwrap();
+        assert!(
+            cmd.env
+                .iter()
+                .any(|(k, v)| k == "CURSOR_API_KEY" && v == "key_cursor_secret")
+        );
+        assert!(cmd.env_remove.iter().any(|k| k == "CURSOR_AUTH_TOKEN"));
+
+        let launch = native_session(
+            &isolated_profiles,
+            custom.id,
+            Some("chat-42"),
+            Some("explain"),
+        )
+        .unwrap();
+        assert!(matches!(launch.program.as_str(), "cursor-agent" | "agent"));
+        assert_eq!(launch.args, vec!["--resume=chat-42", "explain"]);
+        assert!(
+            launch
+                .env
+                .iter()
+                .any(|(k, v)| k == "CURSOR_API_KEY" && v == "key_cursor_secret")
+        );
+
+        let (browser_login, _) = native_login(&isolated_profiles, custom.id, false).unwrap();
+        assert_eq!(browser_login.args, vec!["login"]);
+        assert!(browser_login.env.is_empty());
+
+        let (terminal_login, _) = native_login(&isolated_profiles, custom.id, true).unwrap();
+        assert_eq!(terminal_login.args, vec!["login"]);
+        assert!(
+            terminal_login
+                .env
+                .iter()
+                .any(|(k, v)| k == "NO_OPEN_BROWSER" && v == "1")
+        );
     }
 }

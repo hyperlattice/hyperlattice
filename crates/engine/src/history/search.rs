@@ -1,4 +1,4 @@
-use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, devin};
+use super::{FileFingerprint, Found, MAX_HISTORY_LINE_BYTES, Source, claude, codex, cursor, devin};
 use chrono::{DateTime, Utc};
 use hl_core::{AgentEvent, HistorySearchHit, SessionId, ToolContent};
 use rayon::prelude::*;
@@ -217,7 +217,11 @@ fn plan<'a>(existing: Option<&'a Doc>, found: &Found) -> Plan<'a> {
         return Plan::Rebuild;
     };
     match (&found.source, &doc.revision) {
-        (Source::Devin { .. }, Revision::Activity(at)) if *at == found.updated_at => Plan::Keep,
+        (Source::Devin { .. } | Source::Cursor { .. }, Revision::Activity(at))
+            if *at == found.updated_at =>
+        {
+            Plan::Keep
+        }
         (Source::Codex(path) | Source::Claude(path), Revision::File { fingerprint, .. }) => {
             match FileFingerprint::at(path) {
                 Some(current) if current == *fingerprint => Plan::Keep,
@@ -252,6 +256,15 @@ fn build(found: &Found, stats: &mut RefreshStats) -> Doc {
         Source::Devin { db, id } => {
             let mut doc = empty_doc(found, Revision::Activity(found.updated_at));
             if let Ok(builder) = devin::load(db, id) {
+                push_events(&mut doc.committed, &builder.events);
+            }
+            doc.committed.compact();
+            doc.pending.compact();
+            doc
+        }
+        Source::Cursor { db, id } => {
+            let mut doc = empty_doc(found, Revision::Activity(found.updated_at));
+            if let Ok(builder) = cursor::load(db, id) {
                 push_events(&mut doc.committed, &builder.events);
             }
             doc.committed.compact();
@@ -366,7 +379,7 @@ fn index_line(source: &Source, line: &[u8], out: &mut Text) {
     let markers: &[&str] = match source {
         Source::Codex(_) => &["\"response_item\""],
         Source::Claude(_) => &["\"user\"", "\"assistant\""],
-        Source::Devin { .. } => return,
+        Source::Devin { .. } | Source::Cursor { .. } => return,
     };
     let Ok(line) = std::str::from_utf8(line) else {
         return;
@@ -387,7 +400,7 @@ fn index_line(source: &Source, line: &[u8], out: &mut Text) {
             };
             claude::build(std::iter::once(entry))
         }
-        Source::Devin { .. } => return,
+        Source::Devin { .. } | Source::Cursor { .. } => return,
     };
     push_events(out, &builder.finish());
 }
@@ -545,6 +558,10 @@ mod tests {
                 AccountSlot::DevinMain,
                 DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
             ),
+            Source::Cursor { .. } => (
+                AccountSlot::CursorMain,
+                DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            ),
         };
         Found {
             account: AccountRef::from_slot(slot),
@@ -605,7 +622,7 @@ mod tests {
                     updated_at: FileFingerprint::at(path).map_or(item.updated_at, |f| f.time()),
                     ..item.clone()
                 },
-                Source::Devin { .. } => item.clone(),
+                Source::Devin { .. } | Source::Cursor { .. } => item.clone(),
             })
             .collect()
     }
