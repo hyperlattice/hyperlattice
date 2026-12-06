@@ -266,6 +266,12 @@ pub struct AutomationInfo {
     pub command: Vec<String>,
     pub runs: u64,
     #[serde(default)]
+    pub success_count: u64,
+    #[serde(default)]
+    pub failure_count: u64,
+    #[serde(default)]
+    pub last_duration_ms: Option<u64>,
+    #[serde(default)]
     pub last_attempts: u32,
     pub last_exit_status: Option<i32>,
     pub last_error: Option<String>,

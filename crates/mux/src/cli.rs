@@ -937,7 +937,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             if json {
                 println!("{}", serde_json::to_string_pretty(&automations)?);
             } else {
-                println!("NAME\tID\tEVENT\tEVERY\tTIMEOUT\tRUNS\tLAST\tCOMMAND");
+                println!("NAME\tID\tEVENT\tEVERY\tTIMEOUT\tRUNS\tOK\tFAIL\tLAST\tCOMMAND");
                 for automation in automations {
                     let last = automation
                         .last_error
@@ -953,13 +953,15 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                         .map(|seconds| format!("{seconds}s"))
                         .unwrap_or_else(|| "-".into());
                     println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         automation.name,
                         automation.id,
                         automation.event,
                         every,
                         timeout,
                         automation.runs,
+                        automation.success_count,
+                        automation.failure_count,
                         last,
                         automation.command.join(" ")
                     );

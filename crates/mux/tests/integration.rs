@@ -668,6 +668,9 @@ async fn automation_retries_failed_commands() {
         if file_attempts == Some(2)
             && automation.last_attempts == 2
             && automation.last_exit_status == Some(0)
+            && automation.success_count == 1
+            && automation.failure_count == 0
+            && automation.last_duration_ms.is_some()
         {
             break;
         }

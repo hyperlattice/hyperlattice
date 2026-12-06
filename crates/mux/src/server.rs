@@ -715,6 +715,7 @@ impl ServerState {
             if let Some(pane) = event_pane {
                 command.env("HL_MUX_PANE", pane);
             }
+            let started = std::time::Instant::now();
             let mut attempts = 0;
             let result = loop {
                 attempts += 1;
@@ -745,6 +746,8 @@ impl ServerState {
             };
             if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
                 stored.last_attempts = attempts;
+                stored.last_duration_ms =
+                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
                 if let Some(capture) = &output_capture {
                     let (stdout, stderr, truncated) = capture.finish();
                     stored.last_stdout = stdout;
@@ -755,15 +758,22 @@ impl ServerState {
                     Ok(AutomationWait::Exited(status)) => {
                         stored.last_exit_status = status.code();
                         stored.last_error = None;
+                        if status.success() {
+                            stored.success_count += 1;
+                        } else {
+                            stored.failure_count += 1;
+                        }
                     }
                     Ok(AutomationWait::TimedOut) => {
                         stored.last_exit_status = None;
                         stored.last_error = automation
                             .timeout_secs
                             .map(|seconds| format!("timed out after {seconds}s"));
+                        stored.failure_count += 1;
                     }
                     Err(error) => {
                         stored.last_error = Some(error.to_string());
+                        stored.failure_count += 1;
                     }
                 }
             }
@@ -1083,6 +1093,9 @@ async fn handle_request(
                 env,
                 command,
                 runs: 0,
+                success_count: 0,
+                failure_count: 0,
+                last_duration_ms: None,
                 last_attempts: 0,
                 last_exit_status: None,
                 last_error: None,
