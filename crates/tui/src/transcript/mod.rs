@@ -104,7 +104,7 @@ fn decompress_text_bytes(bytes: &[u8], uncompressed_len: usize) -> Option<Vec<u8
 pub enum CompressedText {
     Inline(String),
     Compressed {
-        data: Arc<Vec<u8>>,
+        data: Arc<[u8]>,
         uncompressed_len: usize,
     },
 }
@@ -128,7 +128,7 @@ impl CompressedText {
         }
         compressed.shrink_to_fit();
         Self::Compressed {
-            data: Arc::new(compressed),
+            data: Arc::from(compressed.into_boxed_slice()),
             uncompressed_len: text.len(),
         }
     }
@@ -175,7 +175,7 @@ impl CompressedText {
         let mut compressed = compressed;
         compressed.shrink_to_fit();
         *self = Self::Compressed {
-            data: Arc::new(compressed),
+            data: Arc::from(compressed.into_boxed_slice()),
             uncompressed_len,
         };
     }
@@ -183,7 +183,7 @@ impl CompressedText {
     pub fn memory_bytes(&self) -> usize {
         match self {
             Self::Inline(text) => text.capacity(),
-            Self::Compressed { data, .. } => data.capacity(),
+            Self::Compressed { data, .. } => data.len(),
         }
     }
 
@@ -251,7 +251,7 @@ impl From<&str> for CompressedText {
         }
         compressed.shrink_to_fit();
         Self::Compressed {
-            data: Arc::new(compressed),
+            data: Arc::from(compressed.into_boxed_slice()),
             uncompressed_len: text.len(),
         }
     }
