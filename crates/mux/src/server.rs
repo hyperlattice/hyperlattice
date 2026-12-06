@@ -175,12 +175,47 @@ struct Window {
     zoomed: Option<PaneId>,
 }
 
+const TITLE_STACK_LIMIT: usize = 32;
+const TITLE_SLOTS: usize = 10;
+
+#[derive(Default)]
+struct TitleMemory {
+    current: Option<Vec<u8>>,
+    stack: Vec<Option<Vec<u8>>>,
+    slots: Vec<Option<Vec<u8>>>,
+}
+
+impl TitleMemory {
+    fn save(&mut self, position: u16) {
+        if position == 0 {
+            if self.stack.len() < TITLE_STACK_LIMIT {
+                self.stack.push(self.current.clone());
+            }
+        } else if usize::from(position) <= TITLE_SLOTS {
+            self.slots.resize(TITLE_SLOTS, None);
+            self.slots[usize::from(position) - 1] = self.current.clone();
+        }
+    }
+
+    fn restore(&mut self, position: u16) -> Option<Option<Vec<u8>>> {
+        let restored = if position == 0 {
+            self.stack.pop()
+        } else if usize::from(position) <= TITLE_SLOTS {
+            self.slots.get(usize::from(position) - 1).cloned()
+        } else {
+            None
+        }?;
+        self.current = restored.clone();
+        Some(restored)
+    }
+}
+
 #[derive(Default)]
 struct PaneCallbacks {
     replies: Vec<u8>,
-    title: Option<Vec<u8>>,
-    current_title: Option<Vec<u8>>,
-    title_stack: Vec<Option<Vec<u8>>>,
+    title: Option<Option<Vec<u8>>>,
+    window_title: TitleMemory,
+    icon_title: TitleMemory,
     resize: Option<(u16, u16)>,
 }
 
@@ -218,17 +253,38 @@ impl vt100::Callbacks for PaneCallbacks {
                     .extend_from_slice(format!("\x1b[9;{rows};{cols}t").as_bytes());
             } else if matches!(params, [[21]]) {
                 self.replies.extend_from_slice(b"\x1b]l");
-                if let Some(title) = &self.current_title {
+                if let Some(title) = &self.window_title.current {
                     self.replies.extend_from_slice(title);
                 }
                 self.replies.extend_from_slice(b"\x1b\\");
-            } else if matches!(params, [[22], [0..=2]]) {
-                self.title_stack.push(self.current_title.clone());
-            } else if matches!(params, [[23], [0..=2]])
-                && let Some(title) = self.title_stack.pop()
-            {
-                self.current_title = title;
-                self.title = Some(self.current_title.clone().unwrap_or_default());
+            } else if matches!(params, [[22], [0..=2]] | [[22], [0..=2], [0..=10]]) {
+                let mode = params[1][0];
+                let position = params
+                    .get(2)
+                    .and_then(|param| param.first())
+                    .copied()
+                    .unwrap_or(0);
+                if matches!(mode, 0 | 1) {
+                    self.icon_title.save(position);
+                }
+                if matches!(mode, 0 | 2) {
+                    self.window_title.save(position);
+                }
+            } else if matches!(params, [[23], [0..=2]] | [[23], [0..=2], [0..=10]]) {
+                let mode = params[1][0];
+                let position = params
+                    .get(2)
+                    .and_then(|param| param.first())
+                    .copied()
+                    .unwrap_or(0);
+                if matches!(mode, 0 | 1) {
+                    self.icon_title.restore(position);
+                }
+                if matches!(mode, 0 | 2)
+                    && let Some(title) = self.window_title.restore(position)
+                {
+                    self.title = Some(title);
+                }
             }
         } else if first.is_none()
             && second.is_none()
@@ -245,9 +301,13 @@ impl vt100::Callbacks for PaneCallbacks {
         }
     }
 
+    fn set_window_icon_name(&mut self, _: &mut vt100::Screen, icon_name: &[u8]) {
+        self.icon_title.current = Some(icon_name.to_vec());
+    }
+
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        self.current_title = Some(title.to_vec());
-        self.title = Some(title.to_vec());
+        self.window_title.current = Some(title.to_vec());
+        self.title = Some(Some(title.to_vec()));
     }
 
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
@@ -745,8 +805,10 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
-                if let Some(title_bytes) = &title {
-                    core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
+                if let Some(title_update) = &title {
+                    core.title = title_update
+                        .as_ref()
+                        .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
                 }
                 (replies, title, resize)
             };
@@ -766,7 +828,7 @@ fn spawn_process(
                     Some(&session_for_read),
                     None,
                     Some(&pane_for_read),
-                    serde_json::json!({"title": String::from_utf8_lossy(&title)}),
+                    serde_json::json!({"title": title.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned())}),
                 );
             }
         }
@@ -1947,7 +2009,7 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
 
 #[cfg(test)]
 mod tests {
-    use super::PaneCallbacks;
+    use super::{PaneCallbacks, TITLE_STACK_LIMIT};
 
     #[test]
     fn device_attribute_queries_receive_replies() {
@@ -2000,6 +2062,44 @@ mod tests {
     fn window_titles_can_be_pushed_and_restored() {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
         parser.process(b"\x1b]0;first\x07\x1b[22;2t\x1b]0;second\x07\x1b[23;2t");
-        assert_eq!(parser.callbacks().title, b"first".to_vec().into());
+        assert_eq!(parser.callbacks().title, Some(Some(b"first".to_vec())));
+    }
+
+    #[test]
+    fn window_titles_support_terminfo_stack_parameters() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]0;first\x07\x1b[22;2;0t\x1b]0;second\x07\x1b[23;2;0t");
+        assert_eq!(parser.callbacks().title, Some(Some(b"first".to_vec())));
+    }
+
+    #[test]
+    fn icon_title_restore_does_not_replace_the_window_title() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(
+            b"\x1b]2;first window\x07\x1b]1;first icon\x07\x1b[22;1t\x1b]1;second icon\x07\x1b]2;second window\x07\x1b[23;1t",
+        );
+        assert_eq!(
+            parser.callbacks().title,
+            Some(Some(b"second window".to_vec()))
+        );
+    }
+
+    #[test]
+    fn unset_window_titles_restore_as_unset() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[22;2t\x1b]0;temporary\x07\x1b[23;2t");
+        assert_eq!(parser.callbacks().title, Some(None));
+    }
+
+    #[test]
+    fn window_title_save_stack_is_bounded() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        for _ in 0..TITLE_STACK_LIMIT + 8 {
+            parser.process(b"\x1b[22;2t");
+        }
+        assert_eq!(
+            parser.callbacks().window_title.stack.len(),
+            TITLE_STACK_LIMIT
+        );
     }
 }
