@@ -1851,7 +1851,11 @@ fn subscribe_events(
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
         loop {
-            match events.recv().await {
+            let event = tokio::select! {
+                () = outgoing.closed() => break,
+                event = events.recv() => event,
+            };
+            match event {
                 Ok(event) => {
                     if !all && event.kind.starts_with("client_") {
                         continue;

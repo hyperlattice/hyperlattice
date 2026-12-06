@@ -366,7 +366,7 @@ async fn terminal_notifications_emit_mux_events() {
     client
         .input(
             &pane,
-            b"printf '\\e]9;build complete\\a\\e]777;notify;Build;Passed clean\\a'\n",
+            b"printf '\\e]9;4;1;25\\a\\e]9;build complete\\a\\e]777;notify;Build;Passed clean\\a'\n",
         )
         .await
         .unwrap();

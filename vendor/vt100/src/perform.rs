@@ -245,7 +245,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             [b"2", s] => {
                 self.callbacks.set_window_title(&mut self.screen, s);
             }
-            [b"9", parts @ ..] if !parts.is_empty() => {
+            [b"9", parts @ ..] if !parts.is_empty() && parts[0] != b"4" => {
                 self.callbacks.notification(&mut self.screen, b"9", parts);
             }
             [b"777", b"notify", parts @ ..] => {
