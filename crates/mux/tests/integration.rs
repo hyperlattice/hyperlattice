@@ -205,3 +205,29 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn server_metrics_count_connections_requests_and_frames() {
+    let (_temp, client) = server_client().await;
+    let Response::ServerMetrics(initial) = client.request(Request::ServerMetrics).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(initial.connections_active >= 1);
+    assert!(initial.connections_total >= 1);
+    assert!(initial.requests_total >= 1);
+    assert!(initial.frames_received_total >= 1);
+    assert!(initial.frames_sent_total >= 1);
+    assert!(initial.events_total >= 1);
+
+    client.request(Request::ServerStatus).await.unwrap();
+    let Response::ServerMetrics(later) = client.request(Request::ServerMetrics).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(later.requests_total >= initial.requests_total + 2);
+    assert!(later.frames_received_total >= initial.frames_received_total + 2);
+    assert!(later.frames_sent_total >= initial.frames_sent_total + 2);
+    assert!(later.frame_payload_bytes_received_total > initial.frame_payload_bytes_received_total);
+    assert!(later.frame_payload_bytes_sent_total > initial.frame_payload_bytes_sent_total);
+}

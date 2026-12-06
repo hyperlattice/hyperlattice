@@ -72,6 +72,7 @@ impl ResponseEnvelope {
 pub enum Request {
     Ping,
     ServerStatus,
+    ServerMetrics,
     ServerStop,
     NewSession {
         label: Option<String>,
@@ -224,6 +225,22 @@ pub struct ServerStatus {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerMetrics {
+    pub connections_active: u64,
+    pub connections_total: u64,
+    pub requests_total: u64,
+    pub request_errors_total: u64,
+    pub frames_received_total: u64,
+    pub frame_payload_bytes_received_total: u64,
+    pub frames_sent_total: u64,
+    pub frame_payload_bytes_sent_total: u64,
+    pub input_frames_total: u64,
+    pub input_bytes_total: u64,
+    pub output_bytes_total: u64,
+    pub events_total: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AttachAccept {
     pub session: SessionId,
     pub window: Option<WindowId>,
@@ -242,6 +259,7 @@ pub struct WaitResult {
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
+    ServerMetrics(ServerMetrics),
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),
@@ -281,7 +299,7 @@ impl Frame {
 
 pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> std::io::Result<()>
 where
-    W: AsyncWrite + Unpin + ?Sized,
+    W: AsyncWrite + Unpin,
 {
     write_frame_with_compression(writer, frame, false).await
 }
@@ -324,7 +342,7 @@ pub async fn write_frame_with_compression<W>(
     compression: bool,
 ) -> std::io::Result<()>
 where
-    W: AsyncWrite + Unpin + ?Sized,
+    W: AsyncWrite + Unpin,
 {
     let compress = compression
         && frame.payload.len() >= COMPRESSION_THRESHOLD
@@ -336,17 +354,15 @@ where
         None
     };
     let (kind, payload) = match compressed_payload {
-        Some(payload) => (FRAME_COMPRESSED, std::borrow::Cow::Owned(payload)),
-        None => (
-            frame.kind,
-            std::borrow::Cow::Borrowed(frame.payload.as_ref()),
-        ),
+        Some(payload) => (FRAME_COMPRESSED, Bytes::from(payload)),
+        None => (frame.kind, frame.payload.clone()),
     };
     let len = u32::try_from(payload.len() + 1)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    writer.write_all(&len.to_le_bytes()).await?;
-    writer.write_u8(kind).await?;
-    writer.write_all(&payload).await?;
+    let len = len.to_le_bytes();
+    let header = [len[0], len[1], len[2], len[3], kind];
+    let mut framed = bytes::Buf::chain(&header[..], payload);
+    writer.write_all_buf(&mut framed).await?;
     writer.flush().await
 }
 
@@ -484,5 +500,69 @@ mod tests {
         let decoded = read_frame(&mut reader).await.unwrap().unwrap();
         assert_eq!(decoded.kind, FRAME_SNAPSHOT);
         assert_eq!(decoded.payload, payload);
+    }
+    #[tokio::test]
+    async fn vectored_writers_receive_a_frame_in_one_write() {
+        #[derive(Default)]
+        struct CountingWriter {
+            data: Vec<u8>,
+            write_calls: usize,
+            vectored_calls: usize,
+        }
+
+        impl AsyncWrite for CountingWriter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.write_calls += 1;
+                self.data.extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_write_vectored(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                bufs: &[std::io::IoSlice<'_>],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.write_calls += 1;
+                self.vectored_calls += 1;
+                let mut written = 0;
+                for buf in bufs {
+                    self.data.extend_from_slice(buf);
+                    written += buf.len();
+                }
+                std::task::Poll::Ready(Ok(written))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let frame = Frame {
+            kind: FRAME_INPUT,
+            payload: Bytes::from_static(b"input"),
+        };
+        let mut writer = CountingWriter::default();
+        write_frame(&mut writer, &frame).await.unwrap();
+        assert_eq!(writer.write_calls, 1);
+        assert_eq!(writer.vectored_calls, 1);
+        assert_eq!(writer.data.len(), frame.payload.len() + 5);
     }
 }
