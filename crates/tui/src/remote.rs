@@ -662,7 +662,7 @@ pub fn agent(
     );
     let mut command = ssh_command(remote);
     command.arg(remote_command);
-    let code = run_status(&mut command, "ssh")?;
+    let code = run_status_with_timeout(&mut command, "ssh", options.timeout_seconds)?;
     if options.download_back {
         let local = options
             .local
