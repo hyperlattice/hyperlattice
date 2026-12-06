@@ -759,7 +759,7 @@ impl Drop for ShellProcess {
 
 fn retire_shell_action(shells: &mut HashMap<shell::PaneId, ShellProcess>, action: &Action) {
     let (pane, exited) = match action {
-        Action::Terminal(shell::Msg::Exited(pane)) => (*pane, true),
+        Action::Terminal(shell::Msg::Exited(pane, _)) => (*pane, true),
         Action::Terminal(shell::Msg::Drained(pane)) => (*pane, false),
         _ => return,
     };
@@ -857,8 +857,11 @@ fn open_shell(
     });
     let ended = actions.clone();
     std::thread::spawn(move || {
-        let _ = child.wait();
-        let _ = ended.send(Action::Terminal(shell::Msg::Exited(pane)));
+        let status = child
+            .wait()
+            .ok()
+            .and_then(|status| status.signal().is_none().then(|| status.exit_code()));
+        let _ = ended.send(Action::Terminal(shell::Msg::Exited(pane, status)));
     });
     Ok(ShellProcess {
         input: Some(input),
@@ -887,7 +890,7 @@ fn shell_operation(
                 None
             }
             Err(err) => {
-                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane)));
+                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
                 Some(format!("Could not start a shell: {err}"))
             }
         },
