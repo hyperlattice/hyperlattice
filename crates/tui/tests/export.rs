@@ -16,6 +16,42 @@ fn export_all(dir: &Path, output_dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn live(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn write_long_codex_transcript(dir: &Path) {
+    let day = dir.join("data/accounts/codex-main/sessions/2026/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    let mut text = String::from(
+        r#"{"type":"session_meta","payload":{"id":"long-session","cwd":"/code/api"}}
+"#,
+    );
+    for turn in 0..1300 {
+        text.push_str(&format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"user-turn-{turn:04}\"}}]}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"assistant-turn-{turn:04}\"}}]}}}}\n"
+        ));
+    }
+    std::fs::write(day.join("rollout-2026-01-01T00-00-00.jsonl"), text).unwrap();
+}
+
+fn assert_complete_jsonl_transcript(content: &str) {
+    for needle in ["user-turn-0005", "user-turn-0600", "user-turn-1299"] {
+        assert_eq!(content.matches(needle).count(), 1, "{needle}: {content}");
+    }
+    let first = content.find("user-turn-0005").unwrap();
+    let middle = content.find("user-turn-0600").unwrap();
+    let last = content.find("user-turn-1299").unwrap();
+    assert!(first < middle && middle < last);
+}
+
 fn export(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .arg("--engine")
@@ -184,9 +220,12 @@ fn export_all_filters_by_recency_and_limit() {
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     assert_eq!(std::fs::read_dir(&limited_dir).unwrap().count(), 1);
 
-    let output = export_all(dir.path(), &dir.path().join("bad"), &["--since", "bad"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid --since"));
+    for value in ["bad", "1日", "9223372036854775807d", "100000000d"] {
+        let output = export_all(dir.path(), &dir.path().join("bad"), &["--since", value]);
+        assert_eq!(output.status.code(), Some(1), "{value}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid --since"), "{value}: {stderr}");
+    }
 }
 
 #[test]
@@ -242,4 +281,80 @@ fn export_dash_writes_markdown_to_stdout() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("split the db module"), "{stdout}");
     assert!(!stdout.starts_with("Exported"), "{stdout}");
+}
+
+#[test]
+fn exports_and_search_include_early_turns_from_long_live_transcripts() {
+    let dir = tempfile::tempdir().unwrap();
+    write_long_codex_transcript(dir.path());
+    let output = live(dir.path(), &["sessions", "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{stdout}");
+    let session = rows[0]["session"].as_str().unwrap().to_owned();
+
+    let single = dir.path().join("single.jsonl");
+    let output = live(
+        dir.path(),
+        &[
+            "export",
+            &session,
+            single.to_str().unwrap(),
+            "--format",
+            "jsonl",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_complete_jsonl_transcript(&std::fs::read_to_string(&single).unwrap());
+
+    let backup = dir.path().join("backup");
+    let output = live(
+        dir.path(),
+        &[
+            "export-all",
+            backup.to_str().unwrap(),
+            &session,
+            "--format",
+            "jsonl",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let row: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert_complete_jsonl_transcript(
+        &std::fs::read_to_string(row["path"].as_str().unwrap()).unwrap(),
+    );
+
+    let output = live(
+        dir.path(),
+        &["sessions", "--json", "--search", "user-turn-0005"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
 }

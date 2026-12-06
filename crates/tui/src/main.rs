@@ -1489,7 +1489,7 @@ struct SessionSearchCache {
 
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"hyperlattice-session-search-v1\0");
+    hash.update(b"hyperlattice-session-search-v2\0");
     hash.update(match engine {
         EngineKind::Live => b"live\0".as_slice(),
         EngineKind::Fake => b"fake\0".as_slice(),

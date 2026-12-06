@@ -168,11 +168,13 @@ fn sessions_filters_by_recency_and_limit() {
 #[test]
 fn sessions_rejects_invalid_recency_filters() {
     let dir = tempfile::tempdir().unwrap();
-    let output = sessions(dir.path(), &["--since", "yesterday-ish"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("invalid --since"), "{stderr}");
+    for value in ["yesterday-ish", "1日", "9223372036854775807d", "100000000d"] {
+        let output = sessions(dir.path(), &["--since", value]);
+        assert_eq!(output.status.code(), Some(1), "{value}");
+        assert!(output.stdout.is_empty(), "{value}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("invalid --since"), "{value}: {stderr}");
+    }
 
     let output = sessions(dir.path(), &["--limit", "0"]);
     assert_eq!(output.status.code(), Some(1));

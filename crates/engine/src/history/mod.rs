@@ -563,11 +563,12 @@ struct CachedEvents {
     events: Vec<AgentEvent>,
 }
 
-fn event_cache_key(kind: &str, path: &Path) -> String {
+fn event_cache_key(kind: &str, path: &Path, tool_content: bool) -> String {
     let mut hash = Sha256::new();
     hash.update(b"hyperlattice-history-events-v1\0");
     hash.update(kind.as_bytes());
     hash.update([0]);
+    hash.update([u8::from(tool_content)]);
     hash.update(path.as_os_str().as_encoded_bytes());
     hash.finalize()
         .iter()
@@ -582,7 +583,7 @@ struct CachedEventsHeader {
     modified_nanos: u32,
 }
 
-pub fn cached_events_fresh(source: &Source, cache_dir: &Path) -> bool {
+pub fn cached_events_fresh(source: &Source, cache_dir: &Path, tool_content: bool) -> bool {
     let (kind, path) = match source {
         Source::Codex(path) => ("codex", path),
         Source::Claude(path) => ("claude", path),
@@ -591,7 +592,7 @@ pub fn cached_events_fresh(source: &Source, cache_dir: &Path) -> bool {
     let Some(fingerprint) = FileFingerprint::at(path) else {
         return false;
     };
-    let cache = cache_dir.join(event_cache_key(kind, path));
+    let cache = cache_dir.join(event_cache_key(kind, path, tool_content));
     std::fs::File::open(cache)
         .ok()
         .and_then(|file| bincode::deserialize_from::<_, CachedEventsHeader>(file).ok())
@@ -637,7 +638,7 @@ fn load_cached_inner(
     let Some(fingerprint) = FileFingerprint::at(path) else {
         return load_events();
     };
-    let cache = cache_dir.join(event_cache_key(kind, path));
+    let cache = cache_dir.join(event_cache_key(kind, path, tool_content));
     if let Ok(file) = std::fs::File::open(&cache)
         && let Ok(cached) =
             bincode::deserialize_from::<_, CachedEvents>(std::io::BufReader::new(file))
@@ -885,12 +886,12 @@ pub fn count_matches_cached(
         return Ok(matches);
     }
     if ascii_file_may_contain(path, query) == Some(false)
-        && !cached_events_fresh(source, &cache_root.join("history-events-complete"))
+        && !cached_events_fresh(source, &cache_root.join("history-events-complete"), true)
     {
         return Ok(0);
     }
     let event_cache_dir = cache_root.join("history-events-complete");
-    let events = if cached_events_fresh(source, &event_cache_dir) {
+    let events = if cached_events_fresh(source, &event_cache_dir, true) {
         load_cached_complete(source, &event_cache_dir, true)?
     } else {
         load_complete(source, true)?
@@ -2278,10 +2279,14 @@ mod tests {
             events: Vec::new(),
         })
         .unwrap();
-        std::fs::write(cache_dir.join(event_cache_key("codex", &transcript)), bytes).unwrap();
-        assert!(cached_events_fresh(&source, &cache_dir));
+        std::fs::write(
+            cache_dir.join(event_cache_key("codex", &transcript, true)),
+            bytes,
+        )
+        .unwrap();
+        assert!(cached_events_fresh(&source, &cache_dir, true));
         std::fs::write(&transcript, "first and second").unwrap();
-        assert!(!cached_events_fresh(&source, &cache_dir));
+        assert!(!cached_events_fresh(&source, &cache_dir, true));
     }
 
     #[test]

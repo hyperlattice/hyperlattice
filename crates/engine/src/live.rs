@@ -1631,7 +1631,8 @@ impl Live {
                 });
                 self.tasks.spawn(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        let cache_fresh = history::cached_events_fresh(&source, &cache_dir);
+                        let cache_fresh =
+                            history::cached_events_fresh(&source, &cache_dir, tool_content);
                         let skip = !cache_fresh
                             && query.as_deref().is_some_and(|query| {
                                 let path = match &source {
@@ -1693,7 +1694,7 @@ impl Live {
                         let result = source.map_or_else(
                             || Ok(Vec::new()),
                             |source| {
-                                if history::cached_events_fresh(&source, &cache_dir) {
+                                if history::cached_events_fresh(&source, &cache_dir, tool_content) {
                                     history::load_cached_complete(&source, &cache_dir, tool_content)
                                 } else {
                                     history::load_complete(&source, tool_content)
