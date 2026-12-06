@@ -24,11 +24,58 @@ const TEXT_MODE_BLINK: u8 = 0b0010_0000;
 const TEXT_MODE_CONCEAL: u8 = 0b0100_0000;
 const TEXT_MODE_STRIKETHROUGH: u8 = 0b1000_0000;
 
+const HYPERLINK_LIMIT: usize = u16::MAX as usize;
+const HYPERLINK_URI_LEN: usize = 512;
+
+struct HyperlinkInterner {
+    ids: std::collections::HashMap<&'static str, u16>,
+    uris: Vec<&'static str>,
+}
+
+fn hyperlink_interner() -> &'static std::sync::Mutex<HyperlinkInterner> {
+    static INTERNER: std::sync::OnceLock<std::sync::Mutex<HyperlinkInterner>> =
+        std::sync::OnceLock::new();
+    INTERNER.get_or_init(|| {
+        std::sync::Mutex::new(HyperlinkInterner {
+            ids: std::collections::HashMap::new(),
+            uris: Vec::new(),
+        })
+    })
+}
+
+fn intern_hyperlink(uri: &str) -> u16 {
+    let mut interner = hyperlink_interner().lock().unwrap();
+    if let Some(id) = interner.ids.get(uri) {
+        return *id;
+    }
+    if uri.len() > HYPERLINK_URI_LEN || interner.uris.len() >= HYPERLINK_LIMIT {
+        return 0;
+    }
+    let uri: &'static str = Box::leak(uri.to_owned().into_boxed_str());
+    let id = u16::try_from(interner.uris.len() + 1).unwrap();
+    interner.uris.push(uri);
+    interner.ids.insert(uri, id);
+    id
+}
+
+fn hyperlink_uri(id: u16) -> Option<&'static str> {
+    if id == 0 {
+        return None;
+    }
+    hyperlink_interner()
+        .lock()
+        .unwrap()
+        .uris
+        .get(usize::from(id) - 1)
+        .copied()
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Attrs {
     pub fgcolor: Color,
     pub bgcolor: Color,
     pub mode: u8,
+    hyperlink: [u8; 2],
 }
 
 impl Attrs {
@@ -37,6 +84,7 @@ impl Attrs {
             fgcolor: Color::Default,
             bgcolor: Color::Default,
             mode: 0,
+            hyperlink: [0, 0],
         }
     }
 
@@ -138,7 +186,40 @@ impl Attrs {
         }
     }
 
+    /// Returns the hyperlink target attached to these attributes.
+    #[must_use]
+    pub fn hyperlink(&self) -> Option<&'static str> {
+        hyperlink_uri(u16::from_le_bytes(self.hyperlink))
+    }
+
+    pub(crate) fn reset_preserve_hyperlink(&mut self) {
+        let hyperlink = self.hyperlink;
+        *self = Self::default();
+        self.hyperlink = hyperlink;
+    }
+
+    pub(crate) fn set_hyperlink_uri(&mut self, uri: &[u8]) {
+        if uri.is_empty() {
+            self.hyperlink = [0, 0];
+        } else if uri.len() <= HYPERLINK_URI_LEN
+            && uri.iter().all(|byte| (0x20..0x7f).contains(byte))
+            && std::str::from_utf8(uri).is_ok()
+        {
+            let uri = std::str::from_utf8(uri).unwrap();
+            self.hyperlink = intern_hyperlink(uri).to_le_bytes();
+        } else {
+            self.hyperlink = [0, 0];
+        }
+    }
+
     pub fn write_escape_code_diff(&self, contents: &mut Vec<u8>, other: &Self) {
+        if self.hyperlink != other.hyperlink {
+            contents.extend_from_slice(b"\x1b]8;;");
+            if let Some(uri) = self.hyperlink() {
+                contents.extend_from_slice(uri.as_bytes());
+            }
+            contents.extend_from_slice(b"\x1b\\");
+        }
         if self != other && self == &Self::default() {
             crate::term::ClearAttrs.write_buf(contents);
             return;

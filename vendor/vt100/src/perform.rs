@@ -274,6 +274,8 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
         self.flush_printable();
         match params {
+            [b"8", _, uri] => self.screen.set_hyperlink(uri),
+            [b"8", uri] => self.screen.set_hyperlink(uri),
             [b"0", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);
                 self.callbacks.set_window_title(&mut self.screen, s);

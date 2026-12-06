@@ -273,4 +273,10 @@ impl Cell {
     pub fn strikethrough(&self) -> bool {
         self.attrs.strikethrough()
     }
+
+    /// Returns the hyperlink target attached to the cell.
+    #[must_use]
+    pub fn hyperlink(&self) -> Option<&'static str> {
+        self.attrs.hyperlink()
+    }
 }

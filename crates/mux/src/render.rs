@@ -195,6 +195,7 @@ struct HtmlCellStyle {
     blink: bool,
     conceal: bool,
     strikethrough: bool,
+    hyperlink: Option<&'static str>,
 }
 
 impl HtmlCellStyle {
@@ -210,6 +211,7 @@ impl HtmlCellStyle {
             blink: cell.blink(),
             conceal: cell.conceal(),
             strikethrough: cell.strikethrough(),
+            hyperlink: cell.hyperlink(),
         }
     }
 
@@ -298,6 +300,25 @@ fn push_html_escaped(html: &mut String, text: &str) {
     }
 }
 
+fn safe_html_hyperlink(uri: &str) -> bool {
+    let Some(scheme) = uri.split(':').next() else {
+        return false;
+    };
+    uri.contains(':')
+        && matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "mailto" | "ssh" | "ftp"
+        )
+}
+
+fn html_style(cell: &vt100::Cell) -> HtmlCellStyle {
+    let mut style = HtmlCellStyle::from_cell(cell);
+    if style.hyperlink.is_some_and(|uri| !safe_html_hyperlink(uri)) {
+        style.hyperlink = None;
+    }
+    style
+}
+
 fn render_html_row<'a>(
     html: &mut String,
     cells: impl Iterator<Item = &'a vt100::Cell>,
@@ -307,7 +328,7 @@ fn render_html_row<'a>(
     let mut end = cells.len();
     while end > 0 {
         let cell = cells[end - 1];
-        if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
+        if cell.has_contents() || !html_style(cell).is_default() {
             break;
         }
         end -= 1;
@@ -319,18 +340,30 @@ fn render_html_row<'a>(
         if cell.is_wide_continuation() {
             continue;
         }
-        let style = HtmlCellStyle::from_cell(cell);
+        let style = html_style(cell);
         if active_style != Some(style) {
             push_html_escaped(html, &text);
             text.clear();
-            if active_style.is_some() {
-                html.push_str("</span>");
+            if let Some(active) = active_style {
+                html.push_str(if active.hyperlink.is_some() {
+                    "</a>"
+                } else {
+                    "</span>"
+                });
             }
             active_style = None;
             if !style.is_default() {
-                html.push_str("<span style=\"");
-                html.push_str(&style.css());
-                html.push_str("\">");
+                if let Some(hyperlink) = style.hyperlink {
+                    html.push_str("<a href=\"");
+                    push_html_escaped(html, hyperlink);
+                    html.push_str("\" style=\"");
+                    html.push_str(&style.css());
+                    html.push_str("\">");
+                } else {
+                    html.push_str("<span style=\"");
+                    html.push_str(&style.css());
+                    html.push_str("\">");
+                }
                 active_style = Some(style);
             }
         }
@@ -341,8 +374,12 @@ fn render_html_row<'a>(
         }
     }
     push_html_escaped(html, &text);
-    if active_style.is_some() {
-        html.push_str("</span>");
+    if let Some(active) = active_style {
+        html.push_str(if active.hyperlink.is_some() {
+            "</a>"
+        } else {
+            "</span>"
+        });
     }
 }
 
@@ -411,6 +448,14 @@ fn style_sgr(style: HtmlCellStyle) -> Vec<u8> {
     codes.join(b";".as_slice())
 }
 
+fn push_hyperlink(out: &mut Vec<u8>, hyperlink: Option<&str>) {
+    out.extend_from_slice(b"\x1b]8;;");
+    if let Some(hyperlink) = hyperlink {
+        out.extend_from_slice(hyperlink.as_bytes());
+    }
+    out.extend_from_slice(b"\x1b\\");
+}
+
 fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) {
     let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
     let mut end = cells.len();
@@ -428,6 +473,9 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
         }
         let style = HtmlCellStyle::from_cell(cell);
         if style != active {
+            if style.hyperlink != active.hyperlink {
+                push_hyperlink(out, style.hyperlink);
+            }
             out.extend_from_slice(b"\x1b[0m");
             if !style.is_default() {
                 out.extend_from_slice(b"\x1b[");
@@ -444,6 +492,9 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
     }
     if !active.is_default() {
         out.extend_from_slice(b"\x1b[0m");
+    }
+    if active.hyperlink.is_some() {
+        push_hyperlink(out, None);
     }
 }
 
@@ -521,7 +572,7 @@ pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
     let mut ranges = screen.write_inline_rows(cols, rows, b"\x1b[m", &mut data);
     while ranges.len() < usize::from(rows) {
         let start = data.len();
-        data.extend_from_slice(b"\x1b[m");
+        data.extend_from_slice(b"\x1b[m\x1b]8;;\x1b\\");
         ranges.push(start..data.len());
     }
     let data = Bytes::from(data);
