@@ -20,9 +20,28 @@ pub fn should_save(input: &str) -> bool {
         && input.trim().len() <= MAX_ENTRY_BYTES
 }
 
+fn same_history_text(left: &CompressedText, right: &CompressedText) -> bool {
+    match (left, right) {
+        (CompressedText::Inline(left), CompressedText::Inline(right)) => left == right,
+        (
+            CompressedText::Compressed {
+                data: left_data,
+                uncompressed_len: left_len,
+            },
+            CompressedText::Compressed {
+                data: right_data,
+                uncompressed_len: right_len,
+            },
+        ) => left_len == right_len && left_data == right_data,
+        // History entries are only built by the deterministic constructor above,
+        // so equal text never has mixed representations here.
+        _ => false,
+    }
+}
+
 pub fn remember(entries: &mut VecDeque<CompressedText>, text: &str) {
     let text = CompressedText::new(text.to_owned());
-    entries.retain(|entry| entry != &text);
+    entries.retain(|entry| !same_history_text(entry, &text));
     entries.push_back(text);
     while entries.len() > MAX_ENTRIES {
         entries.pop_front();
@@ -245,6 +264,18 @@ mod tests {
             entries.iter().filter(|text| text.text() == "p10").count(),
             1
         );
+    }
+
+    #[test]
+    fn mixed_compressed_and_inline_history_still_moves_repeats_to_the_end() {
+        let compressed = "repeatable saved diagnostic\n".repeat(240);
+        let mut entries = VecDeque::new();
+        remember(&mut entries, &compressed);
+        remember(&mut entries, "short prompt");
+        remember(&mut entries, &compressed);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.front().unwrap().text(), "short prompt");
+        assert_eq!(entries.back().unwrap().text(), compressed);
     }
 
     #[test]
