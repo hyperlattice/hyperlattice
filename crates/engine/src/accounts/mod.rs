@@ -68,6 +68,14 @@ pub struct Profiles {
     accounts: Vec<AccountRecord>,
 }
 
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+}
+
 impl Profiles {
     pub fn load(data: PathBuf, adopt: bool) -> Self {
         let mut accounts: Vec<AccountRecord> = AccountSlot::ALL
@@ -334,21 +342,29 @@ impl Profiles {
         if record.custom || record.home.is_some() || !self.adopt {
             return false;
         }
+        let isolated = self.isolated(id);
+        let distinct = |dir: &Path| {
+            isolated
+                .as_ref()
+                .is_none_or(|managed| !same_path(dir, managed))
+        };
         match AccountSlot::for_id(id) {
             Some(AccountSlot::CodexMain) => std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
-                .is_some_and(|dir| dir.join("auth.json").is_file()),
+                .is_some_and(|dir| dir.join("auth.json").is_file() && distinct(&dir)),
             Some(AccountSlot::CodexAlt) => dirs::home_dir()
                 .map(|home| home.join(".codex-alt"))
-                .is_some_and(|dir| dir.join("auth.json").is_file()),
+                .is_some_and(|dir| dir.join("auth.json").is_file() && distinct(&dir)),
             Some(AccountSlot::DevinMain) => devin::default_credentials()
                 .ok()
-                .is_some_and(|path| path.is_file()),
+                .filter(|path| path.is_file())
+                .and_then(|path| path.parent().map(|dir| dir.to_owned()))
+                .is_some_and(|dir| distinct(&dir)),
             Some(AccountSlot::ClaudeMain) => std::env::var_os("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
-                .is_some_and(|dir| claude::has_login(&dir)),
+                .is_some_and(|dir| claude::has_login(&dir) && distinct(&dir)),
             _ => false,
         }
     }
@@ -566,10 +582,10 @@ pub fn sign_out(profiles: &Profiles, id: AccountId) -> Result<bool, &'static str
     let Some(dir) = profiles.directory(id) else {
         return Ok(false);
     };
-    let managed = profiles.data.join("accounts");
-    let managed = std::fs::canonicalize(&managed).unwrap_or(managed);
-    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-    if !dir.starts_with(&managed) {
+    let Some(managed) = profiles.isolated(id) else {
+        return Ok(false);
+    };
+    if !same_path(&dir, &managed) {
         return Ok(false);
     }
     let result = match record.provider {
@@ -706,6 +722,20 @@ mod tests {
             .unwrap();
         assert!(!sign_out(&profiles, AccountSlot::CodexAlt.id()).unwrap());
         assert!(escaped.join("auth.json").is_file());
+    }
+
+    #[test]
+    fn sign_out_does_not_delete_another_managed_accounts_login() {
+        let data = tempfile::tempdir().unwrap();
+        let mut profiles = Profiles::load(data.path().to_owned(), false);
+        let other = data.path().join("accounts").join("codex-main");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("auth.json"), "{}").unwrap();
+        profiles
+            .set_home(AccountSlot::CodexAlt.id(), other.clone())
+            .unwrap();
+        assert!(!sign_out(&profiles, AccountSlot::CodexAlt.id()).unwrap());
+        assert!(other.join("auth.json").is_file());
     }
 
     #[test]
