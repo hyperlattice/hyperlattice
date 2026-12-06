@@ -519,6 +519,11 @@ enum RemoteCommand {
         output: PathBuf,
         #[arg(long, help = "Reuse a non-empty output folder")]
         force: bool,
+        #[arg(
+            long,
+            help = "Stop downloading after this many seconds with exit status 124"
+        )]
+        timeout: Option<u64>,
     },
     #[command(about = "Start another copy of a detached remote job")]
     JobRerun {
@@ -1157,9 +1162,13 @@ async fn run_cli(args: Args) -> Result<()> {
                     job,
                     output,
                     force,
+                    timeout,
                 } => {
+                    if timeout.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
+                        bail!("--timeout must be between 1 and 86400 seconds");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::job_download(&item, &job, &output, force)?;
+                    let code = remote::job_download(&item, &job, &output, force, timeout)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::JobRerun {

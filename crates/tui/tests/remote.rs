@@ -1311,7 +1311,25 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
             .unwrap()
             .contains("pass --force")
     );
-    let forced = run(&["job-download", "builder", &job, &download_arg, "--force"]);
+    let invalid_timeout = run(&[
+        "job-download",
+        "builder",
+        &job,
+        &download_arg,
+        "--force",
+        "--timeout",
+        "0",
+    ]);
+    assert_eq!(invalid_timeout.status.code(), Some(1));
+    let forced = run(&[
+        "job-download",
+        "builder",
+        &job,
+        &download_arg,
+        "--force",
+        "--timeout",
+        "7",
+    ]);
     assert_eq!(
         forced.status.code(),
         Some(0),

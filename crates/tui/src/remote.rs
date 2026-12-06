@@ -815,7 +815,13 @@ exit 1"
     run_status(&mut command, "ssh")
 }
 
-pub fn job_download(remote: &Remote, job: &str, output: &Path, force: bool) -> Result<i32> {
+pub fn job_download(
+    remote: &Remote,
+    job: &str,
+    output: &Path,
+    force: bool,
+    timeout_seconds: Option<u64>,
+) -> Result<i32> {
     validate_job_id(job)?;
     if output.exists() {
         if !output.is_dir() {
@@ -841,7 +847,7 @@ pub fn job_download(remote: &Remote, job: &str, output: &Path, force: bool) -> R
     );
     let mut command = rsync_command(remote);
     command.arg(remote_source).arg(local_root);
-    run_status(&mut command, "rsync")
+    run_status_with_timeout(&mut command, "rsync", timeout_seconds)
 }
 
 pub fn job_rerun(remote: &Remote, job: &str, job_name: Option<&str>) -> Result<(i32, String)> {
