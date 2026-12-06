@@ -65,6 +65,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let mut mouse_capture = false;
     let mut mouse_drag_pane = None;
     let mut host_focused = true;
+    let mut detaching = false;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
@@ -107,6 +108,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         if prefix {
                             prefix = false;
                             if handle_prefix(&client, session, key, &latest).await? {
+                                detaching = true;
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
@@ -209,6 +211,15 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
             }
         }
     }
+    if detaching
+        && host_focused
+        && let Some(snapshot) = latest.as_ref()
+        && let Some(pane) = focused_snapshot_pane(snapshot)
+        && pane.focus_events
+    {
+        let pane = pane.id.clone();
+        let _ = client.input(&pane, b"\x1b[O").await;
+    }
     let _ = client.detach().await;
     Ok(())
 }
@@ -261,14 +272,18 @@ fn pane_focus_transition_events(
     if !host_focused {
         return Vec::new();
     }
-    let Some(previous) = previous.and_then(|snapshot| {
-        focused_snapshot_pane(snapshot).map(|pane| (pane.id.clone(), pane.focus_events))
-    }) else {
-        return Vec::new();
-    };
     let Some(next) = focused_snapshot_pane(next).map(|pane| (pane.id.clone(), pane.focus_events))
     else {
         return Vec::new();
+    };
+    let Some(previous) = previous.and_then(|snapshot| {
+        focused_snapshot_pane(snapshot).map(|pane| (pane.id.clone(), pane.focus_events))
+    }) else {
+        return if next.1 {
+            vec![(next.0, b"\x1b[I".as_slice())]
+        } else {
+            Vec::new()
+        };
     };
     if previous.0 == next.0 {
         return Vec::new();
@@ -976,6 +991,10 @@ mod tests {
             pane_focus_transition_events(Some(&previous), &capable_next, true).is_empty(),
             "same focused pane should not produce events"
         );
+        let initial = pane_focus_transition_events(None, &capable_next, true);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].0, capable_next.panes[0].id);
+        assert_eq!(initial[0].1, b"\x1b[I");
 
         let mut different = capable_next.clone();
         different.panes[0].id = crate::model::PaneId::new();
