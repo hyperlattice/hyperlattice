@@ -891,7 +891,9 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("status: {}", status_text(&pane.status));
                 println!("size: {}x{}", pane.cols, pane.rows);
                 println!("output-bytes: {}", pane.output_bytes);
-                println!("bells: {}", pane.bell_count);
+                if let Some(bells) = pane.bell_count {
+                    println!("bells: {bells}");
+                }
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
                 println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
                 println!("command: {}", pane.command.join(" "));

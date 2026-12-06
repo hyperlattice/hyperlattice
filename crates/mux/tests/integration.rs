@@ -267,7 +267,7 @@ async fn pane_bells_are_counted_and_emitted() {
         else {
             panic!("unexpected response");
         };
-        if info.bell_count == 1 {
+        if info.bell_count == Some(1) {
             break;
         }
         assert!(Instant::now() < deadline, "pane bell was not counted");

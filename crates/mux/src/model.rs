@@ -445,7 +445,7 @@ pub struct PaneInfo {
     pub cols: u16,
     pub output_bytes: u64,
     #[serde(default)]
-    pub bell_count: u64,
+    pub bell_count: Option<u64>,
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub title: Option<String>,

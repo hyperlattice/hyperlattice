@@ -258,7 +258,7 @@ impl PaneHandle {
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
-            bell_count: core.bell_count,
+            bell_count: Some(core.bell_count),
             cwd: self.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
