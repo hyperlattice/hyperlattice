@@ -1,0 +1,193 @@
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn automation(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir)
+        .arg("--engine")
+        .arg("fake")
+        .arg("--config-dir")
+        .arg(dir.join("config"))
+        .arg("--data-dir")
+        .arg(dir.join("data"))
+        .arg("automation")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json_lines(output: &Output) -> Vec<Value> {
+    String::from_utf8(output.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn init_validate_and_list_manage_installed_automations() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = automation(dir.path(), &["init", "release"]);
+    assert_eq!(init.status.code(), Some(0));
+    let path = dir.path().join("config/automations/release.toml");
+    assert!(path.is_file());
+
+    let duplicate = automation(dir.path(), &["init", "release"]);
+    assert_eq!(duplicate.status.code(), Some(1));
+
+    let validate = automation(dir.path(), &["validate", "release"]);
+    assert_eq!(validate.status.code(), Some(0));
+    assert!(
+        String::from_utf8(validate.stdout)
+            .unwrap()
+            .contains("valid")
+    );
+
+    let list = automation(dir.path(), &["list", "--json"]);
+    assert_eq!(list.status.code(), Some(0));
+    let rows = json_lines(&list);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "release");
+    assert_eq!(rows[0]["path"], path.to_str().unwrap());
+}
+
+#[test]
+fn run_executes_shell_steps_and_skips_unreachable_failure_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("checks.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "checks"
+[[step]]
+name = "pass"
+command = "printf shell-ok > output.txt"
+[[step]]
+name = "cleanup"
+command = "test -f output.txt"
+when = "failure"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("output.txt")).unwrap(),
+        "shell-ok"
+    );
+    let events = json_lines(&run);
+    assert_eq!(events[0]["type"], "automation_started");
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "step_finished")
+        .collect();
+    assert_eq!(finished[0]["step"]["name"], "pass");
+    assert_eq!(finished[0]["step"]["status"], "success");
+    assert_eq!(finished[1]["step"]["status"], "skipped");
+    assert_eq!(events.last().unwrap()["type"], "automation_finished");
+    assert_eq!(events.last().unwrap()["success"], true);
+    let report = events.last().unwrap()["report"].as_str().unwrap();
+    let report: Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["automation"], "checks");
+}
+
+#[test]
+fn failure_steps_run_after_shell_failures_and_return_failure_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("checks.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "checks"
+[[step]]
+name = "fail"
+command = "echo problem >&2; exit 7"
+[[step]]
+name = "recover"
+command = "printf recovered > recovery.txt"
+when = "failure"
+[[step]]
+name = "never"
+command = "exit 1"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(dir.path().join("recovery.txt").is_file());
+    let events = json_lines(&run);
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "step_finished")
+        .collect();
+    assert_eq!(finished[0]["step"]["status"], "failed");
+    assert_eq!(finished[0]["step"]["exit_code"], 7);
+    assert!(
+        finished[0]["step"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("problem")
+    );
+    assert_eq!(finished[1]["step"]["status"], "success");
+    assert_eq!(finished[2]["step"]["status"], "skipped");
+    assert_eq!(events.last().unwrap()["success"], false);
+}
+
+#[test]
+fn agent_steps_use_the_fake_engine_and_return_structured_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let spec = dir.path().join("agent.toml");
+    std::fs::write(
+        &spec,
+        format!(
+            r##"
+name = "agent-flow"
+[defaults]
+cwd = {:?}
+timeout = 30
+[[step]]
+name = "agent"
+prompt = "explain the token refresh"
+"##,
+            workspace
+        ),
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(0));
+    let events = json_lines(&run);
+    let finished = events
+        .iter()
+        .find(|event| event["type"] == "step_finished")
+        .unwrap();
+    assert_eq!(finished["step"]["kind"], "agent");
+    assert_eq!(finished["step"]["status"], "success");
+    assert!(
+        finished["step"]["session"]
+            .as_str()
+            .is_some_and(|s| s.len() == 36)
+    );
+    assert!(!finished["step"]["response"].as_str().unwrap().is_empty());
+    assert_eq!(events.last().unwrap()["success"], true);
+}
+
+#[test]
+fn validation_rejects_conflicting_step_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("bad.toml");
+    std::fs::write(
+        &spec,
+        "[[step]]\nname = \"bad\"\ncommand = \"true\"\nprompt = \"hello\"\n",
+    )
+    .unwrap();
+    let validate = automation(dir.path(), &["validate", spec.to_str().unwrap()]);
+    assert_eq!(validate.status.code(), Some(1));
+    assert!(
+        String::from_utf8(validate.stderr)
+            .unwrap()
+            .contains("cannot contain both")
+    );
+}

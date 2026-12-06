@@ -8,6 +8,7 @@ use hl_core::{
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
+use hyperlattice::automation;
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -87,6 +88,14 @@ enum CliCommand {
         shell: clap_complete::Shell,
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
+    },
+    #[command(
+        about = "Run repeatable shell and agent automations",
+        visible_alias = "auto"
+    )]
+    Automation {
+        #[command(subcommand)]
+        command: AutomationCommand,
     },
     #[command(about = "Export machine-independent settings without credentials")]
     ExportSettings {
@@ -258,6 +267,34 @@ enum CliCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum AutomationCommand {
+    #[command(about = "Run an automation file or installed automation name once")]
+    Run {
+        automation: String,
+        #[arg(long, help = "Print newline-delimited JSON events")]
+        json: bool,
+    },
+    #[command(about = "Validate an automation file or installed automation name")]
+    Validate { automation: String },
+    #[command(about = "List installed automations")]
+    List {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
+    #[command(about = "Create an example automation")]
+    Init {
+        name: String,
+        #[arg(long, help = "Replace an existing automation")]
+        force: bool,
+    },
+    #[command(about = "Run installed automations at their configured intervals")]
+    Serve {
+        #[arg(long, help = "Print newline-delimited JSON events")]
+        json: bool,
+    },
+}
+
 fn main() -> Result<()> {
     clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
@@ -321,6 +358,68 @@ async fn run_cli(args: Args) -> Result<()> {
                 )?;
             }
             return Ok(());
+        }
+        Some(CliCommand::Automation { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let runner = automation::Runner {
+                executable: std::env::current_exe()?,
+                engine: match args.engine {
+                    EngineKind::Live => "live".into(),
+                    EngineKind::Fake => "fake".into(),
+                },
+                config: paths.config.clone(),
+                data: paths.data.clone(),
+            };
+            match command {
+                AutomationCommand::Run {
+                    automation: name,
+                    json,
+                } => {
+                    let path = automation::automation_path(&paths.config, &name)?;
+                    let code = automation::run_file(&runner, &path, json).await?;
+                    std::process::exit(code);
+                }
+                AutomationCommand::Validate { automation: name } => {
+                    let path = automation::automation_path(&paths.config, &name)?;
+                    let spec = automation::load(&path)?;
+                    println!(
+                        "valid\t{}",
+                        spec.name.unwrap_or_else(|| path.display().to_string())
+                    );
+                    return Ok(());
+                }
+                AutomationCommand::List { json } => {
+                    let paths_list = automation::list(&paths.config)?;
+                    let stdout = stdout();
+                    let mut out = std::io::BufWriter::new(stdout.lock());
+                    for path in paths_list {
+                        let name = path
+                            .file_stem()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if json {
+                            let row = serde_json::json!({
+                                "name": name,
+                                "path": path,
+                            });
+                            serde_json::to_writer(&mut out, &row)?;
+                            out.write_all(b"\n")?;
+                        } else {
+                            writeln!(out, "{}\t{}", name, path.display())?;
+                        }
+                    }
+                    out.flush()?;
+                    return Ok(());
+                }
+                AutomationCommand::Init { name, force } => {
+                    let path = automation::init(&paths.config, &name, force)?;
+                    println!("Created {}", path.display());
+                    return Ok(());
+                }
+                AutomationCommand::Serve { json } => {
+                    return automation::serve(&runner, json).await;
+                }
+            }
         }
         Some(CliCommand::ExportSettings { output, force }) => {
             let output = output.unwrap_or_else(|| PathBuf::from("hyperlattice-settings.json"));

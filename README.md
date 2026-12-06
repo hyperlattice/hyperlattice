@@ -138,6 +138,39 @@ Sessions are independent groups of windows. Windows contain one or more terminal
 
 The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates a window, `Ctrl-B n`/`Ctrl-B p` or Right/Left switch pane focus, digits select windows, `Ctrl-B z` zooms the focused pane, and `Ctrl-B x` closes it. `Ctrl-\` also detaches. Terminal resizing is sent to the server and the pane layout is resized to fit. The server starts automatically when needed; `hyperlattice mux server status`, `run`, and `stop` manage it explicitly. Use `--scrollback` on `server run` to choose the retained scrollback rows per pane.
 
+## Automations
+
+Automations are repeatable TOML workflows that combine shell commands and agent steps. Store them in `automations/*.toml` under the config directory, or run a TOML file from any path. Agent steps use the normal `exec` machinery and the selected engine, config and data folders, so they can reuse imported sessions and account profiles.
+
+```sh
+hyperlattice automation init release
+hyperlattice automation validate release
+hyperlattice automation run release
+hyperlattice automation list --json
+```
+
+A workflow contains ordered `[[step]]` tables. Give each step exactly one `command` or `prompt`. `command` runs through the system shell; `prompt` starts an agent turn and records the structured response and session id. Steps normally run only while previous steps succeed. Set `when = "failure"` for recovery or notification steps and `when = "always"` for cleanup. `cwd`, `account`, `model`, `effort`, `permission` and `timeout` can be set once in `[defaults]` or overridden per step. Relative `cwd` values resolve beside the automation file. Standard output, errors, step status, duration and response metadata are streamed as newline-delimited JSON with `--json`; every run also writes a detailed report under `automation-runs/` in the data directory.
+
+```toml
+name = "release"
+every = "1h"
+
+[defaults]
+permission = "auto"
+timeout = 600
+
+[[step]]
+name = "test"
+command = "cargo test"
+
+[[step]]
+name = "repair"
+prompt = "Review the failing test output in this workspace, make the smallest correction, and report the result."
+when = "failure"
+```
+
+Add `every` to make a workflow schedulable with `hyperlattice automation serve` (or the shorter `hyperlattice auto` alias). The server keeps each scheduled workflow on its own interval, accepting `s`, `m`, `h` and `d` units with a ten-second minimum. The command runs in the foreground so it works naturally inside `mux`, a system service manager or a cloud workspace.
+
 ## Controls
 
 | Input | Action |
