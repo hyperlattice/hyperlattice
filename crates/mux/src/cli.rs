@@ -14,6 +14,22 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+fn write_private_output(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true).mode(0o600);
+        let mut file = options.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
 #[derive(Debug, Subcommand)]
 pub enum MuxCommand {
     #[command(about = "Create a multiplexor session with one window and one terminal pane")]
@@ -554,7 +570,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             };
             let bytes = serde_json::to_vec_pretty(&snapshot)?;
             if let Some(output) = output {
-                std::fs::write(output, bytes)?;
+                write_private_output(&output, &bytes)?;
             } else {
                 std::io::stdout().write_all(&bytes)?;
                 std::io::stdout().write_all(b"\n")?;
