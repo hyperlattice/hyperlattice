@@ -66,6 +66,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let mut mouse_drag_pane = None;
     let mut host_focused = true;
     let mut detaching = false;
+    let mut pane_picker = false;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
@@ -99,14 +100,39 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         send_pane_focus_transition(&client, latest.as_ref(), &snapshot, host_focused)
                             .await;
                         draw(&snapshot, &mut host_cursor_shape)?;
+                        if pane_picker {
+                            draw_pane_picker(&snapshot)?;
+                        }
                         latest = Some(snapshot);
                     }
             }
             key = events.next() => {
                 match key {
                     Some(Ok(Event::Key(key))) => {
+                        if pane_picker {
+                            pane_picker = false;
+                            if let Some(pane) = latest.as_ref().and_then(|snapshot| pane_pick(snapshot, key)) {
+                                client
+                                    .request(Request::Focus {
+                                        session: Some(session.to_owned()),
+                                        target: pane.to_string(),
+                                    })
+                                    .await?;
+                            }
+                            if let Some(snapshot) = latest.as_ref() {
+                                draw(snapshot, &mut host_cursor_shape)?;
+                            }
+                            continue;
+                        }
                         if prefix {
                             prefix = false;
+                            if key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
+                                pane_picker = true;
+                                if let Some(snapshot) = latest.as_ref() {
+                                    draw_pane_picker(snapshot)?;
+                                }
+                                continue;
+                            }
                             if handle_prefix(&client, session, key, &latest).await? {
                                 detaching = true;
                                 break;
@@ -390,6 +416,42 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
             target: target.to_owned(),
         })
         .await?;
+    Ok(())
+}
+
+fn picker_panes(snapshot: &Snapshot) -> Vec<&crate::render::SnapshotPane> {
+    let mut panes: Vec<_> = snapshot
+        .panes
+        .iter()
+        .filter(|pane| !pane.rect.is_empty())
+        .collect();
+    panes.sort_by_key(|pane| (pane.rect.y, pane.rect.x));
+    panes.truncate(9);
+    panes
+}
+
+fn pane_pick(snapshot: &Snapshot, key: KeyEvent) -> Option<crate::model::PaneId> {
+    let KeyCode::Char(ch) = key.code else {
+        return None;
+    };
+    let digit = ch.to_digit(10)?;
+    if digit == 0 || !key.modifiers.is_empty() {
+        return None;
+    }
+    picker_panes(snapshot)
+        .get(usize::try_from(digit).ok()? - 1)
+        .map(|pane| pane.id.clone())
+}
+
+fn draw_pane_picker(snapshot: &Snapshot) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    for (index, pane) in picker_panes(snapshot).iter().enumerate() {
+        let x = pane.rect.x + pane.rect.cols / 2;
+        let y = pane.rect.y + pane.rect.rows / 2;
+        write_move(&mut out, x, y)?;
+        write!(out, "\x1b[7m{}\x1b[0m", index + 1)?;
+    }
+    out.flush()?;
     Ok(())
 }
 
@@ -943,6 +1005,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes, [0x1b, b'[', b'M', 32, 35, 35]);
+    }
+
+    #[test]
+    fn pane_picker_uses_spatial_digit_order() {
+        let mut snapshot = mouse_snapshot(
+            vt100::MouseProtocolMode::None,
+            vt100::MouseProtocolEncoding::Default,
+        );
+        snapshot.panes[0].rect.x = 20;
+        let mut left = snapshot.panes[0].clone();
+        left.id = crate::model::PaneId::new();
+        left.rect.x = 0;
+        snapshot.panes.insert(0, left);
+        let left_id = snapshot.panes[0].id.clone();
+        let right_id = snapshot.panes[1].id.clone();
+
+        assert_eq!(
+            pane_pick(
+                &snapshot,
+                KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)
+            ),
+            Some(left_id)
+        );
+        assert_eq!(
+            pane_pick(
+                &snapshot,
+                KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)
+            ),
+            Some(right_id)
+        );
+        assert!(
+            pane_pick(
+                &snapshot,
+                KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)
+            )
+            .is_none()
+        );
+        assert!(
+            pane_pick(
+                &snapshot,
+                KeyEvent::new(KeyCode::Char('1'), KeyModifiers::CONTROL)
+            )
+            .is_none()
+        );
     }
 
     #[test]
