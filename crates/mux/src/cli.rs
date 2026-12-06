@@ -599,8 +599,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                         bail!("mux server disconnected");
                     }
                     if event.kind != kind
-                        || !event_id_matches(event.pane.as_ref(), pane.as_ref())
-                        || !event_id_matches(event.window.as_ref(), window.as_ref())
+                        || !event_id_matches(
+                            event.pane.as_ref().map(|id| id.as_str()),
+                            pane.as_ref(),
+                        )
+                        || !event_id_matches(
+                            event.window.as_ref().map(|id| id.as_str()),
+                            window.as_ref(),
+                        )
                     {
                         continue;
                     }
@@ -820,13 +826,8 @@ fn key_bytes(key: &str) -> Option<Vec<u8>> {
     })
 }
 
-fn event_id_matches<T: std::fmt::Display>(id: Option<&T>, target: Option<&String>) -> bool {
-    target.is_none_or(|target| {
-        id.is_some_and(|id| {
-            let id = id.to_string();
-            id == *target || id.ends_with(target.as_str())
-        })
-    })
+fn event_id_matches(id: Option<&str>, target: Option<&String>) -> bool {
+    target.is_none_or(|target| id.is_some_and(|id| id == target || id.ends_with(target.as_str())))
 }
 
 fn parse_duration_ms(value: &str) -> Result<u64> {
