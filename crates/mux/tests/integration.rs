@@ -205,3 +205,112 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn osc7_tracks_cwd_and_new_panes_inherit_it() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("osc7-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let cwd_root = tempfile::tempdir().unwrap();
+    let cwd = cwd_root.path().join("osc cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd_text = cwd.to_string_lossy().into_owned();
+    let uri_path = cwd_text.replace(' ', "%%20");
+    client
+        .input(
+            &pane,
+            format!("printf '\\e]7;file://localhost{uri_path}\\a'\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Panes(panes) = client
+            .request(Request::ListPanes {
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if panes
+            .iter()
+            .any(|pane| pane.cwd.as_deref() == Some(cwd_text.as_str()))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "OSC 7 cwd was not tracked");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let inherited = split.pane_ids[0].clone();
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: inherited.to_string(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(info.cwd.as_deref(), Some(cwd_text.as_str()));
+
+    client.input(&inherited, b"pwd\n").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(inherited.to_string()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        if String::from_utf8_lossy(&bytes).contains(&cwd_text) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "new pane did not inherit cwd");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

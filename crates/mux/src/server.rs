@@ -180,6 +180,7 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    cwd: Option<Vec<u8>>,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -211,6 +212,10 @@ impl vt100::Callbacks for PaneCallbacks {
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
     }
+
+    fn set_current_working_directory(&mut self, _: &mut vt100::Screen, uri: &[u8]) {
+        self.cwd = Some(uri.to_vec());
+    }
 }
 
 struct PaneCore {
@@ -226,7 +231,7 @@ struct PaneHandle {
     id: PaneId,
     session: SessionId,
     label: RwLock<Option<String>>,
-    cwd: Option<String>,
+    cwd: std::sync::Arc<RwLock<Option<String>>>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
@@ -247,7 +252,7 @@ impl PaneHandle {
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
-            cwd: self.cwd.clone(),
+            cwd: self.cwd.read().unwrap().clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
         }
@@ -608,6 +613,53 @@ async fn handle_request(
     }
 }
 
+fn inherited_pane_cwd(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    anchor_target: Option<&str>,
+) -> Option<String> {
+    let inner = state.inner.read().unwrap();
+    let session = inner.sessions.get(session_id)?;
+    let focused = session
+        .windows
+        .get(session.active_window)
+        .map(|window| window.focused.clone());
+    let anchor = anchor_target.map(PaneId::from_str_lenient);
+    anchor
+        .filter(|pane| {
+            inner.panes.contains_key(pane)
+                && session
+                    .windows
+                    .iter()
+                    .any(|window| window.layout.contains(pane))
+        })
+        .or(focused)
+        .and_then(|pane| inner.panes.get(&pane).cloned())
+        .and_then(|pane| pane.cwd.read().unwrap().clone())
+}
+
+fn file_uri_path(uri: &[u8]) -> Option<String> {
+    let uri = std::str::from_utf8(uri).ok()?;
+    let rest = uri.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let path = &rest[slash..];
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let path = String::from_utf8(out).ok()?;
+    path.starts_with('/').then_some(path)
+}
+
 fn spawn_process(
     state: &Arc<ServerState>,
     session: &SessionId,
@@ -661,7 +713,7 @@ fn spawn_process(
         id: id.clone(),
         session: session.clone(),
         label: RwLock::new(spawn.label.clone()),
-        cwd: spawn.cwd.clone(),
+        cwd: std::sync::Arc::new(RwLock::new(spawn.cwd.clone())),
         argv: spawn.argv.clone(),
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
@@ -682,6 +734,7 @@ fn spawn_process(
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
+    let read_cwd = Arc::clone(&handle.cwd);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
     let pane_for_read = id.clone();
@@ -695,7 +748,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title, resize, cwd) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -703,10 +756,11 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                let cwd = callbacks.cwd.take();
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                (replies, title, resize, cwd)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -717,7 +771,25 @@ fn spawn_process(
                 core.cols = cols;
                 core.parser.screen_mut().set_size(rows, cols);
             }
+            let cwd_changed = cwd.as_deref().and_then(file_uri_path).is_some_and(|path| {
+                let mut cwd = read_cwd.write().unwrap();
+                if cwd.as_deref() == Some(path.as_str()) {
+                    false
+                } else {
+                    *cwd = Some(path);
+                    true
+                }
+            });
             dirty.fetch_add(1, Ordering::Relaxed);
+            if cwd_changed && let Some(path) = read_cwd.read().unwrap().clone() {
+                state_for_read.event_for(
+                    "pane_cwd_changed",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    serde_json::json!({"cwd": path}),
+                );
+            }
             if let Some(title) = title {
                 state_for_read.event_for(
                     "pane_title_changed",
@@ -1096,12 +1168,15 @@ fn create_pane(
     ratio: u8,
     new_window: bool,
     focus: bool,
-    spawn: crate::wire::SpawnRequest,
+    mut spawn: crate::wire::SpawnRequest,
 ) -> Result<CreatedPane> {
     if !(1..=99).contains(&ratio) {
         bail!("--ratio must be between 1 and 99");
     }
     let session_id = resolve_session(state, session_target.as_deref())?;
+    if spawn.cwd.is_none() {
+        spawn.cwd = inherited_pane_cwd(state, &session_id, anchor_target.as_deref());
+    }
     let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
     let pane_id = pane.id.clone();
     let (window_id, revision) = {

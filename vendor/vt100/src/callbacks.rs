@@ -20,6 +20,9 @@ pub trait Callbacks {
     /// to the system clipboard (typically with `\e]52;<ty>;<data>\a`). Note
     /// that `data` will be encoded as base64.
     fn copy_to_clipboard(&mut self, _: &mut crate::Screen, _ty: &[u8], _data: &[u8]) {}
+    /// This callback is called when the terminal reports its current working
+    /// directory (typically with `\e]7;file://<host>/<path>\a`).
+    fn set_current_working_directory(&mut self, _: &mut crate::Screen, _uri: &[u8]) {}
     /// This callback is called when the terminal requests data to be pasted
     /// from the system clipboard (typically with `\e]52;<ty>;?\a`).
     fn paste_from_clipboard(&mut self, _: &mut crate::Screen, _ty: &[u8]) {}
