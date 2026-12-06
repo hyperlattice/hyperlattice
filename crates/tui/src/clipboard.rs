@@ -163,13 +163,26 @@ pub fn import_history(data: &Path, input: &Path, replace: bool) -> Result<(usize
     if !input.is_file() {
         return Err(format!("{} is not a clipboard export", input.display()));
     }
-    let imported = load_history(input);
+    let text = std::fs::read_to_string(input).map_err(|error| error.to_string())?;
+    import_history_text(data, &text, replace)
+}
+
+pub fn import_history_text(
+    data: &Path,
+    text: &str,
+    replace: bool,
+) -> Result<(usize, usize), String> {
+    let imported: Vec<ClipboardEntry> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
     let existing = load_history(&history_path(data));
     let mut by_id = std::collections::BTreeMap::new();
     for entry in existing {
         by_id.insert(entry.id.clone(), entry);
     }
     let before = by_id.len();
+    let total_before = imported.len();
     for entry in imported {
         if replace {
             by_id.insert(entry.id.clone(), entry);
@@ -185,7 +198,6 @@ pub fn import_history(data: &Path, input: &Path, replace: bool) -> Result<(usize
         entries.remove(0);
     }
     let added = entries.len().saturating_sub(before);
-    let total_before = load_history(input).len();
     replace_history(data, &entries)?;
     Ok((added, total_before.saturating_sub(added)))
 }
@@ -377,6 +389,45 @@ pub fn send_text_ssh(
     } else {
         Err(format!(
             "remote clipboard copy failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+pub fn send_history_ssh(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+    data: &Path,
+) -> Result<usize, String> {
+    let entries = load_history(&history_path(data));
+    let mut payload = String::new();
+    for entry in &entries {
+        payload.push_str(&serde_json::to_string(entry).map_err(|error| error.to_string())?);
+        payload.push('\n');
+    }
+    let mut command = ssh_clipboard_command(
+        destination,
+        port,
+        identity,
+        &remote_hyperlattice_command("clipboard import - --replace"),
+    )?;
+    command.stdin(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    child
+        .stdin
+        .as_mut()
+        .ok_or_else(|| "could not open ssh input".to_owned())?
+        .write_all(payload.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(entries.len())
+    } else {
+        Err(format!(
+            "remote clipboard import failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }

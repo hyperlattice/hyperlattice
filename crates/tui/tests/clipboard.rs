@@ -446,3 +446,56 @@ fn clipboard_import_replace_overwrites_matching_entry_ids() {
         b"restored entry"
     );
 }
+
+#[test]
+fn clipboard_send_all_streams_history_to_remote_import() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "one"], None).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "two"], None).status.code(),
+        Some(0)
+    );
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("ssh-log");
+    let payload = dir.path().join("ssh-payload");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncat > {}\n",
+            log.display(),
+            payload.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .args(["clipboard", "send", "example.com", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .contains("clipboard import - --replace")
+    );
+    let payload = std::fs::read_to_string(payload).unwrap();
+    assert_eq!(payload.lines().count(), 2, "{payload}");
+    assert!(payload.contains("one") && payload.contains("two"));
+}

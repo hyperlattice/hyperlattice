@@ -339,6 +339,8 @@ enum ClipboardCommand {
         index: Option<usize>,
         #[arg(long, help = "Send the newest entry containing this text")]
         search: Option<String>,
+        #[arg(long, conflicts_with_all = ["index", "search"], help = "Send the full clipboard history")]
+        all: bool,
         #[arg(long)]
         port: Option<u16>,
         #[arg(long)]
@@ -2221,7 +2223,31 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             dry_run,
             replace,
         } => {
-            let (added, skipped) = if dry_run {
+            let stdin_text = if input.as_os_str() == "-" {
+                let mut text = String::new();
+                stdin().read_to_string(&mut text)?;
+                Some(text)
+            } else {
+                None
+            };
+            let (added, skipped) = if let Some(text) = stdin_text.as_deref() {
+                if dry_run {
+                    let existing = clipboard::load_history(&clipboard::history_path(&data));
+                    let existing_ids: std::collections::BTreeSet<_> =
+                        existing.iter().map(|entry| entry.id.as_str()).collect();
+                    let imported: Vec<ClipboardEntry> = text
+                        .lines()
+                        .filter_map(|line| serde_json::from_str(line).ok())
+                        .collect();
+                    let added = imported
+                        .iter()
+                        .filter(|entry| !existing_ids.contains(entry.id.as_str()))
+                        .count();
+                    Ok((added, imported.len().saturating_sub(added)))
+                } else {
+                    clipboard::import_history_text(&data, text, replace)
+                }
+            } else if dry_run {
                 clipboard::import_counts(&data, &input)
             } else {
                 clipboard::import_history(&data, &input, replace)
@@ -2253,9 +2279,19 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             destination,
             index,
             search,
+            all,
             port,
             identity,
         } => {
+            if all {
+                let count =
+                    clipboard::send_history_ssh(&destination, port, identity.as_deref(), &data)
+                        .map_err(|error| {
+                            eyre!("could not synchronize clipboard history: {error}")
+                        })?;
+                println!("Sent {count} clipboard history entries to {destination}");
+                return Ok(());
+            }
             if index == Some(0) {
                 bail!("--index must be at least 1");
             }
