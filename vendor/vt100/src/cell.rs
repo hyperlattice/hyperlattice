@@ -254,4 +254,10 @@ impl Cell {
     pub fn inverse(&self) -> bool {
         self.attrs.inverse()
     }
+
+    /// Returns the hyperlink target attached to the cell.
+    #[must_use]
+    pub fn hyperlink(&self) -> Option<&'static str> {
+        self.attrs.hyperlink()
+    }
 }

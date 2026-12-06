@@ -1,0 +1,30 @@
+#[test]
+fn osc8_hyperlinks_are_attached_to_cells() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\y");
+    assert_eq!(
+        parser.screen().cell(0, 0).unwrap().hyperlink(),
+        Some("https://example.com")
+    );
+    assert_eq!(parser.screen().cell(0, 1).unwrap().hyperlink(), None);
+}
+
+#[test]
+fn hyperlinks_are_rendered_in_vt_output() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b]8;;https://example.com\x1b\\x");
+    let contents = parser.screen().contents_formatted();
+    assert!(
+        contents
+            .windows(b"\x1b]8;;https://example.com\x1b\\".len())
+            .any(|window| window == b"\x1b]8;;https://example.com\x1b\\")
+    );
+}
+
+#[test]
+fn hyperlinks_are_rendered_as_html_anchors() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b]8;;https://example.com\x1b\\x");
+    let html = hl_mux::render::capture_html(parser.screen(), false, false);
+    assert!(html.contains("<a href=\"https://example.com\""));
+}

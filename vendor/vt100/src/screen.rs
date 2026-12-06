@@ -1134,6 +1134,11 @@ impl Screen {
         self.grid_mut().row_dec_scroll(1);
     }
 
+    // OSC 8
+    pub(crate) fn set_hyperlink(&mut self, uri: &[u8]) {
+        self.attrs.set_hyperlink_uri(uri);
+    }
+
     // ESC c
     pub(crate) fn ris(&mut self) {
         *self = Self::new(self.grid.size(), self.grid.scrollback_len());

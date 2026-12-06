@@ -188,6 +188,7 @@ struct HtmlCellStyle {
     italic: bool,
     underline: bool,
     inverse: bool,
+    hyperlink: Option<&'static str>,
 }
 
 impl HtmlCellStyle {
@@ -200,6 +201,7 @@ impl HtmlCellStyle {
             italic: cell.italic(),
             underline: cell.underline(),
             inverse: cell.inverse(),
+            hyperlink: cell.hyperlink(),
         }
     }
 
@@ -304,14 +306,26 @@ fn render_html_row<'a>(
         if active_style != Some(style) {
             push_html_escaped(html, &text);
             text.clear();
-            if active_style.is_some() {
-                html.push_str("</span>");
+            if let Some(active) = active_style {
+                html.push_str(if active.hyperlink.is_some() {
+                    "</a>"
+                } else {
+                    "</span>"
+                });
             }
             active_style = None;
             if !style.is_default() {
-                html.push_str("<span style=\"");
-                html.push_str(&style.css());
-                html.push_str("\">");
+                if let Some(hyperlink) = style.hyperlink {
+                    html.push_str("<a href=\"");
+                    push_html_escaped(html, hyperlink);
+                    html.push_str("\" style=\"");
+                    html.push_str(&style.css());
+                    html.push_str("\">");
+                } else {
+                    html.push_str("<span style=\"");
+                    html.push_str(&style.css());
+                    html.push_str("\">");
+                }
                 active_style = Some(style);
             }
         }
@@ -322,8 +336,12 @@ fn render_html_row<'a>(
         }
     }
     push_html_escaped(html, &text);
-    if active_style.is_some() {
-        html.push_str("</span>");
+    if let Some(active) = active_style {
+        html.push_str(if active.hyperlink.is_some() {
+            "</a>"
+        } else {
+            "</span>"
+        });
     }
 }
 
