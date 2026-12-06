@@ -101,6 +101,11 @@ enum CliCommand {
         force: bool,
     },
 
+    #[command(about = "Clear saved credentials for a managed account")]
+    Logout {
+        #[arg(help = "Account slug or id")]
+        account: String,
+    },
     #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
         target: String,
@@ -333,6 +338,28 @@ async fn run_cli(args: Args) -> Result<()> {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let count = settings_transfer::import(&paths, &input, force)?;
             println!("Imported {count} settings files. Restart Hyperlattice to use them.");
+            return Ok(());
+        }
+        Some(CliCommand::Logout { account }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let profiles = accounts::Profiles::load(paths.data.clone(), adopt_defaults);
+            let record = profiles.by_slug(&account).or_else(|| {
+                account
+                    .parse::<AccountId>()
+                    .ok()
+                    .and_then(|id| profiles.get(id))
+            });
+            let Some(record) = record else {
+                bail!("no account matches {account}");
+            };
+            match accounts::sign_out(&profiles, record.id) {
+                Ok(true) => println!("Signed out of {}", record.slug),
+                Ok(false) => bail!(
+                    "{} uses an external or adopted profile; sign out from its CLI or remove its profile folder",
+                    record.slug
+                ),
+                Err(error) => bail!("could not sign out of {}: {error}", record.slug),
+            }
             return Ok(());
         }
         Some(CliCommand::Login {
