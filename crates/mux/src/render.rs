@@ -26,7 +26,24 @@ pub struct Snapshot {
 }
 
 pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
-    let mut out = BytesMut::new();
+    let string_len = |value: &str| 2 + value.len().min(u16::MAX as usize);
+    let capacity = 4
+        + 8
+        + 2
+        + 2
+        + string_len(&snapshot.session_label)
+        + string_len(&snapshot.window_label)
+        + 2
+        + snapshot
+            .panes
+            .iter()
+            .map(|pane| {
+                string_len(pane.id.as_str())
+                    + 17
+                    + pane.rows.iter().map(|row| 4 + row.len()).sum::<usize>()
+            })
+            .sum::<usize>();
+    let mut out = BytesMut::with_capacity(capacity);
     out.extend_from_slice(SNAPSHOT_MAGIC);
     out.put_u64_le(snapshot.revision);
     out.put_u16_le(snapshot.cols);
