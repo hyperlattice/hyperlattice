@@ -145,6 +145,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::CsiEntry | State::CsiParam => {
+                    let consumed = self.advance_simple_csi(performer, &bytes[i..]);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -180,6 +191,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() && !performer.terminated() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::CsiEntry | State::CsiParam => {
+                    let consumed = self.advance_simple_csi(performer, &bytes[i..]);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -210,6 +232,43 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::SosPmApcString => self.anywhere(performer, byte),
             State::Ground => unreachable!(),
         }
+    }
+
+    /// Consume a contiguous simple CSI body without dispatching through the
+    /// state machine once per parameter byte.
+    ///
+    /// This covers digits, parameter separators, and subparameter separators.
+    /// More complex CSI forms fall back to the byte-at-a-time implementation.
+    #[inline(always)]
+    fn advance_simple_csi<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
+        let mut index = 0;
+
+        while index < bytes.len() {
+            let byte = bytes[index];
+            match byte {
+                0x30..=0x39 => {
+                    let start = index;
+                    while index < bytes.len() && bytes[index].is_ascii_digit() {
+                        index += 1;
+                    }
+                    self.action_paramdigits(&bytes[start..index]);
+                    continue;
+                },
+                0x3A => self.action_subparam(),
+                0x3B => self.action_param(),
+                0x40..=0x7E => {
+                    self.action_csi_dispatch(performer, byte);
+                    return index + 1;
+                },
+                _ => break,
+            }
+            index += 1;
+        }
+
+        if index != 0 {
+            self.state = State::CsiParam;
+        }
+        index
     }
 
     #[inline(always)]
@@ -535,13 +594,21 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// Advance inside the parameter without terminating it.
     #[inline]
     fn action_paramnext(&mut self, byte: u8) {
+        self.action_paramdigits(&[byte]);
+    }
+
+    /// Advance inside the parameter across a contiguous digit run.
+    #[inline]
+    fn action_paramdigits(&mut self, bytes: &[u8]) {
         if self.params.is_full() {
             self.ignoring = true;
-        } else {
-            // Continue collecting bytes into param.
-            self.param = self.param.saturating_mul(10);
-            self.param = self.param.saturating_add((byte - b'0') as u16);
+            return;
         }
+        let mut value = u32::from(self.param);
+        for byte in bytes {
+            value = (value * 10 + u32::from(byte - b'0')).min(u32::from(u16::MAX));
+        }
+        self.param = value as u16;
     }
 
     /// Add OSC param separator.
@@ -1187,6 +1254,27 @@ mod tests {
         assert_eq!(dispatcher.dispatched.len(), 1);
         match &dispatcher.dispatched[0] {
             Sequence::Csi(params, ..) => assert_eq!(params, &[[0], [4]]),
+            _ => panic!("expected csi sequence"),
+        }
+    }
+
+    #[test]
+    fn csi_fast_path_across_input_chunks() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, b"\x1b[38:2:25");
+        parser.advance(&mut dispatcher, b"5:0:255;1");
+        parser.advance(&mut dispatcher, b"m");
+
+        assert_eq!(dispatcher.dispatched.len(), 1);
+        match &dispatcher.dispatched[0] {
+            Sequence::Csi(params, intermediates, ignore, c) => {
+                assert_eq!(params, &[vec![38, 2, 255, 0, 255], vec![1]]);
+                assert_eq!(intermediates, &[]);
+                assert!(!ignore);
+                assert_eq!(c, &'m');
+            },
             _ => panic!("expected csi sequence"),
         }
     }
