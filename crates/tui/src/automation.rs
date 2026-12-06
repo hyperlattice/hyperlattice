@@ -35,6 +35,7 @@ pub struct StepDefaults {
     pub effort: Option<String>,
     pub permission: Option<String>,
     pub timeout: Option<u64>,
+    pub retries: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -50,6 +51,7 @@ pub struct Step {
     pub effort: Option<String>,
     pub permission: Option<String>,
     pub timeout: Option<u64>,
+    pub retries: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -76,6 +78,7 @@ pub struct StepResult {
     pub status: StepStatus,
     pub exit_code: Option<i32>,
     pub duration_ms: u128,
+    pub attempts: u32,
     pub stdout_tail: String,
     pub stderr_tail: String,
     pub response: Option<String>,
@@ -153,6 +156,9 @@ pub fn validate(automation: &Automation) -> Result<()> {
         }
         if let Some(permission) = &step.permission {
             validate_permission(permission)?;
+        }
+        if step.retries.is_some_and(|retries| retries > 10) {
+            bail!("step {} retries must be at most 10", step.name);
         }
     }
     Ok(())
@@ -329,6 +335,7 @@ fn merged<'a>(step: &'a Step, defaults: &'a StepDefaults) -> MergedStep<'a> {
         effort: step.effort.as_ref().or(defaults.effort.as_ref()),
         permission: step.permission.as_ref().or(defaults.permission.as_ref()),
         timeout: step.timeout.or(defaults.timeout),
+        retries: step.retries.or(defaults.retries),
     }
 }
 
@@ -339,6 +346,7 @@ struct MergedStep<'a> {
     effort: Option<&'a String>,
     permission: Option<&'a String>,
     timeout: Option<u64>,
+    retries: Option<u32>,
 }
 
 fn step_cwd(step: &Step, merged: &MergedStep, base: &Path) -> Result<PathBuf> {
@@ -394,7 +402,7 @@ async fn command_output(
     }
 }
 
-async fn execute_step(
+async fn execute_step_once(
     runner: &Runner,
     step: &Step,
     base: &Path,
@@ -504,6 +512,7 @@ async fn execute_step(
                 },
                 exit_code: output.status.code(),
                 duration_ms: started.elapsed().as_millis(),
+                attempts: 1,
                 stdout_tail: tail(stdout.trim()),
                 stderr_tail: tail(stderr.trim()),
                 response,
@@ -517,6 +526,7 @@ async fn execute_step(
             status: StepStatus::Failed,
             exit_code: None,
             duration_ms: started.elapsed().as_millis(),
+            attempts: 1,
             stdout_tail: String::new(),
             stderr_tail: String::new(),
             response: None,
@@ -526,6 +536,32 @@ async fn execute_step(
     }
 }
 
+async fn execute_step(
+    runner: &Runner,
+    step: &Step,
+    base: &Path,
+    defaults: &StepDefaults,
+    env: &[(String, String)],
+) -> StepResult {
+    let retries = merged(step, defaults).retries.unwrap_or(0).min(10);
+    let mut result = execute_step_once(runner, step, base, defaults, env).await;
+    let mut attempts = 1;
+    while result.status == StepStatus::Failed && attempts <= retries {
+        attempts += 1;
+        let next = execute_step_once(runner, step, base, defaults, env).await;
+        result.status = next.status;
+        result.exit_code = next.exit_code;
+        result.duration_ms += next.duration_ms;
+        result.stdout_tail = next.stdout_tail;
+        result.stderr_tail = next.stderr_tail;
+        result.response = next.response;
+        result.session = next.session;
+        result.error = next.error;
+    }
+    result.attempts = attempts;
+    result
+}
+
 fn skipped_step(step: &Step) -> StepResult {
     StepResult {
         name: step.name.clone(),
@@ -533,6 +569,7 @@ fn skipped_step(step: &Step) -> StepResult {
         status: StepStatus::Skipped,
         exit_code: None,
         duration_ms: 0,
+        attempts: 0,
         stdout_tail: String::new(),
         stderr_tail: String::new(),
         response: None,

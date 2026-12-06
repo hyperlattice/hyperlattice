@@ -292,6 +292,41 @@ command = "printf \"$AUTOMATION_VALUE\" > env-output.txt"
 }
 
 #[test]
+fn retries_failed_steps_until_they_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("retry.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "retry"
+[[step]]
+name = "flaky"
+command = "if test -f retry-marker; then printf ok > retry-output.txt; else touch retry-marker; exit 7; fi"
+retries = 2
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("retry-output.txt")).unwrap(),
+        "ok"
+    );
+    let events = json_lines(&run);
+    let finished = events
+        .iter()
+        .find(|event| event["type"] == "step_finished")
+        .unwrap();
+    assert_eq!(finished["step"]["status"], "success");
+    assert_eq!(finished["step"]["attempts"], 2);
+}
+
+#[test]
 fn validation_rejects_conflicting_step_types() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("bad.toml");
