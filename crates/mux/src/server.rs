@@ -423,6 +423,7 @@ struct PaneCore {
     cols: u16,
     output_bytes: u64,
     title: Option<String>,
+    formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
 }
 
 struct PaneHandle {
@@ -879,6 +880,7 @@ fn spawn_process(
             cols,
             output_bytes: 0,
             title: None,
+            formatted_rows: None,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -2009,12 +2011,8 @@ pub async fn render_attached(
             break;
         }
         interval.tick().await;
-        let snapshot = build_snapshot(&state, &session_id);
-        match snapshot {
-            Some((version, snapshot)) => {
-                if last == Some(version) {
-                    continue;
-                }
+        match build_snapshot(&state, &session_id, last) {
+            Some((version, Some(snapshot))) => {
                 last = Some(version);
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
@@ -2024,18 +2022,41 @@ pub async fn render_attached(
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
+            Some((version, None)) => {
+                last = Some(version);
+            }
             None => break,
         }
     }
 }
 
-fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
-    let (revision, session_label, window_label, layout, focused, zoomed, area) = {
+fn build_snapshot(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    unchanged_version: Option<u64>,
+) -> Option<(u64, Option<Snapshot>)> {
+    let (revision, dirty_version, session_label, window_label, focused, zoomed, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
+        let area = Rect {
+            x: 0,
+            y: 0,
+            cols: session.cols,
+            rows: session.rows,
+        };
+        let pane_rects = layout_rects(&window.layout, area);
+        let mut dirty_version = session.revision;
+        let mut pane_handles = Vec::with_capacity(pane_rects.len());
+        for (pane_id, rect) in pane_rects {
+            let handle = inner.panes.get(&pane_id).cloned()?;
+            let pane_dirty = handle.dirty.load(Ordering::Relaxed);
+            dirty_version = dirty_version.wrapping_add(pane_dirty);
+            pane_handles.push((pane_id, rect, handle, pane_dirty));
+        }
         (
             session.revision,
+            dirty_version,
             session
                 .label
                 .clone()
@@ -2044,26 +2065,18 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
                 .label
                 .clone()
                 .unwrap_or_else(|| window.id.short().to_owned()),
-            window.layout.clone(),
             window.focused.clone(),
             window.zoomed.clone(),
-            Rect {
-                x: 0,
-                y: 0,
-                cols: session.cols,
-                rows: session.rows,
-            },
+            area,
+            pane_handles,
         )
     };
-    let rects = layout_rects(&layout, area);
-    let mut panes = Vec::new();
-    let mut dirty_version = revision;
-    for (pane_id, mut rect) in rects {
-        let handle = {
-            let inner = state.inner.read().unwrap();
-            inner.panes.get(&pane_id).cloned()
-        }?;
-        dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+    let handles = pane_handles;
+    if unchanged_version == Some(dirty_version) {
+        return Some((dirty_version, None));
+    }
+    let mut panes = Vec::with_capacity(handles.len());
+    for (pane_id, mut rect, handle, pane_dirty) in handles {
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
@@ -2074,8 +2087,21 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
                 rows: area.rows,
             };
         }
-        let core = handle.core.lock().unwrap();
-        let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+        let mut core = handle.core.lock().unwrap();
+        let rows = match &core.formatted_rows {
+            Some((cached_dirty, cached_rows, cached_cols, rows))
+                if *cached_dirty == pane_dirty
+                    && *cached_rows == core.rows
+                    && *cached_cols == core.cols =>
+            {
+                rows.clone()
+            }
+            _ => {
+                let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+                core.formatted_rows = Some((pane_dirty, core.rows, core.cols, rows.clone()));
+                rows
+            }
+        };
         let (cursor_row, cursor_col) = core.parser.screen().cursor_position();
         panes.push(SnapshotPane {
             id: pane_id.clone(),
@@ -2090,14 +2116,14 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
     }
     Some((
         dirty_version,
-        Snapshot {
+        Some(Snapshot {
             revision,
             cols: area.cols,
             rows: area.rows,
             session_label,
             window_label,
             panes,
-        },
+        }),
     ))
 }
 
