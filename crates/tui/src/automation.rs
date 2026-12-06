@@ -56,6 +56,8 @@ pub struct Step {
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
+    #[serde(default)]
+    pub parallel: bool,
     pub env: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -1046,17 +1048,57 @@ pub async fn run_file_with_variables(
         println!("automation\t{name}");
     }
     let mut failed_before = false;
-    for (index, step) in automation.steps.iter().enumerate() {
-        if index < step_start || index >= step_end {
-            continue;
-        }
-        let should_run = match step.when {
-            When::Always => true,
-            When::Success => !failed_before,
-            When::Failure => failed_before,
-        };
-        if !should_run {
-            let result = skipped_step(step);
+    let mut index = step_start;
+    while index < step_end {
+        let step = &automation.steps[index];
+        if !step.parallel {
+            let should_run = match step.when {
+                When::Always => true,
+                When::Success => !failed_before,
+                When::Failure => failed_before,
+            };
+            if !should_run {
+                let result = skipped_step(step);
+                if json {
+                    json_event(&serde_json::json!({
+                        "type": "step_finished",
+                        "step": result,
+                    }))?;
+                } else {
+                    human_step_finished(&result);
+                }
+                results.push(result);
+                index += 1;
+                continue;
+            }
+            if json {
+                json_event(&serde_json::json!({
+                    "type": "step_started",
+                    "name": step.name,
+                    "kind": step_kind(step),
+                }))?;
+            } else {
+                println!("run\t{}", step.name);
+            }
+            let mut runtime_variables = variables.to_vec();
+            runtime_variables.extend(step_output_variables(&results));
+            let result = match render_runtime_step(step, &runtime_variables) {
+                Ok(rendered) => {
+                    execute_step(
+                        runner,
+                        &rendered,
+                        base,
+                        &automation.defaults,
+                        env,
+                        &runtime_variables,
+                    )
+                    .await
+                }
+                Err(error) => configuration_error_step(step, error),
+            };
+            if result.status == StepStatus::Failed {
+                failed_before = true;
+            }
             if json {
                 json_event(&serde_json::json!({
                     "type": "step_finished",
@@ -1066,45 +1108,77 @@ pub async fn run_file_with_variables(
                 human_step_finished(&result);
             }
             results.push(result);
+            index += 1;
             continue;
         }
-        if json {
-            json_event(&serde_json::json!({
-                "type": "step_started",
-                "name": step.name,
-                "kind": step_kind(step),
-            }))?;
-        } else {
-            println!("run\t{}", step.name);
+
+        let group_start = index;
+        while index < step_end && automation.steps[index].parallel {
+            index += 1;
         }
+        let group = &automation.steps[group_start..index];
         let mut runtime_variables = variables.to_vec();
         runtime_variables.extend(step_output_variables(&results));
-        let result = match render_runtime_step(step, &runtime_variables) {
-            Ok(rendered) => {
+        let mut group_results: Vec<Option<StepResult>> = (0..group.len()).map(|_| None).collect();
+        let mut rendered_steps = Vec::new();
+        for (offset, step) in group.iter().enumerate() {
+            let should_run = match step.when {
+                When::Always => true,
+                When::Success => !failed_before,
+                When::Failure => failed_before,
+            };
+            if !should_run {
+                group_results[offset] = Some(skipped_step(step));
+                continue;
+            }
+            if json {
+                json_event(&serde_json::json!({
+                    "type": "step_started",
+                    "name": step.name,
+                    "kind": step_kind(step),
+                }))?;
+            } else {
+                println!("run\t{}", step.name);
+            }
+            match render_runtime_step(step, &runtime_variables) {
+                Ok(rendered) => rendered_steps.push((offset, rendered)),
+                Err(error) => {
+                    group_results[offset] = Some(configuration_error_step(step, error));
+                }
+            }
+        }
+        let tasks = rendered_steps.iter().map(|(offset, rendered)| async {
+            (
+                *offset,
                 execute_step(
                     runner,
-                    &rendered,
+                    rendered,
                     base,
                     &automation.defaults,
                     env,
                     &runtime_variables,
                 )
-                .await
+                .await,
+            )
+        });
+        for (offset, result) in futures_util::future::join_all(tasks).await {
+            group_results[offset] = Some(result);
+        }
+        for result in group_results {
+            let result = result.expect("every parallel step produced a result");
+            if result.status == StepStatus::Failed {
+                failed_before = true;
             }
-            Err(error) => configuration_error_step(step, error),
-        };
-        if result.status == StepStatus::Failed {
-            failed_before = true;
+            if json {
+                json_event(&serde_json::json!({
+                    "type": "step_finished",
+                    "step": result,
+                }))?;
+            } else {
+                human_step_finished(&result);
+            }
+            results.push(result);
         }
-        if json {
-            json_event(&serde_json::json!({
-                "type": "step_finished",
-                "step": result,
-            }))?;
-        } else {
-            human_step_finished(&result);
-        }
-        results.push(result);
     }
     let success = results
         .iter()

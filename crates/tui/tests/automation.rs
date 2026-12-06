@@ -1154,3 +1154,48 @@ retry_delay = 1
     assert_eq!(step["step"]["status"], "success");
     assert_eq!(step["step"]["attempts"], 2);
 }
+
+#[test]
+fn adjacent_parallel_steps_run_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("parallel.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "parallel-flow"
+[[step]]
+name = "one"
+command = "sleep 1"
+parallel = true
+[[step]]
+name = "two"
+command = "sleep 1"
+parallel = true
+[[step]]
+name = "three"
+command = "sleep 1"
+parallel = true
+"##,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(0));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= std::time::Duration::from_secs(1), "{elapsed:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(2500),
+        "{elapsed:?}"
+    );
+    let events = json_lines(&run);
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "step_finished")
+        .collect();
+    assert_eq!(finished.len(), 3);
+    assert!(
+        finished
+            .iter()
+            .all(|event| event["step"]["status"] == "success")
+    );
+}
