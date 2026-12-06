@@ -153,7 +153,13 @@ fn run_status(command: &mut Command, what: &str) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-pub fn sync(remote: &Remote, local: &Path, delete: bool, excludes: &[String]) -> Result<i32> {
+pub fn sync(
+    remote: &Remote,
+    local: &Path,
+    delete: bool,
+    excludes: &[String],
+    dry_run: bool,
+) -> Result<i32> {
     if !local.is_dir() {
         bail!("local workspace {} is not a folder", local.display());
     }
@@ -185,6 +191,9 @@ pub fn sync(remote: &Remote, local: &Path, delete: bool, excludes: &[String]) ->
     }
     if delete {
         command.arg("--delete");
+    }
+    if dry_run {
+        command.arg("--dry-run").arg("--itemize-changes");
     }
     command
         .arg("-e")
@@ -345,7 +354,7 @@ pub fn run(
     }
     if sync_first {
         let local = local.ok_or_else(|| eyre::eyre!("--sync needs a local workspace path"))?;
-        let code = sync(remote, local, delete, excludes)?;
+        let code = sync(remote, local, delete, excludes, false)?;
         if code != 0 {
             return Ok(code);
         }

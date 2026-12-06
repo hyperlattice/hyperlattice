@@ -92,7 +92,7 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
         .arg(dir.path().join("data"))
         .args(["remote", "sync", "builder", "--local"])
         .arg(&workspace)
-        .args(["--exclude", ".git/", "--exclude", "*.log"])
+        .args(["--exclude", ".git/", "--exclude", "*.log", "--dry-run"])
         .output()
         .unwrap();
     assert_eq!(
@@ -129,6 +129,8 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     assert!(sync_log.contains("rsync -az"), "{sync_log}");
     assert!(sync_log.contains("--exclude .git/"), "{sync_log}");
     assert!(sync_log.contains("--exclude *.log"), "{sync_log}");
+    assert!(sync_log.contains("--dry-run"), "{sync_log}");
+    assert!(sync_log.contains("--itemize-changes"), "{sync_log}");
     assert!(
         sync_log.contains("cd 'cloud/project' && 'cargo' 'test' '--workspace'"),
         "{sync_log}"
