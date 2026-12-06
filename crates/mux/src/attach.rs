@@ -457,10 +457,10 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
                         if let Some(view) = scrollback.as_mut() {
-                            view.cols = cols;
-                            view.rows = rows;
                             let at_bottom = view.offset == 0;
                             let logical = logical_line_at_display(view, scrollback_top_line(view));
+                            view.cols = cols;
+                            view.rows = rows;
                             let (lines, starts) = reflow_terminal_lines(&view.search_lines, cols);
                             view.lines = lines;
                             view.line_starts = starts;
