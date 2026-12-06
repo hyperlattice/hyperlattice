@@ -1282,11 +1282,13 @@ fn swap_panes(
     let (Some(source_window), Some(target_window)) = (source_window, target_window) else {
         bail!("both panes must belong to the selected session");
     };
+    let mut resized_windows = vec![session.windows[source_window].id.clone()];
     if source_window == target_window {
         session.windows[source_window]
             .layout
             .swap(&source.id, &target.id);
     } else {
+        resized_windows.push(session.windows[target_window].id.clone());
         session.windows[source_window]
             .layout
             .replace(&source.id, &target.id);
@@ -1310,6 +1312,9 @@ fn swap_panes(
     }
     session.revision += 1;
     drop(inner);
+    for window in resized_windows {
+        resize_window_panes(state, &session_id, &window);
+    }
     state.event_for(
         "panes_swapped",
         Some(&session_id),
