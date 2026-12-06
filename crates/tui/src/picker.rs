@@ -28,8 +28,9 @@ pub struct Item {
     pub value: String,
     pub label: String,
     pub detail: String,
-    lower_label: String,
-    lower_detail: String,
+    search_label: Option<Box<str>>,
+    lower_label: Option<Box<str>>,
+    lower_detail: Option<Box<str>>,
 }
 
 impl Item {
@@ -37,22 +38,30 @@ impl Item {
         let label = label.into();
         Self {
             value: value.into(),
-            lower_label: label.to_lowercase(),
+            search_label: None,
+            lower_label: lowercase_non_ascii(&label),
             label,
             detail: String::new(),
-            lower_detail: String::new(),
+            lower_detail: None,
         }
     }
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
-        self.lower_detail = self.detail.to_lowercase();
+        self.lower_detail = lowercase_non_ascii(&self.detail);
         self
     }
 
     pub fn search(mut self, text: &str) -> Self {
-        self.lower_label = text.to_lowercase();
+        self.search_label = Some(text.into());
+        self.lower_label = lowercase_non_ascii(text);
         self
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let label = self.search_label.as_deref().unwrap_or(&self.label);
+        contains_case_insensitive(label, self.lower_label.as_deref(), query)
+            || contains_case_insensitive(&self.detail, self.lower_detail.as_deref(), query)
     }
 }
 
@@ -177,6 +186,40 @@ pub struct State {
     open: Option<Open>,
 }
 
+fn lowercase_non_ascii(text: &str) -> Option<Box<str>> {
+    (!text.is_ascii()).then(|| text.to_lowercase().into_boxed_str())
+}
+
+fn ascii_contains_case_insensitive(text: &str, query: &str) -> bool {
+    let text = text.as_bytes();
+    let query = query.as_bytes();
+    let Some((&first, rest)) = query.split_first() else {
+        return true;
+    };
+    let first = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while offset + query.len() <= text.len() {
+        let end = text.len() - query.len() + 1;
+        let Some(found) = memchr::memchr2(first, upper, &text[offset..end]) else {
+            return false;
+        };
+        let start = offset + found;
+        if text[start + 1..start + query.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn contains_case_insensitive(text: &str, lowercase: Option<&str>, query: &str) -> bool {
+    if text.is_ascii() {
+        return query.is_ascii() && ascii_contains_case_insensitive(text, query);
+    }
+    lowercase.is_some_and(|text| text.contains(query))
+}
+
 #[derive(Clone, Debug)]
 struct Open {
     spec: Spec,
@@ -217,21 +260,14 @@ impl Open {
                 Kind::Search { items, .. } => items.as_ref(),
                 Kind::Input { .. } => &[],
             };
-            self.filtered.retain(|index| {
-                items.get(*index).is_some_and(|item| {
-                    item.lower_label.contains(&query) || item.lower_detail.contains(&query)
-                })
-            });
+            self.filtered
+                .retain(|index| items.get(*index).is_some_and(|item| item.matches(&query)));
         } else {
             self.filtered = self
                 .source_items()
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| {
-                    query.is_empty()
-                        || item.lower_label.contains(&query)
-                        || item.lower_detail.contains(&query)
-                })
+                .filter(|(_, item)| query.is_empty() || item.matches(&query))
                 .map(|(index, _)| index)
                 .collect();
         }
@@ -565,6 +601,15 @@ mod tests {
         );
         type_text(&mut state, "ΟΣΤ");
         assert!(render(&state).contains("ΟΣΤ"));
+    }
+
+    #[test]
+    fn ascii_items_do_not_duplicate_lowercase_search_text() {
+        let item = Item::new("value", "Session title").detail("Project detail");
+        assert!(item.lower_label.is_none());
+        assert!(item.lower_detail.is_none());
+        assert!(item.matches("session"));
+        assert!(item.matches("project"));
     }
 
     #[test]
