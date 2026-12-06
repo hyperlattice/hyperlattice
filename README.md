@@ -159,7 +159,7 @@ label = "logs"
 command = ["tail", "-f", "app.log"]
 ```
 
-Pane entries accept `command`, `cwd`, `env`, `shell`, `interactive`, `keep_open`, `label`, `direction`, `ratio`, and `focus` settings. Add `--json` for machine-readable created window and pane IDs.
+Pane entries accept `command`, `cwd`, `env`, `shell`, `interactive`, `keep_open`, `label`, `direction`, `ratio`, and `focus` settings. Add `--dry-run` to print the validated layout without creating anything, and `--json` for machine-readable created window and pane IDs.
 
 The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates a window, `Ctrl-B n`/`Ctrl-B p` or Right/Left switch pane focus, digits select windows, `Ctrl-B z` zooms the focused pane, and `Ctrl-B x` closes it. `Ctrl-\` also detaches. Terminal resizing is sent to the server and the pane layout is resized to fit. The server starts automatically when needed; `hyperlattice mux server status`, `run`, and `stop` manage it explicitly. Use `--scrollback` on `server run` to choose the retained scrollback rows per pane.
 

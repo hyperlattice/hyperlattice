@@ -33,6 +33,11 @@ pub enum MuxCommand {
         label: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(
+            long,
+            help = "Print the validated profile plan without creating a session"
+        )]
+        dry_run: bool,
     },
     #[command(visible_alias = "list", about = "List multiplexor sessions")]
     Ls {
@@ -392,8 +397,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 println!("{}", created.session_id);
             }
         }
-        MuxCommand::Profile { path, label, json } => {
-            apply_profile(&client, &path, label, json).await?;
+        MuxCommand::Profile {
+            path,
+            label,
+            json,
+            dry_run,
+        } => {
+            apply_profile(&client, &path, label, json, dry_run).await?;
         }
         MuxCommand::Ls { json, quiet, short } => {
             let Response::Sessions(mut sessions) = client.request(Request::ListSessions).await?
@@ -743,17 +753,48 @@ fn validate_profile(profile: &MuxProfile) -> Result<()> {
     Ok(())
 }
 
-async fn apply_profile(
-    client: &Arc<MuxClient>,
-    path: &Path,
-    label: Option<String>,
-    json_output: bool,
-) -> Result<()> {
+fn load_profile(path: &Path) -> Result<MuxProfile> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| eyre!("could not read profile {}: {error}", path.display()))?;
     let profile: MuxProfile = toml::from_str(&text)
         .map_err(|error| eyre!("could not parse profile {}: {error}", path.display()))?;
     validate_profile(&profile)?;
+    Ok(profile)
+}
+
+fn profile_plan(profile: &MuxProfile, label: Option<&str>) -> serde_json::Value {
+    json!({
+        "label": label.or(profile.label.as_deref()),
+        "windows": profile.window.iter().map(|window| json!({
+            "label": window.label,
+            "panes": window.pane.iter().map(|pane| json!({
+                "command": pane.command,
+                "cwd": pane.cwd,
+                "label": pane.label,
+                "direction": pane.direction,
+                "ratio": pane.ratio.unwrap_or(50),
+                "focus": pane.focus,
+                "env": pane.env,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+async fn apply_profile(
+    client: &Arc<MuxClient>,
+    path: &Path,
+    label: Option<String>,
+    json_output: bool,
+    dry_run: bool,
+) -> Result<()> {
+    let profile = load_profile(path)?;
+    if dry_run {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&profile_plan(&profile, label.as_deref()))?
+        );
+        return Ok(());
+    }
     let first_window = &profile.window[0];
     let first_pane = &first_window.pane[0];
     let response = client
@@ -1202,7 +1243,9 @@ command = []
 "##,
         )
         .unwrap();
-        apply_profile(&client, &profile, None, true).await.unwrap();
+        apply_profile(&client, &profile, None, true, false)
+            .await
+            .unwrap();
         let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap()
         else {
             panic!("unexpected response");
