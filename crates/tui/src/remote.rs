@@ -21,6 +21,7 @@ pub struct Remote {
     pub path: String,
     pub identity: Option<PathBuf>,
     pub jump: Option<String>,
+    pub keepalive: Option<u16>,
 }
 
 impl Remote {
@@ -128,6 +129,11 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
         command.arg("-J").arg(jump);
     }
     command.arg("-o").arg("BatchMode=yes");
+    if let Some(keepalive) = remote.keepalive {
+        command
+            .arg("-o")
+            .arg(format!("ServerAliveInterval={keepalive}"));
+    }
     command.args(options);
     command.arg(remote.destination());
     command
@@ -146,6 +152,10 @@ fn ssh_shell_string(remote: &Remote) -> String {
     if let Some(jump) = &remote.jump {
         parts.push("-J".into());
         parts.push(jump.clone());
+    }
+    if let Some(keepalive) = remote.keepalive {
+        parts.push("-o".into());
+        parts.push(format!("ServerAliveInterval={keepalive}"));
     }
     parts
         .into_iter()
@@ -761,6 +771,7 @@ mod tests {
             path: "~/work/project".into(),
             identity: Some(PathBuf::from("/home/me/.ssh/builder")),
             jump: Some("bastion.example".into()),
+            keepalive: Some(30),
         };
         add(dir.path(), "builder", remote.clone(), false).unwrap();
         assert_eq!(get(dir.path(), "builder").unwrap(), remote);
@@ -780,10 +791,12 @@ mod tests {
             path: "workspace".into(),
             identity: None,
             jump: Some("user@bastion.example".into()),
+            keepalive: Some(30),
         };
         let shell = ssh_shell_string(&remote);
         assert!(shell.contains("'-J'"));
         assert!(shell.contains("'user@bastion.example'"));
+        assert!(shell.contains("'ServerAliveInterval=30'"));
     }
 
     #[test]

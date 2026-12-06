@@ -283,6 +283,8 @@ enum RemoteCommand {
         identity: Option<PathBuf>,
         #[arg(long, help = "SSH jump host such as user@bastion")]
         jump: Option<String>,
+        #[arg(long, help = "Send an SSH keepalive every N seconds")]
+        keepalive: Option<u16>,
         #[arg(long)]
         force: bool,
     },
@@ -505,6 +507,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     path,
                     identity,
                     jump,
+                    keepalive,
                     force,
                 } => {
                     remote::add(
@@ -517,6 +520,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             path,
                             identity,
                             jump,
+                            keepalive,
                         },
                         force,
                     )?;
@@ -539,6 +543,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                     "path": item.path,
                                     "identity": item.identity,
                                     "jump": item.jump,
+                                    "keepalive": item.keepalive,
                                     "destination": item.destination(),
                                 }),
                             )?;
