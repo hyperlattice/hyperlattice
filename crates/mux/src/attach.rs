@@ -43,7 +43,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Resu
     let workspace_rows = rows.saturating_sub(1).max(1);
     if create && !client.supports_attach_create() {
         bail!(
-            "mux attach --create requires a newer mux server; run `hyperlattice mux server stop` and retry"
+            "mux attach --create requires a newer mux server; restarting the server discards its existing sessions"
         );
     }
     let response = client
@@ -54,9 +54,10 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Resu
             create,
         })
         .await?;
-    let Response::Attach(_) = response else {
+    let Response::Attach(accepted) = response else {
         bail!("unexpected mux attach response");
     };
+    let session = accepted.session.as_str().to_owned();
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
@@ -90,7 +91,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Resu
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest).await? {
+                            if handle_prefix(&client, &session, key, &latest).await? {
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
@@ -105,7 +106,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Resu
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
                         let client = Arc::clone(&client);
-                        let session = session.to_owned();
+                        let session = session.clone();
                         tokio::spawn(async move {
                             let _ = client
                                 .request(Request::AttachResize {
