@@ -825,9 +825,9 @@ fn sync_transfer_controls_are_forwarded_to_rsync() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(
-        std::fs::read_to_string(rsync_args)
-            .unwrap()
-            .contains("--bwlimit=512")
-    );
+    let args = std::fs::read_to_string(rsync_args).unwrap();
+    assert!(args.contains("--bwlimit=512"));
+    assert!(args.contains("--partial"));
+    assert!(args.contains("--partial-dir=.hyperlattice-partial"));
+    assert!(args.contains("--exclude\n.hyperlattice-partial/"));
 }

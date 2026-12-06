@@ -238,7 +238,9 @@ pub fn sync(
         .arg("--exclude")
         .arg(".venv/")
         .arg("--exclude")
-        .arg(".hyperlattice/");
+        .arg(".hyperlattice/")
+        .arg("--exclude")
+        .arg(".hyperlattice-partial/");
     for exclude in excludes {
         if exclude.trim().is_empty() {
             bail!("sync exclude patterns cannot be empty");
@@ -258,7 +260,9 @@ pub fn sync(
         command.arg("--checksum");
     }
     if partial {
-        command.arg("--partial");
+        command
+            .arg("--partial")
+            .arg("--partial-dir=.hyperlattice-partial");
     }
     let remote_root = format!("{}:{}/", remote.destination(), remote_path(&remote.path));
     command.arg("-e").arg(ssh_shell_string(remote));
