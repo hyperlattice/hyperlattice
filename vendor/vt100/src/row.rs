@@ -717,6 +717,7 @@ impl Row {
             while bytes.last() == Some(&0) {
                 bytes.pop();
             }
+            bytes.shrink_to_fit();
             if bytes.is_empty() {
                 self.storage = RowStorage::Fresh(*cols);
             }
@@ -1857,6 +1858,18 @@ mod tests {
         bytes.extend_from_slice(&[0, 0]);
 
         assert!(left.same_contents(&right));
+    }
+
+    #[test]
+    fn plain_compression_releases_excess_capacity() {
+        let mut row = Row::new(3);
+        row.write_ascii_run(0, b"hi", crate::attrs::Attrs::default());
+        row.compress();
+
+        let RowStorage::Plain { bytes, cols } = &row.storage else {
+            panic!("plain row was not compressed")
+        };
+        assert!(bytes.capacity() <= usize::from(*cols));
     }
 
 }
