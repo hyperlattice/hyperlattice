@@ -116,6 +116,15 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(about = "Rename an imported agent session")]
+    Rename {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        #[arg(help = "New session title")]
+        title: String,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
     #[command(about = "List imported agent sessions")]
     Sessions {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -564,6 +573,88 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
             }
             out.flush()?;
+            return Ok(());
+        }
+        Some(CliCommand::Rename {
+            session,
+            title,
+            json,
+        }) => {
+            if title.trim().is_empty() {
+                bail!("title cannot be empty");
+            }
+            let last = session == "@last";
+            let requested = (!last)
+                .then(|| {
+                    session
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {session}"))
+                })
+                .transpose()?;
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let meta = if last {
+                snapshot.sessions.iter().max_by_key(|meta| meta.updated_at)
+            } else {
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|meta| Some(meta.id) == requested)
+            };
+            let Some(meta) = meta.cloned() else {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                if last {
+                    bail!("no sessions are available to rename");
+                }
+                bail!("no session matches {}", requested.unwrap());
+            };
+            engine.commands.send(EngineCommand::RenameSession {
+                session: meta.id,
+                title: title.clone(),
+            })?;
+            loop {
+                match timeout(Duration::from_secs(10), engine.events.recv()).await {
+                    Ok(Some(EngineEvent::SessionUpserted(updated)))
+                        if updated.id == meta.id && updated.title == title =>
+                    {
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while renaming the session"),
+                    Err(_) => bail!("renaming the session timed out"),
+                }
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            if json {
+                let row = serde_json::json!({
+                    "session": meta.id,
+                    "title": title,
+                });
+                serde_json::to_writer(std::io::stdout().lock(), &row)?;
+                println!();
+            } else {
+                println!("{}\t{}", meta.id, title);
+            }
             return Ok(());
         }
         Some(CliCommand::Setup {
