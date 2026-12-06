@@ -94,6 +94,8 @@ pub enum MuxCommand {
         unwrap: bool,
         #[arg(long, help = "Capture only the visible screen, omitting scrollback")]
         screen: bool,
+        #[arg(long, help = "Capture only the last N rows")]
+        lines: Option<usize>,
     },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
@@ -478,6 +480,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             trim,
             unwrap,
             screen,
+            lines,
         } => {
             let Response::Capture(capture) = client
                 .request(Request::Capture {
@@ -488,6 +491,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     trim,
                     unwrap,
                     screen,
+                    lines,
                 })
                 .await?
             else {

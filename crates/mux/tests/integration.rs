@@ -86,6 +86,7 @@ async fn session_split_input_capture_resize_and_close() {
                 trim: true,
                 unwrap: false,
                 screen: false,
+                lines: None,
             })
             .await
             .unwrap()
