@@ -1357,6 +1357,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 let (cursor_row, cursor_col) = parser.screen().cursor_position();
                 let application_cursor = parser.screen().application_cursor();
                 let bracketed_paste = parser.screen().bracketed_paste();
+                let tab_stops = parser.screen().tab_stops().to_vec();
                 let mut cleared = vt100::Parser::new_with_callbacks(
                     rows,
                     cols,
@@ -1369,6 +1370,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 if bracketed_paste {
                     cleared.process(b"\x1b[?2004h");
                 }
+                cleared.screen_mut().set_tab_stops(&tab_stops);
                 cleared.process(format!("\x1b[{};{}H", cursor_row + 1, cursor_col + 1).as_bytes());
                 *parser = cleared;
             }
@@ -2519,8 +2521,8 @@ mod tests {
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
-                len: 14,
-                bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
+                len: 20,
+                bytes: b"\x1b[?1h\x1b[?2004h\x1b[4G\x1bH".to_vec(),
             }),
         );
         update(
@@ -2535,6 +2537,7 @@ mod tests {
             .expect("shell parser missing");
         assert!(parser.screen().application_cursor());
         assert!(parser.screen().bracketed_paste());
+        assert!(parser.screen().tab_stops()[3]);
     }
 
     #[test]

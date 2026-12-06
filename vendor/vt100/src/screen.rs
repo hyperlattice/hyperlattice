@@ -62,6 +62,7 @@ pub struct Screen {
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
+    tab_stops: Vec<bool>,
 }
 
 impl Screen {
@@ -81,14 +82,40 @@ impl Screen {
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
+            tab_stops: default_tab_stops(size.cols),
         }
     }
 
     /// Resizes the terminal.
     pub fn set_size(&mut self, rows: u16, cols: u16) {
+        if usize::from(cols) > self.tab_stops.len() {
+            self.tab_stops.extend(
+                (self.tab_stops.len()..usize::from(cols))
+                    .map(|col| col != 0 && col % 8 == 0),
+            );
+        }
         self.grid.set_size(crate::grid::Size { rows, cols });
         self.alternate_grid
             .set_size(crate::grid::Size { rows, cols });
+    }
+
+    /// Returns the terminal's configurable tab stops.
+    #[must_use]
+    pub fn tab_stops(&self) -> &[bool] {
+        &self.tab_stops
+    }
+
+    /// Replaces the terminal's configurable tab stops.
+    pub fn set_tab_stops(&mut self, tab_stops: &[bool]) {
+        self.tab_stops.clear();
+        self.tab_stops.extend_from_slice(tab_stops);
+        let (_, cols) = self.size();
+        if usize::from(cols) > self.tab_stops.len() {
+            self.tab_stops.extend(
+                (self.tab_stops.len()..usize::from(cols))
+                    .map(|col| col != 0 && col % 8 == 0),
+            );
+        }
     }
 
     /// Returns the current size of the terminal.
@@ -705,6 +732,23 @@ impl Screen {
         self.attrs.inverse()
     }
 
+
+    fn col_tabs(&mut self, count: u16) {
+        if self.mode(MODE_ALTERNATE_SCREEN) {
+            self.alternate_grid.col_tabs(count, &self.tab_stops);
+        } else {
+            self.grid.col_tabs(count, &self.tab_stops);
+        }
+    }
+
+    fn col_backtabs(&mut self, count: u16) {
+        if self.mode(MODE_ALTERNATE_SCREEN) {
+            self.alternate_grid.col_backtabs(count, &self.tab_stops);
+        } else {
+            self.grid.col_backtabs(count, &self.tab_stops);
+        }
+    }
+
     pub(crate) fn grid(&self) -> &crate::grid::Grid {
         if self.mode(MODE_ALTERNATE_SCREEN) {
             &self.alternate_grid
@@ -1088,7 +1132,7 @@ impl Screen {
     }
 
     pub(crate) fn tab(&mut self) {
-        self.grid_mut().col_tab();
+        self.col_tabs(1);
     }
 
     pub(crate) fn lf(&mut self) {
@@ -1180,12 +1224,32 @@ impl Screen {
 
     // CSI I
     pub(crate) fn cht(&mut self, count: u16) {
-        self.grid_mut().col_tabs(count);
+        self.col_tabs(count);
+    }
+
+    // ESC H
+    pub(crate) fn hts(&mut self) {
+        let col = usize::from(self.grid().pos().col);
+        if let Some(stop) = self.tab_stops.get_mut(col) {
+            *stop = true;
+        }
+    }
+
+    // CSI g
+    pub(crate) fn tbc(&mut self, mode: u16) {
+        if mode == 3 {
+            self.tab_stops.fill(false);
+        } else {
+            let col = usize::from(self.grid().pos().col);
+            if let Some(stop) = self.tab_stops.get_mut(col) {
+                *stop = false;
+            }
+        }
     }
 
     // CSI Z
     pub(crate) fn cbt(&mut self, count: u16) {
-        self.grid_mut().col_backtabs(count);
+        self.col_backtabs(count);
     }
 
     // CSI G
@@ -1501,4 +1565,10 @@ fn u16_to_u8(i: u16) -> Option<u8> {
         // safe because we just ensured that the value fits in a u8
         Some(i.try_into().unwrap())
     }
+}
+
+fn default_tab_stops(cols: u16) -> Vec<bool> {
+    (0..usize::from(cols))
+        .map(|col| col != 0 && col % 8 == 0)
+        .collect()
 }

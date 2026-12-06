@@ -108,6 +108,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 b'M' => self.screen.ri(),
                 b'c' => self.screen.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
+                b'H' => self.screen.hts(),
                 _ => {
                     self.callbacks.unhandled_escape(
                         &mut self.screen,
@@ -149,6 +150,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 'G' | '`' => self.screen.cha(canonicalize_params_1(params, 1)),
                 'H' | 'f' => self.screen.cup(canonicalize_params_2(params, 1, 1)),
                 'I' => self.screen.cht(canonicalize_params_1(params, 1)),
+                'g' => self.screen.tbc(canonicalize_params_1(params, 0)),
                 'J' => self
                     .screen
                     .ed(canonicalize_params_1(params, 0), unhandled),
