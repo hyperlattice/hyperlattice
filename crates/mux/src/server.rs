@@ -1286,49 +1286,9 @@ async fn handle_request(
             state.persist_automations();
             Ok(Response::Automation(info))
         }
-        Request::AutomationList => {
-            let mut automations: Vec<_> = state
-                .automations
-                .read()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect();
-            automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-            Ok(Response::Automations(automations))
-        }
+        Request::AutomationList => Ok(Response::Automations(list_automations(&state))),
         Request::AutomationTrigger { targets } => {
-            if targets.is_empty() {
-                bail!("pass at least one automation id or name");
-            }
-            let automations = state.automations.read().unwrap();
-            let mut selected = Vec::new();
-            for target in targets {
-                let matches: Vec<_> = automations
-                    .values()
-                    .filter(|automation| {
-                        automation.id == target
-                            || automation.name == target
-                            || automation.id.ends_with(&target)
-                    })
-                    .cloned()
-                    .collect();
-                match matches.len() {
-                    0 => bail!("automation not found: {target}"),
-                    1 => selected.push(matches[0].clone()),
-                    _ => bail!("automation target is ambiguous: {target}"),
-                }
-            }
-            drop(automations);
-            for automation in selected {
-                let mut event = Event::new("automation_triggered");
-                event.data = serde_json::json!({
-                    "automation_id": automation.id,
-                    "automation_name": automation.name,
-                });
-                state.start_automation(automation, &event);
-            }
-            Ok(Response::Done)
+            trigger_automations(&state, targets).map(|_| Response::Done)
         }
         Request::AutomationRemove { targets } => {
             if targets.is_empty() {
@@ -1730,6 +1690,58 @@ struct WebhookEventRequest {
     data: serde_json::Value,
 }
 
+#[derive(Debug, Deserialize)]
+struct WebhookAutomationTriggerRequest {
+    targets: Vec<String>,
+}
+
+fn list_automations(state: &Arc<ServerState>) -> Vec<crate::wire::AutomationInfo> {
+    let mut automations: Vec<_> = state
+        .automations
+        .read()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    automations
+}
+
+fn trigger_automations(state: &Arc<ServerState>, targets: Vec<String>) -> Result<usize> {
+    if targets.is_empty() {
+        bail!("pass at least one automation id or name");
+    }
+    let automations = state.automations.read().unwrap();
+    let mut selected = Vec::new();
+    for target in targets {
+        let matches: Vec<_> = automations
+            .values()
+            .filter(|automation| {
+                automation.id == target
+                    || automation.name == target
+                    || automation.id.ends_with(&target)
+            })
+            .cloned()
+            .collect();
+        match matches.len() {
+            0 => bail!("automation not found: {target}"),
+            1 => selected.push(matches[0].clone()),
+            _ => bail!("automation target is ambiguous: {target}"),
+        }
+    }
+    drop(automations);
+    let count = selected.len();
+    for automation in selected {
+        let mut event = Event::new("automation_triggered");
+        event.data = serde_json::json!({
+            "automation_id": automation.id,
+            "automation_name": automation.name,
+        });
+        state.start_automation(automation, &event);
+    }
+    Ok(count)
+}
+
 fn emit_custom_event(
     state: &Arc<ServerState>,
     kind: &str,
@@ -1900,6 +1912,34 @@ async fn answer_webhook_request(
     }
     if request.method == "GET" && request.path == "/health" {
         return (200, "OK", serde_json::json!({"ok": true}));
+    }
+    if request.method == "GET" && request.path == "/automations" {
+        return (
+            200,
+            "OK",
+            serde_json::json!({"automations": list_automations(state)}),
+        );
+    }
+    if request.method == "POST" && request.path == "/automations/trigger" {
+        let trigger_request: WebhookAutomationTriggerRequest =
+            match serde_json::from_slice(&request.body) {
+                Ok(request) => request,
+                Err(error) => {
+                    return (
+                        400,
+                        "Bad Request",
+                        serde_json::json!({"error": format!("invalid trigger JSON: {error}")}),
+                    );
+                }
+            };
+        return match trigger_automations(state, trigger_request.targets) {
+            Ok(triggered) => (200, "OK", serde_json::json!({"triggered": triggered})),
+            Err(error) => (
+                400,
+                "Bad Request",
+                serde_json::json!({"error": error.to_string()}),
+            ),
+        };
     }
     if request.method == "POST" && request.path == "/events" {
         let event_request: WebhookEventRequest = match serde_json::from_slice(&request.body) {
