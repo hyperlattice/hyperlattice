@@ -674,6 +674,9 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                     Role::Accent,
                 ));
             }
+            if let Some(note) = model.session_note(session.id) {
+                out.push((format!("  Note              {note}"), Role::TextMuted));
+            }
             out
         }
         Tab::Mcp => {
