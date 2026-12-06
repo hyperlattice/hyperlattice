@@ -145,6 +145,10 @@ The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates 
 ```sh
 hyperlattice remote vm create builder --cpus 4 --memory 4G --disk 20G
 hyperlattice remote vm status builder
+hyperlattice remote vm stop builder
+hyperlattice remote vm snapshot builder --snapshot clean-build
+hyperlattice remote vm clone builder builder-copy
+hyperlattice remote vm restore builder clean-build --destructive
 hyperlattice remote add existing build.example.com --user ubuntu --path work/project
 hyperlattice remote sync builder --delete --exclude ".large-cache/"
 hyperlattice remote sync builder --dry-run
@@ -162,6 +166,8 @@ hyperlattice remote list --json
 ```
 
 `remote vm create` provisions an Ubuntu VM through Multipass, generates a dedicated SSH key under the Hyperlattice config directory when `--identity` is not supplied, authorizes that key with cloud-init, waits for SSH readiness, and registers the VM as a cloud workspace in one step. `--image`, `--cpus`, `--memory`, `--disk`, and `--timeout` control the machine; `--reuse` adopts and starts an existing Multipass VM, while `--force` replaces only the saved workspace registration. `remote vm start`, `stop`, `status`, and `delete` manage the VM lifecycle. Deletion also removes the workspace registration after Multipass accepts the delete operation, and `--purge` permanently purges deleted VMs. Multipass and `ssh-keygen` must be installed locally.
+
+`remote vm clone <source> <name>` copies a stopped registered VM, starts the copy, waits for SSH, and registers it with the source workspace's user, key, path, and connection options, making golden-image workers inexpensive to duplicate. `remote vm snapshot` records a stopped VM with optional Multipass snapshot names and comments; `remote vm restore` requires `--destructive` because restoration discards the VM's current state.
 
 `remote bootstrap` copies the current Hyperlattice executable to `~/.local/bin/hyperlattice` when the remote operating system and architecture match, then verifies that it starts. `remote agent` runs that bootstrapped executable in the workspace; forward extra `hyperlattice exec` options after `--`. Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote snapshot <name> <output.tar.gz>` streams a compressed backup of the whole remote workspace to a local file, with repeatable `--exclude` tar patterns and `--force` for replacement. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted.
 

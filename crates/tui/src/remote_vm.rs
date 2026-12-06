@@ -104,7 +104,12 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         )?;
     }
 
-    let info = wait_ready(&options.name, &identity, options.timeout_seconds)?;
+    let info = wait_ready(
+        &options.name,
+        Some(&identity),
+        VM_USER,
+        options.timeout_seconds,
+    )?;
     let host = info
         .ipv4
         .first()
@@ -126,6 +131,73 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         options.force,
     )?;
     Ok(info)
+}
+
+pub fn clone(
+    config: &Path,
+    source: &str,
+    name: &str,
+    force: bool,
+    timeout_seconds: u64,
+) -> Result<VmInfo> {
+    validate_name(source)?;
+    validate_name(name)?;
+    if timeout_seconds == 0 {
+        bail!("--timeout must be at least 1 second");
+    }
+    if remote::load(config)?.remotes.contains_key(name) && !force {
+        bail!("remote {name} already exists; pass --force to replace its registration");
+    }
+    let source_remote = remote::get(config, source)
+        .with_context(|| format!("clone registration requires a cloud workspace named {source}"))?;
+    multipass_status(&["clone", source, "--name", name], "clone VM")?;
+    multipass_status(&["start", name], "start cloned VM")?;
+    let user = source_remote.user.as_deref().unwrap_or(VM_USER).to_owned();
+    let identity = source_remote.identity.clone();
+    let info = wait_ready(name, identity.as_deref(), &user, timeout_seconds)?;
+    let host = info
+        .ipv4
+        .first()
+        .cloned()
+        .ok_or_else(|| eyre::eyre!("cloned VM {name} did not report an IPv4 address"))?;
+    let mut cloned_remote = source_remote;
+    cloned_remote.host = host;
+    remote::add(config, name, cloned_remote, force)?;
+    Ok(info)
+}
+
+pub fn snapshot(name: &str, snapshot: Option<&str>, comment: Option<&str>) -> Result<()> {
+    validate_name(name)?;
+    if let Some(snapshot) = snapshot {
+        validate_name(snapshot)?;
+    }
+    let mut args = vec!["snapshot"];
+    if let Some(snapshot) = snapshot {
+        args.push("--name");
+        args.push(snapshot);
+    }
+    if let Some(comment) = comment {
+        if comment.trim().is_empty() {
+            bail!("--comment cannot be empty");
+        }
+        args.push("--comment");
+        args.push(comment);
+    }
+    args.push(name);
+    multipass_status(&args, "snapshot VM")
+}
+
+pub fn restore(name: &str, snapshot: &str, destructive: bool) -> Result<()> {
+    validate_name(name)?;
+    validate_name(snapshot)?;
+    if !destructive {
+        bail!("pass --destructive to discard the current VM state and restore the snapshot");
+    }
+    let target = format!("{name}.{snapshot}");
+    multipass_status(
+        &["restore", "--destructive", &target],
+        "restore VM snapshot",
+    )
 }
 
 pub fn delete(config: &Path, name: &str, purge: bool) -> Result<bool> {
@@ -331,13 +403,18 @@ fn info(name: &str) -> Result<VmInfo> {
     parse_info(name, &text)
 }
 
-fn wait_ready(name: &str, identity: &Path, timeout_seconds: u64) -> Result<VmInfo> {
+fn wait_ready(
+    name: &str,
+    identity: Option<&Path>,
+    user: &str,
+    timeout_seconds: u64,
+) -> Result<VmInfo> {
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut last_error = "VM is not running yet".to_owned();
     while Instant::now() < deadline {
         match info(name) {
             Ok(info) if info.state == "Running" && !info.ipv4.is_empty() => {
-                if probe_ssh(&info, identity) {
+                if probe_ssh(&info, identity, user) {
                     return Ok(info);
                 }
                 last_error = "VM is running but SSH is not ready yet".to_owned();
@@ -354,13 +431,15 @@ fn wait_ready(name: &str, identity: &Path, timeout_seconds: u64) -> Result<VmInf
     bail!("timed out waiting for VM {name}: {last_error}")
 }
 
-fn probe_ssh(info: &VmInfo, identity: &Path) -> bool {
+fn probe_ssh(info: &VmInfo, identity: Option<&Path>, user: &str) -> bool {
     let Some(host) = info.ipv4.first() else {
         return false;
     };
-    Command::new(SSH)
-        .arg("-i")
-        .arg(identity)
+    let mut command = Command::new(SSH);
+    if let Some(identity) = identity {
+        command.arg("-i").arg(identity);
+    }
+    command
         .arg("-p")
         .arg("22")
         .arg("-o")
@@ -369,7 +448,7 @@ fn probe_ssh(info: &VmInfo, identity: &Path) -> bool {
         .arg("ConnectTimeout=3")
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new")
-        .arg(format!("{VM_USER}@{host}"))
+        .arg(format!("{user}@{host}"))
         .arg("true")
         .output()
         .is_ok_and(|output| output.status.success())
