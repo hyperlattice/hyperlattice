@@ -78,6 +78,8 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     }
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
+    let exclude_file = dir.path().join("rsync-excludes");
+    std::fs::write(&exclude_file, "target\n").unwrap();
     assert_eq!(
         remote(
             dir.path(),
@@ -101,7 +103,10 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
         .arg(dir.path().join("data"))
         .args(["remote", "sync", "builder", "--local"])
         .arg(&workspace)
-        .args(["--exclude", ".git/", "--exclude", "*.log", "--dry-run"])
+        .args(["--exclude", ".git/", "--exclude", "*.log"])
+        .arg("--exclude-from")
+        .arg(&exclude_file)
+        .args(["--dry-run"])
         .output()
         .unwrap();
     assert_eq!(
@@ -167,6 +172,10 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     assert!(sync_log.contains("rsync -az"), "{sync_log}");
     assert!(sync_log.contains("--exclude .git/"), "{sync_log}");
     assert!(sync_log.contains("--exclude *.log"), "{sync_log}");
+    assert!(
+        sync_log.contains(&format!("--exclude-from={}", exclude_file.display())),
+        "{sync_log}"
+    );
     assert!(sync_log.contains("--dry-run"), "{sync_log}");
     assert!(sync_log.contains("--itemize-changes"), "{sync_log}");
     assert!(
@@ -1135,10 +1144,18 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
         ),
     )
     .unwrap();
+    std::fs::write(
+        bin.join("rsync"),
+        format!("#!/bin/sh\necho rsync \"$@\" >> {}\n", log.display()),
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for tool in ["ssh", "rsync"] {
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
     }
     assert_eq!(
         remote(
@@ -1170,6 +1187,8 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
         "run",
         "builder",
         "--background",
+        "--job-name",
+        "nightly-build",
         "--env",
         "MODE=it's fine",
         "--",
@@ -1184,6 +1203,7 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Started remote job"), "{stdout}");
+    assert!(stdout.contains("job nightly-build"), "{stdout}");
     assert!(stdout.contains("pid 12345"), "{stdout}");
     assert!(stdout.contains("output.log"), "{stdout}");
     let job = stdout
@@ -1192,15 +1212,48 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
         .expect("job id in output")
         .to_owned();
 
+    assert_eq!(job, "nightly-build");
+    let invalid = run(&[
+        "run",
+        "builder",
+        "--background",
+        "--job-name",
+        "../bad",
+        "--",
+        "true",
+    ]);
+    assert_eq!(invalid.status.code(), Some(1));
     let output = run(&["job-status", "builder", &job]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "running\n");
+    let output = run(&["job-status", "builder", &job, "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["workspace"], "builder");
+    assert_eq!(status["job"], job);
+    assert_eq!(status["state"], "running");
+    assert!(status["exit_status"].is_null(), "{status}");
     assert_eq!(run(&["job-log", "builder", &job]).status.code(), Some(0));
     assert_eq!(
-        run(&["job-log", "builder", &job, "--tail", "12", "--follow"])
+        run(&[
+            "job-log",
+            "builder",
+            &job,
+            "--tail",
+            "12",
+            "--follow",
+            "--timeout",
+            "9",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&["job-log", "builder", &job, "--timeout", "0"])
             .status
             .code(),
-        Some(0)
+        Some(1)
     );
     assert_eq!(
         run(&["job-log", "builder", &job, "--tail", "0"])
@@ -1209,6 +1262,18 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
         Some(1)
     );
     assert_eq!(run(&["job-wait", "builder", &job]).status.code(), Some(0));
+    assert_eq!(
+        run(&["job-wait", "builder", &job, "--timeout", "7"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&["job-wait", "builder", &job, "--timeout", "0"])
+            .status
+            .code(),
+        Some(1)
+    );
     let rerun = run(&["job-rerun", "builder", &job]);
     assert_eq!(rerun.status.code(), Some(0));
     assert!(
@@ -1216,20 +1281,91 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
             .unwrap()
             .contains("Started remote job")
     );
+    let named_rerun = run(&[
+        "job-rerun",
+        "builder",
+        &job,
+        "--job-name",
+        "nightly-build-again",
+    ]);
+    assert_eq!(named_rerun.status.code(), Some(0));
+    assert!(
+        String::from_utf8(named_rerun.stdout)
+            .unwrap()
+            .contains("Started remote job nightly-build-again")
+    );
+    let download = dir.path().join("job-artifacts");
+    let download_arg = download.to_string_lossy().into_owned();
+    let output = run(&["job-download", "builder", &job, &download_arg]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(download.join("keep"), "local").unwrap();
+    let occupied = run(&["job-download", "builder", &job, &download_arg]);
+    assert_eq!(occupied.status.code(), Some(1));
+    assert!(
+        String::from_utf8(occupied.stderr)
+            .unwrap()
+            .contains("pass --force")
+    );
+    let invalid_timeout = run(&[
+        "job-download",
+        "builder",
+        &job,
+        &download_arg,
+        "--force",
+        "--timeout",
+        "0",
+    ]);
+    assert_eq!(invalid_timeout.status.code(), Some(1));
+    let forced = run(&[
+        "job-download",
+        "builder",
+        &job,
+        &download_arg,
+        "--force",
+        "--timeout",
+        "7",
+    ]);
+    assert_eq!(
+        forced.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+
     assert_eq!(run(&["job-stop", "builder", &job]).status.code(), Some(0));
+    assert_eq!(
+        run(&["job-stop", "builder", &job, "--force"]).status.code(),
+        Some(0)
+    );
 
     let ssh_log = std::fs::read_to_string(&log).unwrap();
     assert!(ssh_log.contains("nohup setsid sh"), "{ssh_log}");
     assert!(ssh_log.contains("nohup sh"), "{ssh_log}");
     assert!(ssh_log.contains("run.sh"), "{ssh_log}");
+    assert!(ssh_log.contains("test ! -e"), "{ssh_log}");
+    assert!(ssh_log.contains("remote job already exists"), "{ssh_log}");
     assert!(ssh_log.contains("chmod 700"), "{ssh_log}");
     assert!(ssh_log.contains("chmod 600"), "{ssh_log}");
     assert!(ssh_log.contains("cp "), "{ssh_log}");
     assert!(ssh_log.contains(".hyperlattice/jobs/"), "{ssh_log}");
     assert!(ssh_log.contains("output.log"), "{ssh_log}");
     assert!(ssh_log.contains("tail -n 12 -f"), "{ssh_log}");
+    assert!(ssh_log.contains("rsync -az"), "{ssh_log}");
+    assert!(
+        ssh_log.contains(".hyperlattice/jobs/nightly-build/"),
+        "{ssh_log}"
+    );
+    assert!(ssh_log.contains("job-artifacts/"), "{ssh_log}");
     assert!(ssh_log.contains("kill -0"), "{ssh_log}");
     assert!(ssh_log.contains("kill -TERM -"), "{ssh_log}");
+    assert!(ssh_log.contains("kill -KILL -"), "{ssh_log}");
+    assert!(ssh_log.contains("test 7 -gt 0"), "{ssh_log}");
+    assert!(ssh_log.contains("exit 124"), "{ssh_log}");
     assert!(ssh_log.contains("code=$?"), "{ssh_log}");
     assert!(ssh_log.contains("status"), "{ssh_log}");
     assert!(
