@@ -753,10 +753,16 @@ pub fn job_clean(remote: &Remote, dry_run: bool) -> Result<(i32, String)> {
 }
 
 pub fn job_log(remote: &Remote, job: &str) -> Result<i32> {
-    job_log_options(remote, job, None, false)
+    job_log_options(remote, job, None, false, None)
 }
 
-pub fn job_log_options(remote: &Remote, job: &str, tail: Option<u64>, follow: bool) -> Result<i32> {
+pub fn job_log_options(
+    remote: &Remote,
+    job: &str,
+    tail: Option<u64>,
+    follow: bool,
+    timeout_seconds: Option<u64>,
+) -> Result<i32> {
     validate_job_id(job)?;
     let path = job_remote_path(remote, job, "output.log");
     let script = match (tail, follow) {
@@ -767,7 +773,7 @@ pub fn job_log_options(remote: &Remote, job: &str, tail: Option<u64>, follow: bo
     };
     let mut command = ssh_command(remote);
     command.arg(script);
-    run_status(&mut command, "ssh")
+    run_status_with_timeout(&mut command, "ssh", timeout_seconds)
 }
 
 pub fn job_status(remote: &Remote, job: &str) -> Result<(i32, String)> {

@@ -489,6 +489,11 @@ enum RemoteCommand {
         tail: Option<u64>,
         #[arg(long, help = "Keep streaming appended log output")]
         follow: bool,
+        #[arg(
+            long,
+            help = "Stop reading the log after this many seconds with exit status 124"
+        )]
+        timeout: Option<u64>,
     },
     #[command(about = "Check whether a detached remote job is running")]
     JobStatus { name: String, job: String },
@@ -1084,12 +1089,16 @@ async fn run_cli(args: Args) -> Result<()> {
                     job,
                     tail,
                     follow,
+                    timeout,
                 } => {
                     if tail.is_some_and(|lines| lines == 0 || lines > 1_000_000) {
                         bail!("--tail must be between 1 and 1000000 lines");
                     }
+                    if timeout.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
+                        bail!("--timeout must be between 1 and 86400 seconds");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::job_log_options(&item, &job, tail, follow)?;
+                    let code = remote::job_log_options(&item, &job, tail, follow, timeout)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::JobStatus { name, job } => {

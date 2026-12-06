@@ -1220,10 +1220,25 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "running\n");
     assert_eq!(run(&["job-log", "builder", &job]).status.code(), Some(0));
     assert_eq!(
-        run(&["job-log", "builder", &job, "--tail", "12", "--follow"])
+        run(&[
+            "job-log",
+            "builder",
+            &job,
+            "--tail",
+            "12",
+            "--follow",
+            "--timeout",
+            "9",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&["job-log", "builder", &job, "--timeout", "0"])
             .status
             .code(),
-        Some(0)
+        Some(1)
     );
     assert_eq!(
         run(&["job-log", "builder", &job, "--tail", "0"])
