@@ -115,9 +115,8 @@ impl Profiles {
         }
     }
 
-    fn save(&self) -> std::io::Result<()> {
-        let account: Vec<StoredAccount> = self
-            .accounts
+    fn write_records(&self, records: &[AccountRecord]) -> std::io::Result<()> {
+        let account: Vec<StoredAccount> = records
             .iter()
             .filter(|entry| entry.custom || entry.home.is_some())
             .map(|entry| StoredAccount {
@@ -135,6 +134,10 @@ impl Profiles {
         file.persist(self.data.join(HOMES_FILE))
             .map_err(|error| error.error)?;
         Ok(())
+    }
+
+    fn disk_records(&self) -> Vec<AccountRecord> {
+        Self::load(self.data.clone(), self.adopt).accounts
     }
 
     pub fn accounts(&self) -> &[AccountRecord] {
@@ -202,7 +205,9 @@ impl Profiles {
             home,
         };
         self.accounts.push(record.clone());
-        self.save()?;
+        let mut records = self.disk_records();
+        records.push(record.clone());
+        self.write_records(&records)?;
         Ok(record)
     }
 
@@ -215,14 +220,20 @@ impl Profiles {
             return Ok(None);
         };
         let removed = self.accounts.remove(index);
-        self.save()?;
+        let mut records = self.disk_records();
+        records.retain(|entry| entry.id != id);
+        self.write_records(&records)?;
         Ok(Some(removed))
     }
 
     pub fn set_home(&mut self, id: AccountId, home: PathBuf) -> std::io::Result<()> {
         if let Some(entry) = self.accounts.iter_mut().find(|entry| entry.id == id) {
-            entry.home = Some(home);
-            self.save()?;
+            entry.home = Some(home.clone());
+            let mut records = self.disk_records();
+            if let Some(stored) = records.iter_mut().find(|entry| entry.id == id) {
+                stored.home = Some(home);
+                self.write_records(&records)?;
+            }
         }
         Ok(())
     }
@@ -639,6 +650,24 @@ mod tests {
         let after = Profiles::load(data.path().to_owned(), false);
         assert!(after.get(claude.id).is_none());
         assert!(after.get(dup.id).is_some());
+    }
+
+    #[test]
+    fn stale_profile_instances_do_not_resurrect_removed_accounts() {
+        let data = tempfile::tempdir().unwrap();
+        let mut stale = Profiles::load(data.path().to_owned(), false);
+        let removed = stale.add(ProviderId::Codex, "Remove".into(), None).unwrap();
+        let mut current = Profiles::load(data.path().to_owned(), false);
+        assert!(current.remove(removed.id).unwrap().is_some());
+        stale.add(ProviderId::Codex, "Keep".into(), None).unwrap();
+        let reloaded = Profiles::load(data.path().to_owned(), false);
+        assert!(reloaded.get(removed.id).is_none());
+        assert!(
+            reloaded
+                .accounts()
+                .iter()
+                .any(|record| record.label == "Keep")
+        );
     }
 
     #[test]
