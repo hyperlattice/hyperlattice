@@ -229,7 +229,7 @@ struct PaneHandle {
     cwd: Option<String>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     dirty: Arc<AtomicU64>,
@@ -259,8 +259,8 @@ impl PaneHandle {
             bail!("pane {} is closed", self.id);
         };
         input
-            .send(bytes.to_vec())
-            .map_err(|_| eyre!("pane {} input is closed", self.id))
+            .try_send(bytes.to_vec())
+            .map_err(|_| eyre!("pane {} input queue is full or closed", self.id))
     }
 
     fn resize(&self, rows: u16, cols: u16) -> Result<()> {
@@ -645,7 +645,7 @@ fn spawn_process(
         .map_err(|err| eyre!(err.to_string()))?;
     drop(pty.slave);
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (input, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
         for bytes in input_rx {
             if writer
@@ -1199,12 +1199,13 @@ fn list_windows(
 }
 
 fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {
-    let inner = state.inner.read().unwrap();
-    let session_id = if session_target.is_some() || inner.sessions.len() == 1 {
+    let needs_session = session_target.is_some() || state.inner.read().unwrap().sessions.len() == 1;
+    let session_id = if needs_session {
         Some(resolve_session(state, session_target.as_deref())?)
     } else {
         None
     };
+    let inner = state.inner.read().unwrap();
     let mut out = Vec::new();
     for pane in inner.panes.values() {
         if session_id.as_ref().is_some_and(|id| pane.session != *id) {
