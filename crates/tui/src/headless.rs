@@ -26,6 +26,7 @@ pub struct ExecOptions {
     pub session: Option<SessionId>,
     pub context_session: Vec<String>,
     pub context_query: Option<String>,
+    pub context_chars: Option<usize>,
     pub last: bool,
     pub fork: Option<SessionId>,
     pub worktree: bool,
@@ -365,7 +366,11 @@ async fn execute(
             bail!("at most four --context sessions can be used");
         }
         let mut sections = Vec::new();
-        let mut remaining = MAX_CONTEXT_CHARS;
+        let max_chars = options.context_chars.unwrap_or(MAX_CONTEXT_CHARS);
+        if !(100..=100_000).contains(&max_chars) {
+            bail!("--context-chars must be between 100 and 100000");
+        }
+        let mut remaining = max_chars;
         let count = options.context_session.len();
         for (index, selector) in options.context_session.iter().enumerate() {
             let allowance = (remaining / (count - index)).max(1);

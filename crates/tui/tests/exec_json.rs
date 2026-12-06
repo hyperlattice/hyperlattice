@@ -646,3 +646,24 @@ fn unsuccessful_stop_reasons_fail_without_saving_the_last_message() {
         assert!(!saved.exists(), "{prompt}");
     }
 }
+
+#[test]
+fn context_chars_validates_the_total_context_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &[
+            "--context",
+            "00000000-0000-0000-0000-000000000c05",
+            "--context-chars",
+            "99",
+            "use prior context",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("--context-chars must be between 100 and 100000")
+    );
+}

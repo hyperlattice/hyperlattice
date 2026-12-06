@@ -236,6 +236,12 @@ enum CliCommand {
         context_query: Option<String>,
         #[arg(
             long,
+            requires = "context",
+            help = "Maximum total characters of prior-session context (100-100000)"
+        )]
+        context_chars: Option<usize>,
+        #[arg(
+            long,
             conflicts_with = "session",
             help = "Continue the most recent session"
         )]
@@ -1336,6 +1342,7 @@ async fn run_cli(args: Args) -> Result<()> {
             session,
             context,
             context_query,
+            context_chars,
             last,
             fork,
             worktree,
@@ -1422,6 +1429,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     session,
                     context_session: context,
                     context_query,
+                    context_chars,
                     last,
                     fork,
                     worktree,
