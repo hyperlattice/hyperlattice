@@ -160,3 +160,30 @@ fn clipboard_search_filters_lists_and_selects_paste_entries() {
         "{stderr}"
     );
 }
+
+#[test]
+fn clipboard_clear_can_keep_newest_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in ["first", "second", "third"] {
+        assert_eq!(
+            clipboard(dir.path(), &["copy", text], None).status.code(),
+            Some(0)
+        );
+    }
+    let output = clipboard(dir.path(), &["clear", "--keep", "2"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("Cleared 1 clipboard history entries"),
+        "{stdout}"
+    );
+    let output = clipboard(dir.path(), &["list", "--json"], None);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert_eq!(rows[0]["text"], "third");
+    assert_eq!(rows[1]["text"], "second");
+}

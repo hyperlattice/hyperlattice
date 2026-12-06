@@ -291,7 +291,10 @@ enum ClipboardCommand {
         limit: Option<usize>,
     },
     #[command(about = "Clear shared clipboard history")]
-    Clear,
+    Clear {
+        #[arg(long, default_value_t = 0, help = "Keep this many newest entries")]
+        keep: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -2101,12 +2104,9 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             }
             out.flush()?;
         }
-        ClipboardCommand::Clear => {
-            let path = clipboard::history_path(&data);
-            let count = clipboard::load_history(&path).len();
-            if path.exists() {
-                std::fs::remove_file(path)?;
-            }
+        ClipboardCommand::Clear { keep } => {
+            let count = clipboard::clear_history(&data, keep)
+                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
             println!("Cleared {count} clipboard history entries.");
         }
     }

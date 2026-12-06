@@ -105,6 +105,22 @@ fn write_history(path: &Path, entries: &[ClipboardEntry]) -> Result<(), String> 
     Ok(())
 }
 
+pub fn clear_history(data: &Path, keep: usize) -> Result<usize, String> {
+    let path = history_path(data);
+    let mut entries = load_history(&path);
+    let keep = keep.min(entries.len());
+    let removed = entries.len() - keep;
+    entries.drain(..removed);
+    if entries.is_empty() {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+    } else {
+        write_history(&path, &entries)?;
+    }
+    Ok(removed)
+}
+
 pub fn read() -> Result<Clip, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     match clipboard.get_text() {

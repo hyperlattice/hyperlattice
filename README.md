@@ -193,7 +193,7 @@ hyperlattice clipboard list
 hyperlattice clipboard list --json --limit 20 --search "build output"
 hyperlattice clipboard paste --search "build output"
 hyperlattice clipboard paste --index 2
-hyperlattice clipboard clear
+hyperlattice clipboard clear --keep 20
 ```
 
 `clipboard copy` also mirrors text to the operating-system clipboard when one is available. `clipboard paste` prints the exact stored text, so it works in pipes and on machines without a desktop clipboard; add `--system` to mirror it back to the operating-system clipboard. Entries are numbered newest first.
