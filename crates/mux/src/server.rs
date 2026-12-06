@@ -1695,6 +1695,11 @@ struct WebhookAutomationTriggerRequest {
     targets: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct WebhookEventBatchRequest {
+    events: Vec<WebhookEventRequest>,
+}
+
 fn list_automations(state: &Arc<ServerState>) -> Vec<crate::wire::AutomationInfo> {
     let mut automations: Vec<_> = state
         .automations
@@ -1940,6 +1945,54 @@ async fn answer_webhook_request(
                 serde_json::json!({"error": error.to_string()}),
             ),
         };
+    }
+    if request.method == "POST" && request.path == "/events/batch" {
+        let batch_request: WebhookEventBatchRequest = match serde_json::from_slice(&request.body) {
+            Ok(request) => request,
+            Err(error) => {
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({"error": format!("invalid event batch JSON: {error}")}),
+                );
+            }
+        };
+        if batch_request.events.is_empty() {
+            return (
+                400,
+                "Bad Request",
+                serde_json::json!({"error": "event batch cannot be empty"}),
+            );
+        }
+        if batch_request.events.len() > 100 {
+            return (
+                400,
+                "Bad Request",
+                serde_json::json!({"error": "event batches are limited to 100 events"}),
+            );
+        }
+        let results: Vec<_> = batch_request
+            .events
+            .into_iter()
+            .enumerate()
+            .map(|(index, event_request)| {
+                match emit_custom_event(
+                    state,
+                    &event_request.kind,
+                    event_request.session,
+                    event_request.pane,
+                    event_request.data,
+                ) {
+                    Ok(event) => serde_json::json!({"index": index, "ok": true, "event": event}),
+                    Err(error) => serde_json::json!({
+                        "index": index,
+                        "ok": false,
+                        "error": error.to_string(),
+                    }),
+                }
+            })
+            .collect();
+        return (200, "OK", serde_json::json!({"results": results}));
     }
     if request.method == "POST" && request.path == "/events" {
         let event_request: WebhookEventRequest = match serde_json::from_slice(&request.body) {

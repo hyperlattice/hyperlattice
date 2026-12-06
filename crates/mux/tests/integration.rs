@@ -1414,4 +1414,20 @@ async fn webhooks_emit_authenticated_custom_events() {
         assert!(Instant::now() < deadline, "automation did not trigger");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+
+    let batch = webhook_request(
+        "POST",
+        "/events/batch",
+        &address,
+        Some(&file.token),
+        &serde_json::json!({"events": [
+            {"kind": "custom.batch_ok", "data": {"index": 0}},
+            {"kind": "not-custom", "data": {"index": 1}}
+        ]}),
+    )
+    .await;
+    assert!(batch.starts_with("HTTP/1.1 200"), "{batch}");
+    assert!(batch.contains("\"ok\":true"), "{batch}");
+    assert!(batch.contains("\"ok\":false"), "{batch}");
+    assert!(batch.contains("custom.batch_ok"), "{batch}");
 }
