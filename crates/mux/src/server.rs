@@ -30,7 +30,13 @@ pub struct ServerFile {
     pub endpoint: String,
     pub token: String,
     pub version: String,
+    #[serde(default = "default_server_file_scrollback")]
+    pub scrollback: usize,
     pub started: chrono::DateTime<chrono::Utc>,
+}
+
+fn default_server_file_scrollback() -> usize {
+    crate::model::DEFAULT_SCROLLBACK
 }
 
 pub fn server_file(root: &Path) -> PathBuf {
@@ -59,6 +65,7 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
         endpoint: endpoint.clone(),
         token: Uuid::new_v4().to_string(),
         version: env!("CARGO_PKG_VERSION").into(),
+        scrollback,
         started: chrono::Utc::now(),
     };
     write_server_file(&root, &file)?;
@@ -170,6 +177,10 @@ pub fn server_executable_is_companion() -> bool {
 }
 
 pub async fn start_detached(root: &Path) -> Result<()> {
+    start_detached_with_scrollback(root, None).await
+}
+
+pub async fn start_detached_with_scrollback(root: &Path, scrollback: Option<usize>) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let exe = server_executable();
     let log = std::fs::OpenOptions::new()
@@ -180,6 +191,9 @@ pub async fn start_detached(root: &Path) -> Result<()> {
     let mut command = std::process::Command::new(&exe);
     if server_executable_is_companion() {
         command.arg("--root").arg(root);
+        if let Some(scrollback) = scrollback {
+            command.arg("--scrollback").arg(scrollback.to_string());
+        }
     } else {
         command
             .arg("mux")
@@ -187,6 +201,9 @@ pub async fn start_detached(root: &Path) -> Result<()> {
             .arg("run")
             .arg("--root")
             .arg(root);
+        if let Some(scrollback) = scrollback {
+            command.arg("--scrollback").arg(scrollback.to_string());
+        }
     }
     command
         .stdin(std::process::Stdio::null())

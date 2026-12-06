@@ -3,7 +3,7 @@ use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
     autosave_file, read_server_file, run_server, server_executable, server_executable_is_companion,
-    start_detached,
+    start_detached, start_detached_with_scrollback,
 };
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
@@ -317,6 +317,10 @@ pub enum ServerCommand {
         scrollback: usize,
     },
     Start,
+    Restart {
+        #[arg(long, help = "Do not restore the automatically saved sessions")]
+        no_restore: bool,
+    },
     Status {
         #[arg(long)]
         json: bool,
@@ -354,6 +358,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         }
     ) {
         start_detached(&root).await?;
+        return Ok(());
+    }
+    if let MuxCommand::Server {
+        command: ServerCommand::Restart { no_restore },
+    } = command
+    {
+        restart_server(&root, !no_restore).await?;
         return Ok(());
     }
     let autostart = !matches!(
@@ -953,6 +964,48 @@ fn status_text(status: &PaneStatus) -> String {
     }
 }
 
+async fn restart_server(root: &Path, restore: bool) -> Result<()> {
+    let scrollback = read_server_file(root).map(|file| file.scrollback);
+    if let Ok(client) = MuxClient::connect_root(root, false).await {
+        client.request(Request::ServerStop).await?;
+        drop(client);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while read_server_file(root).is_some() {
+            if std::time::Instant::now() >= deadline {
+                bail!("mux server did not stop");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    start_detached_with_scrollback(root, scrollback).await?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(root, false).await {
+            break client;
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!("mux server did not restart");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    if restore {
+        let input = autosave_file(root);
+        if input.is_file() {
+            let snapshot = serde_json::from_slice(
+                &std::fs::read(&input)
+                    .map_err(|error| eyre!("could not read {}: {error}", input.display()))?,
+            )?;
+            client.request(Request::Restore { snapshot }).await?;
+            println!("mux server restarted and autosave restored");
+        } else {
+            println!("mux server restarted; no autosave found");
+        }
+    } else {
+        println!("mux server restarted");
+    }
+    Ok(())
+}
+
 fn print_created(response: Response, json: bool) -> Result<()> {
     let Response::CreatedPane(created) = response else {
         bail!("unexpected mux response");
@@ -971,7 +1024,9 @@ async fn server_command(
     command: ServerCommand,
 ) -> Result<()> {
     match command {
-        ServerCommand::Run { .. } | ServerCommand::Start => unreachable!(),
+        ServerCommand::Run { .. } | ServerCommand::Start | ServerCommand::Restart { .. } => {
+            unreachable!()
+        }
         ServerCommand::Status { json } => {
             let file = read_server_file(root);
             let status = client.request(Request::ServerStatus).await;
