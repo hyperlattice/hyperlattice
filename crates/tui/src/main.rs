@@ -309,6 +309,83 @@ fn engine_event_json(event: &EngineEvent) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"type": kind, "event": body}))
 }
 
+#[derive(serde::Serialize)]
+struct EngineEventEnvelope<'a, T: serde::Serialize> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    event: &'a T,
+}
+
+#[derive(serde::Serialize)]
+struct HistoryEventRef<'a> {
+    session: &'a SessionId,
+    events: &'a [hl_core::AgentEvent],
+}
+
+#[derive(serde::Serialize)]
+struct AgentEventRef<'a> {
+    session: &'a SessionId,
+    event: &'a hl_core::AgentEvent,
+}
+
+#[derive(serde::Serialize)]
+struct HistorySearchRef<'a> {
+    query: &'a str,
+    hits: &'a [hl_core::HistorySearchHit],
+}
+
+#[derive(serde::Serialize)]
+struct HistoryMatchCountsRef<'a> {
+    counts: &'a [(SessionId, usize)],
+    errors: &'a [(SessionId, String)],
+}
+
+fn write_envelope<T: serde::Serialize>(out: &mut impl Write, kind: &str, event: &T) -> Result<()> {
+    serde_json::to_writer(&mut *out, &EngineEventEnvelope { kind, event })?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn write_engine_event(out: &mut impl Write, event: &EngineEvent) -> Result<()> {
+    match event {
+        EngineEvent::Snapshot(body) => write_envelope(out, "Snapshot", body),
+        EngineEvent::AccountUpserted(body) => write_envelope(out, "AccountUpserted", body),
+        EngineEvent::ProjectUpserted(body) => write_envelope(out, "ProjectUpserted", body),
+        EngineEvent::SessionUpserted(body) => write_envelope(out, "SessionUpserted", body),
+        EngineEvent::Launch(body) => write_envelope(out, "Launch", body),
+        EngineEvent::Notice(body) => write_envelope(out, "Notice", body),
+        EngineEvent::History { session, events } => {
+            write_envelope(out, "History", &HistoryEventRef { session, events })
+        }
+        EngineEvent::Agent {
+            session,
+            event: agent_event,
+        } => write_envelope(
+            out,
+            "Agent",
+            &AgentEventRef {
+                session,
+                event: agent_event,
+            },
+        ),
+        EngineEvent::HistorySearch { query, hits } => {
+            write_envelope(out, "HistorySearch", &HistorySearchRef { query, hits })
+        }
+        EngineEvent::HistoryMatchCounts { counts, errors } => write_envelope(
+            out,
+            "HistoryMatchCounts",
+            &HistoryMatchCountsRef { counts, errors },
+        ),
+        _ => {
+            serde_json::to_writer(&mut *out, &engine_event_json(event)?)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            Ok(())
+        }
+    }
+}
+
 async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
@@ -404,15 +481,12 @@ async fn run_cli(args: Args) -> Result<()> {
             };
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
-            use std::io::Write;
             let mut remaining = limit;
             let mut write_event = |event: EngineEvent| -> Result<bool> {
                 if remaining == Some(0) {
                     return Ok(false);
                 }
-                serde_json::to_writer(&mut out, &engine_event_json(&event)?)?;
-                out.write_all(b"\n")?;
-                out.flush()?;
+                write_engine_event(&mut out, &event)?;
                 if let Some(left) = &mut remaining {
                     *left -= 1;
                 }
