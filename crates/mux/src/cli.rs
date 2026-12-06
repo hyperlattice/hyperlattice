@@ -463,9 +463,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             window,
         } => {
             let _ = window;
+            let mut bytes = Vec::new();
             for key in keys {
-                let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
-                input(&client, block.clone(), session.clone(), &bytes).await?;
+                bytes.extend(key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?);
+            }
+            if !bytes.is_empty() {
+                input(&client, block, session, &bytes).await?;
             }
         }
         MuxCommand::Capture {
