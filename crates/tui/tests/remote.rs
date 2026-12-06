@@ -66,7 +66,11 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     for tool in ["ssh", "rsync"] {
         std::fs::write(
             bin.join(tool),
-            format!("#!/bin/sh\necho {tool} \"$@\" >> {}\n", log.display()),
+            format!(
+                "#!/bin/sh\necho {tool} \"$@\" >> {}\ncase \"$*\" in *\"sh -s\"*) cat >> {};; esac\n",
+                log.display(),
+                log.display()
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -180,9 +184,21 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     let run_download = format!("example.com:'cloud/project'/ {}/", dir.path().display());
     assert!(sync_log.contains(&run_download), "{sync_log}");
     assert!(
-        sync_log.contains(
+        !sync_log.contains(
             r#"cd 'cloud/project' && CARGO_TERM_COLOR='always' GREETING='it'\''s here' 'cargo' 'test' '--workspace'"#
         ),
+        "{sync_log}"
+    );
+    assert!(
+        sync_log.contains("export CARGO_TERM_COLOR='always'"),
+        "{sync_log}"
+    );
+    assert!(
+        sync_log.contains(r#"export GREETING='it'\''s here'"#),
+        "{sync_log}"
+    );
+    assert!(
+        sync_log.contains("exec 'cargo' 'test' '--workspace'"),
         "{sync_log}"
     );
 
@@ -241,7 +257,11 @@ fn push_and_pull_transfer_workspace_paths_with_rsync() {
     for tool in ["ssh", "rsync"] {
         std::fs::write(
             bin.join(tool),
-            format!("#!/bin/sh\necho {tool} \"$@\" >> {}\n", log.display()),
+            format!(
+                "#!/bin/sh\necho {tool} \"$@\" >> {}\ncase \"$*\" in *\"sh -s\"*) cat >> {};; esac\n",
+                log.display(),
+                log.display()
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -321,7 +341,11 @@ fn tunnel_passes_local_and_reverse_forwarding_to_ssh() {
     let log = dir.path().join("tunnel-log");
     std::fs::write(
         bin.join("ssh"),
-        format!("#!/bin/sh\necho ssh \"$@\" >> {}\n", log.display()),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in *\"sh -s\"*) cat >> {};; esac\n",
+            log.display(),
+            log.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -383,7 +407,7 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     let log = dir.path().join("bootstrap-log");
     let capture = dir.path().join("setup-capture");
     let ssh_script = format!(
-        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"sh -s\"*) cat > {} ;;\nesac\n",
+        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"sh -s\"*) cat > {} ;;\n  *\"cat > \"*) cat >/dev/null ;;\nesac\n",
         log.display(),
         capture.display()
     );
@@ -436,11 +460,11 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     let log = std::fs::read_to_string(&log).unwrap();
     assert!(log.contains("uname -s && uname -m"), "{log}");
     assert!(log.contains("mkdir -p $HOME/'.local/bin'"), "{log}");
-    assert!(log.contains("rsync -az"), "{log}");
     assert!(
-        log.contains("example.com:$HOME/'.local/bin'/hyperlattice"),
+        log.contains("cat > $HOME/'.local/bin'/hyperlattice"),
         "{log}"
     );
+    assert!(!log.contains("rsync -az"), "{log}");
     assert!(
         log.contains("chmod 755 $HOME/'.local/bin'/hyperlattice"),
         "{log}"
@@ -461,7 +485,11 @@ fn agent_runs_the_bootstrapped_hyperlattice_executable_with_forwarded_arguments(
     for tool in ["ssh", "rsync"] {
         std::fs::write(
             bin.join(tool),
-            format!("#!/bin/sh\necho {tool} \"$@\" >> {}\n", log.display()),
+            format!(
+                "#!/bin/sh\necho {tool} \"$@\" >> {}\ncase \"$*\" in *\"sh -s\"*) cat >> {};; esac\n",
+                log.display(),
+                log.display()
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -514,8 +542,15 @@ fn agent_runs_the_bootstrapped_hyperlattice_executable_with_forwarded_arguments(
     );
     let log = std::fs::read_to_string(&log).unwrap();
     assert!(
-        log.contains(
+        !log.contains(
             r#"cd 'cloud/project' && CARGO_TERM_COLOR='always' $HOME/'.local/bin/hyperlattice' 'exec' 'fix the cloud build' '--model' 'gpt-5.2-codex' '--timeout' '600'"#
+        ),
+        "{log}"
+    );
+    assert!(log.contains("export CARGO_TERM_COLOR='always'"), "{log}");
+    assert!(
+        log.contains(
+            r#"exec $HOME/'.local/bin/hyperlattice' 'exec' 'fix the cloud build' '--model' 'gpt-5.2-codex' '--timeout' '600'"#
         ),
         "{log}"
     );
@@ -618,7 +653,11 @@ fn run_loads_remote_environment_variables_from_files() {
     let log = dir.path().join("env-log");
     std::fs::write(
         bin.join("ssh"),
-        format!("#!/bin/sh\necho ssh \"$@\" >> {}\n", log.display()),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in *\"sh -s\"*) cat >> {};; esac\n",
+            log.display(),
+            log.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]

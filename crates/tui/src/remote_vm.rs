@@ -1,5 +1,6 @@
 use crate::remote;
 use eyre::{Context as _, Result, bail};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,6 +45,7 @@ pub struct VmSpec {
     pub bridged: Option<bool>,
     pub timeout_seconds: Option<u64>,
     pub count: Option<u8>,
+    pub jobs: Option<u8>,
 }
 
 pub const EXAMPLE_SPEC: &str = r##"# Hyperlattice cloud VM fleet spec
@@ -54,6 +56,7 @@ disk = "10G"
 workspace_path = "hyperlattice-workspace"
 count = 1
 timeout_seconds = 90
+# jobs = 4
 bootstrap = true
 # identity = "keys/builder"
 # bootstrap_script = "setup.sh"
@@ -263,12 +266,42 @@ pub fn create_fleet(
     config: &Path,
     options: &CreateOptions,
     count: u8,
+    jobs: u8,
 ) -> Result<Vec<(String, VmInfo)>> {
+    if jobs == 0 {
+        bail!("--jobs must be at least 1");
+    }
+    let plan = plan_fleet(config, options, count)?;
+    let jobs = usize::from(jobs).min(plan.len());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .context("could not create VM provisioning worker pool")?;
+    let results: Vec<Result<(String, VmInfo)>> = pool.install(|| {
+        plan.par_iter()
+            .map(|item| {
+                let name = item.name.clone();
+                create(config, item).map(|info| (name, info))
+            })
+            .collect()
+    });
     let mut created = Vec::new();
-    for item in plan_fleet(config, options, count)? {
-        let name = item.name.clone();
-        let info = create(config, &item)?;
-        created.push((name, info));
+    let mut errors = Vec::new();
+    for result in results {
+        match result {
+            Ok(item) => created.push(item),
+            Err(error) => errors.push(error),
+        }
+    }
+    if errors.len() == 1 {
+        return Err(errors.remove(0));
+    }
+    if !errors.is_empty() {
+        let first = errors.remove(0);
+        bail!(
+            "{} fleet VMs failed to provision; first error: {first}",
+            errors.len() + 1
+        );
     }
     Ok(created)
 }
@@ -281,6 +314,297 @@ fn fleet_names(base: &str, count: u8) -> Result<Vec<String>> {
         return Ok(vec![base.to_owned()]);
     }
     Ok((1..=count).map(|index| format!("{base}-{index}")).collect())
+}
+
+fn with_ephemeral<T>(
+    config: &Path,
+    options: &CreateOptions,
+    purge: bool,
+    operation_name: &str,
+    operation: impl FnOnce(&remote::Remote) -> Result<T>,
+) -> Result<T> {
+    validate_create_options(options)?;
+    let name = options.name.clone();
+    if remote::load(config)?.remotes.contains_key(&name) {
+        bail!("ephemeral VM workspace {name} is already registered");
+    }
+    if info(&name).is_ok() {
+        bail!("Multipass VM {name} already exists");
+    }
+    if let Err(create_error) = create(config, options) {
+        let cleanup_error = cleanup_ephemeral(config, &name, purge).err();
+        return match cleanup_error {
+            None => Err(create_error),
+            Some(cleanup_error) => bail!(
+                "ephemeral VM creation failed: {create_error}; cleanup also failed: {cleanup_error}"
+            ),
+        };
+    }
+
+    let run_result = (|| {
+        let remote = remote::get(config, &name)?;
+        operation(&remote)
+    })();
+    let cleanup_result = cleanup_ephemeral(config, &name, purge);
+    match (run_result, cleanup_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(run_error), Ok(())) => Err(run_error),
+        (Ok(_), Err(cleanup_error)) => {
+            bail!("ephemeral VM {operation_name} finished, but cleanup failed: {cleanup_error}")
+        }
+        (Err(run_error), Err(cleanup_error)) => {
+            bail!(
+                "ephemeral VM {operation_name} failed: {run_error}; cleanup also failed: {cleanup_error}"
+            )
+        }
+    }
+}
+
+pub fn run_ephemeral(
+    config: &Path,
+    options: &CreateOptions,
+    run_options: remote::RunOptions<'_>,
+    purge: bool,
+    args: &[String],
+) -> Result<i32> {
+    if args.is_empty() {
+        bail!("remote vm run needs a command after --");
+    }
+    with_ephemeral(config, options, purge, "command", |remote| {
+        let prepare_code = remote::ensure_workspace(remote)?;
+        if prepare_code != 0 {
+            return Ok(prepare_code);
+        }
+        remote::run(remote, run_options, args)
+    })
+}
+
+pub fn agent_ephemeral(
+    config: &Path,
+    options: &CreateOptions,
+    run_options: remote::RunOptions<'_>,
+    purge: bool,
+    prompt: &str,
+    exec_args: &[String],
+) -> Result<i32> {
+    if prompt.trim().is_empty() {
+        bail!("--agent prompt cannot be empty");
+    }
+    with_ephemeral(config, options, purge, "agent", |remote| {
+        let prepare_code = remote::ensure_workspace(remote)?;
+        if prepare_code != 0 {
+            return Ok(prepare_code);
+        }
+        let install_code = remote::install_agents(remote)?;
+        if install_code != 0 {
+            return Ok(install_code);
+        }
+        remote::agent(remote, run_options, prompt, exec_args)
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EphemeralFleetConfig {
+    pub count: u8,
+    pub jobs: u8,
+    pub purge: bool,
+}
+
+type EphemeralOperation<'a> =
+    dyn Fn(&remote::Remote, &str, usize, usize) -> Result<i32> + Send + Sync + 'a;
+
+fn cleanup_ephemeral_fleet(config: &Path, names: &[String], purge: bool, jobs: u8) -> Result<()> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(usize::from(jobs).max(1).min(names.len().max(1)))
+        .build()
+        .context("could not create VM cleanup worker pool")?;
+    let results: Vec<Result<()>> = pool.install(|| {
+        names
+            .par_iter()
+            .map(|name| cleanup_ephemeral(config, name, false))
+            .collect()
+    });
+    let mut errors = Vec::new();
+    for result in results {
+        if let Err(error) = result {
+            errors.push(error);
+        }
+    }
+    if errors.len() == 1 {
+        return Err(errors.remove(0));
+    }
+    if !errors.is_empty() {
+        let first = errors.remove(0);
+        bail!(
+            "{} ephemeral VM cleanups failed; first error: {first}",
+            errors.len() + 1
+        );
+    }
+    if purge {
+        multipass_status(&["purge"], "purge deleted VMs")?;
+    }
+    Ok(())
+}
+
+fn ephemeral_fleet(
+    config: &Path,
+    options: &CreateOptions,
+    fleet: EphemeralFleetConfig,
+    operation_name: &str,
+    operation: &EphemeralOperation<'_>,
+) -> Result<i32> {
+    validate_create_options(options)?;
+    if fleet.jobs == 0 {
+        bail!("--jobs must be at least 1");
+    }
+    let plan = plan_fleet(config, options, fleet.count)?;
+    for item in &plan {
+        if info(&item.name).is_ok() {
+            bail!("Multipass VM {} already exists", item.name);
+        }
+    }
+    let names: Vec<String> = plan.iter().map(|item| item.name.clone()).collect();
+    if let Err(create_error) = create_fleet(config, options, fleet.count, fleet.jobs) {
+        let cleanup_error = cleanup_ephemeral_fleet(config, &names, fleet.purge, fleet.jobs).err();
+        return match cleanup_error {
+            None => Err(create_error),
+            Some(cleanup_error) => bail!(
+                "ephemeral VM fleet creation failed: {create_error}; cleanup also failed: {cleanup_error}"
+            ),
+        };
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(usize::from(fleet.jobs).min(names.len()))
+        .build()
+        .context("could not create ephemeral VM execution worker pool")?;
+    let results: Vec<Result<i32>> = pool.install(|| {
+        names
+            .par_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                eprintln!("==> {name}");
+                let remote = remote::get(config, name)?;
+                operation(&remote, name, index + 1, names.len())
+            })
+            .collect()
+    });
+    let mut exit_code = 0;
+    let mut errors = Vec::new();
+    for result in results {
+        match result {
+            Ok(code) => {
+                if exit_code == 0 {
+                    exit_code = code;
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    let run_result = if errors.len() == 1 {
+        Err(errors.remove(0))
+    } else if errors.is_empty() {
+        Ok(exit_code)
+    } else {
+        let first = errors.remove(0);
+        Err(eyre::eyre!(
+            "{} ephemeral VM {}s failed; first error: {first}",
+            errors.len() + 1,
+            operation_name
+        ))
+    };
+    let cleanup_result = cleanup_ephemeral_fleet(config, &names, fleet.purge, fleet.jobs);
+    match (run_result, cleanup_result) {
+        (Ok(code), Ok(())) => Ok(code),
+        (Err(run_error), Ok(())) => Err(run_error),
+        (Ok(_), Err(cleanup_error)) => bail!(
+            "ephemeral VM fleet {operation_name} finished, but cleanup failed: {cleanup_error}"
+        ),
+        (Err(run_error), Err(cleanup_error)) => bail!(
+            "ephemeral VM fleet {operation_name} failed: {run_error}; cleanup also failed: {cleanup_error}"
+        ),
+    }
+}
+
+fn prepare_ephemeral_remote(remote: &remote::Remote) -> Result<Option<i32>> {
+    let prepare_code = remote::ensure_workspace(remote)?;
+    if prepare_code == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(prepare_code))
+    }
+}
+
+fn fleet_environment(base: &[String], name: &str, index: usize, fleet_size: usize) -> Vec<String> {
+    let mut env = base.to_vec();
+    env.push(format!("HL_VM_NAME={name}"));
+    env.push(format!("HL_VM_INDEX={index}"));
+    env.push(format!("HL_VM_COUNT={fleet_size}"));
+    env
+}
+
+pub fn run_ephemeral_fleet(
+    config: &Path,
+    options: &CreateOptions,
+    fleet: EphemeralFleetConfig,
+    run_options: remote::RunOptions<'_>,
+    args: &[String],
+) -> Result<i32> {
+    if args.is_empty() {
+        bail!("remote vm run needs a command after --");
+    }
+    if run_options.download_back {
+        bail!("--download is not supported for ephemeral VM fleets");
+    }
+    let operation = |remote: &remote::Remote, name: &str, index: usize, fleet_size: usize| {
+        if let Some(code) = prepare_ephemeral_remote(remote)? {
+            return Ok(code);
+        }
+        let env = fleet_environment(run_options.env, name, index, fleet_size);
+        let mut item_options = run_options;
+        item_options.env = &env;
+        remote::run(remote, item_options, args)
+    };
+    ephemeral_fleet(config, options, fleet, "command", &operation)
+}
+
+pub fn agent_ephemeral_fleet(
+    config: &Path,
+    options: &CreateOptions,
+    fleet: EphemeralFleetConfig,
+    run_options: remote::RunOptions<'_>,
+    prompt: &str,
+    exec_args: &[String],
+) -> Result<i32> {
+    if prompt.trim().is_empty() {
+        bail!("--agent prompt cannot be empty");
+    }
+    if run_options.download_back {
+        bail!("--download is not supported for ephemeral VM fleets");
+    }
+    let operation = |remote: &remote::Remote, name: &str, index: usize, fleet_size: usize| {
+        if let Some(code) = prepare_ephemeral_remote(remote)? {
+            return Ok(code);
+        }
+        let install_code = remote::install_agents(remote)?;
+        if install_code != 0 {
+            return Ok(install_code);
+        }
+        let env = fleet_environment(run_options.env, name, index, fleet_size);
+        let mut item_options = run_options;
+        item_options.env = &env;
+        remote::agent(remote, item_options, prompt, exec_args)
+    };
+    ephemeral_fleet(config, options, fleet, "agent", &operation)
+}
+
+fn cleanup_ephemeral(config: &Path, name: &str, purge: bool) -> Result<()> {
+    if info(name).is_ok() {
+        delete(config, name, purge)?;
+    } else {
+        remote::remove(config, name)?;
+    }
+    Ok(())
 }
 
 pub fn clone(
@@ -359,24 +683,60 @@ pub fn delete(config: &Path, name: &str, purge: bool) -> Result<bool> {
     remote::remove(config, name)
 }
 
-pub fn start(name: &str) -> Result<()> {
-    validate_name(name)?;
-    multipass_status(&["start", name], "start VM")
+pub fn wait_many(
+    config: &Path,
+    names: &[String],
+    timeout_seconds: u64,
+    cloud_init: bool,
+    jobs: u8,
+) -> Result<Vec<Result<VmInfo>>> {
+    if names.is_empty() {
+        bail!("pass at least one VM name");
+    }
+    if jobs == 0 {
+        bail!("--jobs must be at least 1");
+    }
+    for name in names {
+        validate_name(name)?;
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(usize::from(jobs).min(names.len()))
+        .build()
+        .context("could not create VM wait worker pool")?;
+    Ok(pool.install(|| {
+        names
+            .par_iter()
+            .map(|name| wait(config, name, timeout_seconds, cloud_init))
+            .collect()
+    }))
 }
 
-pub fn stop(name: &str) -> Result<()> {
-    validate_name(name)?;
-    multipass_status(&["stop", name], "stop VM")
+fn lifecycle_names(names: &[String], action: &str) -> Result<()> {
+    if names.is_empty() {
+        bail!("pass at least one VM name");
+    }
+    for name in names {
+        validate_name(name)?;
+    }
+    let mut args = vec![action];
+    args.extend(names.iter().map(String::as_str));
+    multipass_status(&args, &format!("{action} VMs"))
 }
 
-pub fn restart(name: &str) -> Result<()> {
-    validate_name(name)?;
-    multipass_status(&["restart", name], "restart VM")
+pub fn start(names: &[String]) -> Result<()> {
+    lifecycle_names(names, "start")
 }
 
-pub fn suspend(name: &str) -> Result<()> {
-    validate_name(name)?;
-    multipass_status(&["suspend", name], "suspend VM")
+pub fn stop(names: &[String]) -> Result<()> {
+    lifecycle_names(names, "stop")
+}
+
+pub fn restart(names: &[String]) -> Result<()> {
+    lifecycle_names(names, "restart")
+}
+
+pub fn suspend(names: &[String]) -> Result<()> {
+    lifecycle_names(names, "suspend")
 }
 
 pub fn wait(config: &Path, name: &str, timeout_seconds: u64, cloud_init: bool) -> Result<VmInfo> {
@@ -393,6 +753,29 @@ pub fn wait(config: &Path, name: &str, timeout_seconds: u64, cloud_init: bool) -
         .as_ref()
         .and_then(|remote| remote.identity.as_deref());
     wait_ready(name, identity, user, timeout_seconds, cloud_init)
+}
+
+pub fn images(filter: Option<&str>, json: bool) -> Result<Vec<u8>> {
+    if filter.is_some_and(|value| value.trim().is_empty()) {
+        bail!("image filter cannot be empty");
+    }
+    let mut args = vec!["find"];
+    if json {
+        args.push("--format");
+        args.push("json");
+    }
+    if let Some(filter) = filter {
+        args.push(filter);
+    }
+    multipass_output(&args, "list VM images")
+}
+
+pub fn networks(json: bool) -> Result<Vec<u8>> {
+    if json {
+        multipass_output(&["networks", "--format", "json"], "list VM networks")
+    } else {
+        multipass_output(&["networks"], "list VM networks")
+    }
 }
 
 pub fn mount(name: &str, source: &Path, target: Option<&Path>) -> Result<()> {
@@ -938,6 +1321,92 @@ mod tests {
     }
 
     #[test]
+    fn fleet_jobs_must_be_positive() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(create_fleet(dir.path(), &create_options(), 1, 0).is_err());
+    }
+
+    #[test]
+    fn ephemeral_commands_validate_before_contacting_multipass() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = create_options();
+        assert!(
+            run_ephemeral(
+                dir.path(),
+                &options,
+                remote::RunOptions::default(),
+                false,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            agent_ephemeral(
+                dir.path(),
+                &options,
+                remote::RunOptions::default(),
+                false,
+                "  ",
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            run_ephemeral_fleet(
+                dir.path(),
+                &options,
+                EphemeralFleetConfig {
+                    count: 2,
+                    jobs: 1,
+                    purge: false,
+                },
+                remote::RunOptions::default(),
+                &[],
+            )
+            .is_err()
+        );
+        let download = remote::RunOptions {
+            download_back: true,
+            ..Default::default()
+        };
+        assert!(
+            run_ephemeral_fleet(
+                dir.path(),
+                &options,
+                EphemeralFleetConfig {
+                    count: 2,
+                    jobs: 1,
+                    purge: false,
+                },
+                download,
+                &["true".into()]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fleet_environment_adds_sharding_variables_after_user_values() {
+        let env = fleet_environment(&["TASK=build".into()], "builder-2", 2, 5);
+        assert_eq!(
+            env,
+            [
+                "TASK=build",
+                "HL_VM_NAME=builder-2",
+                "HL_VM_INDEX=2",
+                "HL_VM_COUNT=5"
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_vm_waits_validate_names_and_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(wait_many(dir.path(), &[], 90, true, 1).is_err());
+        assert!(wait_many(dir.path(), &["builder".into()], 90, true, 0).is_err());
+    }
+
+    #[test]
     fn vm_specs_parse_and_resolve_relative_paths() {
         let dir = tempfile::tempdir().unwrap();
         let spec_path = dir.path().join("builder.toml");
@@ -954,6 +1423,7 @@ bootstrap_script = "setup.sh"
 packages = ["git", "ripgrep"]
 networks = ["name=br0"]
 count = 3
+jobs = 2
 timeout_seconds = 120
 forward_agent = true
 "##,
@@ -965,6 +1435,7 @@ forward_agent = true
         assert_eq!(spec.bootstrap_script, Some(dir.path().join("setup.sh")));
         assert_eq!(spec.packages, vec!["git", "ripgrep"]);
         assert_eq!(spec.count, Some(3));
+        assert_eq!(spec.jobs, Some(2));
         assert_eq!(spec.forward_agent, Some(true));
         std::fs::write(dir.path().join("bad.toml"), "unknown = true").unwrap();
         assert!(load_spec(&dir.path().join("bad.toml")).is_err());
@@ -989,6 +1460,18 @@ forward_agent = true
         assert!(resolve_forward_agent(true, Some(true)).unwrap());
         assert!(resolve_forward_agent(false, Some(true)).is_err());
         assert!(!resolve_forward_agent(false, Some(false)).unwrap());
+    }
+
+    #[test]
+    fn image_discovery_rejects_empty_filters() {
+        assert!(images(Some(""), false).is_err());
+        assert!(images(Some("  "), true).is_err());
+    }
+
+    #[test]
+    fn lifecycle_validation_rejects_empty_and_invalid_names() {
+        assert!(lifecycle_names(&[], "start").is_err());
+        assert!(lifecycle_names(&["bad name".into()], "start").is_err());
     }
 
     #[test]
