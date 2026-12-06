@@ -602,6 +602,14 @@ async fn handle_request(
         } => wait_target(state, target, session, timeout_ms)
             .await
             .map(Response::Wait),
+        Request::WaitOutput {
+            pane,
+            session,
+            pattern_base64,
+            timeout_ms,
+        } => wait_output(state, pane, session, pattern_base64, timeout_ms)
+            .await
+            .map(Response::Wait),
         Request::SubscribeOutput { pane, session } => {
             let pane = resolve_pane(&state, pane.as_deref(), session.as_deref())?;
             let mut output = pane.output.subscribe();
@@ -636,6 +644,116 @@ async fn handle_request(
             Ok(Response::EventsSubscribed)
         }
     }
+}
+
+fn output_chunk_matches(tail: &[u8], bytes: &[u8], pattern: &[u8]) -> bool {
+    if memchr::memmem::find(bytes, pattern).is_some() {
+        return true;
+    }
+    if tail.is_empty() || bytes.is_empty() || pattern.len() < 2 {
+        return false;
+    }
+    let mut boundary = Vec::with_capacity(tail.len() + pattern.len() - 1);
+    boundary.extend_from_slice(tail);
+    boundary.extend_from_slice(&bytes[..bytes.len().min(pattern.len() - 1)]);
+    memchr::memmem::find(&boundary, pattern).is_some()
+}
+
+fn retain_output_tail(tail: &mut Vec<u8>, bytes: &[u8], keep: usize) {
+    if keep == 0 {
+        tail.clear();
+    } else if bytes.len() >= keep {
+        tail.clear();
+        tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+    } else {
+        let needed = keep - bytes.len();
+        if tail.len() > needed {
+            tail.drain(..tail.len() - needed);
+        }
+        tail.extend_from_slice(bytes);
+    }
+}
+
+fn screen_output_matches(screen: &vt100::Screen, pattern: &[u8]) -> bool {
+    let (_, cols) = screen.size();
+    let mut tail = Vec::new();
+    let keep = pattern.len().saturating_sub(1);
+    for (row, wrapped) in screen
+        .scrollback_rows_detailed(0, cols)
+        .chain(screen.rows_detailed(0, cols))
+    {
+        if output_chunk_matches(&tail, row.as_bytes(), pattern) {
+            return true;
+        }
+        retain_output_tail(&mut tail, row.as_bytes(), keep);
+        if !wrapped {
+            if output_chunk_matches(&tail, b"\n", pattern) {
+                return true;
+            }
+            retain_output_tail(&mut tail, b"\n", keep);
+        }
+    }
+    false
+}
+
+async fn wait_output(
+    state: Arc<ServerState>,
+    pane_target: Option<String>,
+    session: Option<String>,
+    pattern_base64: String,
+    timeout_ms: Option<u64>,
+) -> Result<WaitResult> {
+    let pattern = base64::engine::general_purpose::STANDARD.decode(pattern_base64)?;
+    if pattern.is_empty() {
+        bail!("output pattern cannot be empty");
+    }
+    let pane = resolve_pane(&state, pane_target.as_deref(), session.as_deref())?;
+    let wait_pane = pane.clone();
+    let wait_pattern = pattern.clone();
+    let wait = async move {
+        let mut output = wait_pane.output.subscribe();
+        let already_present = {
+            let core = wait_pane.core.lock().unwrap();
+            screen_output_matches(core.parser.screen(), &wait_pattern)
+        };
+        if already_present {
+            return Ok(false);
+        }
+        let mut tail = Vec::new();
+        loop {
+            let encoded = match output.recv().await {
+                Ok(encoded) => encoded,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    bail!("output wait fell behind terminal output");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    bail!("pane output closed");
+                }
+            };
+            let Some(bytes) = wire::decode_input_bytes(encoded) else {
+                continue;
+            };
+            if output_chunk_matches(&tail, &bytes, &wait_pattern) {
+                return Ok(false);
+            }
+            let keep = wait_pattern.len().saturating_sub(1);
+            retain_output_tail(&mut tail, &bytes, keep);
+        }
+    };
+    let timed_out = if let Some(timeout_ms) = timeout_ms {
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait).await {
+            Ok(result) => result?,
+            Err(_) => true,
+        }
+    } else {
+        wait.await?
+    };
+    Ok(WaitResult {
+        target: pane.id.to_string(),
+        kind: "output".into(),
+        exit_status: None,
+        timed_out,
+    })
 }
 
 fn spawn_process(
@@ -1937,4 +2055,34 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    fn matches_chunks(pattern: &[u8], chunks: &[&[u8]]) -> bool {
+        let mut tail = Vec::new();
+        for chunk in chunks {
+            if super::output_chunk_matches(&tail, chunk, pattern) {
+                return true;
+            }
+            super::retain_output_tail(&mut tail, chunk, pattern.len() - 1);
+        }
+        false
+    }
+
+    #[test]
+    fn output_matching_crosses_chunk_boundaries() {
+        let pattern = b"mux-wait-output";
+        for split in 0..=pattern.len() {
+            assert!(
+                matches_chunks(pattern, &[&pattern[..split], &pattern[split..]]),
+                "split {split}"
+            );
+        }
+        assert!(matches_chunks(
+            pattern,
+            &[b"mu", b"x-wait", b"-out", b"put"]
+        ));
+        assert!(!matches_chunks(pattern, &[b"mux-wait-outpu", b"x"]));
+    }
 }

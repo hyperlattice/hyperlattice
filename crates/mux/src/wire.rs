@@ -155,6 +155,12 @@ pub enum Request {
         session: Option<String>,
         timeout_ms: Option<u64>,
     },
+    WaitOutput {
+        pane: Option<String>,
+        session: Option<String>,
+        pattern_base64: String,
+        timeout_ms: Option<u64>,
+    },
     SubscribeOutput {
         pane: Option<String>,
         session: Option<String>,
@@ -352,6 +358,14 @@ pub fn decode_input_owned(payload: Bytes) -> Option<(String, Bytes)> {
     }
     let id = std::str::from_utf8(&payload[2..2 + len]).ok()?.to_owned();
     Some((id, payload.slice(2 + len..)))
+}
+
+pub fn decode_input_bytes(payload: Bytes) -> Option<Bytes> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    (payload.len() >= 2 + len).then(|| payload.slice(2 + len..))
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
