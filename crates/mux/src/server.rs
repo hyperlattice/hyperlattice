@@ -1177,6 +1177,7 @@ fn create_pane(
             }
             if focus {
                 window.focused = pane_id.clone();
+                window.zoomed = None;
                 session.active_window = window_index;
             }
             window.id.clone()
