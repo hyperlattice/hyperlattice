@@ -1,3 +1,4 @@
+use crate::transcript::CompressedText;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -19,9 +20,10 @@ pub fn should_save(input: &str) -> bool {
         && input.trim().len() <= MAX_ENTRY_BYTES
 }
 
-pub fn remember(entries: &mut VecDeque<String>, text: &str) {
-    entries.retain(|entry| entry != text);
-    entries.push_back(text.to_owned());
+pub fn remember(entries: &mut VecDeque<CompressedText>, text: &str) {
+    let text = CompressedText::new(text.to_owned());
+    entries.retain(|entry| entry != &text);
+    entries.push_back(text);
     while entries.len() > MAX_ENTRIES {
         entries.pop_front();
     }
@@ -238,8 +240,22 @@ mod tests {
         }
         remember(&mut entries, "p10");
         assert_eq!(entries.len(), MAX_ENTRIES);
-        assert_eq!(entries.back().unwrap(), "p10");
-        assert_eq!(entries.iter().filter(|text| *text == "p10").count(), 1);
+        assert_eq!(entries.back().unwrap().text(), "p10");
+        assert_eq!(
+            entries.iter().filter(|text| text.text() == "p10").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn large_saved_prompts_are_compressed_in_memory() {
+        let prompt = "saved diagnostic context\n".repeat(240);
+        let mut entries = VecDeque::new();
+        remember(&mut entries, &prompt);
+        let saved = entries.back().unwrap();
+        assert!(saved.compressed_len().is_some());
+        assert!(saved.memory_bytes() < prompt.len() / 2);
+        assert_eq!(saved.text(), prompt);
     }
 
     #[cfg(unix)]

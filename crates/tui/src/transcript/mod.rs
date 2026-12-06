@@ -167,7 +167,7 @@ impl CompressedText {
     }
 
     #[cfg(test)]
-    fn compressed_len(&self) -> Option<usize> {
+    pub(crate) fn compressed_len(&self) -> Option<usize> {
         match self {
             Self::Inline(_) => None,
             Self::Compressed { data, .. } => Some(data.len()),

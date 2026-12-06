@@ -7,6 +7,7 @@ use crate::picker::{Item, Kind, Purpose, SettingKind, Spec};
 use crate::prefs::{Prefs, Preset, Template};
 use crate::prompt_history;
 use crate::theme::Role;
+use crate::transcript::CompressedText;
 use crate::{paths, ui};
 use chrono::{DateTime, Duration, Utc};
 use hl_core::{
@@ -61,7 +62,7 @@ pub struct State {
     scoped_models: Vec<String>,
     status_line: Option<Vec<String>>,
     presets: Vec<Preset>,
-    saved_prompts: VecDeque<String>,
+    saved_prompts: VecDeque<CompressedText>,
     save_prompts: bool,
     templates: Vec<Template>,
     pending_template: Option<String>,
@@ -461,13 +462,7 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
         .active_transcript()
         .into_iter()
         .flat_map(|transcript| transcript.user_messages())
-        .chain(
-            state
-                .saved_prompts
-                .iter()
-                .rev()
-                .map(|text| Cow::Borrowed(text.as_str())),
-        )
+        .chain(state.saved_prompts.iter().rev().map(|text| text.text()))
         .filter(|text| seen.insert((*text).clone()))
         .nth(next)
         .map(Cow::into_owned);
@@ -927,13 +922,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .active_transcript()
                     .into_iter()
                     .flat_map(|transcript| transcript.user_messages())
-                    .chain(
-                        state
-                            .saved_prompts
-                            .iter()
-                            .rev()
-                            .map(|text| Cow::Borrowed(text.as_str())),
-                    )
+                    .chain(state.saved_prompts.iter().rev().map(|text| text.text()))
                     .chain(
                         cx.model
                             .transcripts
@@ -1313,8 +1302,11 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
         Msg::PromptHistoryLoaded(entries) => {
             if state.save_prompts {
                 let current = std::mem::take(&mut state.saved_prompts);
-                for text in entries.iter().chain(&current) {
+                for text in &entries {
                     prompt_history::remember(&mut state.saved_prompts, text);
+                }
+                for text in current {
+                    prompt_history::remember(&mut state.saved_prompts, text.text().as_ref());
                 }
             }
         }
