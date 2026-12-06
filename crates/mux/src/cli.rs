@@ -1,6 +1,6 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
+use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowInfo};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
@@ -67,6 +67,12 @@ pub enum MuxCommand {
         session: Option<String>,
         #[arg(long, short)]
         window: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "block",
+            help = "Send to every running pane in the session or selected window"
+        )]
+        all: bool,
     },
     #[command(about = "Send key presses to a multiplexor pane")]
     SendKey {
@@ -77,6 +83,12 @@ pub enum MuxCommand {
         session: Option<String>,
         #[arg(long, short)]
         window: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "block",
+            help = "Send to every running pane in the session or selected window"
+        )]
+        all: bool,
     },
     #[command(about = "Print a pane's screen and scrollback")]
     Capture {
@@ -444,8 +456,8 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             block,
             session,
             window,
+            all,
         } => {
-            let _ = window;
             let bytes = match text {
                 Some(text) => text.into_bytes(),
                 None => {
@@ -454,18 +466,26 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     bytes
                 }
             };
-            input(&client, block, session, &bytes).await?;
+            input(&client, block, session, window, all, &bytes).await?;
         }
         MuxCommand::SendKey {
             keys,
             block,
             session,
             window,
+            all,
         } => {
-            let _ = window;
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
-                input(&client, block.clone(), session.clone(), &bytes).await?;
+                input(
+                    &client,
+                    block.clone(),
+                    session.clone(),
+                    window.clone(),
+                    all,
+                    &bytes,
+                )
+                .await?;
             }
         }
         MuxCommand::Capture {
@@ -657,20 +677,92 @@ async fn input(
     client: &Arc<MuxClient>,
     block: Option<String>,
     session: Option<String>,
+    window: Option<String>,
+    all: bool,
     bytes: &[u8],
 ) -> Result<()> {
-    let pane = match block {
-        Some(block) => block,
-        None => focused_pane(client, session.clone()).await?,
+    let panes = if all {
+        let Response::Panes(panes) = client
+            .request(Request::ListPanes {
+                session: session.clone(),
+            })
+            .await?
+        else {
+            bail!("unexpected mux response");
+        };
+        let Response::Windows(windows) = client
+            .request(Request::ListWindows {
+                session: session.clone(),
+            })
+            .await?
+        else {
+            bail!("unexpected mux response");
+        };
+        let window = match window.as_deref() {
+            Some(target) => Some(resolve_broadcast_window(&windows, target)?),
+            None => None,
+        };
+        panes
+            .into_iter()
+            .filter(|pane| {
+                matches!(pane.status, PaneStatus::Running)
+                    && pane.window.as_ref().is_some_and(|pane_window| {
+                        windows.iter().any(|window| window.id == *pane_window)
+                    })
+                    && window
+                        .as_ref()
+                        .is_none_or(|window| pane.window.as_ref() == Some(window))
+            })
+            .map(|pane| pane.id.to_string())
+            .collect::<Vec<_>>()
+    } else {
+        vec![match block {
+            Some(block) => block,
+            None => focused_pane(client, session.clone()).await?,
+        }]
     };
-    client
-        .request(Request::Input {
-            pane,
-            session,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        })
-        .await?;
+    if panes.is_empty() {
+        bail!("no running mux panes matched the input target");
+    }
+    for pane in panes {
+        client
+            .request(Request::Input {
+                pane,
+                session: session.clone(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            })
+            .await?;
+    }
     Ok(())
+}
+
+fn resolve_broadcast_window(
+    windows: &[WindowInfo],
+    target: &str,
+) -> Result<crate::model::WindowId> {
+    if let Ok(index) = target.parse::<usize>()
+        && (1..=windows.len()).contains(&index)
+    {
+        return Ok(windows[index - 1].id.clone());
+    }
+    let matches = windows
+        .iter()
+        .filter(|window| {
+            window.id.as_str() == target
+                || window.label.as_deref() == Some(target)
+                || window.id.as_str().ends_with(target)
+                || window
+                    .id
+                    .as_str()
+                    .split_once(':')
+                    .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
+        })
+        .collect::<Vec<_>>();
+    match matches.len() {
+        0 => Err(eyre!("window not found: {target}")),
+        1 => Ok(matches[0].id.clone()),
+        _ => Err(eyre!("window target is ambiguous: {target}")),
+    }
 }
 
 async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Result<String> {
@@ -962,4 +1054,34 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod broadcast_window_tests {
+    use super::resolve_broadcast_window;
+    use crate::model::WindowId;
+
+    fn window(label: Option<&str>) -> crate::model::WindowInfo {
+        crate::model::WindowInfo {
+            id: WindowId::new(),
+            label: label.map(str::to_owned),
+            active: false,
+            focused_pane: None,
+            panes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_window_indexes_and_labels() {
+        let windows = vec![window(Some("build")), window(Some("test"))];
+        assert_eq!(
+            resolve_broadcast_window(&windows, "2").unwrap(),
+            windows[1].id
+        );
+        assert_eq!(
+            resolve_broadcast_window(&windows, "build").unwrap(),
+            windows[0].id
+        );
+        assert!(resolve_broadcast_window(&windows, "missing").is_err());
+    }
 }
