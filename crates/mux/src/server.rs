@@ -1641,16 +1641,20 @@ async fn wait_targets(
         bail!("at least one wait target is required");
     }
     let mut events = state.events.subscribe();
-    let mut pending = Vec::new();
+    let mut resolved = Vec::new();
     for target in &targets {
         let Some((kind, status, done, canonical_target)) =
             target_state(&state, target, session_target.as_deref())
         else {
             bail!("wait target not found: {target}");
         };
+        resolved.push((target.clone(), kind, status, done, canonical_target));
+    }
+    let mut pending = Vec::new();
+    for (target, kind, status, done, canonical_target) in resolved {
         if done {
             return Ok(WaitResult {
-                target: target.clone(),
+                target,
                 kind,
                 exit_status: status,
                 timed_out: false,

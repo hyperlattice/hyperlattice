@@ -267,6 +267,40 @@ async fn wait_any_window_targets_ignore_unrelated_pane_events() {
 }
 
 #[tokio::test]
+async fn wait_any_validates_targets_before_returning_finished_results() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("done".into()),
+            window_label: None,
+            spawn: command_spawn("exit 4"),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::Wait {
+            target: pane.clone(),
+            session: None,
+            timeout_ms: Some(2_000),
+        })
+        .await
+        .unwrap();
+    let error = client
+        .request(Request::WaitAny {
+            targets: vec![pane, "missing-target".into()],
+            session: None,
+            timeout_ms: Some(100),
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("missing-target"));
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
