@@ -57,7 +57,6 @@ pub struct Screen {
     alternate_grid: crate::grid::Grid,
 
     attrs: crate::attrs::Attrs,
-    saved_attrs: crate::attrs::Attrs,
 
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
@@ -76,7 +75,6 @@ impl Screen {
             alternate_grid: crate::grid::Grid::new(size, 0),
 
             attrs: crate::attrs::Attrs::default(),
-            saved_attrs: crate::attrs::Attrs::default(),
 
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
@@ -732,13 +730,12 @@ impl Screen {
     }
 
     fn save_cursor(&mut self) {
-        self.grid_mut().save_cursor();
-        self.saved_attrs = self.attrs;
+        let attrs = self.attrs;
+        self.grid_mut().save_cursor(attrs);
     }
 
     fn restore_cursor(&mut self) {
-        self.grid_mut().restore_cursor();
-        self.attrs = self.saved_attrs;
+        self.attrs = self.grid_mut().restore_cursor();
     }
 
     fn set_mode(&mut self, mode: u8) {
@@ -1481,7 +1478,6 @@ impl Screen {
     // CSI ! p
     pub(crate) fn decstr(&mut self) {
         self.attrs = crate::attrs::Attrs::default();
-        self.saved_attrs = crate::attrs::Attrs::default();
         self.clear_mode(MODE_APPLICATION_CURSOR);
         self.clear_mode(MODE_APPLICATION_KEYPAD);
         self.clear_mode(MODE_HIDE_CURSOR);

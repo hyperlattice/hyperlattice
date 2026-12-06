@@ -5,6 +5,7 @@ pub struct Grid {
     size: Size,
     pos: Pos,
     saved_pos: Pos,
+    saved_attrs: crate::attrs::Attrs,
     rows: std::collections::VecDeque<crate::row::Row>,
     scroll_top: u16,
     scroll_bottom: u16,
@@ -22,6 +23,7 @@ impl Grid {
             size,
             pos: Pos::default(),
             saved_pos: Pos::default(),
+            saved_attrs: crate::attrs::Attrs::default(),
             rows: std::collections::VecDeque::new(),
             scroll_top: 0,
             scroll_bottom: size.rows - 1,
@@ -52,6 +54,7 @@ impl Grid {
     pub fn clear(&mut self) {
         self.pos = Pos::default();
         self.saved_pos = Pos::default();
+        self.saved_attrs = crate::attrs::Attrs::default();
         for row in self.drawing_rows_mut() {
             row.clear(crate::attrs::Attrs::default());
         }
@@ -115,14 +118,16 @@ impl Grid {
         self.col_clamp();
     }
 
-    pub fn save_cursor(&mut self) {
+    pub fn save_cursor(&mut self, attrs: crate::attrs::Attrs) {
         self.saved_pos = self.pos;
+        self.saved_attrs = attrs;
         self.saved_origin_mode = self.origin_mode;
     }
 
-    pub fn restore_cursor(&mut self) {
+    pub fn restore_cursor(&mut self) -> crate::attrs::Attrs {
         self.pos = self.saved_pos;
         self.origin_mode = self.saved_origin_mode;
+        self.saved_attrs
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
@@ -761,6 +766,7 @@ impl Grid {
 
     pub fn reset_saved_cursor(&mut self) {
         self.saved_pos = Pos::default();
+        self.saved_attrs = crate::attrs::Attrs::default();
         self.saved_origin_mode = false;
     }
 
