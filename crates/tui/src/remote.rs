@@ -767,12 +767,28 @@ pub fn job_status(remote: &Remote, job: &str) -> Result<(i32, String)> {
     Ok((code, output))
 }
 
-pub fn job_wait(remote: &Remote, job: &str) -> Result<i32> {
+pub fn job_wait(remote: &Remote, job: &str, timeout_seconds: Option<u64>) -> Result<i32> {
     validate_job_id(job)?;
     let pid = job_remote_path(remote, job, "pid");
     let status = job_remote_path(remote, job, "status");
+    let timeout = timeout_seconds.unwrap_or(0);
     let script = format!(
-        "while test -f {pid} && kill -0 \"$(cat {pid})\" 2>/dev/null; do sleep 1; done; if test -f {status}; then code=\"$(cat {status})\"; printf 'finished\\t%s\\n' \"$code\"; exit \"$code\"; fi; echo 'finished\\tunknown'; exit 1"
+        "elapsed=0
+while test -f {pid} && kill -0 \"$(cat {pid})\" 2>/dev/null; do
+  if test {timeout} -gt 0 && test \"$elapsed\" -ge {timeout}; then
+    echo 'wait\ttimeout'
+    exit 124
+  fi
+  sleep 1
+  elapsed=$((elapsed + 1))
+done
+if test -f {status}; then
+  code=\"$(cat {status})\"
+  printf 'finished\t%s\n' \"$code\"
+  exit \"$code\"
+fi
+echo 'finished\tunknown'
+exit 1"
     );
     let mut command = ssh_command(remote);
     command.arg(script);

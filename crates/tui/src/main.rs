@@ -486,7 +486,15 @@ enum RemoteCommand {
     #[command(about = "Check whether a detached remote job is running")]
     JobStatus { name: String, job: String },
     #[command(about = "Wait for a detached remote job and return its exit status")]
-    JobWait { name: String, job: String },
+    JobWait {
+        name: String,
+        job: String,
+        #[arg(
+            long,
+            help = "Stop waiting after this many seconds with exit status 124"
+        )]
+        timeout: Option<u64>,
+    },
     #[command(about = "Start another copy of a detached remote job")]
     JobRerun { name: String, job: String },
     #[command(about = "Stop a detached remote job")]
@@ -1066,9 +1074,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     print!("{status}");
                     std::process::exit(code);
                 }
-                RemoteCommand::JobWait { name, job } => {
+                RemoteCommand::JobWait { name, job, timeout } => {
+                    if timeout.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
+                        bail!("--timeout must be between 1 and 86400 seconds");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::job_wait(&item, &job)?;
+                    let code = remote::job_wait(&item, &job, timeout)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::JobRerun { name, job } => {

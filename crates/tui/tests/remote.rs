@@ -1209,6 +1209,18 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
         Some(1)
     );
     assert_eq!(run(&["job-wait", "builder", &job]).status.code(), Some(0));
+    assert_eq!(
+        run(&["job-wait", "builder", &job, "--timeout", "7"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&["job-wait", "builder", &job, "--timeout", "0"])
+            .status
+            .code(),
+        Some(1)
+    );
     let rerun = run(&["job-rerun", "builder", &job]);
     assert_eq!(rerun.status.code(), Some(0));
     assert!(
@@ -1230,6 +1242,8 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     assert!(ssh_log.contains("tail -n 12 -f"), "{ssh_log}");
     assert!(ssh_log.contains("kill -0"), "{ssh_log}");
     assert!(ssh_log.contains("kill -TERM -"), "{ssh_log}");
+    assert!(ssh_log.contains("test 7 -gt 0"), "{ssh_log}");
+    assert!(ssh_log.contains("exit 124"), "{ssh_log}");
     assert!(ssh_log.contains("code=$?"), "{ssh_log}");
     assert!(ssh_log.contains("status"), "{ssh_log}");
     assert!(
