@@ -268,6 +268,7 @@ fn dec_mode_state(screen: &vt100::Screen, mode: u16) -> Option<bool> {
         1 => Some(screen.application_cursor()),
         6 => Some(screen.origin_mode()),
         25 => Some(!screen.hide_cursor()),
+        66 => Some(screen.application_keypad()),
         9 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::Press),
         47 | 1049 => Some(screen.alternate_screen()),
         1000 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::PressRelease),
@@ -2139,11 +2140,11 @@ mod tests {
     #[test]
     fn dec_private_mode_queries_receive_replies() {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
-        parser.process(b"\x1b[?2004h\x1b[?25l\x1b[?1006h");
-        parser.process(b"\x1b[?2004$p\x1b[?25$p\x1b[?1006$p\x1b[?69$p");
+        parser.process(b"\x1b=\x1b[?2004h\x1b[?25l\x1b[?1006h");
+        parser.process(b"\x1b[?2004$p\x1b[?25$p\x1b[?1006$p\x1b[?66$p\x1b[?69$p");
         assert_eq!(
             parser.callbacks().replies,
-            b"\x1b[?2004;1$y\x1b[?25;2$y\x1b[?1006;1$y\x1b[?69;0$y".to_vec()
+            b"\x1b[?2004;1$y\x1b[?25;2$y\x1b[?1006;1$y\x1b[?66;1$y\x1b[?69;0$y".to_vec()
         );
     }
 
