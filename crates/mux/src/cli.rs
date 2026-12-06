@@ -917,17 +917,22 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
 }
 
 fn tail_lines(bytes: &[u8], count: usize) -> Vec<u8> {
-    if count == 0 {
+    if count == 0 || bytes.is_empty() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(bytes);
-    let lines = text.lines().collect::<Vec<_>>();
-    let start = lines.len().saturating_sub(count);
-    let mut out = lines[start..].join("\n").into_bytes();
-    if bytes.ends_with(b"\n") && !out.is_empty() {
-        out.push(b'\n');
+    let content_len = bytes.len() - usize::from(bytes.ends_with(b"\n"));
+    let mut start = 0;
+    let mut seen = 0_usize;
+    for index in (0..content_len).rev() {
+        if bytes[index] == b'\n' {
+            seen += 1;
+            if seen == count {
+                start = index + 1;
+                break;
+            }
+        }
     }
-    out
+    bytes[start..].to_vec()
 }
 
 fn status_text(status: &PaneStatus) -> String {
@@ -998,5 +1003,7 @@ mod capture_tail_tests {
         assert_eq!(tail_lines(b"one\ntwo\nthree\n", 2), b"two\nthree\n");
         assert_eq!(tail_lines(b"one\ntwo", 5), b"one\ntwo");
         assert!(tail_lines(b"one\n", 0).is_empty());
+        assert_eq!(tail_lines(b"\n", 1), b"\n");
+        assert_eq!(tail_lines(b"a\n\n", 1), b"\n");
     }
 }
