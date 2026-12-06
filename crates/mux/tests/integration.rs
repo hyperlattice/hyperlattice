@@ -205,3 +205,31 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn input_rejects_oversized_chunks() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let large = vec![b'x'; 65 * 1024];
+    let result = client
+        .request(Request::Input {
+            pane: created.pane_ids[0].to_string(),
+            session: None,
+            data_base64: base64::engine::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                large,
+            ),
+        })
+        .await;
+    assert!(result.is_err());
+}

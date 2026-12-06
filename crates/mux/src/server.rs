@@ -23,6 +23,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
 
+const INPUT_QUEUE_CHUNKS: usize = 8;
+const MAX_INPUT_CHUNK: usize = 64 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerFile {
     pub pid: u32,
@@ -229,7 +232,7 @@ struct PaneHandle {
     cwd: Option<String>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
-    input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     dirty: Arc<AtomicU64>,
@@ -254,6 +257,9 @@ impl PaneHandle {
     }
 
     fn write_input(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_INPUT_CHUNK {
+            bail!("pane input chunks are limited to {MAX_INPUT_CHUNK} bytes");
+        }
         let input = self.input.lock().unwrap().clone();
         let Some(input) = input else {
             bail!("pane {} is closed", self.id);
@@ -531,7 +537,7 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.write_input(&bytes)?;
+            tokio::task::spawn_blocking(move || pane.write_input(&bytes)).await??;
             Ok(Response::Done)
         }
         Request::Capture {
@@ -645,7 +651,7 @@ fn spawn_process(
         .map_err(|err| eyre!(err.to_string()))?;
     drop(pty.slave);
     let killer = child.clone_killer();
-    let (input, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (input, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE_CHUNKS);
     std::thread::spawn(move || {
         for bytes in input_rx {
             if writer
