@@ -223,6 +223,8 @@ enum CliCommand {
         prompt: String,
         #[arg(long, help = "Continue an existing session instead of creating one")]
         session: Option<String>,
+        #[arg(long, help = "Include recent context from another session")]
+        context: Option<String>,
         #[arg(
             long,
             conflicts_with = "session",
@@ -1323,6 +1325,7 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Exec {
             prompt,
             session,
+            context,
             last,
             fork,
             worktree,
@@ -1372,10 +1375,10 @@ async fn run_cli(args: Args) -> Result<()> {
                     bail!("{} is not a folder", cwd.display());
                 }
                 let attachments = headless::load_attachments(&image, &file)?;
-                Ok((paths, prompt, attachments, cwd, session, last, fork))
+                Ok((paths, prompt, attachments, cwd, session, context, last, fork))
             }
             .await;
-            let (paths, prompt, attachments, cwd, session, last, fork) = match prepared {
+            let (paths, prompt, attachments, cwd, session, context, last, fork) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
                     let code = headless::emit_result(None, "", Some(&report.to_string()), None)?;
@@ -1388,7 +1391,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
-                    scan_history: session.is_some() || last || fork.is_some(),
+                    scan_history: session.is_some() || context.is_some() || last || fork.is_some(),
                     startup_usage: false,
                     startup_spend: false,
                 }),
@@ -1404,6 +1407,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     prompt,
                     attachments,
                     session,
+                    context_session: context,
                     last,
                     fork,
                     worktree,

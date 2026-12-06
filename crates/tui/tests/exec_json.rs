@@ -140,6 +140,53 @@ fn last_option_continues_the_latest_matching_session() {
 }
 
 #[test]
+fn context_option_reuses_prior_session_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed_preview = "00000000-0000-0000-0000-000000000c05";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--context",
+            failed_preview,
+            "summarize the prior result",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let lines = lines(&output);
+    assert_eq!(lines[0]["type"], "turn_started");
+    assert_eq!(lines.last().unwrap()["type"], "result");
+    assert_eq!(lines.last().unwrap()["success"], false);
+}
+
+#[test]
+fn context_option_rejects_unknown_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--context",
+            "00000000-0000-0000-0000-000000000fff",
+            "summarize the prior result",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let lines = lines(&output);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["type"], "result");
+    assert_eq!(lines[0]["success"], false);
+    assert!(
+        lines[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no context session matches"),
+        "{}",
+        lines[0]
+    );
+}
+
+#[test]
 fn session_option_rejects_unknown_conflicting_and_cwd_uses() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
