@@ -191,6 +191,18 @@ impl vt100::Callbacks for PaneCallbacks {
         params: &[&[u16]],
         final_char: char,
     ) {
+        if first.is_none() && second.is_none() && final_char == 't' && params == [[18]] {
+            let (rows, cols) = screen.size();
+            self.replies
+                .extend_from_slice(format!("\x1b[8;{};{}t", rows, cols).as_bytes());
+        }
+        if final_char == 'c' {
+            match (first, second, params) {
+                (None, None, [] | [[0]]) => self.replies.extend_from_slice(b"\x1b[?1;2c"),
+                (Some(b'>'), None, [] | [[0]]) => self.replies.extend_from_slice(b"\x1b[>0;0;0c"),
+                _ => {}
+            }
+        }
         if first.is_none() && second.is_none() && final_char == 'n' {
             match params {
                 [[5]] => self.replies.extend_from_slice(b"\x1b[0n"),
@@ -1901,4 +1913,24 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PaneCallbacks;
+
+    #[test]
+    fn terminal_information_queries_have_replies() {
+        for (query, reply) in [
+            (b"\x1b[c".as_slice(), b"\x1b[?1;2c".as_slice()),
+            (b"\x1b[0c".as_slice(), b"\x1b[?1;2c".as_slice()),
+            (b"\x1b[>c".as_slice(), b"\x1b[>0;0;0c".as_slice()),
+            (b"\x1b[>0c".as_slice(), b"\x1b[>0;0;0c".as_slice()),
+            (b"\x1b[18t".as_slice(), b"\x1b[8;24;80t".as_slice()),
+        ] {
+            let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+            parser.process(query);
+            assert_eq!(parser.callbacks_mut().replies, reply);
+        }
+    }
 }
