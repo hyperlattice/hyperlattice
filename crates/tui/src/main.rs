@@ -522,6 +522,16 @@ enum RemoteVmCommand {
     Start { name: String },
     #[command(about = "Stop a Multipass VM")]
     Stop { name: String },
+    #[command(about = "Mount a host directory inside a Multipass VM")]
+    Mount {
+        name: String,
+        source: PathBuf,
+        target: Option<PathBuf>,
+    },
+    #[command(about = "Unmount a host directory from a Multipass VM")]
+    Unmount { name: String, target: PathBuf },
+    #[command(about = "Copy files between the host and Multipass VMs")]
+    Copy { source: String, destination: String },
     #[command(about = "List Multipass VMs and cloud workspace registration")]
     List {
         #[arg(long)]
@@ -712,6 +722,25 @@ async fn run_cli(args: Args) -> Result<()> {
                         RemoteVmCommand::Stop { name } => {
                             remote_vm::stop(&name)?;
                             println!("Stopped VM {name}.");
+                        }
+                        RemoteVmCommand::Mount {
+                            name,
+                            source,
+                            target,
+                        } => {
+                            remote_vm::mount(&name, &source, target.as_deref())?;
+                            println!("Mounted {} in VM {name}.", source.display());
+                        }
+                        RemoteVmCommand::Unmount { name, target } => {
+                            remote_vm::unmount(&name, &target)?;
+                            println!("Unmounted {} from VM {name}.", target.display());
+                        }
+                        RemoteVmCommand::Copy {
+                            source,
+                            destination,
+                        } => {
+                            remote_vm::copy(&source, &destination)?;
+                            println!("Copied {source} to {destination}.");
                         }
                         RemoteVmCommand::List { json } => {
                             let entries = remote_vm::list(&paths.config)?;

@@ -259,6 +259,30 @@ pub fn stop(name: &str) -> Result<()> {
     multipass_status(&["stop", name], "stop VM")
 }
 
+pub fn mount(name: &str, source: &Path, target: Option<&Path>) -> Result<()> {
+    let args = mount_args(name, source, target)?;
+    multipass_status(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        "mount host directory",
+    )
+}
+
+pub fn unmount(name: &str, target: &Path) -> Result<()> {
+    let args = unmount_args(name, target)?;
+    multipass_status(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        "unmount host directory",
+    )
+}
+
+pub fn copy(source: &str, destination: &str) -> Result<()> {
+    let args = transfer_args(source, destination)?;
+    multipass_status(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        "transfer files",
+    )
+}
+
 pub fn list(config: &Path) -> Result<Vec<VmListEntry>> {
     let stdout = multipass_output(&["list", "--format", "json"], "list VMs")?;
     let text = String::from_utf8(stdout).context("Multipass returned non-UTF-8 output")?;
@@ -276,6 +300,76 @@ pub fn list(config: &Path) -> Result<Vec<VmListEntry>> {
 pub fn status(name: &str) -> Result<VmInfo> {
     validate_name(name)?;
     info(name)
+}
+
+fn validate_vm_path(path: &Path, flag: &str) -> Result<()> {
+    let text = path.to_string_lossy();
+    if text.trim().is_empty() || text.chars().any(char::is_control) {
+        bail!("{flag} cannot be empty or contain control characters");
+    }
+    Ok(())
+}
+
+fn mount_args(name: &str, source: &Path, target: Option<&Path>) -> Result<Vec<String>> {
+    validate_name(name)?;
+    validate_vm_path(source, "mount source")?;
+    if !source.is_dir() {
+        bail!("mount source {} is not a directory", source.display());
+    }
+    if let Some(target) = target {
+        validate_vm_path(target, "mount target")?;
+    }
+    let source = source
+        .canonicalize()
+        .with_context(|| format!("could not resolve mount source {}", source.display()))?;
+    let destination = target.map_or_else(
+        || name.to_owned(),
+        |target| format!("{name}:{}", target.to_string_lossy()),
+    );
+    Ok(vec![
+        "mount".into(),
+        source.to_string_lossy().into_owned(),
+        destination,
+    ])
+}
+
+fn unmount_args(name: &str, target: &Path) -> Result<Vec<String>> {
+    validate_name(name)?;
+    validate_vm_path(target, "unmount target")?;
+    Ok(vec![
+        "umount".into(),
+        format!("{name}:{}", target.to_string_lossy()),
+    ])
+}
+
+fn validate_transfer_endpoint(endpoint: &str) -> Result<()> {
+    if endpoint.trim().is_empty() || endpoint.chars().any(char::is_control) {
+        bail!("copy paths cannot be empty or contain control characters");
+    }
+    let windows_drive = endpoint.len() >= 3
+        && endpoint.as_bytes()[0].is_ascii_alphabetic()
+        && endpoint.as_bytes()[1] == b':'
+        && matches!(endpoint.as_bytes()[2], b'/' | b'\\');
+    if windows_drive {
+        return Ok(());
+    }
+    if let Some((name, path)) = endpoint.split_once(':') {
+        validate_name(name)?;
+        if path.is_empty() {
+            bail!("copy path after {name}: cannot be empty");
+        }
+    }
+    Ok(())
+}
+
+fn transfer_args(source: &str, destination: &str) -> Result<Vec<String>> {
+    validate_transfer_endpoint(source)?;
+    validate_transfer_endpoint(destination)?;
+    Ok(vec![
+        "transfer".into(),
+        source.to_owned(),
+        destination.to_owned(),
+    ])
 }
 
 fn launch_args(options: &CreateOptions, cloud_init: &Path) -> Vec<String> {
@@ -623,6 +717,31 @@ mod tests {
             reuse: false,
             timeout_seconds: 90,
         }
+    }
+
+    #[test]
+    fn file_exchange_commands_validate_vm_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = mount_args("builder", dir.path(), Some(Path::new("/mnt/workspace"))).unwrap();
+        assert_eq!(
+            mount,
+            vec![
+                "mount",
+                dir.path().to_string_lossy().as_ref(),
+                "builder:/mnt/workspace"
+            ]
+        );
+        assert!(mount_args("bad_name", dir.path(), None).is_err());
+        assert_eq!(
+            unmount_args("builder", Path::new("/mnt/workspace")).unwrap(),
+            vec!["umount", "builder:/mnt/workspace"]
+        );
+        assert_eq!(
+            transfer_args("builder:/tmp/out", "./artifact").unwrap(),
+            vec!["transfer", "builder:/tmp/out", "./artifact"]
+        );
+        assert!(transfer_args("bad_name:/tmp/out", "./artifact").is_err());
+        assert!(transfer_args("builder:", "./artifact").is_err());
     }
 
     #[test]
