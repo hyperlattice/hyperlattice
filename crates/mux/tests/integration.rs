@@ -207,6 +207,70 @@ async fn wait_reports_command_exit_status() {
 }
 
 #[tokio::test]
+async fn closing_earlier_window_preserves_last_window() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("last-close".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    for _ in 0..2 {
+        client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: None,
+                anchor: None,
+                direction: None,
+                ratio: 50,
+                new_window: true,
+                focus: true,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::Focus {
+            session: Some(session.clone()),
+            target: "2".into(),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::CloseWindow {
+            target: "1".into(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Focus {
+            session: Some(session.clone()),
+            target: "last".into(),
+        })
+        .await
+        .unwrap();
+    let Response::Windows(windows) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows.iter().position(|window| window.active), Some(1));
+}
+
+#[tokio::test]
 async fn focus_last_toggles_between_windows() {
     let (_temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

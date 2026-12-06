@@ -1334,7 +1334,9 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                     session.previous_window = None;
                 }
                 window_id = Some(window.id.clone());
-                if session.active_window >= session.windows.len() {
+                if index < session.active_window {
+                    session.active_window -= 1;
+                } else if session.active_window >= session.windows.len() {
                     session.active_window = session.windows.len().saturating_sub(1);
                 }
                 if session
