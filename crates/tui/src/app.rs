@@ -6,6 +6,7 @@ use crate::model::{Attention, Model};
 use crate::picker::{self, Purpose, ReviewInputKind, SettingKind};
 use crate::prefs::Prefs;
 use crate::theme::{Role, Theme};
+use crate::transcript::CompressedText;
 use crate::{
     composer, dialog, header, help, inspector, notices, palette, paths, review, settings, sidebar,
     terminal, transcript, tree, ui,
@@ -313,7 +314,7 @@ pub struct AppState {
     compare: Option<Compare>,
     pending_carry_draft: Option<String>,
     focus_after_permission: Option<Focus>,
-    last_prompts: std::collections::HashMap<SessionId, (String, Vec<Attachment>)>,
+    last_prompts: std::collections::HashMap<SessionId, (CompressedText, Vec<Attachment>)>,
     context_alerts: HashMap<SessionId, u8>,
     auto_verify: Vec<PathBuf>,
     resume_picker_cache: RefCell<Option<ResumePickerCache>>,
@@ -905,9 +906,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
         } => {
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
+            let compressed_prompt = CompressedText::new(text.clone());
             state
                 .last_prompts
-                .insert(session, (text.clone(), attachments.clone()));
+                .insert(session, (compressed_prompt.clone(), attachments.clone()));
             state
                 .model
                 .transcripts
@@ -923,7 +925,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             for worker in orchestrated {
                 state
                     .last_prompts
-                    .insert(worker, (text.clone(), attachments.clone()));
+                    .insert(worker, (compressed_prompt.clone(), attachments.clone()));
                 state
                     .model
                     .transcripts
@@ -948,9 +950,10 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             text,
             attachments,
         } => {
-            state
-                .last_prompts
-                .insert(session, (text.clone(), attachments.clone()));
+            state.last_prompts.insert(
+                session,
+                (CompressedText::new(text.clone()), attachments.clone()),
+            );
             state
                 .model
                 .transcripts
@@ -2662,8 +2665,8 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
             let (text, attachments) = state
                 .last_prompts
                 .get(&session)
-                .filter(|(text, _)| text.as_str() == latest.as_ref())
-                .cloned()
+                .filter(|(text, _)| text.text() == latest)
+                .map(|(text, attachments)| (text.text().into_owned(), attachments.clone()))
                 .unwrap_or_else(|| (latest.into_owned(), Vec::new()));
             vec![Action::SubmitPrompt {
                 session,
@@ -4182,6 +4185,35 @@ mod tests {
                 session,
                 text: "inspect this image".into(),
                 attachments: vec![attachment],
+            })]
+        );
+    }
+
+    #[test]
+    fn large_latest_prompts_stay_compressed_and_retry() {
+        let mut state = booted(100, 30);
+        let session = state.model.active.unwrap();
+        let prompt = "retry diagnostic context\n".repeat(220);
+        update(
+            &mut state,
+            Action::SubmitPrompt {
+                session,
+                text: prompt.clone(),
+                attachments: Vec::new(),
+            },
+        );
+        let (saved, _) = state.last_prompts.get(&session).unwrap();
+        assert!(saved.compressed_len().is_some());
+        assert!(saved.memory_bytes() < prompt.len() / 2);
+        state.model.status.insert(session, SessionStatus::Idle);
+
+        type_text(&mut state, "/retry");
+        assert_eq!(
+            press(&mut state, "enter"),
+            vec![Effect::Engine(EngineCommand::Prompt {
+                session,
+                text: prompt,
+                attachments: Vec::new(),
             })]
         );
     }
