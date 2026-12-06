@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
@@ -27,6 +28,8 @@ use uuid::Uuid;
 pub struct ServerFile {
     pub pid: u32,
     pub endpoint: String,
+    #[serde(default)]
+    pub webhook_endpoint: Option<String>,
     pub token: String,
     pub version: String,
     pub started: chrono::DateTime<chrono::Utc>,
@@ -45,13 +48,35 @@ pub fn read_server_file(root: &Path) -> Option<ServerFile> {
 }
 
 pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
+    run_server_with_webhook(root, scrollback, None).await
+}
+
+pub async fn run_server_with_webhook(
+    root: PathBuf,
+    scrollback: usize,
+    webhook_listen: Option<&str>,
+) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let webhook_listener = if let Some(address) = webhook_listen {
+        Some(
+            TcpListener::bind(address)
+                .await
+                .with_context(|| format!("could not bind webhook listener {address}"))?,
+        )
+    } else {
+        None
+    };
+    let webhook_endpoint = webhook_listener
+        .as_ref()
+        .and_then(|listener| listener.local_addr().ok())
+        .map(|address| format!("http://{address}"));
     let endpoint = format!("tcp://{}", listener.local_addr()?);
     let file = ServerFile {
         pid: std::process::id(),
         endpoint: endpoint.clone(),
+        webhook_endpoint,
         token: Uuid::new_v4().to_string(),
         version: env!("CARGO_PKG_VERSION").into(),
         started: chrono::Utc::now(),
@@ -84,6 +109,10 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
             }
         }
     });
+    let webhook_task = webhook_listener.map(|listener| {
+        let state = Arc::clone(&state);
+        tokio::spawn(run_webhook_listener(listener, state))
+    });
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -99,6 +128,9 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
                 break;
             }
         }
+    }
+    if let Some(task) = webhook_task {
+        task.abort();
     }
     Ok(())
 }
@@ -1152,33 +1184,7 @@ async fn handle_request(
             session,
             pane,
             data,
-        } => {
-            if !valid_custom_event_kind(&kind) {
-                bail!(
-                    "custom event kinds must use the custom. namespace and contain only letters, numbers, dots, dashes, and underscores"
-                );
-            }
-            let pane_handle = pane
-                .as_deref()
-                .map(|target| resolve_pane(&state, Some(target), session.as_deref()))
-                .transpose()?;
-            let (session_id, pane_id) = if let Some(pane_handle) = pane_handle {
-                (
-                    Some(pane_handle.session.clone()),
-                    Some(pane_handle.id.clone()),
-                )
-            } else {
-                (
-                    session
-                        .as_deref()
-                        .map(|target| resolve_session(&state, Some(target)))
-                        .transpose()?,
-                    None,
-                )
-            };
-            let event = state.event_for(&kind, session_id.as_ref(), None, pane_id.as_ref(), data);
-            Ok(Response::Event(event))
-        }
+        } => emit_custom_event(&state, &kind, session, pane, data).map(Response::Event),
         Request::AutomationAdd {
             name,
             event,
@@ -1710,6 +1716,256 @@ fn event_pattern_matches(pattern: &str, kind: &str) -> bool {
         pattern_index += 1;
     }
     pattern_index == pattern.len()
+}
+
+const WEBHOOK_MAX_HEAD_BYTES: usize = 64 * 1024;
+const WEBHOOK_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct WebhookEventRequest {
+    kind: String,
+    session: Option<String>,
+    pane: Option<String>,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+fn emit_custom_event(
+    state: &Arc<ServerState>,
+    kind: &str,
+    session: Option<String>,
+    pane: Option<String>,
+    data: serde_json::Value,
+) -> Result<Event> {
+    if !valid_custom_event_kind(kind) {
+        bail!(
+            "custom event kinds must use the custom. namespace and contain only letters, numbers, dots, dashes, and underscores"
+        );
+    }
+    let pane_handle = pane
+        .as_deref()
+        .map(|target| resolve_pane(state, Some(target), session.as_deref()))
+        .transpose()?;
+    let (session_id, pane_id) = if let Some(pane_handle) = pane_handle {
+        (
+            Some(pane_handle.session.clone()),
+            Some(pane_handle.id.clone()),
+        )
+    } else {
+        (
+            session
+                .as_deref()
+                .map(|target| resolve_session(state, Some(target)))
+                .transpose()?,
+            None,
+        )
+    };
+    Ok(state.event_for(kind, session_id.as_ref(), None, pane_id.as_ref(), data))
+}
+
+async fn run_webhook_listener(listener: TcpListener, state: Arc<ServerState>) {
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    if let Err(error) = handle_webhook_connection(stream, state).await {
+                        tracingless_eprintln(format_args!("mux webhook error: {error}\n"));
+                    }
+                });
+            }
+            () = state.shutdown.notified() => break,
+        }
+    }
+}
+
+struct WebhookRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_webhook_request(stream: &mut TcpStream) -> Result<Option<WebhookRequest>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        if bytes.len() > WEBHOOK_MAX_HEAD_BYTES {
+            bail!("webhook request headers are too large");
+        }
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            bail!("webhook request ended before headers completed");
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    };
+    let head = std::str::from_utf8(&bytes[..header_end])
+        .map_err(|_| eyre!("webhook request headers must be UTF-8"))?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(path), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        bail!("invalid webhook request line");
+    };
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        bail!("unsupported webhook HTTP version");
+    }
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            bail!("invalid webhook header");
+        };
+        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+    }
+    if headers.contains_key("transfer-encoding") {
+        bail!("chunked webhook requests are not supported");
+    }
+    let content_length = match headers.get("content-length") {
+        Some(value) => value.parse::<usize>()?,
+        None => 0,
+    };
+    if content_length > WEBHOOK_MAX_BODY_BYTES {
+        bail!("webhook request body is too large");
+    }
+    let method = method.to_owned();
+    let path = path.to_owned();
+    let mut body = bytes.split_off(header_end);
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            bail!("webhook request ended before body completed");
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Ok(Some(WebhookRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn webhook_authorized(request: &WebhookRequest, token: &str) -> bool {
+    request
+        .headers
+        .get("authorization")
+        .is_some_and(|value| value == &format!("Bearer {token}"))
+        || request
+            .headers
+            .get("x-hyperlattice-token")
+            .is_some_and(|value| value == token)
+}
+
+async fn write_webhook_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: serde_json::Value,
+) -> Result<()> {
+    let body = serde_json::to_vec(&body)?;
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn answer_webhook_request(
+    request: WebhookRequest,
+    state: &Arc<ServerState>,
+) -> (u16, &'static str, serde_json::Value) {
+    if !webhook_authorized(&request, &state.token) {
+        return (
+            401,
+            "Unauthorized",
+            serde_json::json!({"error": "missing or invalid bearer token"}),
+        );
+    }
+    if request.method == "GET" && request.path == "/health" {
+        return (200, "OK", serde_json::json!({"ok": true}));
+    }
+    if request.method == "POST" && request.path == "/events" {
+        let event_request: WebhookEventRequest = match serde_json::from_slice(&request.body) {
+            Ok(request) => request,
+            Err(error) => {
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({"error": format!("invalid event JSON: {error}")}),
+                );
+            }
+        };
+        return match emit_custom_event(
+            state,
+            &event_request.kind,
+            event_request.session,
+            event_request.pane,
+            event_request.data,
+        ) {
+            Ok(event) => (200, "OK", serde_json::json!({"event": event})),
+            Err(error) => (
+                400,
+                "Bad Request",
+                serde_json::json!({"error": error.to_string()}),
+            ),
+        };
+    }
+    (
+        404,
+        "Not Found",
+        serde_json::json!({"error": "unsupported webhook endpoint"}),
+    )
+}
+
+async fn handle_webhook_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
+    let request = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        read_webhook_request(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(Some(request))) => request,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(error)) => {
+            write_webhook_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                serde_json::json!({"error": error.to_string()}),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {
+            write_webhook_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                serde_json::json!({"error": "webhook request timed out"}),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let (status, reason, body) = answer_webhook_request(request, &state).await;
+    write_webhook_response(&mut stream, status, reason, body).await
 }
 
 fn valid_custom_event_kind(kind: &str) -> bool {

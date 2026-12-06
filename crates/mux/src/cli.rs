@@ -2,7 +2,8 @@ use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
-    read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
+    read_server_file, run_server_with_webhook, server_executable, server_executable_is_companion,
+    start_detached,
 };
 use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
@@ -408,6 +409,12 @@ pub enum ServerCommand {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = crate::model::DEFAULT_SCROLLBACK)]
         scrollback: usize,
+        #[arg(
+            long,
+            value_name = "ADDR",
+            help = "Enable token-authenticated HTTP webhooks on an address such as 127.0.0.1:8787"
+        )]
+        webhook_listen: Option<String>,
     },
     Start,
     Status {
@@ -423,6 +430,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             ServerCommand::Run {
                 root: server_root,
                 scrollback,
+                webhook_listen,
             },
     } = command
     {
@@ -430,15 +438,19 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         #[cfg(unix)]
         if server_executable_is_companion() {
             use std::os::unix::process::CommandExt as _;
-            let error = std::process::Command::new(server_executable())
+            let mut command = std::process::Command::new(server_executable());
+            command
                 .arg("--root")
                 .arg(&root)
                 .arg("--scrollback")
-                .arg(scrollback.to_string())
-                .exec();
+                .arg(scrollback.to_string());
+            if let Some(address) = webhook_listen {
+                command.arg("--webhook-listen").arg(address);
+            }
+            let error = command.exec();
             return Err(error.into());
         }
-        return run_server(root, scrollback).await;
+        return run_server_with_webhook(root, scrollback, webhook_listen.as_deref()).await;
     }
     if matches!(
         command,

@@ -1,8 +1,9 @@
 use hl_mux::client::MuxClient;
-use hl_mux::server::run_server;
+use hl_mux::server::{run_server, run_server_with_webhook};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn shell_spawn() -> SpawnRequest {
     SpawnRequest {
@@ -1263,5 +1264,95 @@ async fn automation_payload_filters_gate_custom_events() {
             "matching payload did not trigger"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn webhook_post(address: &str, token: Option<&str>, body: &serde_json::Value) -> String {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let authorization = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST /events HTTP/1.1\r\nhost: {address}\r\n{authorization}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    String::from_utf8(response).unwrap()
+}
+
+#[tokio::test]
+async fn webhooks_emit_authenticated_custom_events() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(run_server_with_webhook(
+        root.clone(),
+        100,
+        Some("127.0.0.1:0"),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (client, file) = loop {
+        let file = hl_mux::server::read_server_file(&root);
+        if let Some(file) = file
+            && file.webhook_endpoint.is_some()
+            && let Ok(client) = MuxClient::connect_root(&root, false).await
+        {
+            break (client, file);
+        }
+        assert!(Instant::now() < deadline, "webhook server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("webhook-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    let address = file
+        .webhook_endpoint
+        .as_deref()
+        .unwrap()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_owned();
+    let payload = serde_json::json!({
+        "kind": "custom.webhook_test",
+        "session": session,
+        "data": {"source": "webhook", "deploy": {"version": 42}}
+    });
+    let unauthorized = webhook_post(&address, None, &payload).await;
+    assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
+    let authorized = webhook_post(&address, Some(&file.token), &payload).await;
+    assert!(authorized.starts_with("HTTP/1.1 200"), "{authorized}");
+    assert!(authorized.contains("custom.webhook_test"), "{authorized}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "webhook event was not broadcast");
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "custom.webhook_test" {
+            assert_eq!(event.data["source"], "webhook");
+            break;
+        }
     }
 }
