@@ -233,6 +233,12 @@ enum CliCommand {
             help = "Load the prompt from a saved snippet"
         )]
         snippet: Option<String>,
+        #[arg(
+            long = "var",
+            requires = "snippet",
+            help = "Set a snippet variable as name=value"
+        )]
+        var: Vec<String>,
         #[arg(long, help = "Continue an existing session instead of creating one")]
         session: Option<String>,
         #[arg(
@@ -1405,6 +1411,7 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Exec {
             prompt,
             snippet,
+            var,
             session,
             last,
             fork,
@@ -1424,7 +1431,11 @@ async fn run_cli(args: Args) -> Result<()> {
             let prepared = async {
                 let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
                 let prompt = if let Some(name) = snippet {
-                    snippet::get(&paths.config, &name)?
+                    let variables = var
+                        .iter()
+                        .map(|value| snippet::parse_variable(value))
+                        .collect::<Result<Vec<_>>>()?;
+                    snippet::render(&snippet::get(&paths.config, &name)?, &variables)?
                 } else {
                     let prompt = prompt.ok_or_else(|| eyre!("pass a prompt or --snippet"))?;
                     if prompt == "-" {

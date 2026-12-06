@@ -95,3 +95,48 @@ fn exec_loads_a_saved_snippet() {
     let missing = hyperlattice(dir.path(), &["snippet", "show", "missing"]);
     assert_eq!(missing.status.code(), Some(1));
 }
+
+#[test]
+fn exec_renders_snippet_variables_and_rejects_missing_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let add = hyperlattice(
+        dir.path(),
+        &[
+            "snippet",
+            "add",
+            "release-check",
+            "fail the release audit for {{scope}}",
+        ],
+    );
+    assert_eq!(add.status.code(), Some(0));
+    let output = hyperlattice(
+        dir.path(),
+        &[
+            "exec",
+            "--json",
+            "--snippet",
+            "release-check",
+            "--var",
+            "scope=crates/tui",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(r#""success":false"#), "{stdout}");
+
+    let output = hyperlattice(
+        dir.path(),
+        &["exec", "--json", "--snippet", "release-check"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("missing snippet variable scope"),
+        "{stdout}"
+    );
+}
