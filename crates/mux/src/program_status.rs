@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 const MAX_REPORT_BYTES: usize = 4096;
 const MAX_TEXT_BYTES: usize = 512;
+const MAX_ID_BYTES: usize = 128;
+pub(crate) const MAX_STATUS_RECORDS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProgramStatusSignal {
@@ -152,7 +154,33 @@ fn valid_segment(value: &str) -> bool {
 }
 
 fn valid_id(value: &str) -> bool {
-    value.is_empty() || value.split('/').all(valid_segment)
+    value.len() <= MAX_ID_BYTES && (value.is_empty() || value.split('/').all(valid_segment))
+}
+
+pub fn upsert_record(
+    records: &mut HashMap<String, ProgramStatusRecord>,
+    record: ProgramStatusRecord,
+) -> bool {
+    if records.get(&record.id) == Some(&record) {
+        return false;
+    }
+    if !records.contains_key(&record.id) && records.len() >= MAX_STATUS_RECORDS {
+        let eviction = records
+            .iter()
+            .filter(|(_, existing)| matches!(existing.state.as_str(), "idle" | "done" | "error"))
+            .min_by_key(|(_, existing)| match existing.state.as_str() {
+                "idle" => 0,
+                "done" => 1,
+                _ => 2,
+            })
+            .map(|(id, _)| id.clone());
+        let Some(eviction) = eviction else {
+            return false;
+        };
+        records.remove(&eviction);
+    }
+    records.insert(record.id.clone(), record);
+    true
 }
 
 pub fn clear_records(
@@ -221,6 +249,18 @@ fn inherited_app(records: &HashMap<String, ProgramStatusRecord>, id: &str) -> Op
 mod tests {
     use super::*;
 
+    fn record(id: &str, state: &str) -> ProgramStatusRecord {
+        ProgramStatusRecord {
+            id: id.into(),
+            state: state.into(),
+            kind: None,
+            progress: None,
+            app: None,
+            title: None,
+            msg: None,
+        }
+    }
+
     #[test]
     fn parses_working_records() {
         let msg = base64::engine::general_purpose::STANDARD.encode("building tests");
@@ -260,6 +300,46 @@ mod tests {
         }
         assert_eq!(clear_records(&mut records, "build").len(), 2);
         assert!(records.contains_key("other"));
+    }
+
+    #[test]
+    fn unchanged_upserts_do_not_emit_changes() {
+        let mut records = HashMap::new();
+        assert!(upsert_record(&mut records, record("build", "working")));
+        assert!(!upsert_record(&mut records, record("build", "working")));
+        assert!(upsert_record(&mut records, record("build", "done")));
+    }
+
+    #[test]
+    fn record_cap_evicts_inactive_records_before_rejecting_new_work() {
+        let mut records = HashMap::new();
+        for index in 0..MAX_STATUS_RECORDS {
+            let state = if index == 0 { "done" } else { "working" };
+            assert!(upsert_record(
+                &mut records,
+                record(&format!("job{index}"), state)
+            ));
+        }
+        assert!(upsert_record(&mut records, record("new", "blocked")));
+        assert!(!records.contains_key("job0"));
+        assert!(records.contains_key("new"));
+
+        let mut active = HashMap::new();
+        for index in 0..MAX_STATUS_RECORDS {
+            assert!(upsert_record(
+                &mut active,
+                record(&format!("active{index}"), "working")
+            ));
+        }
+        assert!(!upsert_record(&mut active, record("overflow", "working")));
+        assert_eq!(active.len(), MAX_STATUS_RECORDS);
+    }
+
+    #[test]
+    fn rejects_overlong_ids() {
+        let long = "a".repeat(MAX_ID_BYTES + 1);
+        let report = format!("state=working:id={long}");
+        assert_eq!(parse_report(report.as_bytes()), None);
     }
 
     #[test]

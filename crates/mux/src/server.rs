@@ -4,6 +4,7 @@ use crate::model::{
 };
 use crate::program_status::{
     ProgramStatusSignal, clear_records, drop_active_records, parse_osc, sorted_records,
+    upsert_record,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
@@ -256,17 +257,18 @@ fn apply_program_status_signal(
 ) -> Option<serde_json::Value> {
     match signal {
         ProgramStatusSignal::Upsert(record) => {
-            core.program_status
-                .insert(record.id.clone(), record.clone());
-            Some(serde_json::json!({"action": "upsert", "record": record}))
+            upsert_record(&mut core.program_status, record.clone())
+                .then(|| serde_json::json!({"action": "upsert", "record": record}))
         }
         ProgramStatusSignal::Clear { id } => {
             let removed = clear_records(&mut core.program_status, &id);
-            Some(serde_json::json!({
-                "action": "clear",
-                "id": id,
-                "removed": removed.into_iter().map(|record| record.id).collect::<Vec<_>>(),
-            }))
+            (!removed.is_empty()).then(|| {
+                serde_json::json!({
+                    "action": "clear",
+                    "id": id,
+                    "removed": removed.into_iter().map(|record| record.id).collect::<Vec<_>>(),
+                })
+            })
         }
         ProgramStatusSignal::ShellPrompt => {
             let removed = drop_active_records(&mut core.program_status);
@@ -280,10 +282,12 @@ fn apply_program_status_signal(
         }
         ProgramStatusSignal::Reset => {
             let removed = clear_records(&mut core.program_status, "");
-            Some(serde_json::json!({
-                "action": "reset",
-                "removed": removed.into_iter().map(|record| record.id).collect::<Vec<_>>(),
-            }))
+            (!removed.is_empty()).then(|| {
+                serde_json::json!({
+                    "action": "reset",
+                    "removed": removed.into_iter().map(|record| record.id).collect::<Vec<_>>(),
+                })
+            })
         }
         ProgramStatusSignal::Query => None,
     }
