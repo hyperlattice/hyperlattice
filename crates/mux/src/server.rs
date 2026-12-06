@@ -653,8 +653,11 @@ impl ServerState {
             })
             .cloned()
             .collect();
-        for automation in matches {
-            self.start_automation(automation, event);
+        if !matches.is_empty() {
+            let event = Arc::new(event.clone());
+            for automation in matches {
+                self.start_automation(automation, &event);
+            }
         }
     }
 
@@ -688,6 +691,7 @@ impl ServerState {
                 "automation_id": automation.id,
                 "automation_name": automation.name,
             });
+            let event = Arc::new(event);
             self.start_automation(automation, &event);
         }
     }
@@ -695,7 +699,7 @@ impl ServerState {
     fn start_automation(
         self: &Arc<Self>,
         mut automation: crate::wire::AutomationInfo,
-        event: &Event,
+        event: &Arc<Event>,
     ) {
         let inflight = Arc::clone(&self.automation_inflight);
         if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
@@ -752,8 +756,8 @@ impl ServerState {
         let guard = AutomationInflightGuard(inflight);
         let automation_id = automation.id.clone();
         let automations = Arc::clone(&self.automations);
-        let event = event.clone();
-        let event_json = serde_json::to_string(&event).unwrap_or_default();
+        let event = Arc::clone(event);
+        let event_json = serde_json::to_string(event.as_ref()).unwrap_or_default();
         let event_kind = event.kind.clone();
         let event_session = event.session.as_ref().map(ToString::to_string);
         let event_window = event.window.as_ref().map(ToString::to_string);
@@ -1320,6 +1324,7 @@ async fn handle_request(
                     "automation_id": automation.id,
                     "automation_name": automation.name,
                 });
+                let event = Arc::new(event);
                 state.start_automation(automation, &event);
             }
             Ok(Response::Done)
