@@ -10,6 +10,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
+use hyperlattice::prefs::Prefs;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
@@ -75,6 +76,25 @@ struct Args {
 }
 
 #[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    #[command(about = "List editable preferences")]
+    List {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
+    #[command(about = "Print one preference value")]
+    Get {
+        key: String,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
+    #[command(about = "Set one preference value")]
+    Set { key: String, value: String },
+    #[command(about = "Clear an optional preference")]
+    Unset { key: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum CliCommand {
     #[command(about = "Manage persistent terminal multiplexor sessions")]
     Mux {
@@ -115,6 +135,11 @@ enum CliCommand {
         api_key: Option<String>,
         #[arg(long)]
         folder: Option<PathBuf>,
+    },
+    #[command(about = "Inspect and edit machine-independent preferences")]
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
     },
     #[command(about = "List imported agent sessions")]
     Sessions {
@@ -353,6 +378,10 @@ async fn run_cli(args: Args) -> Result<()> {
                 folder,
             )
             .await;
+        }
+        Some(CliCommand::Config { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return run_cli_config(paths, adopt_defaults, command);
         }
         Some(CliCommand::Sessions {
             json,
@@ -1627,6 +1656,151 @@ fn prune_cache_files(dir: &Path, keep: usize) {
     for (_, path) in entries.iter().take(entries.len().saturating_sub(keep)) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+fn config_key(key: &str) -> String {
+    key.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn parse_config_bool(value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => bail!("expected a boolean: true or false"),
+    }
+}
+
+fn default_account_value(prefs: &Prefs, profiles: &accounts::Profiles) -> String {
+    prefs
+        .default_account
+        .and_then(|id| {
+            profiles
+                .get(id)
+                .map(|record| record.slug.clone())
+                .or_else(|| Some(id.to_string()))
+        })
+        .unwrap_or_default()
+}
+
+fn config_value(prefs: &Prefs, profiles: &accounts::Profiles, key: &str) -> Result<String> {
+    match key {
+        "theme" => Ok(prefs.theme.clone().unwrap_or_default()),
+        "vim-mode" => Ok(prefs.vim_mode.to_string()),
+        "show-thinking" => Ok(prefs.show_thinking.to_string()),
+        "verbose-transcript" => Ok(prefs.verbose_transcript.to_string()),
+        "raw-output" => Ok(prefs.raw_output.to_string()),
+        "save-prompt-history" => Ok(prefs.save_prompt_history.to_string()),
+        "sidebar-by-account" => Ok(prefs.sidebar_by_account.to_string()),
+        "default-account" => Ok(default_account_value(prefs, profiles)),
+        _ => bail!("unknown preference {key}"),
+    }
+}
+
+fn config_keys() -> &'static [&'static str] {
+    &[
+        "theme",
+        "vim-mode",
+        "show-thinking",
+        "verbose-transcript",
+        "raw-output",
+        "save-prompt-history",
+        "sidebar-by-account",
+        "default-account",
+    ]
+}
+
+fn set_config_value(
+    prefs: &mut Prefs,
+    profiles: &accounts::Profiles,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    match key {
+        "theme" => {
+            let value = value.trim();
+            if value.is_empty() || value.chars().any(char::is_control) {
+                bail!("theme must be a single non-empty line");
+            }
+            prefs.theme = Some(value.to_owned());
+        }
+        "vim-mode" => prefs.vim_mode = parse_config_bool(value)?,
+        "show-thinking" => prefs.show_thinking = parse_config_bool(value)?,
+        "verbose-transcript" => prefs.verbose_transcript = parse_config_bool(value)?,
+        "raw-output" => prefs.raw_output = parse_config_bool(value)?,
+        "save-prompt-history" => prefs.save_prompt_history = parse_config_bool(value)?,
+        "sidebar-by-account" => prefs.sidebar_by_account = parse_config_bool(value)?,
+        "default-account" => {
+            let wanted = value.trim();
+            let record = profiles.by_slug(wanted).or_else(|| {
+                wanted
+                    .parse::<AccountId>()
+                    .ok()
+                    .and_then(|id| profiles.get(id))
+            });
+            let Some(record) = record else {
+                bail!("no account matches {wanted}");
+            };
+            prefs.default_account = Some(record.id);
+        }
+        _ => bail!("unknown preference {key}"),
+    }
+    Ok(())
+}
+
+fn unset_config_value(prefs: &mut Prefs, key: &str) -> Result<()> {
+    match key {
+        "theme" => prefs.theme = None,
+        "default-account" => prefs.default_account = None,
+        _ => bail!("{key} is not an optional preference; set it to true or false instead"),
+    }
+    Ok(())
+}
+
+fn run_cli_config(paths: Paths, adopt: bool, command: ConfigCommand) -> Result<()> {
+    let path = paths.prefs();
+    let mut prefs = Prefs::load(&path);
+    let profiles = accounts::Profiles::load(paths.data, adopt);
+    match command {
+        ConfigCommand::List { json } => {
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            for key in config_keys() {
+                let value = config_value(&prefs, &profiles, key)?;
+                if json {
+                    serde_json::to_writer(
+                        &mut out,
+                        &serde_json::json!({"key": key, "value": value}),
+                    )?;
+                    out.write_all(b"\n")?;
+                } else {
+                    writeln!(out, "{key}\t{value}")?;
+                }
+            }
+            out.flush()?;
+        }
+        ConfigCommand::Get { key, json } => {
+            let key = config_key(&key);
+            let value = config_value(&prefs, &profiles, &key)?;
+            if json {
+                println!("{}", serde_json::json!({"key": key, "value": value}));
+            } else {
+                println!("{value}");
+            }
+        }
+        ConfigCommand::Set { key, value } => {
+            let key = config_key(&key);
+            set_config_value(&mut prefs, &profiles, &key, &value)?;
+            prefs.save(&path)?;
+            println!("{key}={}", config_value(&prefs, &profiles, &key)?);
+        }
+        ConfigCommand::Unset { key } => {
+            let key = config_key(&key);
+            unset_config_value(&mut prefs, &key)?;
+            prefs.save(&path)?;
+            println!("{key} cleared");
+        }
+    }
+    Ok(())
 }
 
 fn parse_since(value: &str) -> std::result::Result<DateTime<Utc>, String> {

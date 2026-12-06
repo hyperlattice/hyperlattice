@@ -170,6 +170,8 @@ The pill at the bottom left names the focused pane, and the hints next to it lis
 
 Use `--config-dir` and `--data-dir` to keep a demo run separate from your usual settings. For a repeatable setup across machines, pass `--home` with one absolute folder that holds both config and data, or set `HYPERLATTICE_HOME`; `HYPERLATTICE_CONFIG_DIR` and `HYPERLATTICE_DATA_DIR` can override the two folders individually. Command-line flags take precedence over environment variables. To set your own keyboard shortcuts, edit `keybindings.toml` in the config directory.
 
+Use `hyperlattice config list` to inspect portable preferences without opening the UI. `hyperlattice config get <key>` prints one value, `hyperlattice config set <key> <value>` updates it, and `hyperlattice config unset theme` or `hyperlattice config unset default-account` clears an optional choice. Supported keys are `theme`, `default-account`, `vim-mode`, `show-thinking`, `verbose-transcript`, `raw-output`, `save-prompt-history`, and `sidebar-by-account`; add `--json` to `list` or `get` for machine-readable output.
+
 Move settings to another machine without copying credentials:
 
 ```sh

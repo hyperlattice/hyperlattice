@@ -18,7 +18,7 @@ pub mod output;
 pub(crate) mod palette;
 pub mod paths;
 pub(crate) mod picker;
-pub(crate) mod prefs;
+pub mod prefs;
 pub(crate) mod prompt_history;
 pub(crate) mod review;
 pub mod runtime;
