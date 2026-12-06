@@ -118,6 +118,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "tokio::process",
         ],
         &[
+            "automation.rs",
             "clipboard.rs",
             "export.rs",
             "headless.rs",

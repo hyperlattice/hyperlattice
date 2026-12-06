@@ -9,6 +9,7 @@ use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::clipboard::{self, ClipboardEntry};
+use hyperlattice::automation::{self, AutomationCommand};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -120,7 +121,6 @@ enum CliCommand {
         #[arg(long, help = "Replace existing settings")]
         force: bool,
     },
-
     #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
         target: String,
@@ -349,6 +349,11 @@ enum CliCommand {
         #[arg(long, help = "Attach a file to the prompt")]
         file: Vec<PathBuf>,
     },
+    #[command(about = "Manage recurring prompt automations")]
+    Automation {
+        #[command(subcommand)]
+        command: AutomationCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -395,6 +400,13 @@ fn main() -> Result<()> {
     }
 }
 
+fn engine_name(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::Live => "live",
+        EngineKind::Fake => "fake",
+    }
+}
+
 fn is_broken_pipe(error: &eyre::Report) -> bool {
     error.chain().any(|cause| {
         cause
@@ -414,6 +426,8 @@ async fn run_cli(args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_CONFIG_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
+    let explicit_config_path = args.config_dir.is_some() || args.home.is_some();
+    let explicit_data_path = args.data_dir.is_some() || args.home.is_some();
     let live_engine = matches!(args.engine, EngineKind::Live);
     let requested_session = match &args.command {
         Some(CliCommand::Open { session }) => Some(session.clone()),
@@ -426,6 +440,17 @@ async fn run_cli(args: Args) -> Result<()> {
         }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             return hl_mux::cli::run_mux(paths.data.join("mux"), command, connection).await;
+        }
+        Some(CliCommand::Automation { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return automation::run(
+                paths,
+                command,
+                engine_name(args.engine),
+                explicit_config_path,
+                explicit_data_path,
+            )
+            .await;
         }
         Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {
