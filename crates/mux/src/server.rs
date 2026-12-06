@@ -614,6 +614,9 @@ async fn handle_request(
 }
 
 fn set_scrollback(state: &Arc<ServerState>, rows: usize) {
+    if state.scrollback.load(Ordering::Relaxed) == rows {
+        return;
+    }
     state.scrollback.store(rows, Ordering::Relaxed);
     let panes: Vec<_> = state
         .inner
