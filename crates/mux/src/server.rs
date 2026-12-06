@@ -175,11 +175,23 @@ struct Window {
     zoomed: Option<PaneId>,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    clipboard: Arc<Mutex<Vec<u8>>>,
+}
+
+impl PaneCallbacks {
+    fn new(clipboard: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self {
+            replies: Vec::new(),
+            title: None,
+            resize: None,
+            clipboard,
+        }
+    }
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -210,6 +222,25 @@ impl vt100::Callbacks for PaneCallbacks {
 
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+            *self.clipboard.lock().unwrap() = bytes;
+        }
+    }
+
+    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8]) {
+        let clipboard = self.clipboard.lock().unwrap().clone();
+        if clipboard.is_empty() {
+            return;
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(clipboard);
+        self.replies.extend_from_slice(b"\x1b]52;");
+        self.replies.extend_from_slice(ty);
+        self.replies.push(b';');
+        self.replies.extend_from_slice(encoded.as_bytes());
+        self.replies.push(7);
     }
 }
 
@@ -317,6 +348,7 @@ pub struct ServerState {
     endpoint: String,
     token: String,
     scrollback: usize,
+    clipboard: Arc<Mutex<Vec<u8>>>,
     started: chrono::DateTime<chrono::Utc>,
 }
 
@@ -339,6 +371,7 @@ impl ServerState {
             endpoint,
             token,
             scrollback,
+            clipboard: Arc::new(Mutex::new(Vec::new())),
             started,
         }
     }
@@ -605,6 +638,37 @@ async fn handle_request(
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
         }
+        Request::ClipboardSet { bytes_base64 } => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(bytes_base64)?;
+            let len = bytes.len();
+            *state.clipboard.lock().unwrap() = bytes;
+            state.event_for(
+                "clipboard_changed",
+                None,
+                None,
+                None,
+                serde_json::json!({"len": len}),
+            );
+            Ok(Response::Done)
+        }
+        Request::ClipboardGet => {
+            let bytes = state.clipboard.lock().unwrap().clone();
+            Ok(Response::Clipboard(wire::ClipboardContents {
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                len: bytes.len(),
+            }))
+        }
+        Request::ClipboardClear => {
+            state.clipboard.lock().unwrap().clear();
+            state.event_for(
+                "clipboard_changed",
+                None,
+                None,
+                None,
+                serde_json::json!({"len": 0}),
+            );
+            Ok(Response::Done)
+        }
     }
 }
 
@@ -668,7 +732,7 @@ fn spawn_process(
                 rows,
                 cols,
                 state.scrollback,
-                PaneCallbacks::default(),
+                PaneCallbacks::new(Arc::clone(&state.clipboard)),
             ),
             status: PaneStatus::Running,
             rows,

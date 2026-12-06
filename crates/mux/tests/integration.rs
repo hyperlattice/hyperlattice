@@ -168,6 +168,179 @@ async fn session_split_input_capture_resize_and_close() {
 }
 
 #[tokio::test]
+async fn shared_clipboard_round_trips_binary_bytes() {
+    let (_temp, client) = server_client().await;
+    let bytes = b"shared\x00clipboard\xffbytes";
+    client
+        .request(Request::ClipboardSet {
+            bytes_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        })
+        .await
+        .unwrap();
+    let Response::Clipboard(contents) = client.request(Request::ClipboardGet).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(contents.len, bytes.len());
+    assert_eq!(
+        base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            contents.bytes_base64
+        )
+        .unwrap(),
+        bytes
+    );
+    client.request(Request::ClipboardClear).await.unwrap();
+    let Response::Clipboard(contents) = client.request(Request::ClipboardGet).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(contents.len, 0);
+}
+
+#[tokio::test]
+async fn osc52_copy_updates_the_shared_clipboard() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("clipboard".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"from-pane");
+    let command = format!("printf '\\033]52;c;{encoded}\\007'\n");
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                command.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Clipboard(contents) = client.request(Request::ClipboardGet).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if contents.len != 0 {
+            assert_eq!(
+                base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    contents.bytes_base64
+                )
+                .unwrap(),
+                b"from-pane"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "OSC52 copy did not reach the clipboard"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn osc52_paste_returns_the_shared_clipboard_to_the_pane() {
+    let (_temp, client) = server_client().await;
+    client
+        .request(Request::ClipboardSet {
+            bytes_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"paste-me",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("clipboard-paste".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let command = concat!(
+        "python3 -c 'import os,termios,tty,select; ",
+        "old=termios.tcgetattr(0); tty.setraw(0); ",
+        "os.write(1,b\"\\x1b]52;c;?\\x07\"); ",
+        "data=os.read(0,4096) if select.select([0],[],[],2)[0] else b\"\"; ",
+        "termios.tcsetattr(0,termios.TCSADRAIN,old); print(data.hex())'\n"
+    );
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                command.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+    let clipboard = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"paste-me");
+    let expected = format!("\x1b]52;c;{clipboard}\x07");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let matched = text.split_whitespace().any(|word| {
+            word.len() % 2 == 0
+                && word.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && hex_decoded(word) == expected.as_bytes()
+        });
+        if matched {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane did not receive clipboard paste; capture: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn hex_decoded(value: &str) -> Vec<u8> {
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).unwrap())
+        .collect()
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
