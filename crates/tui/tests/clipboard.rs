@@ -387,14 +387,24 @@ fn clipboard_history_exports_and_imports_portably() {
     );
     let backup = dir.path().join("clipboard.jsonl");
     let output = clipboard(dir.path(), &["export", backup.to_str().unwrap()], None);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         clipboard(dir.path(), &["clear"], None).status.code(),
         Some(0)
     );
     assert_eq!(clipboard(dir.path(), &["list"], None).stdout, b"");
     let output = clipboard(dir.path(), &["import", backup.to_str().unwrap()], None);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         "Imported 1 clipboard history entries; skipped 0 duplicates.\n"
@@ -404,7 +414,12 @@ fn clipboard_history_exports_and_imports_portably() {
         b"portable entry"
     );
     let output = clipboard(dir.path(), &["import", backup.to_str().unwrap()], None);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
@@ -440,7 +455,12 @@ fn clipboard_import_replace_overwrites_matching_entry_ids() {
         &["import", backup.to_str().unwrap(), "--replace"],
         None,
     );
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         clipboard(dir.path(), &["paste"], None).stdout,
         b"restored entry"
@@ -489,7 +509,12 @@ fn clipboard_send_all_streams_history_to_remote_import() {
         .args(["clipboard", "send", "example.com", "--all"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         std::fs::read_to_string(log)
             .unwrap()
@@ -498,4 +523,59 @@ fn clipboard_send_all_streams_history_to_remote_import() {
     let payload = std::fs::read_to_string(payload).unwrap();
     assert_eq!(payload.lines().count(), 2, "{payload}");
     assert!(payload.contains("one") && payload.contains("two"));
+}
+
+#[test]
+fn clipboard_receive_all_imports_remote_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("ssh-log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\nprintf '%s\\n' '{}' '{}'\n",
+            log.display(),
+            r#"{"id":"r1","created_at":"2026-01-01T00:00:00Z","text":"remote one"}"#,
+            r#"{"id":"r2","created_at":"2026-01-01T00:00:01Z","text":"remote two"}"#
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .args(["clipboard", "receive", "example.com", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .contains("clipboard export -")
+    );
+    assert_eq!(
+        clipboard(dir.path(), &["paste"], None).stdout,
+        b"remote two"
+    );
+
+    let output = clipboard(dir.path(), &["export", "-"], None);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 2);
 }

@@ -358,6 +358,8 @@ enum ClipboardCommand {
             help = "Record history without writing the local system clipboard"
         )]
         no_system: bool,
+        #[arg(long, help = "Import the remote machine's full clipboard history")]
+        all: bool,
     },
     #[command(about = "Record system clipboard text as it changes")]
     Watch {
@@ -2211,12 +2213,20 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             println!("Removed clipboard entry {}", entry.id);
         }
         ClipboardCommand::Export { output, force } => {
-            let count = clipboard::export_history(&data, &output, force)
-                .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
-            println!(
-                "Exported {count} clipboard history entries to {}",
-                output.display()
-            );
+            if output.as_os_str() == "-" {
+                let (payload, _) = clipboard::export_history_text(&data)
+                    .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
+                let mut out = stdout().lock();
+                out.write_all(payload.as_bytes())?;
+                out.flush()?;
+            } else {
+                let count = clipboard::export_history(&data, &output, force)
+                    .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
+                println!(
+                    "Exported {count} clipboard history entries to {}",
+                    output.display()
+                );
+            }
         }
         ClipboardCommand::Import {
             input,
@@ -2317,7 +2327,19 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             port,
             identity,
             no_system,
+            all,
         } => {
+            if all {
+                let (added, skipped) =
+                    clipboard::receive_history_ssh(&destination, port, identity.as_deref(), &data)
+                        .map_err(|error| {
+                            eyre!("could not synchronize clipboard history: {error}")
+                        })?;
+                println!(
+                    "Received {added} clipboard history entries from {destination}; skipped {skipped} duplicates."
+                );
+                return Ok(());
+            }
             let text = clipboard::receive_text_ssh(&destination, port, identity.as_deref())
                 .map_err(|error| eyre!("could not receive clipboard text: {error}"))?;
             clipboard::record_text(&data, &text)
