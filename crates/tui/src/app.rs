@@ -264,6 +264,7 @@ pub struct AppOptions {
     pub size: (u16, u16),
     pub now: DateTime<Utc>,
     pub actions: ActionSender,
+    pub requested_session: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +308,7 @@ pub struct AppState {
     chat_open: bool,
     theme_pref: Option<String>,
     restore_session: Option<SessionId>,
+    requested_session: Option<String>,
     select_created_session: bool,
     pending_new_title: Option<String>,
     pending_side_prompt: Option<String>,
@@ -389,6 +391,7 @@ impl AppState {
             chat_open,
             theme_pref: options.prefs.theme,
             restore_session: options.prefs.last_session,
+            requested_session: options.requested_session,
             select_created_session: false,
             pending_new_title: None,
             pending_side_prompt: None,
@@ -1576,23 +1579,46 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }));
     }
     if is_snapshot && state.model.active.is_none() {
-        match state
-            .model
-            .workspace
-            .and_then(|project| new_chat(state, project))
-        {
-            Some(action) => follow_ups.push(action),
-            None => {
-                let restored = state
-                    .restore_session
-                    .take()
+        if let Some(requested) = state.requested_session.take() {
+            let selected = if requested == "@last" {
+                state
+                    .model
+                    .sessions()
+                    .max_by_key(|session| session.updated_at)
+                    .map(|session| session.id)
+            } else {
+                requested
+                    .parse::<SessionId>()
+                    .ok()
                     .filter(|session| state.model.session(*session).is_some())
-                    .or_else(|| {
-                        sidebar::sessions_in_order(&state.sidebar, &state.model)
-                            .first()
-                            .copied()
-                    });
-                follow_ups.extend(restored.map(Action::SelectSession));
+            };
+            if let Some(session) = selected {
+                follow_ups.push(Action::SelectSession(session));
+            } else {
+                follow_ups.push(notice(
+                    NoticeLevel::Error,
+                    format!("No session matches {requested}"),
+                ));
+            }
+        } else {
+            match state
+                .model
+                .workspace
+                .and_then(|project| new_chat(state, project))
+            {
+                Some(action) => follow_ups.push(action),
+                None => {
+                    let restored = state
+                        .restore_session
+                        .take()
+                        .filter(|session| state.model.session(*session).is_some())
+                        .or_else(|| {
+                            sidebar::sessions_in_order(&state.sidebar, &state.model)
+                                .first()
+                                .copied()
+                        });
+                    follow_ups.extend(restored.map(Action::SelectSession));
+                }
             }
         }
     }
@@ -4131,6 +4157,43 @@ mod tests {
         assert_eq!(active.title, "Workspace");
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("permissionPending"));
+    }
+
+    fn booted_with_requested_session(requested: String) -> AppState {
+        let mut state = crate::testing::empty(100, 30);
+        state.requested_session = Some(requested);
+        for event in hl_engine::fake::fixture(crate::testing::now()).startup_events() {
+            update(&mut state, Action::Engine(event));
+        }
+        state
+    }
+
+    #[test]
+    fn open_command_selects_the_requested_session() {
+        let requested = SessionId::from_u128(0xC02);
+        let state = booted_with_requested_session(requested.to_string());
+        assert_eq!(state.model.active, Some(requested));
+        assert_eq!(state.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn open_command_selects_the_latest_session() {
+        let fixture = hl_engine::fake::fixture(crate::testing::now());
+        let latest = fixture
+            .snapshot
+            .sessions
+            .iter()
+            .max_by_key(|session| session.updated_at)
+            .map(|session| session.id)
+            .expect("the fixture has sessions");
+        let state = booted_with_requested_session("@last".into());
+        assert_eq!(state.model.active, Some(latest));
+    }
+
+    #[test]
+    fn open_command_does_not_create_a_new_session_after_a_bad_selector() {
+        let state = booted_with_requested_session("not-a-session".into());
+        assert_eq!(state.model.active, None);
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub fn with_prefs(width: u16, height: u16, prefs: Prefs) -> AppState {
         size: (width, height),
         now: now(),
         actions,
+        requested_session: None,
     })
 }
 
