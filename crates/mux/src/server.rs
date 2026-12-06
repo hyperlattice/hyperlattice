@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -304,6 +304,16 @@ impl PaneHandle {
     }
 }
 
+const MAX_AUTOMATION_PROCESSES: usize = 16;
+
+struct AutomationInflightGuard(Arc<AtomicUsize>);
+
+impl Drop for AutomationInflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
@@ -313,6 +323,7 @@ struct Inner {
 pub struct ServerState {
     inner: RwLock<Inner>,
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
+    automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     endpoint: String,
@@ -336,6 +347,7 @@ impl ServerState {
                 tombstones: HashMap::new(),
             }),
             automations: Arc::new(RwLock::new(HashMap::new())),
+            automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
             shutdown: Arc::new(Notify::new()),
             endpoint,
@@ -381,13 +393,21 @@ impl ServerState {
             .cloned()
             .collect();
         for mut automation in matches {
-            if automation.once {
-                self.automations.write().unwrap().remove(&automation.id);
+            let inflight = Arc::clone(&self.automation_inflight);
+            if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
+                inflight.fetch_sub(1, Ordering::Relaxed);
+                continue;
             }
-            automation.runs += 1;
-            if let Some(stored) = self.automations.write().unwrap().get_mut(&automation.id) {
-                stored.runs = automation.runs;
+            {
+                let mut stored_automations = self.automations.write().unwrap();
+                if automation.once {
+                    stored_automations.remove(&automation.id);
+                } else if let Some(stored) = stored_automations.get_mut(&automation.id) {
+                    stored.runs += 1;
+                    automation.runs = stored.runs;
+                }
             }
+            let guard = AutomationInflightGuard(inflight);
             let automation_id = automation.id.clone();
             let automations = Arc::clone(&self.automations);
             let event_json = serde_json::to_string(event).unwrap_or_default();
@@ -396,6 +416,7 @@ impl ServerState {
             let event_window = event.window.as_ref().map(ToString::to_string);
             let event_pane = event.pane.as_ref().map(ToString::to_string);
             std::thread::spawn(move || {
+                let _guard = guard;
                 let Some((program, args)) = automation.command.split_first() else {
                     return;
                 };
