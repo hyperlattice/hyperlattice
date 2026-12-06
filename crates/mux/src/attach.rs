@@ -1,6 +1,7 @@
 use crate::client::MuxClient;
 use crate::render::{Snapshot, decode_snapshot};
 use crate::wire::{Request, Response, SpawnRequest};
+use base64::Engine as _;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -46,7 +47,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         bail!("mux attach needs an interactive terminal");
     }
     let (cols, rows) = terminal::size()?;
-    let workspace_rows = rows.saturating_sub(1).max(1);
+    let mut workspace_rows = rows.saturating_sub(1).max(1);
     let response = client
         .request(Request::Attach {
             session: session.to_owned(),
@@ -74,6 +75,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         latest = Some(snapshot);
     }
     let mut prefix = false;
+    let mut scrollback: Option<ScrollbackView> = None;
     let mut events = event::EventStream::new();
     use futures_util::StreamExt as _;
     loop {
@@ -87,16 +89,44 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     && let Some(snapshot) = decode_snapshot(&payload) {
                         sync_mouse_capture(&snapshot, &mut mouse_capture)?;
                         sync_focus_change(&client, latest.as_ref(), &snapshot, host_focused).await?;
-                        draw(&snapshot)?;
+                        if scrollback.is_none() {
+                            draw(&snapshot)?;
+                        } else if !mouse_capture {
+                            execute!(std::io::stdout(), event::EnableMouseCapture)?;
+                        }
                         latest = Some(snapshot);
                     }
             }
             key = events.next() => {
                 match key {
                     Some(Ok(Event::Key(key))) => {
+                        if scrollback.is_some() {
+                            if key.code == KeyCode::Char('\\')
+                                && key.modifiers == KeyModifiers::CONTROL
+                            {
+                                break;
+                            }
+                            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+                                || (key.code == KeyCode::Char('c')
+                                    && key.modifiers == KeyModifiers::CONTROL)
+                            {
+                                scrollback = None;
+                                if !mouse_capture {
+                                    execute!(std::io::stdout(), event::DisableMouseCapture)?;
+                                }
+                                if let Some(snapshot) = latest.as_ref() {
+                                    draw(snapshot)?;
+                                }
+                            } else if let Some(view) = scrollback.as_mut()
+                                && handle_scrollback_key(view, key, workspace_rows)
+                            {
+                                draw_scrollback(view, workspace_rows)?;
+                            }
+                            continue;
+                        }
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest).await? {
+                            if handle_prefix(&client, session, key, &latest, workspace_rows, &mut scrollback).await? {
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
@@ -110,6 +140,11 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         }
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
+                        workspace_rows = rows.saturating_sub(1).max(1);
+                        if let Some(view) = scrollback.as_mut() {
+                            view.clamp(workspace_rows);
+                            draw_scrollback(view, workspace_rows)?;
+                        }
                         let client = Arc::clone(&client);
                         let session = session.to_owned();
                         tokio::spawn(async move {
@@ -123,6 +158,15 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         });
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
+                        if let Some(view) = scrollback.as_mut() {
+                            match mouse.kind {
+                                MouseEventKind::ScrollUp => view.scroll_up(3, workspace_rows),
+                                MouseEventKind::ScrollDown => view.scroll_down(3),
+                                _ => {}
+                            }
+                            draw_scrollback(view, workspace_rows)?;
+                            continue;
+                        }
                         if let Some(snapshot) = latest.as_ref()
                             && let Some(pane) = snapshot.panes.iter().find(|pane| {
                                 mouse.column >= pane.rect.x
@@ -330,6 +374,109 @@ fn encode_mouse(mouse: MouseEvent, pane: &crate::render::SnapshotPane) -> Option
     Some(out)
 }
 
+struct ScrollbackView {
+    lines: Vec<String>,
+    offset: usize,
+}
+
+impl ScrollbackView {
+    fn new(text: &str) -> Self {
+        let mut lines: Vec<String> = text
+            .split('\n')
+            .map(|line| line.trim_end_matches('\r').to_owned())
+            .collect();
+        if lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        Self { lines, offset: 0 }
+    }
+
+    fn max_offset(&self, rows: u16) -> usize {
+        self.lines.len().saturating_sub(usize::from(rows))
+    }
+
+    fn clamp(&mut self, rows: u16) {
+        self.offset = self.offset.min(self.max_offset(rows));
+    }
+
+    fn scroll_up(&mut self, amount: usize, rows: u16) {
+        self.offset = (self.offset + amount).min(self.max_offset(rows));
+    }
+
+    fn scroll_down(&mut self, amount: usize) {
+        self.offset = self.offset.saturating_sub(amount);
+    }
+}
+
+fn handle_scrollback_key(view: &mut ScrollbackView, key: KeyEvent, rows: u16) -> bool {
+    let page = usize::from(rows.saturating_sub(1).max(1));
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => view.scroll_up(1, rows),
+        KeyCode::Down | KeyCode::Char('j') => view.scroll_down(1),
+        KeyCode::PageUp => view.scroll_up(page, rows),
+        KeyCode::PageDown => view.scroll_down(page),
+        KeyCode::Home | KeyCode::Char('g') => view.offset = view.max_offset(rows),
+        KeyCode::End | KeyCode::Char('G') => view.offset = 0,
+        _ => return false,
+    }
+    true
+}
+
+async fn open_scrollback(
+    client: &Arc<MuxClient>,
+    session: &str,
+    pane: &str,
+    rows: u16,
+) -> Result<Option<ScrollbackView>> {
+    let Response::Capture(capture) = client
+        .request(Request::Capture {
+            pane: Some(pane.to_owned()),
+            session: Some(session.to_owned()),
+            window: None,
+            format: crate::model::CaptureFormat::Text,
+            trim: false,
+            unwrap: false,
+        })
+        .await?
+    else {
+        bail!("unexpected mux response");
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut view = ScrollbackView::new(&text);
+    view.clamp(rows);
+    Ok(Some(view))
+}
+
+fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(b"\x1b[?25l")?;
+    let end = view.lines.len().saturating_sub(view.offset);
+    let start = end.saturating_sub(usize::from(rows));
+    for row in 0..rows {
+        write_move(&mut out, 0, row)?;
+        out.write_all(b"\x1b[K")?;
+        let index = start + usize::from(row);
+        if index < end
+            && let Some(line) = view.lines.get(index)
+        {
+            out.write_all(line.as_bytes())?;
+        }
+    }
+    write_move(&mut out, 0, rows)?;
+    out.write_all(b"\x1b[7m\x1b[2K")?;
+    let max = view.max_offset(rows);
+    let position = ((max - view.offset) * 100).checked_div(max).unwrap_or(100);
+    let status = format!(
+        " scrollback {position}%  {} lines  |  q/Esc exit  Up/Down scroll  PgUp/PgDn page  g/G ends ",
+        view.lines.len()
+    );
+    out.write_all(status.as_bytes())?;
+    out.write_all(b"\x1b[m")?;
+    out.flush()?;
+    Ok(())
+}
+
 fn focused_pane(snapshot: &Snapshot) -> Option<&crate::render::SnapshotPane> {
     snapshot
         .panes
@@ -343,6 +490,8 @@ async fn handle_prefix(
     session: &str,
     key: KeyEvent,
     latest: &Option<Snapshot>,
+    workspace_rows: u16,
+    scrollback: &mut Option<ScrollbackView>,
 ) -> Result<bool> {
     match key.code {
         KeyCode::Char('d') => return Ok(true),
@@ -371,6 +520,15 @@ async fn handle_prefix(
         }
         KeyCode::Char('n') | KeyCode::Right => focus(client, session, "next").await?,
         KeyCode::Char('p') | KeyCode::Left => focus(client, session, "prev").await?,
+        KeyCode::Char('[') => {
+            if let Some(pane) = latest.as_ref().and_then(focused_pane) {
+                *scrollback =
+                    open_scrollback(client, session, &pane.id.to_string(), workspace_rows).await?;
+                if let Some(view) = scrollback.as_ref() {
+                    draw_scrollback(view, workspace_rows)?;
+                }
+            }
+        }
         KeyCode::Char('z') => {
             client
                 .request(Request::Zoom {
@@ -429,7 +587,7 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
+        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close  [ scroll ",
         snapshot.session_label, snapshot.window_label
     );
     out.write_all(status.as_bytes())?;
@@ -769,5 +927,32 @@ mod tests {
             vt100::MouseProtocolEncoding::Sgr,
         );
         assert!(encode_mouse(mouse(MouseEventKind::Moved), &any).is_some());
+    }
+
+    #[test]
+    fn scrollback_offsets_are_bounded_by_visible_rows() {
+        let mut view = ScrollbackView::new("one\ntwo\nthree\nfour\n");
+        assert_eq!(view.lines.len(), 4);
+        view.scroll_up(99, 3);
+        assert_eq!(view.offset, 1);
+        view.scroll_down(99);
+        assert_eq!(view.offset, 0);
+    }
+
+    #[test]
+    fn scrollback_keys_page_and_jump() {
+        let mut view = ScrollbackView::new("1\n2\n3\n4\n5\n6\n7\n8");
+        assert!(handle_scrollback_key(
+            &mut view,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            3
+        ));
+        assert_eq!(view.offset, 2);
+        assert!(handle_scrollback_key(
+            &mut view,
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+            3
+        ));
+        assert_eq!(view.offset, 0);
     }
 }
