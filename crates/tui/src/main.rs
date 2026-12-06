@@ -116,6 +116,13 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(about = "Stream cross-session engine events as newline-delimited JSON")]
+    Events {
+        #[arg(long, help = "Include the startup snapshot as the first event")]
+        snapshot: bool,
+        #[arg(long, help = "Exit after this many events")]
+        limit: Option<usize>,
+    },
     #[command(about = "List imported agent sessions")]
     Sessions {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -353,6 +360,65 @@ async fn run_cli(args: Args) -> Result<()> {
                 folder,
             )
             .await;
+        }
+        Some(CliCommand::Events { snapshot, limit }) => {
+            if limit == Some(0) {
+                bail!("--limit must be at least 1");
+            }
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let first = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(event @ EngineEvent::Snapshot(_))) => event,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            use std::io::Write;
+            let mut remaining = limit;
+            let mut write_event = |event: EngineEvent| -> Result<bool> {
+                if remaining == Some(0) {
+                    return Ok(false);
+                }
+                let value = serde_json::to_value(&event)?;
+                let (kind, body) = value
+                    .as_object()
+                    .and_then(|object| object.iter().next())
+                    .ok_or_else(|| eyre!("engine event did not serialize as an object"))?;
+                serde_json::to_writer(&mut out, &serde_json::json!({"type": kind, "event": body}))?;
+                out.write_all(b"\n")?;
+                out.flush()?;
+                if let Some(left) = &mut remaining {
+                    *left -= 1;
+                }
+                Ok(remaining != Some(0))
+            };
+            if snapshot && !write_event(first)? {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                return Ok(());
+            }
+            while let Some(event) = engine.events.recv().await {
+                if !write_event(event)? {
+                    break;
+                }
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            return Ok(());
         }
         Some(CliCommand::Sessions {
             json,

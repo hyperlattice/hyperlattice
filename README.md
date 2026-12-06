@@ -77,6 +77,8 @@ hyperlattice sessions --json
 
 The plain output is tab-separated: session id, account slug, then title. `--json` prints one object per line with the id, title, account, provider, project id/name/root, folder, branch, update time, and archive state. Add `--archived` to include archived chats. Use `--account <slug-or-provider>` to list only chats owned by one account or provider, and `--project <name-id-or-folder>` to list chats in one project. `--search <text>` case-insensitively searches transcript contents concurrently (`--jobs 1..32`, default 8) and includes a match count in JSON rows. Use `--since <rfc3339-or-age>` for incremental syncs (`30m`, `24h`, or `7d`) and `--limit <count>` to cap output.
 
+Stream live cross-session state changes for automation with `hyperlattice events`. It prints newline-delimited JSON objects with `type` and `event` fields until interrupted; add `--snapshot` to include the startup snapshot and `--limit <count>` for a finite stream.
+
 Export a chat without opening the interface:
 
 ```sh
