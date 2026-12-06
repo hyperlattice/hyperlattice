@@ -76,6 +76,27 @@ impl Parser {
     }
 }
 
+/// Return the leading bytes which are not C0 controls.
+#[inline(always)]
+fn osc_control_len(bytes: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGHS: u64 = ONES * 0x80;
+    const SPACES: u64 = ONES * 0x20;
+
+    let mut index = 0;
+    while index + 8 <= bytes.len() {
+        let word = u64::from_ne_bytes(bytes[index..index + 8].try_into().unwrap());
+        if (word.wrapping_sub(SPACES) & !word & HIGHS) != 0 {
+            break;
+        }
+        index += 8;
+    }
+    while index < bytes.len() && bytes[index] >= 0x20 {
+        index += 1;
+    }
+    index
+}
+
 impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// Create a new Parser with a custom size for the Operating System Command
     /// buffer.
@@ -443,18 +464,27 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         let mut index = 0;
 
         while index < bytes.len() {
-            let start = index;
-            while index < bytes.len() && bytes[index] >= 0x20 && bytes[index] != 0x3B {
+            let end = index
+                + memchr::memchr3(0x3B, 0x07, 0x1B, &bytes[index..])
+                    .unwrap_or(bytes.len() - index);
+
+            while index < end {
+                let printable = osc_control_len(&bytes[index..end]);
+                let run_end = index + printable;
+                self.action_osc_put_slice(&bytes[index..run_end]);
+                index = run_end;
+
+                if index == end {
+                    break;
+                }
+                if matches!(bytes[index], 0x18 | 0x1A) {
+                    return index;
+                }
                 index += 1;
             }
-            self.action_osc_put_slice(&bytes[start..index]);
 
-            if index == bytes.len() {
+            if index == bytes.len() || index == end {
                 break;
-            }
-            match bytes[index] {
-                0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1C..=0x1F => index += 1,
-                _ => break,
             }
         }
 
@@ -1040,6 +1070,19 @@ mod tests {
             },
             _ => panic!("expected osc sequence"),
         }
+    }
+
+    #[test]
+    fn osc_batching_preserves_ignored_controls_and_cancel() {
+        const INPUT: &[u8] = b"\x1b]0;ab\x01cd\x18z";
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, INPUT);
+
+        assert_eq!(dispatcher.dispatched[0], Sequence::Osc(vec![b"0".into(), b"abcd".into()], false));
+        assert_eq!(dispatcher.dispatched[1], Sequence::Execute(0x18));
+        assert_eq!(dispatcher.dispatched[2], Sequence::Print('z'));
     }
 
     #[test]
