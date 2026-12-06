@@ -159,18 +159,24 @@ pub fn sync(
     delete: bool,
     excludes: &[String],
     dry_run: bool,
+    download: bool,
 ) -> Result<i32> {
+    if download {
+        std::fs::create_dir_all(local)?;
+    }
     if !local.is_dir() {
         bail!("local workspace {} is not a folder", local.display());
     }
-    let mut mkdir = ssh_command(remote);
-    mkdir.arg(format!("mkdir -p {}", remote_path(&remote.path)));
-    let code = run_status(&mut mkdir, "ssh")?;
-    if code != 0 {
-        return Ok(code);
+    if !download {
+        let mut mkdir = ssh_command(remote);
+        mkdir.arg(format!("mkdir -p {}", remote_path(&remote.path)));
+        let code = run_status(&mut mkdir, "ssh")?;
+        if code != 0 {
+            return Ok(code);
+        }
     }
-    let mut source = local.as_os_str().to_os_string();
-    source.push("/");
+    let mut local_root = local.as_os_str().to_os_string();
+    local_root.push("/");
     let mut command = Command::new(RSYNC);
     command
         .arg("-az")
@@ -195,15 +201,13 @@ pub fn sync(
     if dry_run {
         command.arg("--dry-run").arg("--itemize-changes");
     }
-    command
-        .arg("-e")
-        .arg(ssh_shell_string(remote))
-        .arg(source)
-        .arg(format!(
-            "{}:{}/",
-            remote.destination(),
-            remote_path(&remote.path)
-        ));
+    let remote_root = format!("{}:{}/", remote.destination(), remote_path(&remote.path));
+    command.arg("-e").arg(ssh_shell_string(remote));
+    if download {
+        command.arg(remote_root).arg(local_root);
+    } else {
+        command.arg(local_root).arg(remote_root);
+    }
     run_status(&mut command, "rsync")
 }
 
@@ -370,7 +374,7 @@ pub fn run(
     }
     if sync_first {
         let local = local.ok_or_else(|| eyre::eyre!("--sync needs a local workspace path"))?;
-        let code = sync(remote, local, delete, excludes, false)?;
+        let code = sync(remote, local, delete, excludes, false, false)?;
         if code != 0 {
             return Ok(code);
         }

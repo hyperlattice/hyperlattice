@@ -302,6 +302,8 @@ enum RemoteCommand {
         exclude: Vec<String>,
         #[arg(long, help = "Show what rsync would transfer without writing files")]
         dry_run: bool,
+        #[arg(long, help = "Sync the remote workspace back into the local folder")]
+        download: bool,
     },
     #[command(about = "Copy a local file or folder into an SSH workspace")]
     Push {
@@ -485,9 +487,10 @@ async fn run_cli(args: Args) -> Result<()> {
                     delete,
                     exclude,
                     dry_run,
+                    download,
                 } => {
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::sync(&item, &local, delete, &exclude, dry_run)?;
+                    let code = remote::sync(&item, &local, delete, &exclude, dry_run, download)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::Push {

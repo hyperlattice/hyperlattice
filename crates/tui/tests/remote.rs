@@ -128,6 +128,30 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
+
+    let download = workspace.with_file_name("downloaded-workspace");
+    let mut download_cmd = Command::new(env!("CARGO_BIN_EXE_hyperlattice"));
+    let output = download_cmd
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "sync", "builder", "--local"])
+        .arg(&download)
+        .args(["--download", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let sync_log = std::fs::read_to_string(&log).unwrap();
     assert!(sync_log.contains("mkdir -p 'cloud/project'"), "{sync_log}");
     assert!(sync_log.contains("rsync -az"), "{sync_log}");
@@ -135,6 +159,14 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     assert!(sync_log.contains("--exclude *.log"), "{sync_log}");
     assert!(sync_log.contains("--dry-run"), "{sync_log}");
     assert!(sync_log.contains("--itemize-changes"), "{sync_log}");
+    assert!(
+        sync_log.contains("example.com:'cloud/project'/"),
+        "{sync_log}"
+    );
+    assert!(
+        sync_log.contains(&format!("{}/", download.display())),
+        "{sync_log}"
+    );
     assert!(
         sync_log.contains(
             r#"cd 'cloud/project' && CARGO_TERM_COLOR='always' GREETING='it'\''s here' 'cargo' 'test' '--workspace'"#
