@@ -331,6 +331,8 @@ enum ClipboardCommand {
         keep: Option<usize>,
         #[arg(long, help = "Only remove entries older than an age like 24h or 7d")]
         older_than: Option<String>,
+        #[arg(long, help = "Preview retention cleanup without deleting entries")]
+        dry_run: bool,
     },
     #[command(about = "Send a clipboard history entry to another machine over SSH")]
     Send {
@@ -2256,17 +2258,36 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 );
             }
         }
-        ClipboardCommand::Clear { keep, older_than } => {
+        ClipboardCommand::Clear {
+            keep,
+            older_than,
+            dry_run,
+        } => {
             let count = if let Some(age) = older_than {
                 let age = clipboard::parse_age(&age)
                     .map_err(|error| eyre!("invalid --older-than value: {error}"))?;
-                clipboard::clear_history_before(&data, Utc::now() - age, keep.unwrap_or(usize::MAX))
-                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+                let cutoff = Utc::now() - age;
+                if dry_run {
+                    clipboard::clear_history_before_would_remove(
+                        &data,
+                        cutoff,
+                        keep.unwrap_or(usize::MAX),
+                    )
+                } else {
+                    clipboard::clear_history_before(&data, cutoff, keep.unwrap_or(usize::MAX))
+                        .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+                }
+            } else if dry_run {
+                clipboard::clear_history_would_remove(&data, keep.unwrap_or(0))
             } else {
                 clipboard::clear_history(&data, keep.unwrap_or(0))
                     .map_err(|error| eyre!("could not update clipboard history: {error}"))?
             };
-            println!("Cleared {count} clipboard history entries.");
+            if dry_run {
+                println!("Would clear {count} clipboard history entries.");
+            } else {
+                println!("Cleared {count} clipboard history entries.");
+            }
         }
         ClipboardCommand::Send {
             destination,

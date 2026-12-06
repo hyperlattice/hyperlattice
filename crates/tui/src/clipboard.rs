@@ -278,6 +278,24 @@ pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntr
     Ok(Some(entry))
 }
 
+pub fn clear_history_would_remove(data: &Path, keep: usize) -> usize {
+    let entries = load_history(&history_path(data));
+    entries.len().saturating_sub(keep.min(entries.len()))
+}
+
+pub fn clear_history_before_would_remove(data: &Path, cutoff: DateTime<Utc>, keep: usize) -> usize {
+    let entries = load_history(&history_path(data));
+    let mut retained: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.created_at >= cutoff)
+        .collect();
+    let keep = keep.min(retained.len());
+    if retained.len() > keep {
+        retained.drain(..retained.len() - keep);
+    }
+    entries.len() - retained.len()
+}
+
 pub fn clear_history(data: &Path, keep: usize) -> Result<usize, String> {
     let path = history_path(data);
     let mut entries = load_history(&path);
