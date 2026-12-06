@@ -67,6 +67,11 @@ pub enum MuxCommand {
         session: Option<String>,
         #[arg(long, short)]
         window: Option<String>,
+        #[arg(
+            long,
+            help = "Use bracketed paste when the pane application enables it"
+        )]
+        paste: bool,
     },
     #[command(about = "Send key presses to a multiplexor pane")]
     SendKey {
@@ -444,6 +449,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             block,
             session,
             window,
+            paste,
         } => {
             let _ = window;
             let bytes = match text {
@@ -454,7 +460,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     bytes
                 }
             };
-            input(&client, block, session, &bytes).await?;
+            input(&client, block, session, &bytes, paste).await?;
         }
         MuxCommand::SendKey {
             keys,
@@ -465,7 +471,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let _ = window;
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
-                input(&client, block.clone(), session.clone(), &bytes).await?;
+                input(&client, block.clone(), session.clone(), &bytes, false).await?;
             }
         }
         MuxCommand::Capture {
@@ -658,6 +664,7 @@ async fn input(
     block: Option<String>,
     session: Option<String>,
     bytes: &[u8],
+    paste: bool,
 ) -> Result<()> {
     let pane = match block {
         Some(block) => block,
@@ -668,6 +675,7 @@ async fn input(
             pane,
             session,
             data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            paste,
         })
         .await?;
     Ok(())

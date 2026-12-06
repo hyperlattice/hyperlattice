@@ -72,6 +72,7 @@ async fn session_split_input_capture_resize_and_close() {
                 &base64::engine::general_purpose::STANDARD,
                 b"echo mux-integration-ok\n",
             ),
+            paste: false,
         })
         .await
         .unwrap();
@@ -204,4 +205,95 @@ async fn wait_reports_command_exit_status() {
     };
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
+}
+
+#[tokio::test]
+async fn paste_input_uses_bracketed_paste_when_enabled() {
+    let (temp, client) = server_client().await;
+    let input_file = temp.path().join("paste-input");
+    let script = format!(
+        "printf '\\033[?2004hready\\n'; stty raw -echo; cat > '{}'",
+        input_file.display()
+    );
+    let spawn = SpawnRequest {
+        argv: vec!["/bin/sh".into(), "-c".into(), script],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: false,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let text = String::from_utf8_lossy(
+            &base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                capture.bytes_base64,
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        if text.contains("ready") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane did not enable bracketed paste"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"alpha\nbeta",
+            ),
+            paste: true,
+        })
+        .await
+        .unwrap();
+    let expected = b"\x1b[200~alpha\nbeta\x1b[201~";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read(&input_file).is_ok_and(|bytes| bytes == expected) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bracketed paste input was not written"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

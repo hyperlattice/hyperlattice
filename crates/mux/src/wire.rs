@@ -110,6 +110,8 @@ pub enum Request {
         pane: String,
         session: Option<String>,
         data_base64: String,
+        #[serde(default)]
+        paste: bool,
     },
     Capture {
         pane: Option<String>,
