@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -39,6 +39,10 @@ pub fn server_file(root: &Path) -> PathBuf {
 
 pub fn server_log(root: &Path) -> PathBuf {
     root.join("server.log")
+}
+
+pub fn autosave_file(root: &Path) -> PathBuf {
+    root.join("autosave.json")
 }
 
 pub fn read_server_file(root: &Path) -> Option<ServerFile> {
@@ -64,12 +68,18 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
         scrollback,
         file.started,
     ));
-    let shutdown = Arc::clone(&state.shutdown);
-    let accept_state = Arc::clone(&state);
+    let snapshot_state = Arc::clone(&state);
+    let snapshot_shutdown = Arc::clone(&state.shutdown);
+    let snapshot_root = root.clone();
     tokio::spawn(async move {
-        shutdown.notified().await;
-        let _ = std::fs::remove_file(server_file(&root));
-        drop(accept_state);
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
+                    persist_mux_snapshot(&snapshot_state, &snapshot_root);
+                }
+                () = snapshot_shutdown.notified() => break,
+            }
+        }
     });
     loop {
         tokio::select! {
@@ -87,7 +97,36 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
             }
         }
     }
+    persist_mux_snapshot(&state, &root);
+    let _ = std::fs::remove_file(server_file(&root));
     Ok(())
+}
+
+fn persist_mux_snapshot(state: &Arc<ServerState>, root: &Path) {
+    let snapshot = mux_snapshot(state);
+    let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
+        return;
+    };
+    let path = autosave_file(root);
+    // A freshly restarted server has no live sessions yet; do not erase the
+    // snapshot that `mux restore --autosave` can still recover.
+    if snapshot.sessions.is_empty() && path.exists() && !state.had_sessions.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+        return;
+    }
+    let tmp = root.join("autosave.json.tmp");
+    if std::fs::write(&tmp, bytes).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = std::fs::rename(tmp, path);
 }
 
 fn tracingless_eprintln(args: std::fmt::Arguments<'_>) {
@@ -314,6 +353,7 @@ struct Inner {
 
 pub struct ServerState {
     inner: RwLock<Inner>,
+    had_sessions: AtomicBool,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     endpoint: String,
@@ -336,6 +376,7 @@ impl ServerState {
                 panes: HashMap::new(),
                 tombstones: HashMap::new(),
             }),
+            had_sessions: AtomicBool::new(false),
             events,
             shutdown: Arc::new(Notify::new()),
             endpoint,
@@ -865,6 +906,7 @@ fn new_session(
         inner.panes.insert(pane_id.clone(), pane);
         inner.sessions.insert(session_id.clone(), session);
     }
+    state.had_sessions.store(true, Ordering::Relaxed);
     state.event_for(
         "session_created",
         Some(&session_id),
@@ -1112,6 +1154,7 @@ fn restore_mux(state: &Arc<ServerState>, snapshot: MuxSnapshot) -> Result<()> {
             for handle in prepared.panes {
                 inner.panes.insert(handle.id.clone(), handle);
             }
+            state.had_sessions.store(true, Ordering::Relaxed);
             inner.sessions.insert(
                 prepared.id.clone(),
                 Session {
