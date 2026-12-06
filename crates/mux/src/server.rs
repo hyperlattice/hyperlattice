@@ -1577,6 +1577,20 @@ fn swap_panes(
                 }
             }
         }
+        for window in &mut session.windows {
+            if !window.layout.contains(&window.focused)
+                && let Some(focused) = window.layout.first_pane()
+            {
+                window.focused = focused;
+            }
+            if window
+                .zoomed
+                .as_ref()
+                .is_some_and(|zoomed| !window.layout.contains(zoomed))
+            {
+                window.zoomed = None;
+            }
+        }
         session.revision += 1;
     }
     for window_id in resized_windows {
@@ -1885,6 +1899,15 @@ pub async fn render_attached(
     }
 }
 
+fn pane_snapshot_version(pane: &PaneId, dirty: u64) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in pane.as_str().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^ dirty.wrapping_mul(0x9e3779b97f4a7c15)
+}
+
 fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
     let (revision, session_label, window_label, layout, focused, zoomed, area) = {
         let inner = state.inner.read().unwrap();
@@ -1919,7 +1942,10 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             let inner = state.inner.read().unwrap();
             inner.panes.get(&pane_id).cloned()
         }?;
-        dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+        dirty_version = dirty_version.wrapping_add(pane_snapshot_version(
+            &pane_id,
+            handle.dirty.load(Ordering::Relaxed),
+        ));
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
