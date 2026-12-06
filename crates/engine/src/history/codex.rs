@@ -78,7 +78,7 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
 fn thread_names(home: &Path) -> HashMap<String, String> {
     let mut names = HashMap::new();
     scan_header(&home.join("session_index.jsonl"), |line| {
-        if let Ok(entry) = serde_json::from_str::<Value>(line)
+        if let Ok(entry) = sonic_rs::from_str::<Value>(line)
             && let Some(name) = entry["thread_name"].as_str().map(str::trim)
             && let Some(id) = entry["id"].as_str()
             && !name.is_empty()
@@ -101,7 +101,7 @@ fn header(path: &Path) -> Option<(String, PathBuf, Option<String>)> {
             || line.contains("\"turn_context\"")
             || line.contains("\"response_item\"")
             || !line.contains("\"type\"");
-        if relevant && let Ok(entry) = serde_json::from_str::<Value>(line) {
+        if relevant && let Ok(entry) = sonic_rs::from_str::<Value>(line) {
             let payload = &entry["payload"];
             match entry["type"].as_str() {
                 Some("session_meta") => {
@@ -756,11 +756,11 @@ mod tests {
         ];
         let values: Vec<Value> = fixture
             .iter()
-            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter_map(|line| sonic_rs::from_str(line).ok())
             .collect();
         let records: Vec<Record> = fixture
             .iter()
-            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter_map(|line| sonic_rs::from_str(line).ok())
             .collect();
         assert_eq!(records.len(), values.len());
         let expected = value_build(values).finish();

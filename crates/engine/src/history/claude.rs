@@ -67,7 +67,7 @@ fn header(path: &Path) -> Option<(PathBuf, Option<String>)> {
         let wanted = (cwd.is_none() && line.contains("\"cwd\""))
             || contains_any_marker(line, &["\"custom-title\"", "\"ai-title\""])
             || (first.is_none() && line.contains("\"user\""));
-        if wanted && let Ok(entry) = serde_json::from_str::<Value>(line) {
+        if wanted && let Ok(entry) = sonic_rs::from_str::<Value>(line) {
             if cwd.is_none() {
                 cwd = entry["cwd"].as_str().map(PathBuf::from);
             }

@@ -367,13 +367,13 @@ fn index_line(source: &Source, line: &[u8], out: &mut Text) {
     }
     let builder = match source {
         Source::Codex(_) => {
-            let Ok(entry): Result<codex::Record, _> = serde_json::from_str(line) else {
+            let Ok(entry): Result<codex::Record, _> = sonic_rs::from_str(line) else {
                 return;
             };
             codex::build(std::iter::once(entry))
         }
         Source::Claude(_) => {
-            let Ok(entry): Result<claude::Record, _> = serde_json::from_str(line) else {
+            let Ok(entry): Result<claude::Record, _> = sonic_rs::from_str(line) else {
                 return;
             };
             claude::build(std::iter::once(entry))
