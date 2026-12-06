@@ -494,9 +494,101 @@ fn draw_dividers(out: &mut impl std::io::Write, snapshot: &Snapshot) -> std::io:
     Ok(())
 }
 
+fn xterm_modifier(modifiers: KeyModifiers) -> Option<u8> {
+    let mut bits = 0;
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        bits += 1;
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        bits += 2;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        bits += 4;
+    }
+    (bits != 0).then_some(bits + 1)
+}
+
+fn modified_special_key(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
+    let modifier = xterm_modifier(key.modifiers);
+    let sequence = match key.code {
+        KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Right
+        | KeyCode::Left
+        | KeyCode::Home
+        | KeyCode::End => {
+            let final_byte = match key.code {
+                KeyCode::Up => b'A',
+                KeyCode::Down => b'B',
+                KeyCode::Right => b'C',
+                KeyCode::Left => b'D',
+                KeyCode::Home => b'H',
+                KeyCode::End => b'F',
+                _ => unreachable!(),
+            };
+            if let Some(modifier) = modifier {
+                format!("\x1b[1;{modifier}{}", final_byte as char).into_bytes()
+            } else if application_cursor {
+                vec![0x1b, b'O', final_byte]
+            } else {
+                vec![0x1b, b'[', final_byte]
+            }
+        }
+        KeyCode::F(1..=4) => {
+            let final_byte = match key.code {
+                KeyCode::F(1) => b'P',
+                KeyCode::F(2) => b'Q',
+                KeyCode::F(3) => b'R',
+                KeyCode::F(4) => b'S',
+                _ => unreachable!(),
+            };
+            if let Some(modifier) = modifier {
+                format!("\x1b[1;{modifier}{}", final_byte as char).into_bytes()
+            } else {
+                vec![0x1b, b'O', final_byte]
+            }
+        }
+        KeyCode::F(5..=12) => {
+            let number = match key.code {
+                KeyCode::F(5) => 15,
+                KeyCode::F(6) => 17,
+                KeyCode::F(7) => 18,
+                KeyCode::F(8) => 19,
+                KeyCode::F(9) => 20,
+                KeyCode::F(10) => 21,
+                KeyCode::F(11) => 23,
+                KeyCode::F(12) => 24,
+                _ => unreachable!(),
+            };
+            if let Some(modifier) = modifier {
+                format!("\x1b[{number};{modifier}~").into_bytes()
+            } else {
+                format!("\x1b[{number}~").into_bytes()
+            }
+        }
+        KeyCode::Insert | KeyCode::Delete | KeyCode::PageUp | KeyCode::PageDown => {
+            let number = match key.code {
+                KeyCode::Insert => 2,
+                KeyCode::Delete => 3,
+                KeyCode::PageUp => 5,
+                KeyCode::PageDown => 6,
+                _ => unreachable!(),
+            };
+            if let Some(modifier) = modifier {
+                format!("\x1b[{number};{modifier}~").into_bytes()
+            } else {
+                format!("\x1b[{number}~").into_bytes()
+            }
+        }
+        _ => return None,
+    };
+    Some(sequence)
+}
+
 pub fn encode_key(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    if key.modifiers.contains(KeyModifiers::ALT) {
+    let special_key = modified_special_key(key, application_cursor);
+    if key.modifiers.contains(KeyModifiers::ALT) && special_key.is_none() {
         out.push(0x1b);
     }
     match key.code {
@@ -523,45 +615,17 @@ pub fn encode_key(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
         KeyCode::Tab => out.push(b'\t'),
         KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
         KeyCode::Esc => out.push(0x1b),
-        KeyCode::Up => out.extend_from_slice(if application_cursor {
-            b"\x1bOA"
-        } else {
-            b"\x1b[A"
-        }),
-        KeyCode::Down => out.extend_from_slice(if application_cursor {
-            b"\x1bOB"
-        } else {
-            b"\x1b[B"
-        }),
-        KeyCode::Right => out.extend_from_slice(if application_cursor {
-            b"\x1bOC"
-        } else {
-            b"\x1b[C"
-        }),
-        KeyCode::Left => out.extend_from_slice(if application_cursor {
-            b"\x1bOD"
-        } else {
-            b"\x1b[D"
-        }),
-        KeyCode::Home => out.extend_from_slice(if application_cursor {
-            b"\x1bOH"
-        } else {
-            b"\x1b[H"
-        }),
-        KeyCode::End => out.extend_from_slice(if application_cursor {
-            b"\x1bOF"
-        } else {
-            b"\x1b[F"
-        }),
-        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
-        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
-        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
-        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
-        KeyCode::F(1) => out.extend_from_slice(b"\x1bOP"),
-        KeyCode::F(2) => out.extend_from_slice(b"\x1bOQ"),
-        KeyCode::F(3) => out.extend_from_slice(b"\x1bOR"),
-        KeyCode::F(4) => out.extend_from_slice(b"\x1bOS"),
-        KeyCode::F(n @ 5..=12) => out.extend_from_slice(format!("\x1b[{}~", n + 7).as_bytes()),
+        KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Right
+        | KeyCode::Left
+        | KeyCode::Home
+        | KeyCode::End
+        | KeyCode::Delete
+        | KeyCode::Insert
+        | KeyCode::PageUp
+        | KeyCode::PageDown
+        | KeyCode::F(_) => out.extend_from_slice(&special_key?),
         _ => return None,
     }
     Some(out)
@@ -611,6 +675,45 @@ mod tests {
     fn paste_is_wrapped_only_when_the_pane_requests_it() {
         assert_eq!(paste_bytes("abc", false), b"abc");
         assert_eq!(paste_bytes("abc", true), b"\x1b[200~abc\x1b[201~");
+    }
+
+    #[test]
+    fn modified_special_keys_use_xterm_modifier_parameters() {
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL), false),
+            Some(b"\x1b[1;5C".to_vec())
+        );
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT), false),
+            Some(b"\x1b[1;3D".to_vec())
+        );
+        assert_eq!(
+            encode_key(
+                KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT | KeyModifiers::CONTROL),
+                false,
+            ),
+            Some(b"\x1b[1;6H".to_vec())
+        );
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL), false),
+            Some(b"\x1b[3;5~".to_vec())
+        );
+    }
+
+    #[test]
+    fn function_keys_use_xterm_numbers_and_modifiers() {
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), false),
+            Some(b"\x1b[15~".to_vec())
+        );
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::SHIFT), false),
+            Some(b"\x1b[15;2~".to_vec())
+        );
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::CONTROL), false),
+            Some(b"\x1b[1;5P".to_vec())
+        );
     }
 
     #[test]
