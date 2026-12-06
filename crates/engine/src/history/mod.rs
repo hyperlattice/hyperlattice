@@ -147,9 +147,9 @@ where
 }
 
 fn scan_cache_read(cache: &Path) -> Option<Vec<Found>> {
-    std::fs::read_to_string(cache)
+    std::fs::read(cache)
         .ok()
-        .and_then(|text| serde_json::from_str::<Vec<Found>>(&text).ok())
+        .and_then(|bytes| sonic_rs::from_slice::<Vec<Found>>(&bytes).ok())
 }
 
 pub(crate) fn scan_cache_lookup(
