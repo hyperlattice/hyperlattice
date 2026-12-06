@@ -189,6 +189,10 @@ fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)
         }
         _ => (hostport, None),
     };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
     if host.is_empty() {
         bail!("invalid ssh mux endpoint host");
     }
@@ -288,6 +292,18 @@ mod tests {
         assert_eq!(
             parse_ssh_endpoint("ssh://example.com").unwrap(),
             ("example.com".into(), None, "127.0.0.1:7411".into())
+        );
+        assert_eq!(
+            parse_ssh_endpoint("ssh://builder@[2001:db8::10]:2222/127.0.0.1:9000").unwrap(),
+            (
+                "builder@2001:db8::10".into(),
+                Some("2222".into()),
+                "127.0.0.1:9000".into()
+            )
+        );
+        assert_eq!(
+            parse_ssh_endpoint("ssh://[2001:db8::10]").unwrap(),
+            ("2001:db8::10".into(), None, "127.0.0.1:7411".into())
         );
     }
 }
