@@ -813,6 +813,12 @@ impl Grid {
         self.col_clamp();
     }
 
+    pub fn col_backtab(&mut self) {
+        if self.pos.col > 0 {
+            self.pos.col = (self.pos.col - 1) / 8 * 8;
+        }
+    }
+
     pub fn col_set(&mut self, i: u16) {
         self.pos.col = i;
         self.col_clamp();

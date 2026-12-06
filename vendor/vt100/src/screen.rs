@@ -1178,6 +1178,20 @@ impl Screen {
         self.grid_mut().row_dec_clamp(offset);
     }
 
+    // CSI I
+    pub(crate) fn cht(&mut self, count: u16) {
+        for _ in 0..count {
+            self.grid_mut().col_tab();
+        }
+    }
+
+    // CSI Z
+    pub(crate) fn cbt(&mut self, count: u16) {
+        for _ in 0..count {
+            self.grid_mut().col_backtab();
+        }
+    }
+
     // CSI G
     pub(crate) fn cha(&mut self, col: u16) {
         self.grid_mut().col_set(col - 1);
