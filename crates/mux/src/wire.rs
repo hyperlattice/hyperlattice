@@ -176,6 +176,8 @@ pub enum Request {
         #[serde(default)]
         capture_output: bool,
         #[serde(default)]
+        cooldown_secs: Option<u64>,
+        #[serde(default)]
         cwd: Option<String>,
         #[serde(default)]
         env: Vec<String>,
@@ -255,6 +257,8 @@ pub struct AutomationInfo {
     pub retry_delay_secs: Option<u64>,
     #[serde(default)]
     pub capture_output: bool,
+    #[serde(default)]
+    pub cooldown_secs: Option<u64>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]

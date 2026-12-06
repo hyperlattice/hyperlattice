@@ -250,59 +250,68 @@ impl From<CliCaptureFormat> for CaptureFormat {
     }
 }
 
+#[derive(Debug, Args)]
+pub struct AutomationAddArgs {
+    name: String,
+    #[arg(long, short)]
+    event: Option<String>,
+    #[arg(long, short)]
+    session: Option<String>,
+    #[arg(long, help = "Remove the automation after its first match")]
+    once: bool,
+    #[arg(long, help = "Skip a run while a previous run is still executing")]
+    no_overlap: bool,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        help = "Also run periodically, using a duration such as 30s or 5m"
+    )]
+    every: Option<String>,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        help = "Stop each run after a duration such as 30s or 5m"
+    )]
+    timeout: Option<String>,
+    #[arg(long, default_value_t = 0, help = "Retry a failed run this many times")]
+    retries: u32,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        help = "Wait between retries, using a duration such as 1s or 5m"
+    )]
+    retry_delay: Option<String>,
+    #[arg(
+        long,
+        help = "Capture bounded stdout and stderr for `automation output` and JSON listings"
+    )]
+    capture_output: bool,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        help = "Skip additional starts for this long after each start"
+    )]
+    cooldown: Option<String>,
+    #[arg(long, value_name = "PATH", help = "Run commands in this directory")]
+    cwd: Option<String>,
+    #[arg(
+        long = "env",
+        value_name = "NAME=VALUE",
+        help = "Add an environment variable to automation commands"
+    )]
+    env: Vec<String>,
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "COMMAND"
+    )]
+    command: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum AutomationCommand {
     #[command(about = "Run a command whenever a matching multiplexor event occurs")]
-    Add {
-        name: String,
-        #[arg(long, short)]
-        event: Option<String>,
-        #[arg(long, short)]
-        session: Option<String>,
-        #[arg(long, help = "Remove the automation after its first match")]
-        once: bool,
-        #[arg(long, help = "Skip a run while a previous run is still executing")]
-        no_overlap: bool,
-        #[arg(
-            long,
-            value_name = "DURATION",
-            help = "Also run periodically, using a duration such as 30s or 5m"
-        )]
-        every: Option<String>,
-        #[arg(
-            long,
-            value_name = "DURATION",
-            help = "Stop each run after a duration such as 30s or 5m"
-        )]
-        timeout: Option<String>,
-        #[arg(long, default_value_t = 0, help = "Retry a failed run this many times")]
-        retries: u32,
-        #[arg(
-            long,
-            value_name = "DURATION",
-            help = "Wait between retries, using a duration such as 1s or 5m"
-        )]
-        retry_delay: Option<String>,
-        #[arg(
-            long,
-            help = "Capture bounded stdout and stderr for `automation output` and JSON listings"
-        )]
-        capture_output: bool,
-        #[arg(long, value_name = "PATH", help = "Run commands in this directory")]
-        cwd: Option<String>,
-        #[arg(
-            long = "env",
-            value_name = "NAME=VALUE",
-            help = "Add an environment variable to automation commands"
-        )]
-        env: Vec<String>,
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "COMMAND"
-        )]
-        command: Vec<String>,
-    },
+    Add(Box<AutomationAddArgs>),
     #[command(visible_alias = "list", about = "List server-side automations")]
     Ls {
         #[arg(long)]
@@ -819,21 +828,23 @@ fn parse_duration_ms(value: &str) -> Result<u64> {
 
 async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand) -> Result<()> {
     match command {
-        AutomationCommand::Add {
-            name,
-            event,
-            session,
-            once,
-            no_overlap,
-            every,
-            timeout,
-            retries,
-            retry_delay,
-            capture_output,
-            cwd,
-            env,
-            mut command,
-        } => {
+        AutomationCommand::Add(args) => {
+            let AutomationAddArgs {
+                name,
+                event,
+                session,
+                once,
+                no_overlap,
+                every,
+                timeout,
+                retries,
+                retry_delay,
+                capture_output,
+                cooldown,
+                cwd,
+                env,
+                mut command,
+            } = *args;
             if command.first().is_some_and(|arg| arg == "--") {
                 command.remove(0);
             }
@@ -869,6 +880,16 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             if retries > 0 && retry_delay_secs.is_none() {
                 retry_delay_secs = Some(1);
             }
+            let cooldown_secs = cooldown
+                .as_deref()
+                .map(|value| {
+                    let milliseconds = parse_duration_ms(value)?;
+                    if milliseconds == 0 {
+                        bail!("automation cooldown must be positive");
+                    }
+                    Ok(milliseconds.div_ceil(1_000))
+                })
+                .transpose()?;
             let cwd = cwd
                 .map(|path| {
                     let path = PathBuf::from(path);
@@ -895,6 +916,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                     retries,
                     retry_delay_secs,
                     capture_output,
+                    cooldown_secs,
                     cwd,
                     env,
                     command,

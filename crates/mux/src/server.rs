@@ -436,6 +436,7 @@ pub struct ServerState {
     inner: RwLock<Inner>,
     automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
     automation_schedule: Mutex<HashMap<String, std::time::Instant>>,
+    automation_cooldowns: Mutex<HashMap<String, std::time::Instant>>,
     automation_inflight: Arc<AtomicUsize>,
     automation_running: Arc<Mutex<HashSet<String>>>,
     events: broadcast::Sender<Event>,
@@ -499,6 +500,7 @@ impl ServerState {
             }),
             automations: Arc::new(RwLock::new(automations)),
             automation_schedule: Mutex::new(automation_schedule),
+            automation_cooldowns: Mutex::new(HashMap::new()),
             automation_inflight: Arc::new(AtomicUsize::new(0)),
             automation_running: Arc::new(Mutex::new(HashSet::new())),
             events,
@@ -627,6 +629,19 @@ impl ServerState {
         } else {
             None
         };
+        if let Some(seconds) = automation.cooldown_secs {
+            let cooldown = std::time::Duration::from_secs(seconds);
+            let now = std::time::Instant::now();
+            let mut cooldowns = self.automation_cooldowns.lock().unwrap();
+            if cooldowns
+                .get(&automation.id)
+                .is_some_and(|last| now.duration_since(*last) < cooldown)
+            {
+                inflight.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            cooldowns.insert(automation.id.clone(), now);
+        }
         let mut removed_once = false;
         {
             let mut stored_automations = self.automations.write().unwrap();
@@ -1012,6 +1027,7 @@ async fn handle_request(
             retries,
             retry_delay_secs,
             capture_output,
+            cooldown_secs,
             cwd,
             env,
             command,
@@ -1030,6 +1046,9 @@ async fn handle_request(
             }
             if timeout_secs == Some(0) {
                 bail!("automation timeout must be positive");
+            }
+            if cooldown_secs == Some(0) {
+                bail!("automation cooldown must be positive");
             }
             if cwd.as_deref().is_some_and(str::is_empty) {
                 bail!("automation working directory cannot be empty");
@@ -1059,6 +1078,7 @@ async fn handle_request(
                 retries,
                 retry_delay_secs,
                 capture_output,
+                cooldown_secs,
                 cwd,
                 env,
                 command,
@@ -1149,6 +1169,11 @@ async fn handle_request(
                         automations.remove(&matches[0]);
                         state
                             .automation_schedule
+                            .lock()
+                            .unwrap()
+                            .remove(&matches[0]);
+                        state
+                            .automation_cooldowns
                             .lock()
                             .unwrap()
                             .remove(&matches[0]);
