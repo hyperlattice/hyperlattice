@@ -758,6 +758,10 @@ impl Grid {
         self.scroll_top
     }
 
+    pub fn scroll_bottom(&self) -> u16 {
+        self.scroll_bottom
+    }
+
     pub fn fill_rectangle(
         &mut self,
         top: u16,
@@ -772,7 +776,7 @@ impl Grid {
             let mut col = left;
             while col <= right {
                 let existing = self.drawing_cell(Pos { row: row_index, col }).map(|cell| {
-                    (cell.fgcolor(), cell.bgcolor(), cell.has_contents(), *cell.attrs())
+                    (cell.fgcolor(), cell.bgcolor(), cell.has_contents() || cell.is_wide() || cell.is_wide_continuation(), *cell.attrs())
                 });
                 let mut attrs = attrs;
                 if let Some((fgcolor, bgcolor, _, _)) = existing {
@@ -788,7 +792,9 @@ impl Grid {
                     continue;
                 }
                 let width = if fill_width == 2 && col == right { 0 } else { fill_width };
+                let row_cols = self.size.cols;
                 let row = self.drawing_row_mut(row_index).unwrap();
+                let wrapped = row.wrapped();
                 row.erase(col, attrs);
                 if width == 2 {
                     row.erase(col + 1, attrs);
@@ -799,6 +805,9 @@ impl Grid {
                         let continuation = row.get_mut(col + 1).unwrap();
                         continuation.clear(attrs);
                         continuation.set_wide_continuation(true);
+                    }
+                    if col + width as u16 - 1 == row_cols - 1 {
+                        row.wrap(wrapped);
                     }
                     col = col.saturating_add(width as u16);
                 } else {

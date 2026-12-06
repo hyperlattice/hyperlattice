@@ -1481,9 +1481,10 @@ impl Screen {
     fn rectangle(&mut self, values: [u16; 4], fill: Option<char>) {
         let size = self.grid.size();
         let row_offset = if self.grid.origin_mode() { self.grid.scroll_top() } else { 0 };
+        let max_row = if self.grid.origin_mode() { self.grid.scroll_bottom() + 1 } else { size.rows };
         let clamp_row = |value: u16, default: u16| {
             let value = if value == 0 { default } else { value };
-            value.saturating_add(row_offset).clamp(1, size.rows) - 1
+            value.saturating_add(row_offset).clamp(1, max_row) - 1
         };
         let clamp_col = |value: u16, default: u16| {
             let value = if value == 0 { default } else { value };
