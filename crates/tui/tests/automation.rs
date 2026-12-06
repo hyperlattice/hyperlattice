@@ -1353,6 +1353,58 @@ command = "yes abcdefghijklmnopqrstuvwxyz | head -c 27000"
     assert!(tail.ends_with("abcdefghijklmnopqrstuvwxyz"), "{tail}");
 }
 
+#[test]
+fn output_tail_bytes_configures_report_tail_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("large-output.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "large-output"
+output_tail_bytes = 16384
+[[step]]
+name = "emit"
+command = "yes abcdefghijklmnopqrstuvwxyz | head -c 27000"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let events = json_lines(&run);
+    let finished = events
+        .iter()
+        .find(|event| event["type"] == "step_finished")
+        .unwrap();
+    let tail = finished["step"]["stdout_tail"].as_str().unwrap();
+    assert!(tail.len() > 8192, "{}", tail.len());
+    assert!(tail.len() <= 16384, "{}", tail.len());
+    assert!(tail.ends_with("abcdefghijklmnopqrstuvwxyz"), "{tail}");
+
+    std::fs::write(
+        &spec,
+        r##"
+name = "invalid-output-tail"
+output_tail_bytes = 0
+[[step]]
+name = "emit"
+command = "true"
+"##,
+    )
+    .unwrap();
+    let invalid = automation(dir.path(), &["validate", spec.to_str().unwrap()]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("output_tail_bytes")
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn shell_timeout_terminates_process_group_children() {
