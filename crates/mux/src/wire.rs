@@ -173,6 +173,8 @@ pub enum Request {
         retries: u32,
         #[serde(default)]
         retry_delay_secs: Option<u64>,
+        #[serde(default)]
+        capture_output: bool,
         command: Vec<String>,
     },
     AutomationList,
@@ -247,12 +249,20 @@ pub struct AutomationInfo {
     pub retries: u32,
     #[serde(default)]
     pub retry_delay_secs: Option<u64>,
+    #[serde(default)]
+    pub capture_output: bool,
     pub command: Vec<String>,
     pub runs: u64,
     #[serde(default)]
     pub last_attempts: u32,
     pub last_exit_status: Option<i32>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_stdout: String,
+    #[serde(default)]
+    pub last_stderr: String,
+    #[serde(default)]
+    pub last_output_truncated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

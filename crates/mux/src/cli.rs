@@ -284,6 +284,11 @@ pub enum AutomationCommand {
         )]
         retry_delay: Option<String>,
         #[arg(
+            long,
+            help = "Capture bounded stdout and stderr for `automation output` and JSON listings"
+        )]
+        capture_output: bool,
+        #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
             value_name = "COMMAND"
@@ -292,6 +297,12 @@ pub enum AutomationCommand {
     },
     #[command(visible_alias = "list", about = "List server-side automations")]
     Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Print captured output for an automation")]
+    Output {
+        target: String,
         #[arg(long)]
         json: bool,
     },
@@ -810,6 +821,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             timeout,
             retries,
             retry_delay,
+            capture_output,
             mut command,
         } => {
             if command.first().is_some_and(|arg| arg == "--") {
@@ -861,6 +873,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                     timeout_secs,
                     retries,
                     retry_delay_secs,
+                    capture_output,
                     command,
                 })
                 .await?
@@ -905,6 +918,47 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                         last,
                         automation.command.join(" ")
                     );
+                }
+            }
+        }
+        AutomationCommand::Output { target, json } => {
+            let Response::Automations(automations) =
+                client.request(Request::AutomationList).await?
+            else {
+                bail!("unexpected mux response");
+            };
+            let matches: Vec<_> = automations
+                .iter()
+                .filter(|automation| {
+                    automation.id == target
+                        || automation.name == target
+                        || automation.id.ends_with(&target)
+                })
+                .collect();
+            let automation = match matches.len() {
+                0 => bail!("automation not found: {target}"),
+                1 => matches[0],
+                _ => bail!("automation target is ambiguous: {target}"),
+            };
+            if !automation.capture_output {
+                bail!("automation was not added with --capture-output");
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "id": automation.id,
+                        "name": automation.name,
+                        "stdout": automation.last_stdout,
+                        "stderr": automation.last_stderr,
+                        "truncated": automation.last_output_truncated,
+                    }))?
+                );
+            } else {
+                print!("{}", automation.last_stdout);
+                eprint!("{}", automation.last_stderr);
+                if automation.last_output_truncated {
+                    eprintln!("[output truncated to the last 16 KiB per stream]");
                 }
             }
         }

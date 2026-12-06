@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -319,6 +319,7 @@ impl PaneHandle {
 }
 
 const MAX_AUTOMATION_PROCESSES: usize = 16;
+const AUTOMATION_OUTPUT_LIMIT: usize = 16 * 1024;
 
 enum AutomationWait {
     Exited(std::process::ExitStatus),
@@ -353,6 +354,55 @@ fn wait_automation_child(
             return Ok(AutomationWait::TimedOut);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[derive(Default)]
+struct AutomationOutputCapture {
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    truncated: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
+}
+
+impl AutomationOutputCapture {
+    fn capture_pipe(&self, mut reader: impl std::io::Read + Send + 'static, stderr: bool) {
+        self.active.fetch_add(1, Ordering::Relaxed);
+        let buffer = Arc::clone(if stderr { &self.stderr } else { &self.stdout });
+        let truncated = Arc::clone(&self.truncated);
+        let active = Arc::clone(&self.active);
+        std::thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let mut buffer = buffer.lock().unwrap();
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if buffer.len() > AUTOMATION_OUTPUT_LIMIT {
+                            let excess = buffer.len() - AUTOMATION_OUTPUT_LIMIT;
+                            buffer.drain(..excess);
+                            truncated.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            active.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    fn finish(&self) -> (String, String, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        while self.active.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let stdout = self.stdout.lock().unwrap().clone();
+        let stderr = self.stderr.lock().unwrap().clone();
+        (
+            String::from_utf8_lossy(&stdout).into_owned(),
+            String::from_utf8_lossy(&stderr).into_owned(),
+            self.truncated.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -479,6 +529,11 @@ impl ServerState {
 
     fn persist_automations(&self) {
         let mut automations: Vec<_> = self.automations.read().unwrap().values().cloned().collect();
+        for automation in &mut automations {
+            automation.last_stdout.clear();
+            automation.last_stderr.clear();
+            automation.last_output_truncated = false;
+        }
         automations.sort_by(|left, right| left.id.cmp(&right.id));
         let path = automations_file(&self.root);
         let tmp = self.root.join("automations.json.tmp");
@@ -581,6 +636,9 @@ impl ServerState {
             } else if let Some(stored) = stored_automations.get_mut(&automation.id) {
                 stored.runs += 1;
                 automation.runs = stored.runs;
+                stored.last_stdout.clear();
+                stored.last_stderr.clear();
+                stored.last_output_truncated = false;
             }
         }
         if removed_once {
@@ -615,6 +673,13 @@ impl ServerState {
                 use std::os::unix::process::CommandExt as _;
                 command.process_group(0);
             }
+            if automation.capture_output {
+                command.stdout(std::process::Stdio::piped());
+                command.stderr(std::process::Stdio::piped());
+            }
+            let output_capture = automation
+                .capture_output
+                .then(AutomationOutputCapture::default);
             command.env("HL_MUX_EVENT_JSON", event_json);
             command.env("HL_MUX_EVENT_KIND", event_kind);
             command.env("HL_MUX_AUTOMATION_ID", &automation_id);
@@ -630,9 +695,20 @@ impl ServerState {
             let mut attempts = 0;
             let result = loop {
                 attempts += 1;
-                let result = command
-                    .spawn()
-                    .and_then(|mut child| wait_automation_child(&mut child, timeout));
+                let result = match command.spawn() {
+                    Ok(mut child) => {
+                        if let Some(capture) = &output_capture {
+                            if let Some(stdout) = child.stdout.take() {
+                                capture.capture_pipe(stdout, false);
+                            }
+                            if let Some(stderr) = child.stderr.take() {
+                                capture.capture_pipe(stderr, true);
+                            }
+                        }
+                        wait_automation_child(&mut child, timeout)
+                    }
+                    Err(error) => Err(error),
+                };
                 let failed = match &result {
                     Ok(AutomationWait::Exited(status)) => !status.success(),
                     Ok(AutomationWait::TimedOut) | Err(_) => true,
@@ -646,6 +722,12 @@ impl ServerState {
             };
             if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
                 stored.last_attempts = attempts;
+                if let Some(capture) = &output_capture {
+                    let (stdout, stderr, truncated) = capture.finish();
+                    stored.last_stdout = stdout;
+                    stored.last_stderr = stderr;
+                    stored.last_output_truncated = truncated;
+                }
                 match result {
                     Ok(AutomationWait::Exited(status)) => {
                         stored.last_exit_status = status.code();
@@ -921,6 +1003,7 @@ async fn handle_request(
             timeout_secs,
             retries,
             retry_delay_secs,
+            capture_output,
             command,
         } => {
             if name.trim().is_empty() {
@@ -954,11 +1037,15 @@ async fn handle_request(
                 timeout_secs,
                 retries,
                 retry_delay_secs,
+                capture_output,
                 command,
                 runs: 0,
                 last_attempts: 0,
                 last_exit_status: None,
                 last_error: None,
+                last_stdout: String::new(),
+                last_stderr: String::new(),
+                last_output_truncated: false,
             };
             if let Some(seconds) = every_secs {
                 state.automation_schedule.lock().unwrap().insert(

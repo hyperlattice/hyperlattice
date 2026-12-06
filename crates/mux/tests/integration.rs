@@ -225,6 +225,7 @@ async fn server_automation_runs_for_matching_events() {
             timeout_secs: None,
             retries: 0,
             retry_delay_secs: None,
+            capture_output: false,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -306,6 +307,7 @@ async fn automations_survive_server_restart() {
             timeout_secs: None,
             retries: 0,
             retry_delay_secs: None,
+            capture_output: false,
             command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
         })
         .await
@@ -357,6 +359,7 @@ async fn scheduled_automation_runs_without_an_event() {
             timeout_secs: None,
             retries: 0,
             retry_delay_secs: None,
+            capture_output: false,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -420,6 +423,7 @@ async fn automation_can_be_triggered_manually() {
             timeout_secs: None,
             retries: 0,
             retry_delay_secs: None,
+            capture_output: false,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -456,6 +460,7 @@ async fn no_overlap_automation_skips_concurrent_runs() {
             timeout_secs: None,
             retries: 0,
             retry_delay_secs: None,
+            capture_output: false,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -487,6 +492,7 @@ async fn automation_timeout_stops_runaway_command() {
             timeout_secs: Some(1),
             retries: 0,
             retry_delay_secs: None,
+            capture_output: false,
             command: vec!["sleep".into(), "30".into()],
         })
         .await
@@ -541,6 +547,7 @@ async fn automation_timeout_kills_process_group_children() {
             timeout_secs: Some(1),
             retries: 0,
             retry_delay_secs: None,
+            capture_output: false,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -609,6 +616,7 @@ async fn automation_retries_failed_commands() {
             timeout_secs: None,
             retries: 2,
             retry_delay_secs: Some(0),
+            capture_output: false,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -642,6 +650,114 @@ async fn automation_retries_failed_commands() {
         assert!(
             Instant::now() < deadline,
             "automation did not retry successfully: {automation:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn automation_captures_stdout_and_stderr() {
+    let (_temp, client) = server_client().await;
+    client
+        .request(Request::AutomationAdd {
+            name: "capture".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: true,
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf stdout; printf stderr >&2".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["capture".into()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected automation list response");
+        };
+        let automation = automations
+            .iter()
+            .find(|automation| automation.name == "capture")
+            .expect("capture automation");
+        if automation.last_exit_status == Some(0) {
+            assert_eq!(automation.last_stdout, "stdout");
+            assert_eq!(automation.last_stderr, "stderr");
+            assert!(!automation.last_output_truncated);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation did not capture output: {automation:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn automation_output_is_bounded_to_the_tail() {
+    let (_temp, client) = server_client().await;
+    client
+        .request(Request::AutomationAdd {
+            name: "capture-large".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: true,
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "yes x | head -c 20000".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["capture-large".into()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected automation list response");
+        };
+        let automation = automations
+            .iter()
+            .find(|automation| automation.name == "capture-large")
+            .expect("capture-large automation");
+        if automation.last_exit_status == Some(0) {
+            assert_eq!(automation.last_stdout.len(), 16 * 1024);
+            assert!(automation.last_stdout.ends_with("x\n"));
+            assert!(automation.last_output_truncated);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation did not bound output: {automation:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
