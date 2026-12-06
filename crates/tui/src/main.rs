@@ -316,6 +316,31 @@ enum ClipboardCommand {
         #[arg(long, default_value_t = 0, help = "Keep this many newest entries")]
         keep: usize,
     },
+    #[command(about = "Send a clipboard history entry to another machine over SSH")]
+    Send {
+        destination: String,
+        #[arg(long, help = "1-based entry number, newest first")]
+        index: Option<usize>,
+        #[arg(long, help = "Send the newest entry containing this text")]
+        search: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+    #[command(about = "Receive the newest clipboard entry from another machine over SSH")]
+    Receive {
+        destination: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Record history without writing the local system clipboard"
+        )]
+        no_system: bool,
+    },
     #[command(about = "Record system clipboard text as it changes")]
     Watch {
         #[arg(long, default_value_t = 500, help = "Polling interval in milliseconds")]
@@ -2171,6 +2196,48 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             let count = clipboard::clear_history(&data, keep)
                 .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
             println!("Cleared {count} clipboard history entries.");
+        }
+        ClipboardCommand::Send {
+            destination,
+            index,
+            search,
+            port,
+            identity,
+        } => {
+            if index == Some(0) {
+                bail!("--index must be at least 1");
+            }
+            let entries = clipboard_entries(&data);
+            let entry = if let Some(search) = &search {
+                let needle = search.to_lowercase();
+                entries
+                    .iter()
+                    .find(|entry| entry.text.to_lowercase().contains(&needle))
+                    .ok_or_else(|| eyre!("no clipboard history entry matches {search:?}"))
+            } else {
+                let index = index.unwrap_or(1);
+                entries
+                    .get(index - 1)
+                    .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
+            }?;
+            clipboard::send_text_ssh(&destination, port, identity.as_deref(), &entry.text)
+                .map_err(|error| eyre!("could not send clipboard text: {error}"))?;
+            println!("Sent clipboard entry {} to {destination}", entry.id);
+        }
+        ClipboardCommand::Receive {
+            destination,
+            port,
+            identity,
+            no_system,
+        } => {
+            let text = clipboard::receive_text_ssh(&destination, port, identity.as_deref())
+                .map_err(|error| eyre!("could not receive clipboard text: {error}"))?;
+            clipboard::record_text(&data, &text)
+                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+            if !no_system && let Err(error) = clipboard::copy_text(&text) {
+                eprintln!("warning: system clipboard unavailable: {error}");
+            }
+            println!("Received clipboard text from {destination}");
         }
         ClipboardCommand::Watch {
             interval_ms,

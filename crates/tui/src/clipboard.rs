@@ -4,6 +4,9 @@ use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const SSH: &str = "ssh";
 
 pub const HISTORY_LIMIT: usize = 200;
 pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
@@ -197,6 +200,92 @@ pub fn watch_system_text(
             return Ok(report);
         }
         std::thread::sleep(interval);
+    }
+}
+
+fn remote_hyperlattice_command(arguments: &str) -> String {
+    format!(
+        "if test -x \"$HOME/.local/bin/hyperlattice\"; then \"$HOME/.local/bin/hyperlattice\" {arguments}; else hyperlattice {arguments}; fi"
+    )
+}
+
+fn ssh_clipboard_command(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+    remote_command: &str,
+) -> Result<Command, String> {
+    if destination.trim().is_empty() {
+        return Err("ssh destination cannot be empty".to_owned());
+    }
+    let mut command = Command::new(SSH);
+    command.arg("-o").arg("BatchMode=yes");
+    if let Some(port) = port {
+        command.arg("-p").arg(port.to_string());
+    }
+    if let Some(identity) = identity {
+        command.arg("-i").arg(identity);
+    }
+    command.arg(destination).arg(remote_command);
+    Ok(command)
+}
+
+pub fn send_text_ssh(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+    text: &str,
+) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("clipboard text cannot be empty".to_owned());
+    }
+    let mut command = ssh_clipboard_command(
+        destination,
+        port,
+        identity,
+        &remote_hyperlattice_command("clipboard copy --no-system"),
+    )?;
+    command.stdin(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    child
+        .stdin
+        .as_mut()
+        .ok_or_else(|| "could not open ssh input".to_owned())?
+        .write_all(text.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "remote clipboard copy failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+pub fn receive_text_ssh(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+) -> Result<String, String> {
+    let mut command =
+        ssh_clipboard_command(destination, port, identity, "hyperlattice clipboard paste")?;
+    let output = command.output().map_err(|error| error.to_string())?;
+    if output.status.success() {
+        let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+        if text.is_empty() {
+            Err("remote clipboard history is empty".to_owned())
+        } else {
+            Ok(text)
+        }
+    } else {
+        Err(format!(
+            "remote clipboard paste failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
     }
 }
 
