@@ -534,6 +534,68 @@ when = "failure"
 }
 
 #[test]
+fn agent_steps_can_continue_a_session_created_by_an_earlier_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("stateful.toml");
+    let existing = "00000000-0000-0000-0000-000000000c04";
+    std::fs::write(
+        &spec,
+        format!(
+            r##"
+name = "stateful"
+[[step]]
+name = "select"
+command = "printf {existing}"
+[[step]]
+name = "continue"
+prompt = "continue the investigation"
+session = "{{{{steps.select.stdout_tail}}}}"
+"##
+        ),
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "stdout: {}
+stderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let events = json_lines(&run);
+    let steps: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "step_finished")
+        .collect();
+    assert_eq!(steps.len(), 2, "{events:?}");
+    assert_eq!(steps[1]["step"]["session"], existing);
+}
+#[test]
+fn shell_steps_cannot_declare_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("invalid-session.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "invalid-session"
+[[step]]
+name = "shell"
+command = "true"
+session = "00000000-0000-0000-0000-000000000000"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["validate", spec.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("cannot use session with a shell command")
+    );
+}
+
+#[test]
 fn run_can_write_the_report_to_a_requested_path() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("report.toml");

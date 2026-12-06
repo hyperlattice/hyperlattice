@@ -43,6 +43,7 @@ pub struct Step {
     pub name: String,
     pub command: Option<String>,
     pub prompt: Option<String>,
+    pub session: Option<String>,
     #[serde(default)]
     pub when: When,
     pub cwd: Option<PathBuf>,
@@ -153,6 +154,14 @@ pub fn validate(automation: &Automation) -> Result<()> {
             && prompt.trim().is_empty()
         {
             bail!("step {} has an empty prompt", step.name);
+        }
+        if step.command.is_some() && step.session.is_some() {
+            bail!("step {} cannot use session with a shell command", step.name);
+        }
+        if let Some(session) = &step.session
+            && session.trim().is_empty()
+        {
+            bail!("step {} has an empty session", step.name);
         }
         if let Some(permission) = &step.permission {
             validate_permission(permission)?;
@@ -495,9 +504,12 @@ async fn execute_step_once(
                 .arg(&runner.data)
                 .arg("exec")
                 .arg(prompt)
-                .arg("--cwd")
-                .arg(&cwd)
                 .arg("--json");
+            if let Some(session) = &step.session {
+                command.arg("--session").arg(session);
+            } else {
+                command.arg("--cwd").arg(&cwd);
+            }
             if let Some(account) = merged.account {
                 command.arg("--account").arg(account);
             }
@@ -664,6 +676,7 @@ fn render_runtime_step(step: &Step, variables: &[(String, String)]) -> Result<St
     let mut step = step.clone();
     render_optional(&mut step.command, variables)?;
     render_optional(&mut step.prompt, variables)?;
+    render_optional(&mut step.session, variables)?;
     Ok(step)
 }
 
