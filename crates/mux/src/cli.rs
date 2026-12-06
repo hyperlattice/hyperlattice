@@ -146,6 +146,11 @@ pub enum MuxCommand {
         #[arg(long, help = "Target pane size as a percentage of its split")]
         ratio: Option<u8>,
     },
+    #[command(about = "Share bytes through the multiplexor clipboard")]
+    Clipboard {
+        #[command(subcommand)]
+        command: ClipboardCommand,
+    },
     #[command(about = "Manage multiplexor windows")]
     Window {
         #[command(subcommand)]
@@ -243,6 +248,26 @@ impl From<CliCaptureFormat> for CaptureFormat {
             CliCaptureFormat::Vt => Self::Vt,
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClipboardCommand {
+    #[command(about = "Copy text, or standard input when text is omitted")]
+    Copy {
+        text: Option<String>,
+        #[arg(long, short, default_value = "c")]
+        selection: String,
+    },
+    #[command(about = "Write shared clipboard bytes to standard output")]
+    Paste {
+        #[arg(long, short, default_value = "c")]
+        selection: String,
+    },
+    #[command(about = "Clear a shared clipboard selection")]
+    Clear {
+        #[arg(long, short, default_value = "c")]
+        selection: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -592,6 +617,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     .await?;
             }
         }
+        MuxCommand::Clipboard { command } => clipboard_command(&client, command).await?,
         MuxCommand::Window { command } => window_command(&client, command).await?,
         MuxCommand::Pane { command } => pane_command(&client, command).await?,
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
@@ -739,6 +765,46 @@ fn parse_duration_ms(value: &str) -> Result<u64> {
         (value, 1_000)
     };
     Ok(number.parse::<u64>()? * scale)
+}
+
+async fn clipboard_command(client: &Arc<MuxClient>, command: ClipboardCommand) -> Result<()> {
+    match command {
+        ClipboardCommand::Copy { text, selection } => {
+            let bytes = match text {
+                Some(text) => text.into_bytes(),
+                None => {
+                    let mut bytes = Vec::new();
+                    std::io::stdin().read_to_end(&mut bytes)?;
+                    bytes
+                }
+            };
+            client
+                .request(Request::ClipboardSet {
+                    selection,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
+                .await?;
+        }
+        ClipboardCommand::Paste { selection } => {
+            let Response::Clipboard(clipboard) =
+                client.request(Request::ClipboardGet { selection }).await?
+            else {
+                bail!("unexpected mux response");
+            };
+            let bytes = base64::engine::general_purpose::STANDARD.decode(clipboard.bytes_base64)?;
+            std::io::stdout().write_all(&bytes)?;
+            std::io::stdout().flush()?;
+        }
+        ClipboardCommand::Clear { selection } => {
+            client
+                .request(Request::ClipboardSet {
+                    selection,
+                    data_base64: String::new(),
+                })
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Result<()> {

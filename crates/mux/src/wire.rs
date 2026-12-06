@@ -158,6 +158,13 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    ClipboardSet {
+        selection: String,
+        data_base64: String,
+    },
+    ClipboardGet {
+        selection: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,6 +214,13 @@ pub struct CaptureResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardResult {
+    pub selection: String,
+    pub bytes_base64: String,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     pub pid: u32,
@@ -244,6 +258,7 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
     Capture(CaptureResult),
+    Clipboard(ClipboardResult),
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,

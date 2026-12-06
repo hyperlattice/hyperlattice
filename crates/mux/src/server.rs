@@ -175,11 +175,36 @@ struct Window {
     zoomed: Option<PaneId>,
 }
 
-#[derive(Default)]
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+type ClipboardSelections = Arc<RwLock<HashMap<String, Vec<u8>>>>;
+
 struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    clipboard: ClipboardSelections,
+    clipboard_changes: Vec<(String, usize)>,
+}
+
+impl PaneCallbacks {
+    fn new(clipboard: ClipboardSelections) -> Self {
+        Self {
+            replies: Vec::new(),
+            title: None,
+            resize: None,
+            clipboard,
+            clipboard_changes: Vec::new(),
+        }
+    }
+
+    fn selection_name(ty: &[u8]) -> String {
+        if ty.is_empty() {
+            "c".into()
+        } else {
+            String::from_utf8_lossy(ty).into_owned()
+        }
+    }
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -210,6 +235,35 @@ impl vt100::Callbacks for PaneCallbacks {
 
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        let selection = Self::selection_name(ty);
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            return;
+        };
+        if bytes.len() > MAX_CLIPBOARD_BYTES {
+            return;
+        }
+        let mut clipboard = self.clipboard.write().unwrap();
+        if bytes.is_empty() {
+            clipboard.remove(&selection);
+        } else {
+            clipboard.insert(selection.clone(), bytes);
+        }
+        let len = clipboard.get(&selection).map_or(0, Vec::len);
+        drop(clipboard);
+        self.clipboard_changes.push((selection, len));
+    }
+
+    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8]) {
+        let selection = Self::selection_name(ty);
+        let clipboard = self.clipboard.read().unwrap();
+        let encoded = clipboard.get(&selection).map_or_else(String::new, |bytes| {
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        });
+        self.replies
+            .extend_from_slice(format!("\x1b]52;{selection};{encoded}\x07").as_bytes());
     }
 }
 
@@ -312,6 +366,7 @@ struct Inner {
 
 pub struct ServerState {
     inner: RwLock<Inner>,
+    clipboard: ClipboardSelections,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     endpoint: String,
@@ -334,6 +389,7 @@ impl ServerState {
                 panes: HashMap::new(),
                 tombstones: HashMap::new(),
             }),
+            clipboard: Arc::new(RwLock::new(HashMap::new())),
             events,
             shutdown: Arc::new(Notify::new()),
             endpoint,
@@ -605,7 +661,53 @@ async fn handle_request(
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
         }
+        Request::ClipboardSet {
+            selection,
+            data_base64,
+        } => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
+            set_clipboard(&state, &selection, bytes, None, None)?;
+            Ok(Response::Done)
+        }
+        Request::ClipboardGet { selection } => {
+            let clipboard = state.clipboard.read().unwrap();
+            let bytes = clipboard.get(&selection).cloned().unwrap_or_default();
+            Ok(Response::Clipboard(crate::wire::ClipboardResult {
+                selection,
+                bytes: bytes.len(),
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            }))
+        }
     }
+}
+
+fn set_clipboard(
+    state: &Arc<ServerState>,
+    selection: &str,
+    bytes: Vec<u8>,
+    session: Option<&SessionId>,
+    pane: Option<&PaneId>,
+) -> Result<usize> {
+    if bytes.len() > MAX_CLIPBOARD_BYTES {
+        bail!("clipboard payload exceeds {MAX_CLIPBOARD_BYTES} bytes");
+    }
+    let len = bytes.len();
+    {
+        let mut clipboard = state.clipboard.write().unwrap();
+        if bytes.is_empty() {
+            clipboard.remove(selection);
+        } else {
+            clipboard.insert(selection.to_owned(), bytes);
+        }
+    }
+    state.event_for(
+        "clipboard_changed",
+        session,
+        None,
+        pane,
+        serde_json::json!({"selection": selection, "bytes": len}),
+    );
+    Ok(len)
 }
 
 fn spawn_process(
@@ -668,7 +770,7 @@ fn spawn_process(
                 rows,
                 cols,
                 state.scrollback,
-                PaneCallbacks::default(),
+                PaneCallbacks::new(Arc::clone(&state.clipboard)),
             ),
             status: PaneStatus::Running,
             rows,
@@ -695,7 +797,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title, resize, clipboard_changes) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -703,11 +805,21 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                let clipboard_changes = std::mem::take(&mut callbacks.clipboard_changes);
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                (replies, title, resize, clipboard_changes)
             };
+            for (selection, len) in clipboard_changes {
+                state_for_read.event_for(
+                    "clipboard_changed",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    serde_json::json!({"selection": selection, "bytes": len}),
+                );
+            }
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
             }

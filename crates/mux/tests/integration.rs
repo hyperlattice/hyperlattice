@@ -205,3 +205,104 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn shared_clipboard_round_trips_through_requests() {
+    let (_temp, client) = server_client().await;
+    client
+        .request(Request::ClipboardSet {
+            selection: "c".into(),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"shared across sessions",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::Clipboard(clipboard) = client
+        .request(Request::ClipboardGet {
+            selection: "c".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        clipboard.bytes_base64,
+    )
+    .unwrap();
+    assert_eq!(bytes, b"shared across sessions");
+    assert_eq!(clipboard.bytes, bytes.len());
+
+    client
+        .request(Request::ClipboardSet {
+            selection: "c".into(),
+            data_base64: String::new(),
+        })
+        .await
+        .unwrap();
+    let Response::Clipboard(clipboard) = client
+        .request(Request::ClipboardGet {
+            selection: "c".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(clipboard.bytes, 0);
+}
+
+#[tokio::test]
+async fn osc52_copy_updates_shared_clipboard() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        argv: vec![
+            "/bin/bash".into(),
+            "-lc".into(),
+            "printf '\\033]52;c;aGVsbG8td29ybGQ=\\007'".into(),
+        ],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    };
+    client
+        .request(Request::NewSession {
+            label: Some("clipboard".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Clipboard(clipboard) = client
+            .request(Request::ClipboardGet {
+                selection: "c".into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            clipboard.bytes_base64,
+        )
+        .unwrap();
+        if bytes == b"hello-world" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "OSC52 copy did not update the clipboard"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
