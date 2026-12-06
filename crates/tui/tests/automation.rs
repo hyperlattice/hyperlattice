@@ -175,6 +175,77 @@ prompt = "explain the token refresh"
 }
 
 #[test]
+fn dry_run_prints_the_rendered_plan_without_executing_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("plan.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "planned"
+[defaults]
+cwd = "{{workspace}}"
+[[step]]
+name = "write"
+command = "printf '{{target}}' > dry-run-output.txt"
+[[step]]
+name = "agent"
+prompt = "inspect {{target}}"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--dry-run",
+            "--var",
+            &format!("workspace={}", dir.path().display()),
+            "--var",
+            "target=release ready",
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        stdout.contains("plan	write	shell	printf 'release ready'"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("plan	agent	agent	inspect release ready"),
+        "{stdout}"
+    );
+    assert!(!dir.path().join("dry-run-output.txt").exists());
+    assert!(!dir.path().join("data/automation-runs").exists());
+
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+            "--var",
+            &format!("workspace={}", dir.path().display()),
+            "--var",
+            "target=release ready",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(0));
+    let events = json_lines(&run);
+    assert_eq!(events[0]["type"], "automation_plan");
+    assert_eq!(
+        events[0]["automation"]["step"][0]["command"],
+        "printf 'release ready' > dry-run-output.txt"
+    );
+}
+
+#[test]
 fn validation_rejects_conflicting_step_types() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("bad.toml");

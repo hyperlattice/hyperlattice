@@ -17,7 +17,7 @@ pub struct Runner {
     pub data: PathBuf,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Automation {
     pub name: Option<String>,
     pub every: Option<String>,
@@ -27,7 +27,7 @@ pub struct Automation {
     pub steps: Vec<Step>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct StepDefaults {
     pub cwd: Option<PathBuf>,
     pub account: Option<String>,
@@ -37,7 +37,7 @@ pub struct StepDefaults {
     pub timeout: Option<u64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Step {
     pub name: String,
     pub command: Option<String>,
@@ -549,6 +549,12 @@ pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
     run_file_with_variables(runner, path, json, &[]).await
 }
 
+pub fn plan_file(path: &Path, variables: &[(String, String)]) -> Result<(Automation, String)> {
+    let automation = render_variables(&load(path)?, variables)?;
+    let name = automation_name(&automation, path);
+    Ok((automation, name))
+}
+
 pub async fn run_file_with_variables(
     runner: &Runner,
     path: &Path,
@@ -556,8 +562,7 @@ pub async fn run_file_with_variables(
     variables: &[(String, String)],
 ) -> Result<i32> {
     let started = Instant::now();
-    let automation = render_variables(&load(path)?, variables)?;
-    let name = automation_name(&automation, path);
+    let (automation, name) = plan_file(path, variables)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     if json {
         json_event(&serde_json::json!({

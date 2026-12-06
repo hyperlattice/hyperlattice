@@ -146,10 +146,11 @@ Automations are repeatable TOML workflows that combine shell commands and agent 
 hyperlattice automation init release
 hyperlattice automation validate release
 hyperlattice automation run release --var workspace=$PWD --var channel=stable
+hyperlattice automation run release --dry-run --var workspace=$PWD
 hyperlattice automation list --json
 ```
 
-A workflow contains ordered `[[step]]` tables. Give each step exactly one `command` or `prompt`. `command` runs through the system shell; `prompt` starts an agent turn and records the structured response and session id. Steps normally run only while previous steps succeed. Set `when = "failure"` for recovery or notification steps and `when = "always"` for cleanup. `cwd`, `account`, `model`, `effort`, `permission` and `timeout` can be set once in `[defaults]` or overridden per step. Commands, prompts, working folders, and account/model/effort/permission strings can contain `{{name}}` placeholders; pass repeatable `--var name=value` options to `automation run`, and a missing value stops the workflow before any step starts. Relative `cwd` values resolve beside the automation file. Standard output, errors, step status, duration and response metadata are streamed as newline-delimited JSON with `--json`; every run also writes a detailed report under `automation-runs/` in the data directory.
+A workflow contains ordered `[[step]]` tables. Give each step exactly one `command` or `prompt`. `command` runs through the system shell; `prompt` starts an agent turn and records the structured response and session id. Steps normally run only while previous steps succeed. Set `when = "failure"` for recovery or notification steps and `when = "always"` for cleanup. `cwd`, `account`, `model`, `effort`, `permission` and `timeout` can be set once in `[defaults]` or overridden per step. Commands, prompts, working folders, and account/model/effort/permission strings can contain `{{name}}` placeholders; pass repeatable `--var name=value` options to `automation run`, and a missing value stops the workflow before any step starts. Relative `cwd` values resolve beside the automation file. Use `--dry-run` to print the fully rendered step plan without executing commands, starting agents, or writing a run report. Standard output, errors, step status, duration and response metadata are streamed as newline-delimited JSON with `--json`; every real run also writes a detailed report under `automation-runs/` in the data directory.
 
 ```toml
 name = "release"

@@ -276,6 +276,8 @@ enum AutomationCommand {
         json: bool,
         #[arg(long = "var", help = "Set an automation variable as name=value")]
         var: Vec<String>,
+        #[arg(long, help = "Print the rendered plan without running steps")]
+        dry_run: bool,
     },
     #[command(about = "Validate an automation file or installed automation name")]
     Validate { automation: String },
@@ -377,12 +379,40 @@ async fn run_cli(args: Args) -> Result<()> {
                     automation: name,
                     json,
                     var,
+                    dry_run,
                 } => {
                     let path = automation::automation_path(&paths.config, &name)?;
                     let variables = var
                         .iter()
                         .map(|value| automation::parse_variable(value))
                         .collect::<Result<Vec<_>>>()?;
+                    if dry_run {
+                        let (spec, name) = automation::plan_file(&path, &variables)?;
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&serde_json::json!({
+                                    "type": "automation_plan",
+                                    "name": name,
+                                    "path": path,
+                                    "automation": spec,
+                                }))?
+                            );
+                        } else {
+                            println!("automation	{name}");
+                            for step in &spec.steps {
+                                let kind = if step.command.is_some() {
+                                    "shell"
+                                } else {
+                                    "agent"
+                                };
+                                let action =
+                                    step.command.as_ref().or(step.prompt.as_ref()).unwrap();
+                                println!("plan	{}	{kind}	{action}", step.name);
+                            }
+                        }
+                        return Ok(());
+                    }
                     let code =
                         automation::run_file_with_variables(&runner, &path, json, &variables)
                             .await?;
