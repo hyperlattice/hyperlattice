@@ -573,3 +573,77 @@ async fn automations_survive_server_restart() {
                 && automation.command.ends_with(&[":".into()]))
     );
 }
+
+async fn capture_contains(client: &MuxClient, session: &str, pane: &str, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_owned()),
+                session: Some(session.to_owned()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains(needle) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "capture did not contain {needle}: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn broadcast_inputs_to_running_panes_across_sessions() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    let mut targets = Vec::new();
+    for index in 0..2 {
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(format!("broadcast-{index}")),
+                window_label: None,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        targets.push((
+            created.session_id.to_string(),
+            created.pane_ids[0].to_string(),
+        ));
+    }
+
+    hl_mux::cli::run_mux(
+        root,
+        hl_mux::cli::MuxCommand::Broadcast {
+            text: Some("echo broadcast-integration-ok".into()),
+            session: None,
+            all: true,
+            no_enter: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    for (session, pane) in targets {
+        capture_contains(&client, &session, &pane, "broadcast-integration-ok").await;
+    }
+}
