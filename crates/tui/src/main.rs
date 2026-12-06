@@ -298,6 +298,8 @@ enum RemoteCommand {
         local: PathBuf,
         #[arg(long, help = "Delete remote files missing locally")]
         delete: bool,
+        #[arg(long, help = "Additional rsync exclude pattern")]
+        exclude: Vec<String>,
     },
     #[command(about = "Copy a local file or folder into an SSH workspace")]
     Push {
@@ -338,6 +340,8 @@ enum RemoteCommand {
         sync: bool,
         #[arg(long, help = "Delete remote files missing locally when syncing")]
         delete: bool,
+        #[arg(long, help = "Additional rsync exclude pattern when syncing")]
+        exclude: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -475,9 +479,10 @@ async fn run_cli(args: Args) -> Result<()> {
                     name,
                     local,
                     delete,
+                    exclude,
                 } => {
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::sync(&item, &local, delete)?;
+                    let code = remote::sync(&item, &local, delete, &exclude)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::Push {
@@ -531,10 +536,11 @@ async fn run_cli(args: Args) -> Result<()> {
                     local,
                     sync,
                     delete,
+                    exclude,
                     command,
                 } => {
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::run(&item, Some(&local), sync, delete, &command)?;
+                    let code = remote::run(&item, Some(&local), sync, delete, &exclude, &command)?;
                     std::process::exit(code);
                 }
             }

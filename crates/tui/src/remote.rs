@@ -153,7 +153,7 @@ fn run_status(command: &mut Command, what: &str) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-pub fn sync(remote: &Remote, local: &Path, delete: bool) -> Result<i32> {
+pub fn sync(remote: &Remote, local: &Path, delete: bool, excludes: &[String]) -> Result<i32> {
     if !local.is_dir() {
         bail!("local workspace {} is not a folder", local.display());
     }
@@ -177,6 +177,12 @@ pub fn sync(remote: &Remote, local: &Path, delete: bool) -> Result<i32> {
         .arg(".venv/")
         .arg("--exclude")
         .arg(".hyperlattice/");
+    for exclude in excludes {
+        if exclude.trim().is_empty() {
+            bail!("sync exclude patterns cannot be empty");
+        }
+        command.arg("--exclude").arg(exclude);
+    }
     if delete {
         command.arg("--delete");
     }
@@ -331,6 +337,7 @@ pub fn run(
     local: Option<&Path>,
     sync_first: bool,
     delete: bool,
+    excludes: &[String],
     args: &[String],
 ) -> Result<i32> {
     if args.is_empty() {
@@ -338,7 +345,7 @@ pub fn run(
     }
     if sync_first {
         let local = local.ok_or_else(|| eyre::eyre!("--sync needs a local workspace path"))?;
-        let code = sync(remote, local, delete)?;
+        let code = sync(remote, local, delete, excludes)?;
         if code != 0 {
             return Ok(code);
         }
