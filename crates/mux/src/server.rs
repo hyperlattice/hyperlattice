@@ -1821,6 +1821,7 @@ pub async fn render_attached(
         if outgoing.is_closed() {
             break;
         }
+        let mut pending = false;
         if let Some(version) = snapshot_version(&state, &session_id) {
             if last != Some(version) {
                 let changed = last_seen != Some(version);
@@ -1857,6 +1858,7 @@ pub async fn render_attached(
                     }
                     last_frame_at = std::time::Instant::now();
                 }
+                pending = last != Some(version);
             }
         } else {
             break;
@@ -1875,7 +1877,7 @@ pub async fn render_attached(
                     sleep.await;
                 }
             }
-        } else if dirty_events.changed().await.is_err() {
+        } else if !pending && dirty_events.changed().await.is_err() {
             break;
         }
     }
