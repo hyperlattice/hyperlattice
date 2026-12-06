@@ -742,12 +742,15 @@ async fn run_cli(args: Args) -> Result<()> {
                             }
                             out.write_all(b"\n")?;
                         } else {
-                            writeln!(out, "name\t{name}")?;
+                            if all {
+                                writeln!(out, "name\t{name}")?;
+                            }
                             writeln!(out, "local-ssh\t{}", report.local_ssh)?;
                             writeln!(out, "local-rsync\t{}", report.local_rsync)?;
                             writeln!(out, "connect\t{}", report.connect)?;
                             writeln!(out, "workspace\t{}", report.workspace)?;
                             writeln!(out, "remote-rsync\t{}", report.remote_rsync)?;
+                            writeln!(out, "remote-hyperlattice\t{}", report.remote_hyperlattice)?;
                         }
                     }
                     out.flush()?;
