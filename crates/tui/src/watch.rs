@@ -51,7 +51,10 @@ fn relevant_event(
         return false;
     }
     if let Some(target) = target_file {
-        return event.paths.iter().any(|path| path == target);
+        return event
+            .paths
+            .iter()
+            .any(|path| path == target && !ignored_path(path, root, ignore));
     }
     event.paths.iter().any(|path| {
         !generated_path(path, root, include_generated) && !ignored_path(path, root, ignore)
@@ -368,6 +371,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(changed, vec![source.canonicalize().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn ignore_patterns_apply_to_single_file_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watched.txt");
+        std::fs::write(&file, "one").unwrap();
+        let mut watcher = FsWatcher::watch(&file, false, &["**/watched.txt".into()]).unwrap();
+        std::fs::write(&file, "two").unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(150),
+            watcher.wait_for_change(Duration::from_millis(20)),
+        )
+        .await;
+        assert!(result.is_err());
     }
 
     #[test]
