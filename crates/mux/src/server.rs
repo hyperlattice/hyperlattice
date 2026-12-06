@@ -1824,7 +1824,13 @@ fn subscribe_events(
     outgoing: mpsc::Sender<Frame>,
 ) -> Result<()> {
     let session_filter = session
-        .map(|target| resolve_event_session(&state, &target))
+        .map(|target| {
+            if matches!(replay, EventReplay::Disabled) {
+                resolve_session(&state, Some(&target))
+            } else {
+                resolve_event_session(&state, &target)
+            }
+        })
         .transpose()?;
     let (mut events, replayed) = {
         let recent = state.recent_events.lock().unwrap();

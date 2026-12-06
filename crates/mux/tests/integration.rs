@@ -256,6 +256,12 @@ async fn event_subscription_replays_closed_session_events() {
         })
         .await
         .unwrap();
+    assert!(
+        client
+            .subscribe_events(Some(created.session_id.to_string()), false, false, None)
+            .await
+            .is_err()
+    );
     let mut events = client
         .subscribe_events(Some(created.session_id.to_string()), false, true, None)
         .await
