@@ -560,6 +560,17 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_blank_rows_does_not_evict_scrollback() {
+        let mut parser = vt100::Parser::new(3, 8, 2);
+        parser.process(b"old\r\na\r\nb\r\nc");
+        assert!(capture_text(parser.screen(), false, false).contains("old"));
+        parser.process(b"\x1b[2J\x1b[H");
+        parser.screen_mut().set_size(1, 8);
+        let text = capture_text(parser.screen(), false, false);
+        assert!(text.contains("old"), "{text:?}");
+    }
+
+    #[test]
     fn capture_preserves_scrollback() {
         let mut parser = vt100::Parser::new(3, 8, 10);
         parser.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");

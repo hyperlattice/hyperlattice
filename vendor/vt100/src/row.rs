@@ -354,6 +354,13 @@ impl Row {
         }
     }
 
+
+    pub(crate) fn is_blank(&self) -> bool {
+        self.cells().all(|cell| {
+            !cell.has_contents() && *cell.attrs() == crate::attrs::Attrs::empty()
+        })
+    }
+
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
         if attrs == crate::attrs::Attrs::default() {
             if matches!(self.storage, RowStorage::StyledPlain { .. }) {

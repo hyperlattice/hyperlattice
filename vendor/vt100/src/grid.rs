@@ -86,7 +86,7 @@ impl Grid {
                 break;
             };
             removed_rows += 1;
-            if self.scrollback_len > 0 {
+            if self.scrollback_len > 0 && !archived.is_blank() {
                 self.push_compressed_scrollback(archived);
             }
         }
