@@ -119,6 +119,10 @@ pub enum Request {
         trim: bool,
         unwrap: bool,
     },
+    SwapPanes {
+        first: String,
+        second: String,
+    },
     ResizePane {
         pane: String,
         session: Option<String>,

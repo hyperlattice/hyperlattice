@@ -68,6 +68,8 @@ pub enum MuxCommand {
         #[arg(long, short)]
         window: Option<String>,
     },
+    #[command(about = "Swap the positions of two panes")]
+    Swap { first: String, second: String },
     #[command(about = "Send key presses to a multiplexor pane")]
     SendKey {
         keys: Vec<String>,
@@ -455,6 +457,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 }
             };
             input(&client, block, session, &bytes).await?;
+        }
+        MuxCommand::Swap { first, second } => {
+            client.request(Request::SwapPanes { first, second }).await?;
         }
         MuxCommand::SendKey {
             keys,

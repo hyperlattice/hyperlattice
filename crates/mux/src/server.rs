@@ -542,6 +542,10 @@ async fn handle_request(
             trim,
             unwrap,
         } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        Request::SwapPanes { first, second } => {
+            swap_panes(&state, &first, &second)?;
+            Ok(Response::Done)
+        }
         Request::ResizePane {
             pane,
             session,
@@ -1001,6 +1005,77 @@ fn resolve_pane(
         1 => Ok(matches[0].clone()),
         _ => Err(eyre!("pane target is ambiguous: {target}")),
     }
+}
+
+fn swap_layout_panes(layout: &mut Layout, first: &PaneId, second: &PaneId) -> usize {
+    match layout {
+        Layout::Pane(id) if id == first => {
+            *id = second.clone();
+            1
+        }
+        Layout::Pane(id) if id == second => {
+            *id = first.clone();
+            1
+        }
+        Layout::Pane(_) => 0,
+        Layout::Split {
+            first: a,
+            second: b,
+            ..
+        } => swap_layout_panes(a, first, second) + swap_layout_panes(b, first, second),
+    }
+}
+
+fn swap_panes(state: &Arc<ServerState>, first_target: &str, second_target: &str) -> Result<()> {
+    if first_target == second_target {
+        bail!("choose two different panes to swap");
+    }
+    let first = resolve_pane(state, Some(first_target), None)?;
+    let second = resolve_pane(state, Some(second_target), None)?;
+    if first.id == second.id {
+        bail!("choose two different panes to swap");
+    }
+    if first.session != second.session {
+        bail!("choose panes in the same session");
+    }
+    let mut affected = Vec::new();
+    {
+        let mut inner = state.inner.write().unwrap();
+        for id in [&first.id, &second.id] {
+            if !inner.sessions.values().any(|session| {
+                session
+                    .windows
+                    .iter()
+                    .any(|window| window.layout.contains(id))
+            }) {
+                bail!("pane {id} is not present in a window layout");
+            }
+        }
+        for (session_id, session) in &mut inner.sessions {
+            let mut dirty = false;
+            for window in &mut session.windows {
+                if window.layout.contains(&first.id) || window.layout.contains(&second.id) {
+                    swap_layout_panes(&mut window.layout, &first.id, &second.id);
+                    affected.push((session_id.clone(), window.id.clone()));
+                    dirty = true;
+                }
+            }
+            if dirty {
+                session.revision += 1;
+            }
+        }
+    }
+    for (session, window) in affected {
+        resize_window_panes(state, &session, &window);
+    }
+    state.event_for(
+        "panes_swapped",
+        Some(&first.session),
+        None,
+        Some(&first.id),
+        serde_json::json!({"first": first.id, "second": second.id}),
+    );
+    Ok(())
 }
 
 fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {
