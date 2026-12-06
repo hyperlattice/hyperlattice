@@ -1420,6 +1420,7 @@ fn logical_line_matches(
     limit: usize,
 ) -> Vec<(usize, String)> {
     let (_, cols) = screen.size();
+    let folded_pattern = (!case_sensitive).then(|| caseless::default_case_fold_str(pattern));
     let mut matches = Vec::new();
     let mut logical = String::new();
     let mut logical_index = 0_usize;
@@ -1434,7 +1435,7 @@ fn logical_line_matches(
         let found = if case_sensitive {
             logical.contains(pattern)
         } else {
-            contains_case_insensitive(&logical, pattern)
+            contains_case_insensitive(&logical, pattern, folded_pattern.as_deref().unwrap())
         };
         if found {
             matches.push((logical_index + 1, logical.trim_end().to_owned()));
@@ -1448,7 +1449,7 @@ fn logical_line_matches(
     matches
 }
 
-fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+fn contains_case_insensitive(haystack: &str, needle: &str, folded_needle: &str) -> bool {
     if haystack.is_ascii() && needle.is_ascii() {
         let needle = needle.as_bytes();
         if needle.is_empty() {
@@ -1470,7 +1471,7 @@ fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
         }
         false
     } else {
-        haystack.to_lowercase().contains(&needle.to_lowercase())
+        caseless::default_case_fold_str(haystack).contains(folded_needle)
     }
 }
 
@@ -2049,4 +2050,15 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_case_insensitive;
+
+    #[test]
+    fn caseless_search_matches_greek_sigma_forms() {
+        assert!(contains_case_insensitive("ΚΟΣΜΟΣ", "κοσμοσ", "κοσμοσ"));
+        assert!(contains_case_insensitive("straße", "STRASSE", "strasse"));
+    }
 }

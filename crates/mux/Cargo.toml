@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 base64.workspace = true
 bytes = "1"
+caseless.workspace = true
 chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true
