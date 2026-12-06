@@ -28,7 +28,6 @@ const OWNERS_FILE: &str = "session-owners.toml";
 const CLEARED_DIR: &str = "cleared-native";
 const OPTIONS_FILE: &str = "agent-options.json";
 const ARCHIVED_FILE: &str = "archived-sessions.json";
-const ARCHIVED_LOCK_FILE: &str = "archived-sessions.lock";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
 
@@ -65,12 +64,7 @@ fn load_options(data: &Path, capabilities: &mut HashMap<AccountId, Capabilities>
 
 fn lock_archived(data: &Path) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(data)?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(data.join(ARCHIVED_LOCK_FILE))?;
+    let file = std::fs::File::open(data)?;
     rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
         .map_err(std::io::Error::from)?;
     Ok(file)
