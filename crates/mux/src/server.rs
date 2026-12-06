@@ -2313,10 +2313,23 @@ fn build_snapshot(
     state: &Arc<ServerState>,
     session_id: &SessionId,
 ) -> Option<(SnapshotVersion, Snapshot)> {
-    let (revision, window_id, session_label, window_label, layout, focused, zoomed, area) = {
+    let (revision, window_id, session_label, window_label, focused, zoomed, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
+        let area = Rect {
+            x: 0,
+            y: 0,
+            cols: session.cols,
+            rows: session.rows,
+        };
+        let pane_rects = layout_rects(&window.layout, area);
+        let mut pane_handles = Vec::with_capacity(pane_rects.len());
+        for (pane_id, rect) in pane_rects {
+            if let Some(handle) = inner.panes.get(&pane_id).cloned() {
+                pane_handles.push((pane_id, rect, handle));
+            }
+        }
         (
             session.revision,
             window.id.clone(),
@@ -2328,28 +2341,15 @@ fn build_snapshot(
                 .label
                 .clone()
                 .unwrap_or_else(|| window.id.short().to_owned()),
-            window.layout.clone(),
             window.focused.clone(),
             window.zoomed.clone(),
-            Rect {
-                x: 0,
-                y: 0,
-                cols: session.cols,
-                rows: session.rows,
-            },
+            area,
+            pane_handles,
         )
     };
-    let rects = layout_rects(&layout, area);
-    let mut panes = Vec::new();
-    let mut pane_versions = Vec::new();
-    for (pane_id, mut rect) in rects {
-        let handle = {
-            let inner = state.inner.read().unwrap();
-            inner.panes.get(&pane_id).cloned()
-        };
-        let Some(handle) = handle else {
-            continue;
-        };
+    let mut panes = Vec::with_capacity(pane_handles.len());
+    let mut pane_versions = Vec::with_capacity(pane_handles.len());
+    for (pane_id, mut rect, handle) in pane_handles {
         let pane_dirty = handle.dirty.load(Ordering::Relaxed);
         pane_versions.push((pane_id.clone(), pane_dirty));
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
