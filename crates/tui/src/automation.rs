@@ -108,7 +108,18 @@ pub struct StoredReport {
     pub failed_steps: usize,
 }
 
-pub fn reports(data: &Path, limit: Option<usize>, failed_only: bool) -> Result<Vec<StoredReport>> {
+#[derive(Clone, Debug, Default)]
+pub struct ReportFilter {
+    pub failed_only: bool,
+    pub automation: Option<String>,
+    pub automation_path: Option<PathBuf>,
+}
+
+pub fn reports(
+    data: &Path,
+    limit: Option<usize>,
+    filter: &ReportFilter,
+) -> Result<Vec<StoredReport>> {
     let dir = data.join("automation-runs");
     if !dir.is_dir() {
         return Ok(Vec::new());
@@ -143,7 +154,21 @@ pub fn reports(data: &Path, limit: Option<usize>, failed_only: bool) -> Result<V
                 .count()
         });
         let success = report["success"].as_bool().unwrap_or_default();
-        if failed_only && success {
+        if filter.failed_only && success {
+            continue;
+        }
+        if let Some(expected) = &filter.automation_path {
+            let matches = report["path"]
+                .as_str()
+                .is_some_and(|source| Path::new(source) == expected);
+            if !matches {
+                continue;
+            }
+        } else if filter
+            .automation
+            .as_deref()
+            .is_some_and(|expected| expected != automation)
+        {
             continue;
         }
         reports.push(StoredReport {

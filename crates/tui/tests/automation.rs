@@ -914,6 +914,15 @@ fn reports_can_filter_to_failed_runs() {
     let rows = json_lines(&output);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["success"], false);
+    let output = automation(
+        dir.path(),
+        &["reports", "--automation", "nightly", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json_lines(&output).len(), 2);
+    let output = automation(dir.path(), &["reports", "--automation", "other", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
 }
 
 #[test]
@@ -939,6 +948,89 @@ fn failed_report_filter_applies_before_the_scan_limit() {
     let rows = json_lines(&output);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["success"], false);
+    assert!(
+        rows[0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("20260101T090000")
+    );
+}
+
+#[test]
+fn workflow_report_filter_applies_before_the_scan_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("data/automation-runs");
+    std::fs::create_dir_all(&reports).unwrap();
+    std::fs::write(
+        reports.join("20260101T090000.000Z-release.json"),
+        r#"{"automation":"release","success":true,"duration_ms":1,"steps":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        reports.join("20260101T100000.000Z-nightly.json"),
+        r#"{"automation":"nightly","success":true,"duration_ms":1,"steps":[]}"#,
+    )
+    .unwrap();
+    let output = automation(
+        dir.path(),
+        &[
+            "reports",
+            "--json",
+            "--automation",
+            "release",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["automation"], "release");
+}
+
+#[test]
+fn installed_workflow_filter_matches_source_path_before_shared_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir.path().join("config/automations");
+    std::fs::create_dir_all(&installed).unwrap();
+    let release = installed.join("release.toml");
+    let nightly = installed.join("nightly.toml");
+    for path in [&release, &nightly] {
+        std::fs::write(
+            path,
+            "name = \"Example automation\"\n[[step]]\nname=\"x\"\ncommand=\"true\"\n",
+        )
+        .unwrap();
+    }
+    let reports = dir.path().join("data/automation-runs");
+    std::fs::create_dir_all(&reports).unwrap();
+    for (file, source) in [
+        ("20260101T090000.000Z-release-run.json", &release),
+        ("20260101T100000.000Z-nightly-run.json", &nightly),
+    ] {
+        let report = serde_json::json!({
+            "automation": "Example automation",
+            "path": source.canonicalize().unwrap(),
+            "success": true,
+            "duration_ms": 1,
+            "steps": [],
+        });
+        std::fs::write(reports.join(file), report.to_string()).unwrap();
+    }
+    let output = automation(
+        dir.path(),
+        &[
+            "reports",
+            "--json",
+            "--automation",
+            "release",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(
         rows[0]["path"]
             .as_str()
