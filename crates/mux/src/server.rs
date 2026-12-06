@@ -516,6 +516,15 @@ async fn handle_request(
         Request::InspectPane { target, session } => {
             inspect_pane(&state, &target, session).map(Response::Pane)
         }
+        Request::RenamePane {
+            target,
+            session,
+            label,
+        } => {
+            let pane = resolve_pane(&state, Some(&target), session.as_deref())?;
+            *pane.label.write().unwrap() = label.filter(|label| !label.is_empty());
+            Ok(Response::Done)
+        }
         Request::ClosePanes { targets, session } => {
             close_panes(&state, &targets, session)?;
             Ok(Response::Done)
