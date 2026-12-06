@@ -602,6 +602,14 @@ async fn handle_request(
         } => wait_target(state, target, session, timeout_ms)
             .await
             .map(Response::Wait),
+        Request::WaitOutput {
+            pane,
+            session,
+            pattern_base64,
+            timeout_ms,
+        } => wait_output(state, pane, session, pattern_base64, timeout_ms)
+            .await
+            .map(Response::Wait),
         Request::SubscribeOutput { pane, session } => {
             let pane = resolve_pane(&state, pane.as_deref(), session.as_deref())?;
             let mut output = pane.output.subscribe();
@@ -636,6 +644,71 @@ async fn handle_request(
             Ok(Response::EventsSubscribed)
         }
     }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 1 {
+        haystack.contains(&needle[0])
+    } else {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+}
+
+async fn wait_output(
+    state: Arc<ServerState>,
+    pane_target: Option<String>,
+    session: Option<String>,
+    pattern_base64: String,
+    timeout_ms: Option<u64>,
+) -> Result<WaitResult> {
+    let pattern = base64::engine::general_purpose::STANDARD.decode(pattern_base64)?;
+    if pattern.is_empty() {
+        bail!("output pattern cannot be empty");
+    }
+    let pane = resolve_pane(&state, pane_target.as_deref(), session.as_deref())?;
+    let wait_pane = pane.clone();
+    let wait_pattern = pattern.clone();
+    let wait = async move {
+        let mut output = wait_pane.output.subscribe();
+        let mut tail = Vec::new();
+        loop {
+            let encoded = match output.recv().await {
+                Ok(encoded) => encoded,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    bail!("output wait fell behind terminal output");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    bail!("pane output closed");
+                }
+            };
+            let Some((_, bytes)) = wire::decode_input_owned(encoded) else {
+                continue;
+            };
+            let mut scan = tail.clone();
+            scan.extend_from_slice(&bytes);
+            if contains_subslice(&scan, &wait_pattern) {
+                return Ok(false);
+            }
+            let keep = wait_pattern.len().saturating_sub(1).min(scan.len());
+            tail = scan[scan.len() - keep..].to_vec();
+        }
+    };
+    let timed_out = if let Some(timeout_ms) = timeout_ms {
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait).await {
+            Ok(result) => result?,
+            Err(_) => true,
+        }
+    } else {
+        wait.await?
+    };
+    Ok(WaitResult {
+        target: pane.id.to_string(),
+        kind: "output".into(),
+        exit_status: None,
+        timed_out,
+    })
 }
 
 fn spawn_process(

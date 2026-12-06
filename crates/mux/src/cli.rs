@@ -115,6 +115,17 @@ pub enum MuxCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Wait for exact bytes in future pane output")]
+    WaitOutput {
+        target: Option<String>,
+        pattern: String,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Stream multiplexor events")]
     Events {
         #[arg(long, short)]
@@ -558,6 +569,33 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 std::process::exit(1);
             }
             std::process::exit((wait.exit_status.unwrap() % 256 + 256) % 256);
+        }
+        MuxCommand::WaitOutput {
+            target,
+            pattern,
+            session,
+            timeout,
+            json,
+        } => {
+            let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
+            let Response::Wait(wait) = client
+                .request(Request::WaitOutput {
+                    pane: target,
+                    session,
+                    pattern_base64: base64::engine::general_purpose::STANDARD
+                        .encode(pattern.as_bytes()),
+                    timeout_ms,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&wait)?);
+            }
+            if wait.timed_out {
+                std::process::exit(1);
+            }
         }
         MuxCommand::Events { session, all, json } => {
             client

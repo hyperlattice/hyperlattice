@@ -155,6 +155,12 @@ pub enum Request {
         session: Option<String>,
         timeout_ms: Option<u64>,
     },
+    WaitOutput {
+        pane: Option<String>,
+        session: Option<String>,
+        pattern_base64: String,
+        timeout_ms: Option<u64>,
+    },
     SubscribeOutput {
         pane: Option<String>,
         session: Option<String>,
