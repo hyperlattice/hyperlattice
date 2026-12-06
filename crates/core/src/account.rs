@@ -7,16 +7,23 @@ pub enum ProviderId {
     Codex,
     Claude,
     Devin,
+    Cursor,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 3] = [ProviderId::Codex, ProviderId::Claude, ProviderId::Devin];
+    pub const ALL: [ProviderId; 4] = [
+        ProviderId::Codex,
+        ProviderId::Claude,
+        ProviderId::Devin,
+        ProviderId::Cursor,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             ProviderId::Codex => "Codex",
             ProviderId::Claude => "Claude",
             ProviderId::Devin => "Devin",
+            ProviderId::Cursor => "Cursor",
         }
     }
 
@@ -25,6 +32,7 @@ impl ProviderId {
             ProviderId::Codex => 'X',
             ProviderId::Claude => 'C',
             ProviderId::Devin => 'D',
+            ProviderId::Cursor => 'R',
         }
     }
 
@@ -33,6 +41,16 @@ impl ProviderId {
             ProviderId::Codex => "codex",
             ProviderId::Claude => "claude",
             ProviderId::Devin => "devin",
+            ProviderId::Cursor => "cursor",
+        }
+    }
+
+    pub fn cli_binaries(self) -> &'static [&'static str] {
+        match self {
+            ProviderId::Codex => &["codex"],
+            ProviderId::Claude => &["claude"],
+            ProviderId::Devin => &["devin"],
+            ProviderId::Cursor => &["cursor-agent", "agent"],
         }
     }
 
@@ -54,6 +72,11 @@ impl ProviderId {
             ProviderId::Devin => &[
                 LoginMethod::Browser,
                 LoginMethod::Acp,
+                LoginMethod::Token,
+                LoginMethod::Terminal,
+            ],
+            ProviderId::Cursor => &[
+                LoginMethod::Browser,
                 LoginMethod::Token,
                 LoginMethod::Terminal,
             ],
@@ -132,15 +155,17 @@ pub enum AccountSlot {
     DevinMain,
     DevinAlt,
     ClaudeMain,
+    CursorMain,
 }
 
 impl AccountSlot {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::CodexMain,
         Self::CodexAlt,
         Self::DevinMain,
         Self::DevinAlt,
         Self::ClaudeMain,
+        Self::CursorMain,
     ];
 
     pub const USAGE: [Self; 4] = [
@@ -157,6 +182,7 @@ impl AccountSlot {
             Self::DevinMain => 0x48594c03,
             Self::DevinAlt => 0x48594c04,
             Self::ClaudeMain => 0x48594c05,
+            Self::CursorMain => 0x48594c06,
         })
     }
 
@@ -169,12 +195,13 @@ impl AccountSlot {
             Self::CodexMain | Self::CodexAlt => ProviderId::Codex,
             Self::DevinMain | Self::DevinAlt => ProviderId::Devin,
             Self::ClaudeMain => ProviderId::Claude,
+            Self::CursorMain => ProviderId::Cursor,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::CodexMain | Self::DevinMain | Self::ClaudeMain => "Main",
+            Self::CodexMain | Self::DevinMain | Self::ClaudeMain | Self::CursorMain => "Main",
             Self::CodexAlt | Self::DevinAlt => "Alt",
         }
     }
@@ -186,6 +213,7 @@ impl AccountSlot {
             Self::DevinMain => "devin-main",
             Self::DevinAlt => "devin-alt",
             Self::ClaudeMain => "claude-main",
+            Self::CursorMain => "cursor-main",
         }
     }
 }
@@ -252,5 +280,24 @@ mod tests {
         assert_eq!(account.badge(), "Xw");
         assert_eq!(account.display_name(), "Codex Work");
         assert_eq!(account.slug(), "codex-work");
+    }
+
+    #[test]
+    fn cursor_provider_and_slot_metadata() {
+        assert_eq!(ProviderId::parse("cursor"), Some(ProviderId::Cursor));
+        assert_eq!(ProviderId::parse("CURSOR"), Some(ProviderId::Cursor));
+        assert_eq!(ProviderId::Cursor.name(), "Cursor");
+        assert_eq!(ProviderId::Cursor.slug(), "cursor");
+        assert_eq!(ProviderId::Cursor.letter(), 'R');
+        assert_eq!(
+            ProviderId::Cursor.cli_binaries(),
+            &["cursor-agent", "agent"]
+        );
+        assert_eq!(AccountSlot::CursorMain.provider(), ProviderId::Cursor);
+        assert_eq!(AccountSlot::CursorMain.slug(), "cursor-main");
+        assert_eq!(
+            AccountSlot::for_id(AccountSlot::CursorMain.id()),
+            Some(AccountSlot::CursorMain)
+        );
     }
 }

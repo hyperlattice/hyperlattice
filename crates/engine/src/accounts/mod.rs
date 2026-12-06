@@ -1,5 +1,6 @@
 mod claude;
 mod codex;
+pub(crate) mod cursor;
 mod devin;
 
 use hl_core::{Account, AccountId, AccountSlot, Identity, Profile, ProviderId, UsageWindow};
@@ -264,6 +265,7 @@ impl Profiles {
         };
         match record.provider {
             ProviderId::Claude => claude::has_login(&dir),
+            ProviderId::Cursor => cursor::has_login(&dir),
             ProviderId::Codex | ProviderId::Devin => dir.join(login_name(record.provider)).exists(),
         }
     }
@@ -278,7 +280,12 @@ impl Profiles {
         self.adopt
             && matches!(
                 AccountSlot::for_id(id),
-                Some(AccountSlot::CodexMain | AccountSlot::DevinMain | AccountSlot::ClaudeMain)
+                Some(
+                    AccountSlot::CodexMain
+                        | AccountSlot::DevinMain
+                        | AccountSlot::ClaudeMain
+                        | AccountSlot::CursorMain
+                )
             )
             && !self.has_isolated_login(id)
     }
@@ -319,6 +326,14 @@ impl Profiles {
         claude::stored_api_key(&self.directory(id)?)
     }
 
+    pub fn cursor_api_key(&self, id: AccountId) -> Option<String> {
+        let record = self.get(id)?;
+        if record.provider != ProviderId::Cursor || self.adopted(id) {
+            return None;
+        }
+        cursor::stored_api_key(&self.directory(id)?)
+    }
+
     pub fn devin_key(&self, id: AccountId) -> Option<String> {
         let record = self.get(id)?;
         if record.provider != ProviderId::Devin || self.adopted(id) {
@@ -344,6 +359,7 @@ impl Profiles {
             ProviderId::Claude => self
                 .claude_store(id)
                 .is_some_and(|dir| claude::has_login(&dir)),
+            ProviderId::Cursor => cursor::has_default_credentials(),
         }
     }
 
@@ -351,7 +367,7 @@ impl Profiles {
         let record = self.get(id)?;
         let profile = if self.adopted(id) {
             Profile::Adopted
-        } else if self.claude_api_key(id).is_some() {
+        } else if self.claude_api_key(id).is_some() || self.cursor_api_key(id).is_some() {
             Profile::ApiKey {
                 secret_ref: record.slug.clone(),
             }
@@ -404,7 +420,7 @@ fn login_name(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Codex => "auth.json",
         ProviderId::Devin => "credentials.toml",
-        ProviderId::Claude => ".credentials.json",
+        ProviderId::Claude | ProviderId::Cursor => ".credentials.json",
     }
 }
 
@@ -436,12 +452,16 @@ pub(crate) async fn read(profiles: &Profiles, id: AccountId) -> Result<Reading, 
     if !adopted && !profiles.has_isolated_login(id) {
         return Err(Failure::SignedOut);
     }
-    if record.provider == ProviderId::Claude && adopted && !profiles.adopt {
+    if matches!(record.provider, ProviderId::Claude | ProviderId::Cursor)
+        && adopted
+        && !profiles.adopt
+    {
         return Err(Failure::SignedOut);
     }
     let directory = profiles.directory(id);
     let login_file = profiles.login_file(id);
     let claude_key = profiles.claude_api_key(id);
+    let cursor_key = profiles.cursor_api_key(id);
     let provider = record.provider;
     timeout(READ_TIMEOUT, async {
         match provider {
@@ -464,6 +484,7 @@ pub(crate) async fn read(profiles: &Profiles, id: AccountId) -> Result<Reading, 
                 )
                 .await
             }
+            ProviderId::Cursor => cursor::read(cursor_key.as_deref(), !adopted).await,
         }
     })
     .await
@@ -484,6 +505,7 @@ pub async fn sign_in(profiles: &Profiles, id: AccountId, link: Link) -> Result<(
             ProviderId::Codex => codex::login(directory, link).await,
             ProviderId::Devin => devin::login(&directory, link).await,
             ProviderId::Claude => Err("Sign in to Claude using the browser CLI flow"),
+            ProviderId::Cursor => Err("Sign in to Cursor using the browser CLI flow"),
         }
     })
     .await
@@ -526,6 +548,7 @@ pub async fn save_token(
     match record.provider {
         ProviderId::Devin => devin::save_token(&directory, token.trim()).await,
         ProviderId::Claude => claude::save_api_key(&directory, token.trim()).await,
+        ProviderId::Cursor => cursor::save_api_key(&directory, token.trim()).await,
         ProviderId::Codex => codex::save_api_key(directory, token.trim()).await,
     }
 }
@@ -535,6 +558,7 @@ pub fn check_home(provider: ProviderId, path: &Path) -> Result<PathBuf, &'static
         ProviderId::Codex => check_codex_home(path),
         ProviderId::Claude => claude::check_home(path),
         ProviderId::Devin => Err("Devin accounts do not use a profile folder"),
+        ProviderId::Cursor => Err("Cursor accounts do not use a profile folder"),
     }
 }
 
@@ -562,6 +586,7 @@ pub fn sign_out(profiles: &Profiles, id: AccountId) -> Result<bool, &'static str
     }
     let result = match record.provider {
         ProviderId::Claude => claude::clear_credentials(&dir),
+        ProviderId::Cursor => cursor::clear_credentials(&dir),
         ProviderId::Codex | ProviderId::Devin => {
             let file = dir.join(login_name(record.provider));
             if file.exists() {
@@ -693,6 +718,12 @@ mod tests {
         assert!(devin.login.contains(&LoginMethod::Browser));
         assert!(devin.login.contains(&LoginMethod::Acp));
         assert!(devin.login.contains(&LoginMethod::Token));
+        let cursor = profiles
+            .account(AccountSlot::CursorMain.id(), None)
+            .unwrap();
+        assert!(cursor.login.contains(&LoginMethod::Browser));
+        assert!(cursor.login.contains(&LoginMethod::Token));
+        assert!(cursor.login.contains(&LoginMethod::Terminal));
     }
 
     #[tokio::test]
@@ -713,5 +744,29 @@ mod tests {
         assert!(matches!(account.profile, Profile::ApiKey { .. }));
         assert!(sign_out(&profiles, record.id).unwrap());
         assert!(profiles.claude_api_key(record.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn cursor_api_key_account_saves_and_signs_out_cleanly() {
+        let data = tempfile::tempdir().unwrap();
+        let mut profiles = Profiles::load(data.path().to_owned(), false);
+        let record = profiles
+            .add(ProviderId::Cursor, "Work".into(), None)
+            .unwrap();
+        assert_eq!(record.slug, "cursor-work");
+        assert!(!profiles.credentials_present(record.id));
+        save_token(&profiles, record.id, "key_cursor_test_123")
+            .await
+            .unwrap();
+        assert!(profiles.credentials_present(record.id));
+        assert_eq!(
+            profiles.cursor_api_key(record.id).as_deref(),
+            Some("key_cursor_test_123")
+        );
+        let account = profiles.account(record.id, None).unwrap();
+        assert!(matches!(account.profile, Profile::ApiKey { .. }));
+        assert!(sign_out(&profiles, record.id).unwrap());
+        assert!(profiles.cursor_api_key(record.id).is_none());
+        assert!(!profiles.credentials_present(record.id));
     }
 }

@@ -41,13 +41,14 @@ fn main() {
             claude.clone(),
         )],
         devin: None,
+        cursor: None,
     };
     let found = scan(&stores);
     let bytes: u64 = found
         .iter()
         .filter_map(|item| match &item.source {
             Source::Codex(path) | Source::Claude(path) => fs::metadata(path).ok(),
-            Source::Devin { .. } => None,
+            Source::Devin { .. } | Source::Cursor { .. } => None,
         })
         .map(|metadata| metadata.len())
         .sum();

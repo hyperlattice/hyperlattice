@@ -10,6 +10,7 @@ pub fn path_with_user_bins() -> Option<OsString> {
     let mut candidates = Vec::new();
     if let Some(home) = dirs::home_dir() {
         candidates.push(home.join(".local").join("bin"));
+        candidates.push(home.join(".cursor").join("bin"));
         candidates.push(home.join("bin"));
     }
     #[cfg(not(windows))]
@@ -20,8 +21,13 @@ pub fn path_with_user_bins() -> Option<OsString> {
         candidates.push("/bin".into());
     }
     #[cfg(windows)]
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        candidates.push(std::path::PathBuf::from(root).join("System32"));
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            candidates.push(local.join("cursor-agent"));
+        }
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            candidates.push(std::path::PathBuf::from(root).join("System32"));
+        }
     }
     for candidate in candidates {
         if candidate.is_dir() && !entries.contains(&candidate) {

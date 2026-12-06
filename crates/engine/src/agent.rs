@@ -139,6 +139,7 @@ pub(crate) struct LaunchSpec {
     pub fork: Option<ForkLaunch>,
     pub config: SessionConfig,
     pub command: Result<AgentCommand, String>,
+    pub acp_auth_method: Option<&'static str>,
     pub warm: bool,
 }
 

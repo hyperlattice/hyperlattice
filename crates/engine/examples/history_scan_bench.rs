@@ -24,6 +24,7 @@ fn main() {
             root.join("claude"),
         )],
         devin: None,
+        cursor: None,
     };
     for round in 0..5 {
         let start = Instant::now();

@@ -1024,7 +1024,8 @@ fn save_keybinding(
 
 fn executable(name: &str) -> PathBuf {
     if cfg!(windows)
-        && let Some(path) = std::env::var_os("PATH")
+        && let Some(path) =
+            hl_engine::process::path_with_user_bins().or_else(|| std::env::var_os("PATH"))
     {
         for dir in std::env::split_paths(&path) {
             for extension in ["exe", "cmd"] {
@@ -1039,25 +1040,35 @@ fn executable(name: &str) -> PathBuf {
 }
 
 async fn version(provider: ProviderId) -> String {
-    let name = provider.name().to_ascii_lowercase();
-    let binary = executable(&name);
-    let mut command = hl_engine::process::command(&binary);
-    command.arg("--version").kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(4), command.output()).await {
-        Ok(Ok(output)) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            text.lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map_or_else(
-                    || format!("{} · Version unavailable", binary.display()),
-                    |line| format!("{} · {line}", binary.display()),
-                )
+    let mut last_error = None;
+    for name in provider.cli_binaries() {
+        let binary = executable(name);
+        let mut command = hl_engine::process::command(&binary);
+        command.arg("--version").kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(4), command.output()).await {
+            Ok(Ok(output)) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                return text
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map_or_else(
+                        || format!("{} · Version unavailable", binary.display()),
+                        |line| format!("{} · {line}", binary.display()),
+                    );
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                last_error = Some(format!("{} · Version check timed out", binary.display()));
+                break;
+            }
+            _ => {
+                last_error = Some(format!("{} · Version unavailable", binary.display()));
+                break;
+            }
         }
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => "Binary not found".into(),
-        Err(_) => format!("{} · Version check timed out", binary.display()),
-        _ => format!("{} · Version unavailable", binary.display()),
     }
+    last_error.unwrap_or_else(|| "Binary not found".into())
 }
 
 fn git_command(cwd: &Path) -> std::process::Command {

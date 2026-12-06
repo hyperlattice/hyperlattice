@@ -1621,6 +1621,7 @@ mod tests {
             fork: None,
             config,
             command: Ok(AgentCommand::default()),
+            acp_auth_method: None,
             warm: false,
         }
     }
