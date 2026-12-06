@@ -56,3 +56,16 @@ fn mux_pane_rows_close_hyperlinks() {
     let rows = hl_mux::render::pane_rows(parser.screen(), 20, 1);
     assert!(rows[0].ends_with(b"\x1b[m\x1b]8;;\x1b\\"));
 }
+
+#[test]
+fn hyperlink_interning_accepts_more_than_four_thousand_targets() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    for index in 0..4100 {
+        parser.process(format!("\x1b]8;;https://example.com/{index}\x1b\\").as_bytes());
+    }
+    parser.process(b"\x1b]8;;https://example.com/final\x1b\\x");
+    assert_eq!(
+        parser.screen().cell(0, 0).unwrap().hyperlink(),
+        Some("https://example.com/final")
+    );
+}

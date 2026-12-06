@@ -21,8 +21,8 @@ const TEXT_MODE_ITALIC: u8 = 0b0000_0100;
 const TEXT_MODE_UNDERLINE: u8 = 0b0000_1000;
 const TEXT_MODE_INVERSE: u8 = 0b0001_0000;
 
-const HYPERLINK_LIMIT: usize = 4096;
-const HYPERLINK_URI_LEN: usize = 2048;
+const HYPERLINK_LIMIT: usize = u16::MAX as usize;
+const HYPERLINK_URI_LEN: usize = 512;
 
 struct HyperlinkInterner {
     ids: std::collections::HashMap<&'static str, u16>,
