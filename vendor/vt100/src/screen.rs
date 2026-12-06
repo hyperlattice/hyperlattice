@@ -179,6 +179,37 @@ impl Screen {
         })
     }
 
+    /// Writes visible text rows directly into an output string.
+    ///
+    /// Rows are separated by newlines unless `unwrap` is set and the row was
+    /// soft-wrapped. This avoids materializing an intermediate string for every
+    /// row when capturing a large terminal.
+    pub fn write_rows_text(&self, contents: &mut String, start: u16, width: u16, unwrap: bool) {
+        for row in self.grid().visible_rows() {
+            row.write_contents(contents, start, width, false);
+            if !(unwrap && row.wrapped()) {
+                contents.push('\n');
+            }
+        }
+    }
+
+    /// Writes retained scrollback text rows directly into an output string,
+    /// oldest first, without applying the interactive scrollback offset.
+    pub fn write_scrollback_rows_text(
+        &self,
+        contents: &mut String,
+        start: u16,
+        width: u16,
+        unwrap: bool,
+    ) {
+        for row in self.grid().scrollback_row_iter() {
+            row.write_contents(contents, start, width, false);
+            if !(unwrap && row.wrapped()) {
+                contents.push('\n');
+            }
+        }
+    }
+
     /// Returns text contents and soft-wrap markers for retained scrollback rows,
     /// oldest first, without applying the screen's interactive scrollback offset.
     pub fn scrollback_rows_detailed(
