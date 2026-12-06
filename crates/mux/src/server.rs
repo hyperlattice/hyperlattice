@@ -1302,6 +1302,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         let session_id = handle.session.clone();
         let mut window_id = None;
         let mut close_session = false;
+        let mut exit_status = None;
         if let Some(session) = inner.sessions.get_mut(&session_id) {
             let mut remove_window = None;
             for (window_index, window) in session.windows.iter_mut().enumerate() {
@@ -1342,6 +1343,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 PaneStatus::Exited(code) => Some(code),
                 _ => None,
             };
+            exit_status = code;
             inner
                 .tombstones
                 .insert(pane_id.as_str().to_owned(), ("pane".into(), code));
@@ -1358,7 +1360,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 Some(&session_id),
                 None,
                 None,
-                serde_json::Value::Null,
+                serde_json::json!({"exit_status": exit_status}),
             );
         }
         (session_id, window_id)

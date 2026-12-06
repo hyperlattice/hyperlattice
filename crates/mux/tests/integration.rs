@@ -301,6 +301,35 @@ async fn wait_any_validates_targets_before_returning_finished_results() {
 }
 
 #[tokio::test]
+async fn wait_reports_session_command_exit_status() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("session-wait".into()),
+            window_label: None,
+            spawn: command_spawn("sleep 0.2; exit 0"),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Wait(result) = client
+        .request(Request::WaitAny {
+            targets: vec![created.session_id.to_string()],
+            session: None,
+            timeout_ms: Some(3_000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(result.exit_status, Some(0));
+    assert!(!result.timed_out);
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
