@@ -318,7 +318,11 @@ enum ClipboardCommand {
         force: bool,
     },
     #[command(about = "Merge entries from a clipboard history export")]
-    Import { input: PathBuf },
+    Import {
+        input: PathBuf,
+        #[arg(long, help = "Report what would import without changing history")]
+        dry_run: bool,
+    },
     #[command(about = "Clear shared clipboard history")]
     Clear {
         #[arg(long, help = "Keep this many newest entries")]
@@ -2210,10 +2214,22 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 output.display()
             );
         }
-        ClipboardCommand::Import { input } => {
-            let (added, skipped) = clipboard::import_history(&data, &input)
-                .map_err(|error| eyre!("could not import clipboard history: {error}"))?;
-            println!("Imported {added} clipboard history entries; skipped {skipped} duplicates.");
+        ClipboardCommand::Import { input, dry_run } => {
+            let (added, skipped) = if dry_run {
+                clipboard::import_counts(&data, &input)
+            } else {
+                clipboard::import_history(&data, &input)
+            }
+            .map_err(|error| eyre!("could not import clipboard history: {error}"))?;
+            if dry_run {
+                println!(
+                    "Would import {added} clipboard history entries; skipped {skipped} duplicates."
+                );
+            } else {
+                println!(
+                    "Imported {added} clipboard history entries; skipped {skipped} duplicates."
+                );
+            }
         }
         ClipboardCommand::Clear { keep, older_than } => {
             let count = if let Some(age) = older_than {

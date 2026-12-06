@@ -144,6 +144,21 @@ pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, 
     Ok(entries.len())
 }
 
+pub fn import_counts(data: &Path, input: &Path) -> Result<(usize, usize), String> {
+    if !input.is_file() {
+        return Err(format!("{} is not a clipboard export", input.display()));
+    }
+    let imported = load_history(input);
+    let existing = load_history(&history_path(data));
+    let existing_ids: std::collections::BTreeSet<_> =
+        existing.iter().map(|entry| entry.id.as_str()).collect();
+    let added = imported
+        .iter()
+        .filter(|entry| !existing_ids.contains(entry.id.as_str()))
+        .count();
+    Ok((added, imported.len().saturating_sub(added)))
+}
+
 pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), String> {
     if !input.is_file() {
         return Err(format!("{} is not a clipboard export", input.display()));
