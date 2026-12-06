@@ -576,7 +576,7 @@ impl ServerState {
     }
 
     fn event_for(
-        &self,
+        self: &Arc<Self>,
         kind: &str,
         session: Option<&SessionId>,
         window: Option<&WindowId>,
@@ -620,14 +620,23 @@ impl ServerState {
         session.is_some_and(|session| matches_id(session.as_str(), filter))
     }
 
-    fn run_automations(&self, event: &Event) {
+    fn run_automations(self: &Arc<Self>, event: &Event) {
         let matches: Vec<crate::wire::AutomationInfo> = self
             .automations
             .read()
             .unwrap()
             .values()
             .filter(|automation| {
-                (automation.event == "*" || automation.event == event.kind)
+                let self_completion = matches!(
+                    event.kind.as_str(),
+                    "automation_completed" | "automation_failed"
+                ) && event
+                    .data
+                    .get("automation_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(automation.id.as_str());
+                !self_completion
+                    && (automation.event == "*" || automation.event == event.kind)
                     && automation.session.as_ref().is_none_or(|filter| {
                         self.automation_session_matches(filter, event.session.as_ref())
                     })
@@ -639,7 +648,7 @@ impl ServerState {
         }
     }
 
-    fn run_scheduled_automations(&self) {
+    fn run_scheduled_automations(self: &Arc<Self>) {
         let now = std::time::Instant::now();
         let due: Vec<crate::wire::AutomationInfo> = {
             let automations = self.automations.read().unwrap();
@@ -673,7 +682,11 @@ impl ServerState {
         }
     }
 
-    fn start_automation(&self, mut automation: crate::wire::AutomationInfo, event: &Event) {
+    fn start_automation(
+        self: &Arc<Self>,
+        mut automation: crate::wire::AutomationInfo,
+        event: &Event,
+    ) {
         let inflight = Arc::clone(&self.automation_inflight);
         if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
             inflight.fetch_sub(1, Ordering::Relaxed);
@@ -739,6 +752,7 @@ impl ServerState {
         let retry_delay = automation
             .retry_delay_secs
             .map(std::time::Duration::from_secs);
+        let state = Arc::clone(self);
         std::thread::spawn(move || {
             let _guard = guard;
             let _running_guard = running_guard;
@@ -813,39 +827,60 @@ impl ServerState {
                     std::thread::sleep(delay);
                 }
             };
-            if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
-                stored.last_attempts = attempts;
-                stored.last_duration_ms =
-                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                if let Some(capture) = &output_capture {
-                    let (stdout, stderr, truncated) = capture.finish();
-                    stored.last_stdout = stdout;
-                    stored.last_stderr = stderr;
-                    stored.last_output_truncated = truncated;
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (outcome, exit_status, error) = match &result {
+                Ok(AutomationWait::Exited(status)) if status.success() => {
+                    ("success", status.code(), None)
                 }
-                match result {
-                    Ok(AutomationWait::Exited(status)) => {
-                        stored.last_exit_status = status.code();
-                        stored.last_error = None;
-                        if status.success() {
-                            stored.success_count += 1;
-                        } else {
-                            stored.failure_count += 1;
-                        }
+                Ok(AutomationWait::Exited(status)) => ("failure", status.code(), None),
+                Ok(AutomationWait::TimedOut) => (
+                    "timeout",
+                    None,
+                    automation
+                        .timeout_secs
+                        .map(|seconds| format!("timed out after {seconds}s")),
+                ),
+                Err(error) => ("error", None, Some(error.to_string())),
+            };
+            {
+                if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
+                    stored.last_attempts = attempts;
+                    stored.last_duration_ms = Some(duration_ms);
+                    if let Some(capture) = &output_capture {
+                        let (stdout, stderr, truncated) = capture.finish();
+                        stored.last_stdout = stdout;
+                        stored.last_stderr = stderr;
+                        stored.last_output_truncated = truncated;
                     }
-                    Ok(AutomationWait::TimedOut) => {
-                        stored.last_exit_status = None;
-                        stored.last_error = automation
-                            .timeout_secs
-                            .map(|seconds| format!("timed out after {seconds}s"));
-                        stored.failure_count += 1;
-                    }
-                    Err(error) => {
-                        stored.last_error = Some(error.to_string());
+                    stored.last_exit_status = exit_status;
+                    stored.last_error = error.clone();
+                    if outcome == "success" {
+                        stored.success_count += 1;
+                    } else {
                         stored.failure_count += 1;
                     }
                 }
             }
+            let kind = if outcome == "success" {
+                "automation_completed"
+            } else {
+                "automation_failed"
+            };
+            state.event_for(
+                kind,
+                event.session.as_ref(),
+                event.window.as_ref(),
+                event.pane.as_ref(),
+                serde_json::json!({
+                    "automation_id": automation_id,
+                    "automation_name": automation.name,
+                    "outcome": outcome,
+                    "duration_ms": duration_ms,
+                    "attempts": attempts,
+                    "exit_status": exit_status,
+                    "error": error,
+                }),
+            );
         });
     }
 

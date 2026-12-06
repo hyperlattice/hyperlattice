@@ -936,3 +936,69 @@ async fn automation_cooldown_skips_rapid_restarts() {
     let text = std::fs::read_to_string(&output).unwrap_or_default();
     assert_eq!(text, "run");
 }
+
+#[tokio::test]
+async fn automation_completion_events_chain_automations() {
+    let (temp, client) = server_client().await;
+    let output = temp.path().join("automation-chain.out");
+    client
+        .request(Request::AutomationAdd {
+            name: "first".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+        })
+        .await
+        .unwrap();
+    let script = format!(
+        "printf '%s' '{{{{event}}}}|{{{{data.automation_name}}}}' > '{}'",
+        output.display()
+    );
+    client
+        .request(Request::AutomationAdd {
+            name: "chained".into(),
+            event: "automation_completed".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["first".into()],
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&output).ok().as_deref() == Some("automation_completed|first") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "completion event did not chain automation"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
