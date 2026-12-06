@@ -28,6 +28,7 @@ const OWNERS_FILE: &str = "session-owners.toml";
 const CLEARED_DIR: &str = "cleared-native";
 const OPTIONS_FILE: &str = "agent-options.json";
 const ARCHIVED_FILE: &str = "archived-sessions.json";
+const ARCHIVED_LOCK_FILE: &str = "archived-sessions.lock";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const DEVIN_BACKUP: &str = "credentials.hyperlattice-backup.toml";
 
@@ -60,6 +61,19 @@ fn load_options(data: &Path, capabilities: &mut HashMap<AccountId, Capabilities>
             caps.efforts = options.efforts;
         }
     }
+}
+
+fn lock_archived(data: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(data)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data.join(ARCHIVED_LOCK_FILE))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
+    Ok(file)
 }
 
 fn read_archived(data: &Path) -> std::io::Result<BTreeSet<String>> {
@@ -773,7 +787,14 @@ impl Live {
     }
 
     fn remember_archived(&mut self, native: String, archived: bool) {
-        let saved = read_archived(&self.profiles.data);
+        // Coordinate every process before reading and replacing the shared
+        // archive file. The lock is advisory, but all Hyperlattice writers use it.
+        let _lock = lock_archived(&self.profiles.data);
+        let saved = if _lock.is_ok() {
+            read_archived(&self.profiles.data)
+        } else {
+            Err(std::io::Error::other("couldn't lock archived chats"))
+        };
         let (mut set, readable) = match saved {
             Ok(saved) => (saved, true),
             Err(_) => (std::mem::take(&mut self.archived), false),

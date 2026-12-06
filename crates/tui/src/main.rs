@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    AccountId, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId, SessionMeta,
-    UsageState,
+    AccountId, EngineCommand, EngineEvent, LoginMethod, NoticeLevel, ProviderId, SessionId,
+    SessionMeta, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
@@ -376,6 +376,12 @@ async fn run_set_archived(
                     if updated.id == session && updated.archived == archived =>
                 {
                     break;
+                }
+                Ok(Some(EngineEvent::Notice(notice)))
+                    if notice.level == NoticeLevel::Warning
+                        && notice.text.contains("archived chats") =>
+                {
+                    bail!("couldn't save the archived state: {}", notice.text);
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => bail!("engine stopped while updating the session"),
