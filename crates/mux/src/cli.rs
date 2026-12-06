@@ -702,30 +702,125 @@ async fn focused_pane(client: &Arc<MuxClient>, session: Option<String>) -> Resul
 
 fn key_bytes(key: &str) -> Option<Vec<u8>> {
     let lower = key.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("ctrl+") {
-        let ch = rest.chars().next()?;
-        if ch.is_ascii_lowercase() {
-            return Some(vec![ch as u8 - b'a' + 1]);
+    let mut rest = lower.as_str();
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    loop {
+        if let Some(next) = rest.strip_prefix("ctrl+") {
+            ctrl = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("alt+") {
+            alt = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("shift+") {
+            shift = true;
+            rest = next;
+        } else {
+            break;
         }
     }
-    Some(match lower.as_str() {
+    if rest.is_empty() {
+        return None;
+    }
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let modified = modifier != 1;
+    let modified_special = modified
+        && matches!(
+            rest,
+            "up" | "down" | "right" | "left" | "home" | "end" | "delete" | "pageup" | "pagedown"
+        );
+    let csi = |number: u8, final_byte: u8| {
+        format!("\x1b[{number};{modifier}{}", final_byte as char).into_bytes()
+    };
+    let tilde = |number: u8| format!("\x1b[{number};{modifier}~").into_bytes();
+    let bytes = match rest {
+        "up" => {
+            if modified {
+                csi(1, b'A')
+            } else {
+                b"\x1b[A".to_vec()
+            }
+        }
+        "down" => {
+            if modified {
+                csi(1, b'B')
+            } else {
+                b"\x1b[B".to_vec()
+            }
+        }
+        "right" => {
+            if modified {
+                csi(1, b'C')
+            } else {
+                b"\x1b[C".to_vec()
+            }
+        }
+        "left" => {
+            if modified {
+                csi(1, b'D')
+            } else {
+                b"\x1b[D".to_vec()
+            }
+        }
+        "home" => {
+            if modified {
+                csi(1, b'H')
+            } else {
+                b"\x1b[H".to_vec()
+            }
+        }
+        "end" => {
+            if modified {
+                csi(1, b'F')
+            } else {
+                b"\x1b[F".to_vec()
+            }
+        }
+        "delete" => {
+            if modified {
+                tilde(3)
+            } else {
+                b"\x1b[3~".to_vec()
+            }
+        }
+        "pageup" => {
+            if modified {
+                tilde(5)
+            } else {
+                b"\x1b[5~".to_vec()
+            }
+        }
+        "pagedown" => {
+            if modified {
+                tilde(6)
+            } else {
+                b"\x1b[6~".to_vec()
+            }
+        }
         "enter" | "return" => vec![b'\r'],
         "tab" => vec![b'\t'],
         "escape" | "esc" => vec![0x1b],
         "backspace" => vec![0x7f],
-        "up" => b"\x1b[A".to_vec(),
-        "down" => b"\x1b[B".to_vec(),
-        "right" => b"\x1b[C".to_vec(),
-        "left" => b"\x1b[D".to_vec(),
-        "home" => b"\x1b[H".to_vec(),
-        "end" => b"\x1b[F".to_vec(),
-        "delete" => b"\x1b[3~".to_vec(),
-        "pageup" => b"\x1b[5~".to_vec(),
-        "pagedown" => b"\x1b[6~".to_vec(),
         "space" => vec![b' '],
-        _ if lower.len() == 1 => lower.into_bytes(),
+        _ if rest.len() == 1 => {
+            if ctrl && rest.as_bytes()[0].is_ascii_lowercase() {
+                vec![rest.as_bytes()[0] - b'a' + 1]
+            } else if shift && rest.as_bytes()[0].is_ascii_lowercase() {
+                rest.to_ascii_uppercase().into_bytes()
+            } else {
+                rest.as_bytes().to_vec()
+            }
+        }
         _ => return None,
-    })
+    };
+    if alt && !modified_special {
+        let mut with_alt = Vec::with_capacity(bytes.len() + 1);
+        with_alt.push(0x1b);
+        with_alt.extend_from_slice(&bytes);
+        return Some(with_alt);
+    }
+    Some(bytes)
 }
 
 fn parse_duration_ms(value: &str) -> Result<u64> {
@@ -962,4 +1057,18 @@ async fn server_command(
         }
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::key_bytes;
+
+    #[test]
+    fn modified_keys_use_xterm_sequences() {
+        assert_eq!(key_bytes("ctrl+left").unwrap(), b"\x1b[1;5D");
+        assert_eq!(key_bytes("shift+up").unwrap(), b"\x1b[1;2A");
+        assert_eq!(key_bytes("ctrl+alt+delete").unwrap(), b"\x1b[3;7~");
+        assert_eq!(key_bytes("alt+x").unwrap(), b"\x1bx");
+        assert_eq!(key_bytes("ctrl+a").unwrap(), vec![1]);
+        assert_eq!(key_bytes("left").unwrap(), b"\x1b[D");
+    }
 }
