@@ -1816,6 +1816,7 @@ fn list_commands(paths: &Paths, json: bool, include_hidden: bool) -> Result<()> 
             writeln!(&mut out, "{}\t{}\t{}", spec.id, spec.title, keys)?;
         }
     }
+    out.flush()?;
     Ok(())
 }
 
