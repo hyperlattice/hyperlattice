@@ -69,6 +69,26 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     partial_utf8_len: usize,
 }
 
+fn printable_ascii_len(bytes: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGHS: u64 = ONES * 0x80;
+    const SPACES: u64 = ONES * 0x20;
+    let mut index = 0;
+    while index + 8 <= bytes.len() {
+        let word = u64::from_ne_bytes(bytes[index..index + 8].try_into().unwrap());
+        let below_space = word.wrapping_sub(SPACES) & !word & HIGHS;
+        let above_tilde = (word.wrapping_add(ONES) | word) & HIGHS;
+        if (below_space | above_tilde) != 0 {
+            break;
+        }
+        index += 8;
+    }
+    while index < bytes.len() && (0x20..0x7f).contains(&bytes[index]) {
+        index += 1;
+    }
+    index
+}
+
 impl Parser {
     /// Create a new Parser
     pub fn new() -> Parser {
@@ -125,6 +145,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::CsiEntry | State::CsiParam => {
+                    let consumed = self.advance_simple_csi(performer, &bytes[i..]);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -160,6 +191,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() && !performer.terminated() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::CsiEntry | State::CsiParam => {
+                    let consumed = self.advance_simple_csi(performer, &bytes[i..]);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -190,6 +232,43 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::SosPmApcString => self.anywhere(performer, byte),
             State::Ground => unreachable!(),
         }
+    }
+
+    /// Consume a contiguous simple CSI body without dispatching through the
+    /// state machine once per parameter byte.
+    ///
+    /// This covers digits, parameter separators, and subparameter separators.
+    /// More complex CSI forms fall back to the byte-at-a-time implementation.
+    #[inline(always)]
+    fn advance_simple_csi<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
+        let mut index = 0;
+
+        while index < bytes.len() {
+            let byte = bytes[index];
+            match byte {
+                0x30..=0x39 => {
+                    let start = index;
+                    while index < bytes.len() && bytes[index].is_ascii_digit() {
+                        index += 1;
+                    }
+                    self.action_paramdigits(&bytes[start..index]);
+                    continue;
+                },
+                0x3A => self.action_subparam(),
+                0x3B => self.action_param(),
+                0x40..=0x7E => {
+                    self.action_csi_dispatch(performer, byte);
+                    return index + 1;
+                },
+                _ => break,
+            }
+            index += 1;
+        }
+
+        if index != 0 {
+            self.state = State::CsiParam;
+        }
+        index
     }
 
     #[inline(always)]
@@ -515,13 +594,21 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// Advance inside the parameter without terminating it.
     #[inline]
     fn action_paramnext(&mut self, byte: u8) {
+        self.action_paramdigits(&[byte]);
+    }
+
+    /// Advance inside the parameter across a contiguous digit run.
+    #[inline]
+    fn action_paramdigits(&mut self, bytes: &[u8]) {
         if self.params.is_full() {
             self.ignoring = true;
-        } else {
-            // Continue collecting bytes into param.
-            self.param = self.param.saturating_mul(10);
-            self.param = self.param.saturating_add((byte - b'0') as u16);
+            return;
         }
+        let mut value = u32::from(self.param);
+        for byte in bytes {
+            value = (value * 10 + u32::from(byte - b'0')).min(u32::from(u16::MAX));
+        }
+        self.param = value as u16;
     }
 
     /// Add OSC param separator.
@@ -602,6 +689,32 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// the escape character (`\x1b`). This allows more efficient parsing by
     /// using SIMD search with [`memchr`].
     #[inline]
+    /// Enter escape state, immediately consuming the first byte for common
+    /// string/control sequence introductions. These bytes do not trigger
+    /// performer callbacks, so consuming them here preserves parser behavior
+    /// while avoiding an extra state-machine round trip for every sequence.
+    #[inline(always)]
+    fn escape_start_len(&mut self, bytes: &[u8]) -> usize {
+        self.state = State::Escape;
+        self.reset_params();
+
+        if bytes.len() == 1 {
+            return 1;
+        }
+        match bytes[1] {
+            0x50 => self.state = State::DcsEntry,
+            0x58 | 0x5E | 0x5F => self.state = State::SosPmApcString,
+            0x5B => self.state = State::CsiEntry,
+            0x5D => {
+                self.osc_raw.clear();
+                self.osc_num_params = 0;
+                self.state = State::OscString;
+            },
+            _ => return 1,
+        }
+        2
+    }
+
     fn advance_ground<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
         // Find the next escape character.
         let num_bytes = bytes.len();
@@ -609,9 +722,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
         // If the next character is ESC, just process it and short-circuit.
         if plain_chars == 0 {
-            self.state = State::Escape;
-            self.reset_params();
-            return 1;
+            return self.escape_start_len(bytes);
         }
 
         match str::from_utf8(&bytes[..plain_chars]) {
@@ -621,9 +732,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
                 // If there's another character, it must be escape so process it directly.
                 if processed < num_bytes {
-                    self.state = State::Escape;
-                    self.reset_params();
-                    processed += 1;
+                    processed += self.escape_start_len(&bytes[processed..]);
                 }
 
                 processed
@@ -655,9 +764,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                         if plain_chars < num_bytes {
                             // Process bytes cut off by escape.
                             performer.print('�');
-                            self.state = State::Escape;
-                            self.reset_params();
-                            plain_chars + 1
+                            plain_chars + self.escape_start_len(&bytes[plain_chars..])
                         } else {
                             // Process bytes cut off by the buffer end.
                             let extra_bytes = num_bytes - valid_bytes;
@@ -734,7 +841,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while index < bytes.len() {
             let byte = bytes[index];
             if (0x20..0x7f).contains(&byte) {
-                index += 1;
+                index += printable_ascii_len(&bytes[index..]);
                 continue;
             }
 
@@ -1172,6 +1279,27 @@ mod tests {
     }
 
     #[test]
+    fn csi_fast_path_across_input_chunks() {
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, b"\x1b[38:2:25");
+        parser.advance(&mut dispatcher, b"5:0:255;1");
+        parser.advance(&mut dispatcher, b"m");
+
+        assert_eq!(dispatcher.dispatched.len(), 1);
+        match &dispatcher.dispatched[0] {
+            Sequence::Csi(params, intermediates, ignore, c) => {
+                assert_eq!(params, &[vec![38, 2, 255, 0, 255], vec![1]]);
+                assert_eq!(intermediates, &[]);
+                assert!(!ignore);
+                assert_eq!(c, &'m');
+            },
+            _ => panic!("expected csi sequence"),
+        }
+    }
+
+    #[test]
     fn parse_long_csi_param() {
         // The important part is the parameter, which is (i64::MAX + 1)
         const INPUT: &[u8] = b"\x1b[9223372036854775808m";
@@ -1571,6 +1699,14 @@ mod tests {
         assert_eq!(dispatcher.dispatched[8], Sequence::Execute(158));
         assert_eq!(dispatcher.dispatched[9], Sequence::Execute(159));
         assert_eq!(dispatcher.dispatched[10], Sequence::Print('a'));
+    }
+
+    #[test]
+    fn printable_ascii_len_stops_at_control_del_and_utf8() {
+        assert_eq!(printable_ascii_len(b"abcdefghijklmnopqrstu\nnext"), 21);
+        assert_eq!(printable_ascii_len(b"abc\x7f"), 3);
+        assert_eq!(printable_ascii_len("abcĸ".as_bytes()), 3);
+        assert_eq!(printable_ascii_len(b"abc"), 3);
     }
 
     #[test]
