@@ -263,6 +263,8 @@ enum CliCommand {
         tag: Vec<String>,
         #[arg(long, help = "Only export pinned sessions")]
         pinned: bool,
+        #[arg(long, help = "Write a JSON manifest describing the exported sessions")]
+        manifest: Option<PathBuf>,
     },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
@@ -1159,6 +1161,7 @@ async fn run_cli(args: Args) -> Result<()> {
             limit,
             tag,
             pinned,
+            manifest,
         }) => {
             if tag
                 .iter()
@@ -1266,6 +1269,7 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             let tags_by_session = session_tags::load(&paths.data);
             let pinned_sessions = session_pins::load(&paths.data);
+            let notes_by_session = session_notes::load(&paths.data);
             let selected: Vec<_> = snapshot
                 .sessions
                 .iter()
@@ -1425,18 +1429,37 @@ async fn run_cli(args: Args) -> Result<()> {
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
+            let mut manifest_sessions = Vec::new();
             for meta in &selected {
                 let Some((path, bytes)) = results.get(&meta.id) else {
                     continue;
                 };
-                if json {
-                    let row = serde_json::json!({
+                let row = serde_json::json!({
+                    "session": meta.id,
+                    "title": meta.title,
+                    "path": path,
+                    "format": format.name(),
+                    "bytes": bytes,
+                });
+                if manifest.is_some() {
+                    manifest_sessions.push(serde_json::json!({
                         "session": meta.id,
+                        "account": meta.account,
+                        "project": meta.project,
                         "title": meta.title,
-                        "path": path,
-                        "format": format.name(),
-                        "bytes": bytes,
-                    });
+                        "cwd": meta.cwd,
+                        "branch": meta.branch,
+                        "updated_at": meta.updated_at,
+                        "archived": meta.archived,
+                        "worktree": meta.worktree,
+                        "parent": meta.parent,
+                        "tags": tags_by_session.get(&meta.id).cloned().unwrap_or_default(),
+                        "pinned": pinned_sessions.contains(&meta.id),
+                        "note": notes_by_session.get(&meta.id),
+                        "export": row,
+                    }));
+                }
+                if json {
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;
                 } else {
@@ -1444,6 +1467,21 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
             }
             out.flush()?;
+            if let Some(manifest) = manifest {
+                if let Some(parent) = manifest.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let document = serde_json::json!({
+                    "version": 1,
+                    "generated_at": Utc::now(),
+                    "output_dir": output_dir,
+                    "format": format.name(),
+                    "sessions": manifest_sessions,
+                });
+                std::fs::write(&manifest, serde_json::to_vec_pretty(&document)?)?;
+            }
             return Ok(());
         }
         Some(CliCommand::Export {

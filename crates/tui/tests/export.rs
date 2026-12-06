@@ -146,6 +146,51 @@ fn export_all_writes_every_session_as_json_lines() {
 }
 
 #[test]
+fn export_all_can_write_an_audit_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let manifest = dir.path().join("backup-manifest/export.json");
+    let session = "00000000-0000-0000-0000-000000000c02";
+    for args in [
+        vec!["tag", session, "Release Candidate"],
+        vec!["note", session, "important migration"],
+        vec!["pin", session],
+    ] {
+        let output = command(dir.path(), &args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &[session, "--json", "--manifest", manifest.to_str().unwrap()],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["format"], "markdown");
+    let row = &document["sessions"][0];
+    assert_eq!(row["session"], session);
+    assert_eq!(row["title"], "refactor-db");
+    assert_eq!(row["tags"][0], "release-candidate");
+    assert_eq!(row["pinned"], true);
+    assert_eq!(row["note"], "important migration");
+    assert_eq!(row["export"]["format"], "markdown");
+    assert!(row["export"]["bytes"].as_u64().unwrap() > 0);
+    assert!(Path::new(row["export"]["path"].as_str().unwrap()).exists());
+}
+
+#[test]
 fn export_all_can_be_limited_to_explicit_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().join("backup");
