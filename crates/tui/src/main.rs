@@ -123,8 +123,20 @@ enum CliCommand {
     Sessions {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
+        #[arg(
+            long,
+            conflicts_with = "json",
+            help = "Print only session ids, newest first"
+        )]
+        ids: bool,
         #[arg(long, help = "Include archived sessions")]
         archived: bool,
+        #[arg(
+            long,
+            conflicts_with = "archived",
+            help = "Only list archived sessions"
+        )]
+        archived_only: bool,
         #[arg(long, help = "Only list sessions for an account or provider")]
         account: Option<String>,
         #[arg(long, help = "Only list sessions for a project name, id, or folder")]
@@ -142,6 +154,11 @@ enum CliCommand {
             help = "Only list sessions updated since an RFC3339 time or relative age like 30m, 24h, or 7d"
         )]
         since: Option<String>,
+        #[arg(
+            long,
+            help = "Only list sessions updated before an RFC3339 time or relative age like 30m, 24h, or 7d"
+        )]
+        before: Option<String>,
         #[arg(long, help = "Maximum number of sessions to print")]
         limit: Option<usize>,
         #[arg(long = "tag", help = "Only list sessions with this tag (repeatable)")]
@@ -230,6 +247,8 @@ enum CliCommand {
             help = "Override the format inferred from the output extension"
         )]
         format: Option<export::ExportFormat>,
+        #[arg(long, help = "Write gzip-compressed output")]
+        compress: bool,
     },
     #[command(about = "Export imported session transcripts to a folder")]
     ExportAll {
@@ -257,6 +276,11 @@ enum CliCommand {
             help = "Only export sessions updated since an RFC3339 time or relative age like 30m, 24h, or 7d"
         )]
         since: Option<String>,
+        #[arg(
+            long,
+            help = "Only export sessions updated before an RFC3339 time or relative age like 30m, 24h, or 7d"
+        )]
+        before: Option<String>,
         #[arg(long, help = "Maximum number of sessions to export")]
         limit: Option<usize>,
         #[arg(long = "tag", help = "Only export sessions with this tag (repeatable)")]
@@ -265,6 +289,8 @@ enum CliCommand {
         pinned: bool,
         #[arg(long, help = "Write a JSON manifest describing the exported sessions")]
         manifest: Option<PathBuf>,
+        #[arg(long, help = "Write gzip-compressed export files")]
+        compress: bool,
     },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
@@ -516,12 +542,15 @@ async fn run_cli(args: Args) -> Result<()> {
         }
         Some(CliCommand::Sessions {
             json,
+            ids,
             archived,
+            archived_only,
             account,
             project,
             search,
             jobs,
             since,
+            before,
             limit,
             tag,
             pinned,
@@ -540,6 +569,16 @@ async fn run_cli(args: Args) -> Result<()> {
                 .map(parse_since)
                 .transpose()
                 .map_err(|error| eyre!("invalid --since: {error}"))?;
+            let before = before
+                .as_deref()
+                .map(parse_since)
+                .transpose()
+                .map_err(|error| eyre!("invalid --before: {error}"))?;
+            if let (Some(since), Some(before)) = (since, before)
+                && since > before
+            {
+                bail!("--since must not be after --before");
+            }
             if limit == Some(0) {
                 bail!("--limit must be at least 1");
             }
@@ -625,7 +664,13 @@ async fn run_cli(args: Args) -> Result<()> {
             let mut sessions: Vec<_> = snapshot
                 .sessions
                 .iter()
-                .filter(|session| archived || !session.archived)
+                .filter(|session| {
+                    if archived_only {
+                        session.archived
+                    } else {
+                        archived || !session.archived
+                    }
+                })
                 .filter(|session| {
                     wanted.as_ref().is_none_or(|wanted| {
                         snapshot
@@ -652,6 +697,9 @@ async fn run_cli(args: Args) -> Result<()> {
             sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             if let Some(since) = since {
                 sessions.retain(|session| session.updated_at >= since);
+            }
+            if let Some(before) = before {
+                sessions.retain(|session| session.updated_at < before);
             }
             if !tag_filters.is_empty() {
                 sessions.retain(|session| {
@@ -728,7 +776,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     .accounts
                     .iter()
                     .find(|account| account.id == session.account);
-                if json {
+                if ids {
+                    writeln!(out, "{}", session.id)?;
+                } else if json {
                     let project = snapshot
                         .projects
                         .iter()
@@ -1158,10 +1208,12 @@ async fn run_cli(args: Args) -> Result<()> {
             json,
             jobs,
             since,
+            before,
             limit,
             tag,
             pinned,
             manifest,
+            compress,
         }) => {
             if tag
                 .iter()
@@ -1183,6 +1235,16 @@ async fn run_cli(args: Args) -> Result<()> {
                 .map(parse_since)
                 .transpose()
                 .map_err(|error| eyre!("invalid --since: {error}"))?;
+            let before = before
+                .as_deref()
+                .map(parse_since)
+                .transpose()
+                .map_err(|error| eyre!("invalid --before: {error}"))?;
+            if let (Some(since), Some(before)) = (since, before)
+                && since > before
+            {
+                bail!("--since must not be after --before");
+            }
             if limit == Some(0) {
                 bail!("--limit must be at least 1");
             }
@@ -1296,6 +1358,9 @@ async fn run_cli(args: Args) -> Result<()> {
             if let Some(since) = since {
                 selected.retain(|session| session.updated_at >= since);
             }
+            if let Some(before) = before {
+                selected.retain(|session| session.updated_at < before);
+            }
             if let Some(limit) = limit {
                 selected.truncate(limit);
             }
@@ -1310,9 +1375,15 @@ async fn run_cli(args: Args) -> Result<()> {
                     let Some(content) = read_export_cache(&paths.data, &key) else {
                         return (meta.clone(), None);
                     };
-                    let bytes = content.len();
-                    let path = output_dir.join(export::filename(&meta.title, meta.id, format));
-                    let result = std::fs::write(&path, content).map(|()| (path, bytes));
+                    let path = output_dir.join(export::filename_compressed(
+                        &meta.title,
+                        meta.id,
+                        format,
+                        compress,
+                    ));
+                    let result = std::fs::File::create(&path)
+                        .and_then(|file| write_maybe_compressed(file, &content, compress))
+                        .map(|bytes| (path, bytes));
                     (meta.clone(), Some(result))
                 })
                 .collect();
@@ -1379,14 +1450,17 @@ async fn run_cli(args: Args) -> Result<()> {
                                     );
                                     let key = export_cache_key(&meta, format.name());
                                     write_export_cache(&data, &key, &content);
-                                    let bytes = content.len();
-                                    let path = output_dir.join(export::filename(
+                                    let path = output_dir.join(export::filename_compressed(
                                         &meta.title,
                                         session,
                                         format,
+                                        compress,
                                     ));
-                                    std::fs::write(&path, content)
-                                        .map(|()| (path, bytes))
+                                    std::fs::File::create(&path)
+                                        .and_then(|file| {
+                                            write_maybe_compressed(file, &content, compress)
+                                        })
+                                        .map(|bytes| (path, bytes))
                                         .map_err(|error| error.to_string())
                                 }))
                                 .unwrap_or_else(|_| Err("export rendering panicked".into()));
@@ -1439,6 +1513,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     "title": meta.title,
                     "path": path,
                     "format": format.name(),
+                    "compressed": compress,
                     "bytes": bytes,
                 });
                 if manifest.is_some() {
@@ -1478,6 +1553,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     "generated_at": Utc::now(),
                     "output_dir": output_dir,
                     "format": format.name(),
+                    "compressed": compress,
                     "sessions": manifest_sessions,
                 });
                 std::fs::write(&manifest, serde_json::to_vec_pretty(&document)?)?;
@@ -1488,6 +1564,7 @@ async fn run_cli(args: Args) -> Result<()> {
             session,
             output,
             format,
+            compress,
         }) => {
             let last = session == "@last";
             let session = (!last)
@@ -1569,14 +1646,16 @@ async fn run_cli(args: Args) -> Result<()> {
             };
             let _ = engine.commands.send(EngineCommand::Shutdown);
             if output.as_os_str() == "-" {
-                print!("{content}");
+                let stdout = std::io::stdout();
+                write_maybe_compressed(stdout.lock(), &content, compress)?;
             } else {
                 if let Some(parent) = output.parent()
                     && !parent.as_os_str().is_empty()
                 {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&output, content)?;
+                let file = std::fs::File::create(&output)?;
+                write_maybe_compressed(file, &content, compress)?;
                 println!("Exported {} to {}", meta.title, output.display());
             }
             return Ok(());
@@ -1830,6 +1909,49 @@ fn write_session_search_cache(
     entries.sort_unstable();
     for (_, path) in entries.iter().take(entries.len().saturating_sub(32)) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    bytes: usize,
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.bytes += written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_maybe_compressed(
+    writer: impl std::io::Write,
+    content: &str,
+    compressed: bool,
+) -> std::io::Result<usize> {
+    if compressed {
+        let mut writer = CountingWriter {
+            inner: writer,
+            bytes: 0,
+        };
+        {
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut writer, flate2::Compression::fast());
+            std::io::Write::write_all(&mut encoder, content.as_bytes())?;
+            let _ = encoder.finish()?;
+        }
+        std::io::Write::flush(&mut writer.inner)?;
+        Ok(writer.bytes)
+    } else {
+        let mut writer = writer;
+        std::io::Write::write_all(&mut writer, content.as_bytes())?;
+        std::io::Write::flush(&mut writer)?;
+        Ok(content.len())
     }
 }
 
