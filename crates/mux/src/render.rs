@@ -12,6 +12,10 @@ pub struct SnapshotPane {
     pub cursor_row: u16,
     pub cursor_col: u16,
     pub cursor_visible: bool,
+    pub application_cursor: bool,
+    pub cursor_shape: vt100::CursorShape,
+    pub mouse_mode: vt100::MouseProtocolMode,
+    pub mouse_encoding: vt100::MouseProtocolEncoding,
     pub rows: Vec<Bytes>,
 }
 
@@ -55,7 +59,85 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
             out.extend_from_slice(row);
         }
     }
+    out.extend_from_slice(b"HMXA");
+    out.put_u16_le(snapshot.panes.len() as u16);
+    for pane in &snapshot.panes {
+        out.put_u8(u8::from(pane.application_cursor));
+    }
+    out.extend_from_slice(b"HMXC");
+    out.put_u16_le(snapshot.panes.len() as u16);
+    for pane in &snapshot.panes {
+        out.put_u8(cursor_shape_code(pane.cursor_shape));
+    }
+    out.extend_from_slice(b"HMXM");
+    out.put_u16_le(snapshot.panes.len() as u16);
+    for pane in &snapshot.panes {
+        out.put_u8(mouse_mode_code(pane.mouse_mode));
+        out.put_u8(mouse_encoding_code(pane.mouse_encoding));
+    }
     out.freeze()
+}
+
+fn cursor_shape_code(shape: vt100::CursorShape) -> u8 {
+    match shape {
+        vt100::CursorShape::Unspecified => 0,
+        vt100::CursorShape::BlinkingBlock => 1,
+        vt100::CursorShape::SteadyBlock => 2,
+        vt100::CursorShape::BlinkingUnderline => 3,
+        vt100::CursorShape::SteadyUnderline => 4,
+        vt100::CursorShape::BlinkingBar => 5,
+        vt100::CursorShape::SteadyBar => 6,
+        vt100::CursorShape::InitialResources => 7,
+    }
+}
+
+fn decode_cursor_shape(code: u8) -> vt100::CursorShape {
+    match code {
+        1 => vt100::CursorShape::BlinkingBlock,
+        2 => vt100::CursorShape::SteadyBlock,
+        3 => vt100::CursorShape::BlinkingUnderline,
+        4 => vt100::CursorShape::SteadyUnderline,
+        5 => vt100::CursorShape::BlinkingBar,
+        6 => vt100::CursorShape::SteadyBar,
+        7 => vt100::CursorShape::InitialResources,
+        _ => vt100::CursorShape::Unspecified,
+    }
+}
+
+fn mouse_mode_code(mode: vt100::MouseProtocolMode) -> u8 {
+    match mode {
+        vt100::MouseProtocolMode::None => 0,
+        vt100::MouseProtocolMode::Press => 1,
+        vt100::MouseProtocolMode::PressRelease => 2,
+        vt100::MouseProtocolMode::ButtonMotion => 3,
+        vt100::MouseProtocolMode::AnyMotion => 4,
+    }
+}
+
+fn decode_mouse_mode(code: u8) -> vt100::MouseProtocolMode {
+    match code {
+        1 => vt100::MouseProtocolMode::Press,
+        2 => vt100::MouseProtocolMode::PressRelease,
+        3 => vt100::MouseProtocolMode::ButtonMotion,
+        4 => vt100::MouseProtocolMode::AnyMotion,
+        _ => vt100::MouseProtocolMode::None,
+    }
+}
+
+fn mouse_encoding_code(encoding: vt100::MouseProtocolEncoding) -> u8 {
+    match encoding {
+        vt100::MouseProtocolEncoding::Default => 0,
+        vt100::MouseProtocolEncoding::Utf8 => 1,
+        vt100::MouseProtocolEncoding::Sgr => 2,
+    }
+}
+
+fn decode_mouse_encoding(code: u8) -> vt100::MouseProtocolEncoding {
+    match code {
+        1 => vt100::MouseProtocolEncoding::Utf8,
+        2 => vt100::MouseProtocolEncoding::Sgr,
+        _ => vt100::MouseProtocolEncoding::Default,
+    }
 }
 
 fn put_string(out: &mut BytesMut, value: &str) {
@@ -136,8 +218,50 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_row,
             cursor_col,
             cursor_visible,
+            application_cursor: false,
+            cursor_shape: vt100::CursorShape::Unspecified,
+            mouse_mode: vt100::MouseProtocolMode::None,
+            mouse_encoding: vt100::MouseProtocolEncoding::Default,
             rows,
         });
+    }
+    if bytes.remaining() >= 6 && &bytes[..4] == b"HMXA" {
+        bytes.advance(4);
+        let count = usize::from(bytes.get_u16_le());
+        if bytes.remaining() < count {
+            return None;
+        }
+        for pane in panes.iter_mut().take(count) {
+            pane.application_cursor = bytes.get_u8() != 0;
+        }
+        bytes.advance(count.saturating_sub(panes.len()));
+    }
+    if bytes.remaining() >= 6 && &bytes[..4] == b"HMXC" {
+        bytes.advance(4);
+        let count = usize::from(bytes.get_u16_le());
+        if bytes.remaining() < count {
+            return None;
+        }
+        for pane in panes.iter_mut().take(count) {
+            pane.cursor_shape = decode_cursor_shape(bytes.get_u8());
+        }
+        bytes.advance(count.saturating_sub(panes.len()));
+    }
+    if bytes.remaining() >= 6 && &bytes[..4] == b"HMXM" {
+        bytes.advance(4);
+        let count = usize::from(bytes.get_u16_le());
+        if bytes.remaining() < count.saturating_mul(2) {
+            return None;
+        }
+        for pane in panes.iter_mut().take(count) {
+            pane.mouse_mode = decode_mouse_mode(bytes.get_u8());
+            pane.mouse_encoding = decode_mouse_encoding(bytes.get_u8());
+        }
+        bytes.advance(
+            count
+                .saturating_sub(panes.len().min(count))
+                .saturating_mul(2),
+        );
     }
     Some(Snapshot {
         revision,
@@ -522,6 +646,10 @@ mod tests {
             cursor_row: 3,
             cursor_col: 4,
             cursor_visible: true,
+            application_cursor: true,
+            cursor_shape: vt100::CursorShape::SteadyBar,
+            mouse_mode: vt100::MouseProtocolMode::AnyMotion,
+            mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
             rows: vec![Bytes::from_static(b"hello")],
         };
         let snapshot = Snapshot {
@@ -536,6 +664,47 @@ mod tests {
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+        assert!(decoded.panes[0].application_cursor);
+        assert_eq!(decoded.panes[0].cursor_shape, vt100::CursorShape::SteadyBar);
+        assert_eq!(
+            decoded.panes[0].mouse_mode,
+            vt100::MouseProtocolMode::AnyMotion
+        );
+        assert_eq!(
+            decoded.panes[0].mouse_encoding,
+            vt100::MouseProtocolEncoding::Sgr
+        );
+    }
+
+    #[test]
+    fn cursor_shape_control_sequence_is_tracked() {
+        let mut parser = vt100::Parser::new(2, 8, 0);
+        assert_eq!(
+            parser.screen().cursor_shape(),
+            vt100::CursorShape::Unspecified
+        );
+        parser.process(b"\x1b[5 q");
+        assert_eq!(
+            parser.screen().cursor_shape(),
+            vt100::CursorShape::BlinkingBar
+        );
+        assert!(
+            parser
+                .screen()
+                .cursor_state_formatted()
+                .windows(5)
+                .any(|window| window == b"\x1b[5 q")
+        );
+        parser.process(b"\x1b[0 q");
+        assert_eq!(
+            parser.screen().cursor_shape(),
+            vt100::CursorShape::BlinkingBlock
+        );
+        parser.process(b"\x1b[7 q");
+        assert_eq!(
+            parser.screen().cursor_shape(),
+            vt100::CursorShape::InitialResources
+        );
     }
 
     #[test]
