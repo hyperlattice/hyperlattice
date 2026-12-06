@@ -325,6 +325,17 @@ enum AutomationCommand {
         #[arg(long, help = "Only list reports for this automation name")]
         automation: Option<String>,
     },
+    #[command(about = "Delete old stored automation run reports")]
+    Prune {
+        #[arg(long, help = "Delete reports older than this age, such as 7d")]
+        older_than: String,
+        #[arg(long, default_value_t = 10, help = "Newest reports to always keep")]
+        keep: usize,
+        #[arg(long, help = "Preview deletion without removing reports")]
+        dry_run: bool,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
     #[command(about = "Create an example automation")]
     Init {
         name: String,
@@ -601,6 +612,34 @@ async fn run_cli(args: Args) -> Result<()> {
                         }
                     }
                     out.flush()?;
+                    return Ok(());
+                }
+                AutomationCommand::Prune {
+                    older_than,
+                    keep,
+                    dry_run,
+                    json,
+                } => {
+                    let age = automation::parse_interval(&older_than)
+                        .map_err(|error| eyre!("invalid --older-than: {error}"))?;
+                    let (removed, total) =
+                        automation::prune_reports(&paths.data, age, keep, dry_run)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "automation_reports_pruned",
+                                "dry_run": dry_run,
+                                "removed": removed,
+                                "remaining": total.saturating_sub(removed),
+                                "total": total,
+                            }))?
+                        );
+                    } else if dry_run {
+                        println!("Would prune {removed} of {total} automation reports.");
+                    } else {
+                        println!("Pruned {removed} of {total} automation reports.");
+                    }
                     return Ok(());
                 }
                 AutomationCommand::Init { name, force } => {

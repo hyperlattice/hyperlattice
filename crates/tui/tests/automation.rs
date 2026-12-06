@@ -1082,3 +1082,46 @@ command = "printf '{{steps.first.stdout_tail}}' > copied.txt"
     assert_eq!(final_report["steps"][0]["name"], "first");
     assert_eq!(final_report["steps"][1]["status"], "success");
 }
+
+#[test]
+fn prune_reports_removes_old_files_and_supports_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("data/automation-runs");
+    std::fs::create_dir_all(&reports).unwrap();
+    let now = std::time::SystemTime::now();
+    for (name, age_days) in [
+        ("new.json", 0),
+        ("old-one.json", 8),
+        ("old-two.json", 9),
+        ("old-three.json", 10),
+    ] {
+        let path = reports.join(name);
+        std::fs::write(&path, "{}").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(now - std::time::Duration::from_secs(age_days * 24 * 3600))
+            .unwrap();
+    }
+    let dry = automation(
+        dir.path(),
+        &[
+            "prune",
+            "--older-than",
+            "7d",
+            "--keep",
+            "1",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(dry.status.code(), Some(0));
+    let row: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(row["removed"], 3);
+    assert!(reports.join("old-one.json").is_file());
+
+    let run = automation(dir.path(), &["prune", "--older-than", "7d", "--keep", "1"]);
+    assert_eq!(run.status.code(), Some(0));
+    assert!(reports.join("new.json").is_file());
+    assert!(!reports.join("old-one.json").exists());
+    assert!(!reports.join("old-two.json").exists());
+    assert!(!reports.join("old-three.json").exists());
+}

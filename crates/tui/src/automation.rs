@@ -157,6 +157,47 @@ pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     Ok(reports)
 }
 
+pub fn prune_reports(
+    data: &Path,
+    older_than: Duration,
+    keep: usize,
+    dry_run: bool,
+) -> Result<(usize, usize)> {
+    let dir = data.join("automation-runs");
+    if !dir.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut reports = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if !path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            continue;
+        }
+        let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        reports.push((modified, path));
+    }
+    reports.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(older_than)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut removed = 0usize;
+    for (index, (modified, path)) in reports.iter().enumerate() {
+        if index < keep || *modified >= cutoff {
+            continue;
+        }
+        removed += 1;
+        if !dry_run {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok((removed, reports.len()))
+}
+
 pub fn automation_path(config: &Path, value: &str) -> Result<PathBuf> {
     let direct = PathBuf::from(value);
     if direct.is_file() {
