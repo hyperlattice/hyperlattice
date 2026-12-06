@@ -11,6 +11,7 @@ use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::remote;
+use hyperlattice::remote_vm;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
@@ -440,6 +441,53 @@ enum RemoteCommand {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    #[command(about = "Provision and manage Multipass cloud VMs")]
+    Vm {
+        #[command(subcommand)]
+        command: RemoteVmCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RemoteVmCommand {
+    #[command(about = "Create a Multipass VM and register it as a cloud workspace")]
+    Create {
+        name: String,
+        #[arg(long, default_value = "lts", help = "Multipass image name or alias")]
+        image: String,
+        #[arg(long, help = "Number of virtual CPUs")]
+        cpus: Option<u16>,
+        #[arg(long, help = "VM memory size such as 2G")]
+        memory: Option<String>,
+        #[arg(long, help = "VM disk size such as 10G")]
+        disk: Option<String>,
+        #[arg(long, help = "SSH private key to authorize in the VM")]
+        identity: Option<PathBuf>,
+        #[arg(long, default_value = "hyperlattice-workspace")]
+        path: String,
+        #[arg(long, help = "Replace an existing workspace registration")]
+        force: bool,
+        #[arg(long, help = "Adopt and start an existing Multipass VM")]
+        reuse: bool,
+        #[arg(long, default_value_t = 90, help = "Seconds to wait for SSH readiness")]
+        timeout: u64,
+    },
+    #[command(about = "Delete a Multipass VM and remove its workspace registration")]
+    Delete {
+        name: String,
+        #[arg(long, help = "Permanently purge the deleted VM")]
+        purge: bool,
+    },
+    #[command(about = "Start a Multipass VM")]
+    Start { name: String },
+    #[command(about = "Stop a Multipass VM")]
+    Stop { name: String },
+    #[command(about = "Show Multipass VM state and addresses")]
+    Status {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -525,6 +573,69 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Remote { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             match command {
+                RemoteCommand::Vm { command } => {
+                    match command {
+                        RemoteVmCommand::Create {
+                            name,
+                            image,
+                            cpus,
+                            memory,
+                            disk,
+                            identity,
+                            path,
+                            force,
+                            reuse,
+                            timeout,
+                        } => {
+                            let info = remote_vm::create(
+                                &paths.config,
+                                &remote_vm::CreateOptions {
+                                    name: name.clone(),
+                                    image,
+                                    cpus,
+                                    memory,
+                                    disk,
+                                    identity,
+                                    workspace_path: path,
+                                    force,
+                                    reuse,
+                                    timeout_seconds: timeout,
+                                },
+                            )?;
+                            println!(
+                                "Created VM {name} at {}; added remote workspace {name}.",
+                                info.ipv4.join(", ")
+                            );
+                        }
+                        RemoteVmCommand::Delete { name, purge } => {
+                            let removed = remote_vm::delete(&paths.config, &name, purge)?;
+                            if removed {
+                                println!("Deleted VM {name} and removed remote workspace {name}.");
+                            } else {
+                                println!("Deleted VM {name}.");
+                            }
+                        }
+                        RemoteVmCommand::Start { name } => {
+                            remote_vm::start(&name)?;
+                            println!("Started VM {name}.");
+                        }
+                        RemoteVmCommand::Stop { name } => {
+                            remote_vm::stop(&name)?;
+                            println!("Stopped VM {name}.");
+                        }
+                        RemoteVmCommand::Status { name, json } => {
+                            let info = remote_vm::status(&name)?;
+                            if json {
+                                println!("{}", serde_json::to_string(&info)?);
+                            } else {
+                                println!("name\t{}", info.name);
+                                println!("state\t{}", info.state);
+                                println!("ipv4\t{}", info.ipv4.join(","));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 RemoteCommand::Add {
                     name,
                     host,

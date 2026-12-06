@@ -1,0 +1,414 @@
+use crate::remote;
+use eyre::{Context as _, Result, bail};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const MULTIPASS: &str = "multipass";
+const SSH: &str = "ssh";
+const SSH_KEYGEN: &str = "ssh-keygen";
+const VM_USER: &str = "ubuntu";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VmInfo {
+    pub name: String,
+    pub state: String,
+    pub ipv4: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateOptions {
+    pub name: String,
+    pub image: String,
+    pub cpus: Option<u16>,
+    pub memory: Option<String>,
+    pub disk: Option<String>,
+    pub identity: Option<PathBuf>,
+    pub workspace_path: String,
+    pub force: bool,
+    pub reuse: bool,
+    pub timeout_seconds: u64,
+}
+
+pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
+    validate_name(&options.name)?;
+    if options.cpus == Some(0) {
+        bail!("--cpus must be at least 1");
+    }
+    if options.timeout_seconds == 0 {
+        bail!("--timeout must be at least 1 second");
+    }
+    if options.image.trim().is_empty() {
+        bail!("--image cannot be empty");
+    }
+    if options.workspace_path.trim().is_empty() {
+        bail!("--path cannot be empty");
+    }
+    for (flag, value) in [("--memory", &options.memory), ("--disk", &options.disk)] {
+        if value
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            bail!("{flag} cannot be empty");
+        }
+    }
+    if remote::load(config)?.remotes.contains_key(&options.name) && !options.force {
+        bail!(
+            "remote {} already exists; pass --force to replace its registration",
+            options.name
+        );
+    }
+
+    let identity = ensure_identity(config, &options.name, options.identity.as_deref())?;
+    let public_key = public_key(&identity)?;
+
+    if options.reuse {
+        let existing = info(&options.name).with_context(|| {
+            format!(
+                "could not inspect existing VM {}; install Multipass or create the VM first",
+                options.name
+            )
+        })?;
+        if existing.state != "Running" {
+            multipass_status(&["start", &options.name], "start VM")?;
+        }
+    } else {
+        let cloud_init_dir = tempfile::tempdir().context("could not create cloud-init folder")?;
+        let cloud_init = cloud_init_dir.path().join("user-data");
+        std::fs::write(&cloud_init, cloud_init_user_data(&public_key))
+            .context("could not write cloud-init file")?;
+        let mut args = vec![
+            "launch".to_owned(),
+            "--name".to_owned(),
+            options.name.clone(),
+            "--cloud-init".to_owned(),
+            cloud_init.to_string_lossy().into_owned(),
+        ];
+        if let Some(cpus) = options.cpus {
+            args.push("--cpus".to_owned());
+            args.push(cpus.to_string());
+        }
+        if let Some(memory) = &options.memory {
+            args.push("--memory".to_owned());
+            args.push(memory.clone());
+        }
+        if let Some(disk) = &options.disk {
+            args.push("--disk".to_owned());
+            args.push(disk.clone());
+        }
+        args.push(options.image.clone());
+        multipass_status(
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            "launch VM",
+        )?;
+    }
+
+    let info = wait_ready(&options.name, &identity, options.timeout_seconds)?;
+    let host = info
+        .ipv4
+        .first()
+        .cloned()
+        .ok_or_else(|| eyre::eyre!("VM {} did not report an IPv4 address", options.name))?;
+    remote::add(
+        config,
+        &options.name,
+        remote::Remote {
+            host,
+            user: Some(VM_USER.to_owned()),
+            port: Some(22),
+            path: options.workspace_path.clone(),
+            identity: Some(identity),
+            jump: None,
+            keepalive: Some(30),
+            control_persist: Some(300),
+        },
+        options.force,
+    )?;
+    Ok(info)
+}
+
+pub fn delete(config: &Path, name: &str, purge: bool) -> Result<bool> {
+    validate_name(name)?;
+    multipass_status(&["delete", name], "delete VM")?;
+    if purge {
+        multipass_status(&["purge"], "purge deleted VMs")?;
+    }
+    remote::remove(config, name)
+}
+
+pub fn start(name: &str) -> Result<()> {
+    validate_name(name)?;
+    multipass_status(&["start", name], "start VM")
+}
+
+pub fn stop(name: &str) -> Result<()> {
+    validate_name(name)?;
+    multipass_status(&["stop", name], "stop VM")
+}
+
+pub fn status(name: &str) -> Result<VmInfo> {
+    validate_name(name)?;
+    info(name)
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if valid {
+        Ok(())
+    } else {
+        bail!(
+            "Multipass VM names must contain only letters, numbers, and hyphens; start with a letter; and end with a letter or number"
+        )
+    }
+}
+
+fn multipass_status(args: &[&str], action: &str) -> Result<()> {
+    let status = Command::new(MULTIPASS)
+        .args(args)
+        .status()
+        .with_context(|| format!("could not start Multipass while trying to {action}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!(
+            "Multipass could not {action} (exit status {})",
+            status.code().unwrap_or(1)
+        )
+    }
+}
+
+fn multipass_output(args: &[&str], action: &str) -> Result<Vec<u8>> {
+    let output = Command::new(MULTIPASS)
+        .args(args)
+        .output()
+        .with_context(|| format!("could not start Multipass while trying to {action}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "Multipass could not {action} (exit status {}): {}",
+            output.status.code().unwrap_or(1),
+            stderr.trim()
+        )
+    }
+}
+
+fn default_identity(config: &Path, name: &str) -> PathBuf {
+    config.join("cloud-vm-keys").join(name).join("id_ed25519")
+}
+
+fn ensure_identity(config: &Path, name: &str, identity: Option<&Path>) -> Result<PathBuf> {
+    let identity = match identity {
+        Some(path) => path.to_owned(),
+        None => default_identity(config, name),
+    };
+    if identity.exists() {
+        return Ok(identity);
+    }
+    if identity != default_identity(config, name) {
+        bail!("identity file {} does not exist", identity.display());
+    }
+    let parent = identity
+        .parent()
+        .ok_or_else(|| eyre::eyre!("identity path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let output = Command::new(SSH_KEYGEN)
+        .arg("-t")
+        .arg("ed25519")
+        .arg("-N")
+        .arg("")
+        .arg("-C")
+        .arg(format!("hyperlattice-vm-{name}"))
+        .arg("-f")
+        .arg(&identity)
+        .output()
+        .context("could not start ssh-keygen")?;
+    if !output.status.success() {
+        bail!(
+            "ssh-keygen could not create {}: {}",
+            identity.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(identity)
+}
+
+fn public_key(identity: &Path) -> Result<String> {
+    let output = Command::new(SSH_KEYGEN)
+        .arg("-y")
+        .arg("-f")
+        .arg(identity)
+        .output()
+        .context("could not start ssh-keygen")?;
+    if !output.status.success() {
+        bail!(
+            "could not derive the public key for {}: {}",
+            identity.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let key = String::from_utf8(output.stdout)
+        .context("ssh-keygen returned non-UTF-8 public key output")?
+        .trim()
+        .to_owned();
+    if key.is_empty() {
+        bail!("could not derive the public key for {}", identity.display());
+    }
+    Ok(key)
+}
+
+fn yaml_double_quoted(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn cloud_init_user_data(public_key: &str) -> String {
+    format!(
+        "#cloud-config\nssh_authorized_keys:\n  - \"{}\"\n",
+        yaml_double_quoted(public_key)
+    )
+}
+
+fn parse_info(name: &str, output: &str) -> Result<VmInfo> {
+    let json: serde_json::Value =
+        serde_json::from_str(output).context("could not parse Multipass JSON output")?;
+    let item = json
+        .get("info")
+        .and_then(|info| info.get(name))
+        .ok_or_else(|| eyre::eyre!("Multipass output did not include VM {name}"))?;
+    let state = item
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Unknown")
+        .to_owned();
+    let ipv4 = item
+        .get("ipv4")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    Ok(VmInfo {
+        name: name.to_owned(),
+        state,
+        ipv4,
+    })
+}
+
+fn info(name: &str) -> Result<VmInfo> {
+    let stdout = multipass_output(&["info", "--format", "json", name], "inspect VM")?;
+    let text = String::from_utf8(stdout).context("Multipass returned non-UTF-8 output")?;
+    parse_info(name, &text)
+}
+
+fn wait_ready(name: &str, identity: &Path, timeout_seconds: u64) -> Result<VmInfo> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut last_error = "VM is not running yet".to_owned();
+    while Instant::now() < deadline {
+        match info(name) {
+            Ok(info) if info.state == "Running" && !info.ipv4.is_empty() => {
+                if probe_ssh(&info, identity) {
+                    return Ok(info);
+                }
+                last_error = "VM is running but SSH is not ready yet".to_owned();
+            }
+            Ok(info) => {
+                last_error = format!("VM state is {}", info.state);
+            }
+            Err(error) => {
+                last_error = error.to_string();
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    bail!("timed out waiting for VM {name}: {last_error}")
+}
+
+fn probe_ssh(info: &VmInfo, identity: &Path) -> bool {
+    let Some(host) = info.ipv4.first() else {
+        return false;
+    };
+    Command::new(SSH)
+        .arg("-i")
+        .arg(identity)
+        .arg("-p")
+        .arg("22")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=3")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg(format!("{VM_USER}@{host}"))
+        .arg("true")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_init_quotes_public_keys() {
+        let cloud_init = cloud_init_user_data("ssh-ed25519 AAA\\\" test key");
+        assert!(cloud_init.starts_with("#cloud-config\n"));
+        assert!(cloud_init.contains("ssh-ed25519 AAA\\\\\\\" test key"));
+    }
+
+    #[test]
+    fn parses_multipass_info() {
+        let output = r##"{
+            "errors": [],
+            "info": {
+                "builder": {
+                    "ipv4": ["10.39.17.42"],
+                    "state": "Running"
+                }
+            }
+        }"##;
+        assert_eq!(
+            parse_info("builder", output).unwrap(),
+            VmInfo {
+                name: "builder".into(),
+                state: "Running".into(),
+                ipv4: vec!["10.39.17.42".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn validates_multipass_names() {
+        assert!(validate_name("builder-1").is_ok());
+        assert!(validate_name("Builder").is_ok());
+        assert!(validate_name("1builder").is_err());
+        assert!(validate_name("builder-").is_err());
+        assert!(validate_name("builder.test").is_err());
+        assert!(validate_name("").is_err());
+    }
+
+    #[test]
+    fn parses_empty_addresses() {
+        let output = r##"{"info":{"builder":{"ipv4":[],"state":"Stopped"}}}"##;
+        let info = parse_info("builder", output).unwrap();
+        assert_eq!(info.state, "Stopped");
+        assert!(info.ipv4.is_empty());
+    }
+}
