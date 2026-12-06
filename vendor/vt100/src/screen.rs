@@ -6,6 +6,7 @@ const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
 const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+const MODE_NO_AUTOWRAP: u8 = 0b0100_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -646,6 +647,12 @@ impl Screen {
         self.mode(MODE_BRACKETED_PASTE)
     }
 
+    /// Returns whether printable output wraps at the right margin.
+    #[must_use]
+    pub fn autowrap(&self) -> bool {
+        !self.mode(MODE_NO_AUTOWRAP)
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -781,18 +788,24 @@ impl Screen {
             let pos = self.grid().pos();
             let size = self.grid().size();
             if pos.col >= size.cols {
-                let last_cell = self
-                    .grid()
-                    .drawing_cell(crate::grid::Pos {
-                        row: pos.row,
-                        col: size.cols - 1,
-                    })
-                    .unwrap();
-                let wrap = last_cell.has_contents() || last_cell.is_wide_continuation();
-                self.grid_mut().col_wrap(1, wrap);
+                if self.autowrap() {
+                    let last_cell = self
+                        .grid()
+                        .drawing_cell(crate::grid::Pos {
+                            row: pos.row,
+                            col: size.cols - 1,
+                        })
+                        .unwrap();
+                    let wrap =
+                        last_cell.has_contents() || last_cell.is_wide_continuation();
+                    self.grid_mut().col_wrap(1, wrap);
+                } else {
+                    self.grid_mut().col_set(size.cols - 1);
+                }
                 continue;
             }
             let attrs = self.attrs;
+            let autowrap = self.autowrap();
             let available = usize::from(size.cols - pos.col).min(bytes.len() - index);
             let written;
             {
@@ -800,7 +813,11 @@ impl Screen {
                 let row = grid.drawing_row_mut(pos.row).unwrap();
                 written = row.write_ascii_run(pos.col, &bytes[index..index + available], attrs);
                 if written > 0 {
-                    grid.col_inc(written as u16);
+                    if autowrap {
+                        grid.col_inc(written as u16);
+                    } else {
+                        grid.col_inc_clamp(written as u16);
+                    }
                 }
             }
             index += written;
@@ -812,7 +829,6 @@ impl Screen {
     }
 
     pub(crate) fn text(&mut self, c: char) {
-        let pos = self.grid().pos();
         let size = self.grid().size();
         let attrs = self.attrs;
 
@@ -826,6 +842,10 @@ impl Screen {
             .try_into()
             // width() can only return 0, 1, or 2
             .unwrap();
+        if width != 0 && self.grid().pos().col >= size.cols && !self.autowrap() {
+            self.grid_mut().col_set(size.cols - 1);
+        }
+        let pos = self.grid().pos();
         if width > size.cols {
             // A wide character cannot be represented in a narrower terminal:
             // there is no column available for its continuation cell.
@@ -833,6 +853,7 @@ impl Screen {
         }
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && pos.col < size.cols {
+            let autowrap = self.autowrap();
             let grid = self.grid_mut();
             let row = grid.drawing_row_mut(pos.row).unwrap();
             if row
@@ -840,7 +861,11 @@ impl Screen {
                 .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
                 && row.write_ascii(pos.col, c as u8, attrs)
             {
-                grid.col_inc(1);
+                if autowrap {
+                    grid.col_inc(1);
+                } else {
+                    grid.col_inc_clamp(1);
+                }
                 return;
             }
         }
@@ -873,6 +898,7 @@ impl Screen {
         let pos = self.grid().pos();
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && width == 1 {
+            let autowrap = self.autowrap();
             let grid = self.grid_mut();
             let row = grid.drawing_row_mut(pos.row).unwrap();
             if row
@@ -880,7 +906,11 @@ impl Screen {
                 .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
                 && row.write_ascii(pos.col, c as u8, attrs)
             {
-                grid.col_inc(1);
+                if autowrap {
+                    grid.col_inc(1);
+                } else {
+                    grid.col_inc_clamp(1);
+                }
                 return;
             }
         }
@@ -1020,7 +1050,11 @@ impl Screen {
                 // that self.grid().pos().col has a valid value.
                 .unwrap();
             cell.set(c, attrs);
-            self.grid_mut().col_inc(1);
+            if width == 1 && !self.autowrap() {
+                self.grid_mut().col_inc_clamp(1);
+            } else {
+                self.grid_mut().col_inc(1);
+            }
             if width > 1 {
                 let pos = self.grid().pos();
                 if self
@@ -1285,6 +1319,7 @@ impl Screen {
             match param {
                 [1] => self.set_mode(MODE_APPLICATION_CURSOR),
                 [6] => self.grid_mut().set_origin_mode(true),
+                [7] => self.clear_mode(MODE_NO_AUTOWRAP),
                 [9] => self.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.clear_mode(MODE_HIDE_CURSOR),
                 [47] => self.enter_alternate_grid(),
@@ -1322,6 +1357,7 @@ impl Screen {
             match param {
                 [1] => self.clear_mode(MODE_APPLICATION_CURSOR),
                 [6] => self.grid_mut().set_origin_mode(false),
+                [7] => self.set_mode(MODE_NO_AUTOWRAP),
                 [9] => self.clear_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.set_mode(MODE_HIDE_CURSOR),
                 [47] => {
