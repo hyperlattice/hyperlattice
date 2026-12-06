@@ -92,6 +92,12 @@ pub enum MuxCommand {
         trim: bool,
         #[arg(long)]
         unwrap: bool,
+        #[arg(
+            long,
+            value_name = "LINES",
+            help = "Print only the last LINES lines of a text capture"
+        )]
+        tail: Option<usize>,
     },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
@@ -475,7 +481,11 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             format,
             trim,
             unwrap,
+            tail,
         } => {
+            if tail.is_some() && !matches!(format, CliCaptureFormat::Text) {
+                bail!("--tail requires --format text");
+            }
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: block,
@@ -490,6 +500,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 bail!("unexpected mux response");
             };
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
+            let bytes = tail.map_or(bytes.clone(), |lines| tail_lines(&bytes, lines));
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
         }
@@ -905,6 +916,20 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
     Ok(())
 }
 
+fn tail_lines(bytes: &[u8], count: usize) -> Vec<u8> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let lines = text.lines().collect::<Vec<_>>();
+    let start = lines.len().saturating_sub(count);
+    let mut out = lines[start..].join("\n").into_bytes();
+    if bytes.ends_with(b"\n") && !out.is_empty() {
+        out.push(b'\n');
+    }
+    out
+}
+
 fn status_text(status: &PaneStatus) -> String {
     match status {
         PaneStatus::Running => "running".into(),
@@ -962,4 +987,16 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod capture_tail_tests {
+    use super::tail_lines;
+
+    #[test]
+    fn tail_lines_keeps_trailing_newline() {
+        assert_eq!(tail_lines(b"one\ntwo\nthree\n", 2), b"two\nthree\n");
+        assert_eq!(tail_lines(b"one\ntwo", 5), b"one\ntwo");
+        assert!(tail_lines(b"one\n", 0).is_empty());
+    }
 }
