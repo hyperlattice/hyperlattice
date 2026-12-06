@@ -1149,69 +1149,25 @@ async fn run_cli(args: Args) -> Result<()> {
                                         session,
                                         format,
                                     ));
-                                    if matches!(format, export::ExportFormat::Jsonl) {
-                                        let file = std::fs::File::create(&path)
-                                            .map_err(|error| error.to_string())?;
-                                        let mut writer = std::io::BufWriter::new(file);
-                                        export::write_jsonl_as_owned(
-                                            events,
-                                            &meta.title,
-                                            Some(&meta.cwd),
-                                            &mut writer,
-                                        )
+                                    let file = std::fs::File::create(&path)
                                         .map_err(|error| error.to_string())?;
-                                        use std::io::Write;
-                                        writer.flush().map_err(|error| error.to_string())?;
-                                        drop(writer);
-                                        write_export_cache_file(&data, &key, &path);
-                                        let bytes = std::fs::metadata(&path)
-                                            .map_err(|error| error.to_string())?
-                                            .len()
-                                            as usize;
-                                        Ok((path, bytes))
-                                    } else if matches!(format, export::ExportFormat::Markdown) {
-                                        let file = std::fs::File::create(&path)
-                                            .map_err(|error| error.to_string())?;
-                                        let mut writer = std::io::BufWriter::new(file);
-                                        export::write_markdown(&events, &meta.title, &mut writer)
-                                            .map_err(|error| error.to_string())?;
-                                        use std::io::Write;
-                                        writer.flush().map_err(|error| error.to_string())?;
-                                        drop(writer);
-                                        write_export_cache_file(&data, &key, &path);
-                                        let bytes = std::fs::metadata(&path)
-                                            .map_err(|error| error.to_string())?
-                                            .len()
-                                            as usize;
-                                        Ok((path, bytes))
-                                    } else if matches!(format, export::ExportFormat::Html) {
-                                        let file = std::fs::File::create(&path)
-                                            .map_err(|error| error.to_string())?;
-                                        let mut writer = std::io::BufWriter::new(file);
-                                        export::write_html(&events, &meta.title, &mut writer)
-                                            .map_err(|error| error.to_string())?;
-                                        use std::io::Write;
-                                        writer.flush().map_err(|error| error.to_string())?;
-                                        drop(writer);
-                                        write_export_cache_file(&data, &key, &path);
-                                        let bytes = std::fs::metadata(&path)
-                                            .map_err(|error| error.to_string())?
-                                            .len()
-                                            as usize;
-                                        Ok((path, bytes))
-                                    } else {
-                                        let content = export::content_as_owned(
-                                            events,
-                                            &meta.title,
-                                            Some(&meta.cwd),
-                                            format,
-                                        );
-                                        write_export_cache(&data, &key, &content);
-                                        let bytes = content.len();
-                                        std::fs::write(&path, content)
-                                            .map(|()| (path, bytes))
-                                            .map_err(|error| error.to_string())
-                                    }
+                                    let mut writer = std::io::BufWriter::new(file);
+                                    write_export_events(
+                                        events,
+                                        &meta.title,
+                                        Some(&meta.cwd),
+                                        format,
+                                        &mut writer,
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                    writer.flush().map_err(|error| error.to_string())?;
+                                    drop(writer);
+                                    write_export_cache_file(&data, &key, &path);
+                                    let bytes = std::fs::metadata(&path)
+                                        .map_err(|error| error.to_string())?
+                                        .len()
+                                        as usize;
+                                    Ok((path, bytes))
                                 }))
                                 .unwrap_or_else(|_| Err("export rendering panicked".into()));
                             let _ = rendered_tx.send((session, result));
@@ -1327,48 +1283,73 @@ async fn run_cli(args: Args) -> Result<()> {
             let meta = meta.clone();
             let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
             let key = export_cache_key(&meta, format.name());
-            let content = if let Some(content) = read_export_cache(&paths.data, &key) {
-                content
-            } else {
-                engine.commands.send(EngineCommand::LoadHistoryUncached {
-                    session: meta.id,
-                    tool_content: false,
-                })?;
-                let events = loop {
-                    let next = timeout(Duration::from_secs(30), engine.events.recv()).await;
-                    match next {
-                        Ok(Some(EngineEvent::History {
-                            session: id,
-                            events,
-                        })) if id == meta.id => break events,
-                        Ok(Some(EngineEvent::HistoryError { session: id, error }))
-                            if id == meta.id =>
-                        {
-                            bail!("failed to load history for {id}: {error}");
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => bail!("engine stopped while loading the session"),
-                        Err(_) => bail!("loading the session timed out"),
+            let to_stdout = output.as_os_str() == "-";
+            if !to_stdout
+                && let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            if to_stdout {
+                let stdout = stdout();
+                let mut out = stdout.lock();
+                if let Some(result) = copy_export_cache_to_writer(&paths.data, &key, &mut out) {
+                    result?;
+                    out.flush()?;
+                    let _ = engine.commands.send(EngineCommand::Shutdown);
+                    return Ok(());
+                }
+            } else if let Some(result) = copy_export_cache(&paths.data, &key, &output) {
+                result?;
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                println!("Exported {} to {}", meta.title, output.display());
+                return Ok(());
+            }
+            engine.commands.send(EngineCommand::LoadHistoryUncached {
+                session: meta.id,
+                tool_content: false,
+            })?;
+            let events = loop {
+                let next = timeout(Duration::from_secs(30), engine.events.recv()).await;
+                match next {
+                    Ok(Some(EngineEvent::History {
+                        session: id,
+                        events,
+                    })) if id == meta.id => break events,
+                    Ok(Some(EngineEvent::HistoryError { session: id, error })) if id == meta.id => {
+                        bail!("failed to load history for {id}: {error}");
                     }
-                };
-                let content =
-                    export::content_as_owned(events, &meta.title, Some(&meta.cwd), format);
-                write_export_cache(&paths.data, &key, &content);
-                prune_cache_files(&paths.data.join("export-cache"), 256);
-                content
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while loading the session"),
+                    Err(_) => bail!("loading the session timed out"),
+                }
             };
             let _ = engine.commands.send(EngineCommand::Shutdown);
-            if output.as_os_str() == "-" {
-                print!("{content}");
-            } else {
-                if let Some(parent) = output.parent()
-                    && !parent.as_os_str().is_empty()
+            if to_stdout {
+                let cache_dir = paths.data.join("export-cache");
+                std::fs::create_dir_all(&cache_dir)?;
+                let mut temporary = tempfile::NamedTempFile::new_in(&cache_dir)?;
+                let stdout = stdout();
+                let mut out = stdout.lock();
                 {
-                    std::fs::create_dir_all(parent)?;
+                    let mut tee = TeeWriter {
+                        left: &mut out,
+                        right: temporary.as_file_mut(),
+                    };
+                    write_export_events(events, &meta.title, Some(&meta.cwd), format, &mut tee)?;
+                    tee.flush()?;
                 }
-                std::fs::write(&output, content)?;
+                temporary.persist(export_cache_path(&paths.data, &key))?;
+            } else {
+                let file = std::fs::File::create(&output)?;
+                let mut writer = std::io::BufWriter::new(file);
+                write_export_events(events, &meta.title, Some(&meta.cwd), format, &mut writer)?;
+                writer.flush()?;
+                drop(writer);
+                write_export_cache_file(&paths.data, &key, &output);
                 println!("Exported {} to {}", meta.title, output.display());
             }
+            prune_cache_files(&paths.data.join("export-cache"), 256);
             return Ok(());
         }
         Some(CliCommand::Exec {
@@ -1645,6 +1626,53 @@ fn export_cache_path(data: &Path, key: &str) -> PathBuf {
     data.join("export-cache").join(key)
 }
 
+struct TeeWriter<'a> {
+    left: &'a mut dyn Write,
+    right: &'a mut dyn Write,
+}
+
+impl Write for TeeWriter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.write_all(buffer)?;
+        Ok(buffer.len())
+    }
+
+    fn write_all(&mut self, buffer: &[u8]) -> std::io::Result<()> {
+        self.left.write_all(buffer)?;
+        self.right.write_all(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.left.flush()?;
+        self.right.flush()
+    }
+}
+
+fn write_export_events<W: Write>(
+    events: Vec<hl_core::AgentEvent>,
+    title: &str,
+    cwd: Option<&Path>,
+    format: export::ExportFormat,
+    out: &mut W,
+) -> std::io::Result<()> {
+    match format {
+        export::ExportFormat::Jsonl => export::write_jsonl_as_owned(events, title, cwd, out),
+        export::ExportFormat::Markdown => export::write_markdown(&events, title, out),
+        export::ExportFormat::Html => export::write_html(&events, title, out),
+    }
+}
+
+fn copy_export_cache_to_writer<W: Write>(
+    data: &Path,
+    key: &str,
+    out: &mut W,
+) -> Option<std::io::Result<u64>> {
+    let source = export_cache_path(data, key);
+    source
+        .is_file()
+        .then(|| std::fs::File::open(source).and_then(|mut input| std::io::copy(&mut input, out)))
+}
+
 fn copy_export_cache(data: &Path, key: &str, output: &Path) -> Option<std::io::Result<u64>> {
     let source = export_cache_path(data, key);
     source.is_file().then(|| std::fs::copy(source, output))
@@ -1662,24 +1690,6 @@ fn write_export_cache_file(data: &Path, key: &str, source: &Path) {
         return;
     };
     if std::io::copy(&mut input, file.as_file_mut()).is_ok() {
-        let _ = file.persist(export_cache_path(data, key));
-    }
-}
-
-fn read_export_cache(data: &Path, key: &str) -> Option<String> {
-    let bytes = std::fs::read(export_cache_path(data, key)).ok()?;
-    String::from_utf8(bytes).ok()
-}
-
-fn write_export_cache(data: &Path, key: &str, content: &str) {
-    let dir = data.join("export-cache");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) else {
-        return;
-    };
-    if file.write_all(content.as_bytes()).is_ok() {
         let _ = file.persist(export_cache_path(data, key));
     }
 }
