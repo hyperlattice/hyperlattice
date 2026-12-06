@@ -154,6 +154,12 @@ pub enum Request {
         session: Option<String>,
         timeout_ms: Option<u64>,
     },
+    WaitIdle {
+        pane: Option<String>,
+        session: Option<String>,
+        quiet_ms: u64,
+        timeout_ms: Option<u64>,
+    },
     SubscribeEvents {
         session: Option<String>,
         all: bool,

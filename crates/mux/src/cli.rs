@@ -109,6 +109,18 @@ pub enum MuxCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Wait until a pane produces no output for a quiet period")]
+    WaitIdle {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, default_value = "500ms", value_name = "DURATION")]
+        quiet: String,
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Stream multiplexor events")]
     Events {
         #[arg(long, short)]
@@ -522,6 +534,33 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 std::process::exit(1);
             }
             std::process::exit((wait.exit_status.unwrap() % 256 + 256) % 256);
+        }
+        MuxCommand::WaitIdle {
+            target,
+            session,
+            quiet,
+            timeout,
+            json,
+        } => {
+            let quiet_ms = parse_duration_ms(&quiet)?;
+            let timeout_ms = timeout.as_deref().map(parse_duration_ms).transpose()?;
+            let Response::Wait(wait) = client
+                .request(Request::WaitIdle {
+                    pane: target,
+                    session,
+                    quiet_ms,
+                    timeout_ms,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&wait)?);
+            }
+            if wait.timed_out {
+                std::process::exit(1);
+            }
         }
         MuxCommand::Events { session, all, json } => {
             client

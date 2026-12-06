@@ -205,3 +205,40 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn wait_idle_finishes_before_a_quiet_running_program_exits() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "/bin/bash".into(),
+        "-lc".into(),
+        "printf start; sleep 0.2; printf end; sleep 5".into(),
+    ];
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let started = Instant::now();
+    let Response::Wait(wait) = client
+        .request(Request::WaitIdle {
+            pane: Some(created.pane_ids[0].to_string()),
+            session: None,
+            quiet_ms: 100,
+            timeout_ms: Some(4_000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(!wait.timed_out);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}

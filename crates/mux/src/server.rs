@@ -219,6 +219,7 @@ struct PaneCore {
     rows: u16,
     cols: u16,
     output_bytes: u64,
+    last_output: std::time::Instant,
     title: Option<String>,
 }
 
@@ -601,10 +602,51 @@ async fn handle_request(
         } => wait_target(state, target, session, timeout_ms)
             .await
             .map(Response::Wait),
+        Request::WaitIdle {
+            pane,
+            session,
+            quiet_ms,
+            timeout_ms,
+        } => wait_idle(state, pane, session, quiet_ms, timeout_ms)
+            .await
+            .map(Response::Wait),
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
         }
+    }
+}
+
+async fn wait_idle(
+    state: Arc<ServerState>,
+    pane_target: Option<String>,
+    session: Option<String>,
+    quiet_ms: u64,
+    timeout_ms: Option<u64>,
+) -> Result<WaitResult> {
+    let pane = resolve_pane(&state, pane_target.as_deref(), session.as_deref())?;
+    let quiet = std::time::Duration::from_millis(quiet_ms);
+    let started = std::time::Instant::now();
+    loop {
+        let (idle, exited) = {
+            let core = pane.core.lock().unwrap();
+            (
+                core.last_output.elapsed() >= quiet,
+                matches!(core.status, PaneStatus::Exited(_)),
+            )
+        };
+        let timed_out = timeout_ms
+            .map(|timeout| started.elapsed() >= std::time::Duration::from_millis(timeout))
+            .unwrap_or(false);
+        if idle || exited || timed_out {
+            return Ok(WaitResult {
+                target: pane.id.to_string(),
+                kind: "idle".into(),
+                exit_status: None,
+                timed_out: timed_out && !idle && !exited,
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -674,6 +716,7 @@ fn spawn_process(
             rows,
             cols,
             output_bytes: 0,
+            last_output: std::time::Instant::now(),
             title: None,
         })),
         input: Mutex::new(Some(input.clone())),
@@ -699,6 +742,7 @@ fn spawn_process(
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
+                core.last_output = std::time::Instant::now();
                 let callbacks = core.parser.callbacks_mut();
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
