@@ -1248,6 +1248,34 @@ async fn run_cli(args: Args) -> Result<()> {
                 })
                 .transpose()?;
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
+            if !last
+                && matches!(args.engine, EngineKind::Live)
+                && let Some(id) = session
+                && let Some(found) = find_history_found(&paths, adopt_defaults, id)
+                && streamable_history_source(&found.source)
+            {
+                let key = export_cache_key_parts(
+                    id,
+                    found.updated_at,
+                    &found.title,
+                    &found.cwd,
+                    format.name(),
+                );
+                if serve_export_cache(&paths, &key, &output, &found.title)? {
+                    return Ok(());
+                }
+                write_direct_stream_output(
+                    &paths,
+                    &key,
+                    &found.source,
+                    &found.title,
+                    Some(&found.cwd),
+                    format,
+                    &output,
+                )?;
+                return Ok(());
+            }
             let workspace = std::env::current_dir().ok();
             let mut engine = match args.engine {
                 EngineKind::Live => live::spawn(LiveOptions {
@@ -1285,79 +1313,29 @@ async fn run_cli(args: Args) -> Result<()> {
                 bail!("no session matches {}", session.unwrap());
             };
             let meta = meta.clone();
-            let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
             let key = export_cache_key(&meta, format.name());
             let to_stdout = output.as_os_str() == "-";
-            if !to_stdout
-                && let Some(parent) = output.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            if to_stdout {
-                let stdout = stdout();
-                let mut out = stdout.lock();
-                if let Some(result) = copy_export_cache_to_writer(&paths.data, &key, &mut out) {
-                    result?;
-                    out.flush()?;
-                    let _ = engine.commands.send(EngineCommand::Shutdown);
-                    return Ok(());
-                }
-            } else if let Some(result) = copy_export_cache(&paths.data, &key, &output) {
-                result?;
+            if serve_export_cache(&paths, &key, &output, &meta.title)? {
                 let _ = engine.commands.send(EngineCommand::Shutdown);
-                println!("Exported {} to {}", meta.title, output.display());
                 return Ok(());
             }
             let stream_source = if matches!(args.engine, EngineKind::Live) {
-                find_history_source(&paths, adopt_defaults, meta.id).filter(|source| {
-                    matches!(
-                        source,
-                        history::Source::Codex(_) | history::Source::Claude(_)
-                    )
-                })
+                find_history_source(&paths, adopt_defaults, meta.id)
+                    .filter(streamable_history_source)
             } else {
                 None
             };
             if let Some(source) = stream_source {
                 let _ = engine.commands.send(EngineCommand::Shutdown);
-                if to_stdout {
-                    let cache_dir = paths.data.join("export-cache");
-                    std::fs::create_dir_all(&cache_dir)?;
-                    let mut temporary = tempfile::NamedTempFile::new_in(&cache_dir)?;
-                    let stdout = stdout();
-                    let mut out = stdout.lock();
-                    {
-                        let mut tee = TeeWriter {
-                            left: &mut out,
-                            right: temporary.as_file_mut(),
-                        };
-                        stream_transcript_history(
-                            &source,
-                            &meta.title,
-                            Some(&meta.cwd),
-                            format,
-                            &mut tee,
-                        )?;
-                        tee.flush()?;
-                    }
-                    temporary.persist(export_cache_path(&paths.data, &key))?;
-                } else {
-                    let file = std::fs::File::create(&output)?;
-                    let mut writer = std::io::BufWriter::new(file);
-                    stream_transcript_history(
-                        &source,
-                        &meta.title,
-                        Some(&meta.cwd),
-                        format,
-                        &mut writer,
-                    )?;
-                    writer.flush()?;
-                    drop(writer);
-                    write_export_cache_file(&paths.data, &key, &output);
-                    println!("Exported {} to {}", meta.title, output.display());
-                }
-                prune_cache_files(&paths.data.join("export-cache"), 256);
+                write_direct_stream_output(
+                    &paths,
+                    &key,
+                    &source,
+                    &meta.title,
+                    Some(&meta.cwd),
+                    format,
+                    &output,
+                )?;
                 return Ok(());
             }
             engine.commands.send(EngineCommand::LoadHistoryUncached {
@@ -1659,16 +1637,22 @@ fn write_session_search_cache(
     }
 }
 
-fn export_cache_key(meta: &SessionMeta, format: &str) -> String {
+fn export_cache_key_parts(
+    session: SessionId,
+    updated_at: DateTime<Utc>,
+    title: &str,
+    cwd: &Path,
+    format: &str,
+) -> String {
     let mut hash = Sha256::new();
     hash.update(b"hyperlattice-export-v2\0");
-    hash.update(meta.id.to_string().as_bytes());
+    hash.update(session.to_string().as_bytes());
     hash.update([0]);
-    hash.update(meta.updated_at.timestamp().to_le_bytes());
-    hash.update(meta.updated_at.timestamp_subsec_nanos().to_le_bytes());
-    hash.update(meta.title.as_bytes());
+    hash.update(updated_at.timestamp().to_le_bytes());
+    hash.update(updated_at.timestamp_subsec_nanos().to_le_bytes());
+    hash.update(title.as_bytes());
     hash.update([0]);
-    hash.update(meta.cwd.as_os_str().as_encoded_bytes());
+    hash.update(cwd.as_os_str().as_encoded_bytes());
     hash.update([0]);
     hash.update(format.as_bytes());
     hash.finalize()
@@ -1677,16 +1661,30 @@ fn export_cache_key(meta: &SessionMeta, format: &str) -> String {
         .collect()
 }
 
+fn export_cache_key(meta: &SessionMeta, format: &str) -> String {
+    export_cache_key_parts(meta.id, meta.updated_at, &meta.title, &meta.cwd, format)
+}
+
 fn export_cache_path(data: &Path, key: &str) -> PathBuf {
     data.join("export-cache").join(key)
 }
 
-fn find_history_source(paths: &Paths, adopt: bool, session: SessionId) -> Option<history::Source> {
+fn find_history_found(paths: &Paths, adopt: bool, session: SessionId) -> Option<history::Found> {
     let stores = live::history_stores(paths.data.clone(), adopt);
     history::scan_cached(&stores, &paths.data.join("history-scan"))
         .into_iter()
         .find(|found| found.session_id() == session)
-        .map(|found| found.source)
+}
+
+fn find_history_source(paths: &Paths, adopt: bool, session: SessionId) -> Option<history::Source> {
+    find_history_found(paths, adopt, session).map(|found| found.source)
+}
+
+fn streamable_history_source(source: &history::Source) -> bool {
+    matches!(
+        source,
+        history::Source::Codex(_) | history::Source::Claude(_)
+    )
 }
 
 type ExportRenderSender = std::sync::mpsc::Sender<(SessionId, Result<(PathBuf, usize), String>)>;
@@ -1736,6 +1734,67 @@ fn spawn_export_render(
         .unwrap_or_else(|_| Err("export rendering panicked".into()));
         let _ = rendered_tx.send((session, result));
     });
+}
+
+fn serve_export_cache(paths: &Paths, key: &str, output: &Path, title: &str) -> Result<bool> {
+    let to_stdout = output.as_os_str() == "-";
+    if !to_stdout
+        && let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if to_stdout {
+        let stdout = stdout();
+        let mut out = stdout.lock();
+        if let Some(result) = copy_export_cache_to_writer(&paths.data, key, &mut out) {
+            result?;
+            out.flush()?;
+            return Ok(true);
+        }
+    } else if let Some(result) = copy_export_cache(&paths.data, key, output) {
+        result?;
+        println!("Exported {title} to {}", output.display());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn write_direct_stream_output(
+    paths: &Paths,
+    key: &str,
+    source: &history::Source,
+    title: &str,
+    cwd: Option<&Path>,
+    format: export::ExportFormat,
+    output: &Path,
+) -> Result<()> {
+    if output.as_os_str() == "-" {
+        let cache_dir = paths.data.join("export-cache");
+        std::fs::create_dir_all(&cache_dir)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&cache_dir)?;
+        let stdout = stdout();
+        let mut out = stdout.lock();
+        {
+            let mut tee = TeeWriter {
+                left: &mut out,
+                right: temporary.as_file_mut(),
+            };
+            stream_transcript_history(source, title, cwd, format, &mut tee)?;
+            tee.flush()?;
+        }
+        temporary.persist(export_cache_path(&paths.data, key))?;
+    } else {
+        let file = std::fs::File::create(output)?;
+        let mut writer = std::io::BufWriter::new(file);
+        stream_transcript_history(source, title, cwd, format, &mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        write_export_cache_file(&paths.data, key, output);
+        println!("Exported {title} to {}", output.display());
+    }
+    prune_cache_files(&paths.data.join("export-cache"), 256);
+    Ok(())
 }
 
 fn stream_transcript_history<W: Write>(
