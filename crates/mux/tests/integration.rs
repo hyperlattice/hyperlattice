@@ -328,3 +328,36 @@ async fn pane_spawn_scrollback_overrides_the_server_limit() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn configured_listener_accepts_remote_style_clients() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    tokio::spawn(hl_mux::server::run_server_with_listen(
+        root.clone(),
+        100,
+        hl_mux::server::ListenOptions {
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let file = loop {
+        if let Some(file) = hl_mux::server::read_server_file(&root) {
+            break file;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(file.endpoint, format!("tcp://127.0.0.1:{port}"));
+    let client = MuxClient::connect(&format!("tcp://localhost:{port}"), &file.token)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.request(Request::Ping).await.unwrap(),
+        Response::Pong
+    ));
+}

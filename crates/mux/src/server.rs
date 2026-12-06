@@ -44,10 +44,33 @@ pub fn read_server_file(root: &Path) -> Option<ServerFile> {
     serde_json::from_slice(&std::fs::read(server_file(root)).ok()?).ok()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListenOptions {
+    pub host: std::net::IpAddr,
+    pub port: u16,
+}
+
+impl Default for ListenOptions {
+    fn default() -> Self {
+        Self {
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+        }
+    }
+}
+
 pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
+    run_server_with_listen(root, scrollback, ListenOptions::default()).await
+}
+
+pub async fn run_server_with_listen(
+    root: PathBuf,
+    scrollback: usize,
+    listen: ListenOptions,
+) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let listener = TcpListener::bind((listen.host, listen.port)).await?;
     let endpoint = format!("tcp://{}", listener.local_addr()?);
     let file = ServerFile {
         pid: std::process::id(),
@@ -130,6 +153,10 @@ pub fn server_executable_is_companion() -> bool {
 }
 
 pub async fn start_detached(root: &Path) -> Result<()> {
+    start_detached_with_listen(root, ListenOptions::default()).await
+}
+
+pub async fn start_detached_with_listen(root: &Path, listen: ListenOptions) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let exe = server_executable();
     let log = std::fs::OpenOptions::new()
@@ -148,6 +175,11 @@ pub async fn start_detached(root: &Path) -> Result<()> {
             .arg("--root")
             .arg(root);
     }
+    command
+        .arg("--host")
+        .arg(listen.host.to_string())
+        .arg("--port")
+        .arg(listen.port.to_string());
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
@@ -580,9 +612,14 @@ impl ServerState {
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let hello_frame = wire::read_frame(&mut reader)
-        .await?
-        .ok_or_else(|| eyre!("connection closed before hello"))?;
+    const MAX_HELLO_FRAME: usize = 16 * 1024;
+    let hello_frame = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wire::read_frame_with_limit(&mut reader, MAX_HELLO_FRAME),
+    )
+    .await
+    .map_err(|_| eyre!("mux client hello timed out"))??
+    .ok_or_else(|| eyre!("connection closed before hello"))?;
     if hello_frame.kind != wire::FRAME_HELLO {
         bail!("first frame was not hello");
     }
@@ -2128,10 +2165,13 @@ fn build_snapshot(
 }
 
 pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
-    let address = endpoint
-        .strip_prefix("tcp://")
-        .unwrap_or(endpoint)
-        .parse::<SocketAddr>()?;
+    let address = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
+    if let Ok(mut socket) = address.parse::<SocketAddr>() {
+        if socket.ip().is_unspecified() {
+            socket.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        return Ok(TcpStream::connect(socket).await?);
+    }
     Ok(TcpStream::connect(address).await?)
 }
 

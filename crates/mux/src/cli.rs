@@ -1,7 +1,7 @@
 use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
-use crate::server::{read_server_file, run_server, start_detached};
+use crate::server::{read_server_file, ListenOptions, run_server_with_listen, start_detached_with_listen, };
 #[cfg(unix)]
 use crate::server::{server_executable, server_executable_is_companion};
 use crate::wire::{Request, Response, SpawnRequest};
@@ -10,8 +10,21 @@ use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use serde_json::json;
 use std::io::{Read as _, Write as _};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+#[derive(Clone, Debug, Default, Args)]
+pub struct ConnectionArgs {
+    #[arg(
+        long,
+        value_name = "tcp://host:port",
+        help = "Connect to a remote multiplexor server"
+    )]
+    pub server: Option<String>,
+    #[arg(long, value_name = "TOKEN", help = "Remote multiplexor server token")]
+    pub token: Option<String>,
+}
 
 #[derive(Debug, Subcommand)]
 pub enum MuxCommand {
@@ -316,25 +329,42 @@ pub enum ServerCommand {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = crate::model::DEFAULT_SCROLLBACK)]
         scrollback: usize,
+        #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
+        host: IpAddr,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
     },
-    Start,
+    Start {
+        #[arg(long, default_value_t = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))]
+        host: IpAddr,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Print the endpoint and token needed by remote clients")]
+    ConnectInfo {
         #[arg(long)]
         json: bool,
     },
     Stop,
 }
 
-pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
+pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionArgs) -> Result<()> {
     if let MuxCommand::Server {
         command:
             ServerCommand::Run {
                 root: server_root,
                 scrollback,
+                host,
+                port,
             },
     } = command
     {
         let root = server_root.unwrap_or(root);
+        let listen = ListenOptions { host, port };
         #[cfg(unix)]
         if server_executable_is_companion() {
             use std::os::unix::process::CommandExt as _;
@@ -343,27 +373,31 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 .arg(&root)
                 .arg("--scrollback")
                 .arg(scrollback.to_string())
+                .arg("--host")
+                .arg(host.to_string())
+                .arg("--port")
+                .arg(port.to_string())
                 .exec();
             return Err(error.into());
         }
-        return run_server(root, scrollback).await;
+        return run_server_with_listen(root, scrollback, listen).await;
     }
-    if matches!(
-        command,
-        MuxCommand::Server {
-            command: ServerCommand::Start
-        }
-    ) {
-        start_detached(&root).await?;
+    if let MuxCommand::Server {
+        command: ServerCommand::Start { host, port },
+    } = command
+    {
+        start_detached_with_listen(&root, ListenOptions { host, port }).await?;
         return Ok(());
     }
     let autostart = !matches!(
         command,
         MuxCommand::Server {
-            command: ServerCommand::Status { .. } | ServerCommand::Stop
+            command: ServerCommand::Status { .. }
+                | ServerCommand::ConnectInfo { .. }
+                | ServerCommand::Stop
         }
     );
-    let client = Arc::new(MuxClient::connect_root(&root, autostart).await?);
+    let client = Arc::new(connect_mux(&root, autostart, &connection).await?);
     let custom_scrollback = match &command {
         MuxCommand::New { spawn, .. } => spawn.scrollback.is_some(),
         MuxCommand::Run { pane, .. } | MuxCommand::Split { pane, .. } => {
@@ -641,6 +675,28 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
     }
     Ok(())
+}
+
+async fn connect_mux(
+    root: &Path,
+    autostart: bool,
+    connection: &ConnectionArgs,
+) -> Result<MuxClient> {
+    let endpoint = connection
+        .server
+        .clone()
+        .or_else(|| std::env::var("HYPERLATTICE_MUX_ENDPOINT").ok());
+    let token = connection
+        .token
+        .clone()
+        .or_else(|| std::env::var("HYPERLATTICE_MUX_TOKEN").ok());
+    match (endpoint, token) {
+        (Some(endpoint), Some(token)) => MuxClient::connect(&endpoint, &token).await,
+        (None, None) => MuxClient::connect_root(root, autostart).await,
+        _ => bail!(
+            "remote mux connections need both --server and --token, or HYPERLATTICE_MUX_ENDPOINT and HYPERLATTICE_MUX_TOKEN"
+        ),
+    }
 }
 
 async fn run_or_split(
@@ -1020,7 +1076,7 @@ async fn server_command(
     command: ServerCommand,
 ) -> Result<()> {
     match command {
-        ServerCommand::Run { .. } | ServerCommand::Start => unreachable!(),
+        ServerCommand::Run { .. } | ServerCommand::Start { .. } => unreachable!(),
         ServerCommand::Status { json } => {
             let file = read_server_file(root);
             let status = client.request(Request::ServerStatus).await;
@@ -1043,6 +1099,24 @@ async fn server_command(
                     );
                 }
                 _ => println!("mux server is not running"),
+            }
+        }
+        ServerCommand::ConnectInfo { json } => {
+            let file = read_server_file(root).ok_or_else(|| eyre!("mux server is not running"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "endpoint": file.endpoint,
+                        "token": file.token,
+                        "pid": file.pid,
+                        "version": file.version,
+                        "started": file.started,
+                    }))?
+                );
+            } else {
+                println!("endpoint: {}", file.endpoint);
+                println!("token: {}", file.token);
             }
         }
         ServerCommand::Stop => {

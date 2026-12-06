@@ -150,6 +150,16 @@ Sessions are independent groups of windows. Windows contain one or more terminal
 
 The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates a window, `Ctrl-B n`/`Ctrl-B p` or Right/Left switch pane focus, digits select windows, `Ctrl-B z` zooms the focused pane, and `Ctrl-B x` closes it. `Ctrl-\` also detaches. Terminal resizing is sent to the server and the pane layout is resized to fit. The server starts automatically when needed; `hyperlattice mux server status`, `run`, and `stop` manage it explicitly, and `mux ping` measures server round-trip latency. Use `--scrollback` on `server run` to choose the retained scrollback rows per pane.
 
+Mux servers can run on a cloud VM, build box, or home server. Start one with an explicit interface and port, print its connection details, then use those details from another machine:
+
+```sh
+hyperlattice mux server run --host 0.0.0.0 --port 7411
+hyperlattice mux server connect-info --json
+hyperlattice mux --server tcp://host.example:7411 --token <token> attach build
+```
+
+`HYPERLATTICE_MUX_ENDPOINT` and `HYPERLATTICE_MUX_TOKEN` can replace the two flags for scripts. The token authenticates clients, but the mux transport is not encrypted; use a private network or SSH transport when crossing an untrusted network. `ssh://[user@]host[:ssh-port][/remote-address:remote-port]` connects through the OpenSSH client using key or agent authentication; omit the path for the conventional `127.0.0.1:7411` remote address, for example `--server ssh://builder@example.com/127.0.0.1:7411`.
+
 ## Controls
 
 | Input | Action |
