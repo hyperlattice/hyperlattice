@@ -102,6 +102,31 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
     Ok(())
 }
 
+fn file_bytes_equal(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() != bytes.len() as u64)
+    {
+        return false;
+    }
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let amount = buffer.len().min(bytes.len() - offset);
+        if file.read_exact(&mut buffer[..amount]).is_err() {
+            return false;
+        }
+        if buffer[..amount] != bytes[offset..offset + amount] {
+            return false;
+        }
+        offset += amount;
+    }
+    true
+}
+
 fn persist_mux_snapshot(state: &Arc<ServerState>, root: &Path) {
     let snapshot = mux_snapshot(state);
     let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
@@ -114,7 +139,7 @@ fn persist_mux_snapshot(state: &Arc<ServerState>, root: &Path) {
     {
         return;
     }
-    if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+    if file_bytes_equal(&path, &bytes) {
         return;
     }
     let tmp = root.join("autosave.json.tmp");
