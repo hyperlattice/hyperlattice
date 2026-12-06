@@ -720,7 +720,7 @@ fn validate_job_id(job: &str) -> Result<()> {
 pub fn job_list(remote: &Remote) -> Result<(i32, String)> {
     let workspace = remote_path(&remote.path);
     let script = format!(
-        "cd {workspace} || exit 1\nroot='.hyperlattice/jobs'\ntest -d \"$root\" || exit 0\nfor dir in \"$root\"/*; do\n  test -d \"$dir\" || continue\n  job=${{dir##*/}}\n  pidfile=\"$dir/pid\"\n  statusfile=\"$dir/status\"\n  if test -f \"$pidfile\" && kill -0 \"$(cat \"$pidfile\")\" 2>/dev/null; then\n    state=running\n    exit_status=-\n  elif test -f \"$statusfile\"; then\n    state=finished\n    exit_status=$(cat \"$statusfile\")\n  elif test -f \"$pidfile\"; then\n    state=finished\n    exit_status=unknown\n  else\n    state=unknown\n    exit_status=unknown\n  fi\n  printf '%s\\t%s\\t%s\\n' \"$job\" \"$state\" \"$exit_status\"\ndone\n"
+        "cd {workspace} || exit 1\nroot='.hyperlattice/jobs'\ntest -d \"$root\" || exit 0\nfor dir in \"$root\"/*; do\n  test -d \"$dir\" || continue\n  job=${{dir##*/}}\n  pidfile=\"$dir/pid\"\n  statusfile=\"$dir/status\"\n  if test -f \"$pidfile\" && ps -eo pgid= | tr -d ' ' | grep -qx \"$(cat \"$pidfile\")\"; then\n    state=running\n    exit_status=-\n  elif test -f \"$statusfile\"; then\n    state=finished\n    exit_status=$(cat \"$statusfile\")\n  elif test -f \"$pidfile\"; then\n    state=finished\n    exit_status=unknown\n  else\n    state=unknown\n    exit_status=unknown\n  fi\n  printf '%s\\t%s\\t%s\\n' \"$job\" \"$state\" \"$exit_status\"\ndone\n"
     );
     ssh_output(remote, &script)
 }
@@ -733,7 +733,7 @@ pub fn job_clean(remote: &Remote, dry_run: bool) -> Result<(i32, String)> {
         "if rm -rf \"$dir\"; then printf '%s\\tcleaned\\n' \"$job\"; else printf '%s\\terror\\n' \"$job\"; fi"
     };
     let script = format!(
-        "cd {workspace} || exit 1\nroot='.hyperlattice/jobs'\ntest -d \"$root\" || exit 0\nfor dir in \"$root\"/*; do\n  test -d \"$dir\" || continue\n  job=${{dir##*/}}\n  pidfile=\"$dir/pid\"\n  statusfile=\"$dir/status\"\n  if test -f \"$pidfile\" && kill -0 \"$(cat \"$pidfile\")\" 2>/dev/null; then\n    printf '%s\\tskipped-running\\n' \"$job\"\n  elif test -f \"$pidfile\" || test -f \"$statusfile\"; then\n    {action}\n  else\n    printf '%s\\tskipped-unknown\\n' \"$job\"\n  fi\ndone\n"
+        "cd {workspace} || exit 1\nroot='.hyperlattice/jobs'\ntest -d \"$root\" || exit 0\nps -eo pgid= >/dev/null 2>&1 || {{ echo 'could not inspect job processes; refusing cleanup' >&2; exit 1; }}\nfor dir in \"$root\"/*; do\n  test -d \"$dir\" || continue\n  job=${{dir##*/}}\n  pidfile=\"$dir/pid\"\n  statusfile=\"$dir/status\"\n  if test -f \"$pidfile\" && ps -eo pgid= | tr -d ' ' | grep -qx \"$(cat \"$pidfile\")\"; then\n    printf '%s\\tskipped-running\\n' \"$job\"\n  elif test -f \"$pidfile\" || test -f \"$statusfile\"; then\n    {action}\n  else\n    printf '%s\\tskipped-unknown\\n' \"$job\"\n  fi\ndone\n"
     );
     ssh_output(remote, &script)
 }
@@ -753,7 +753,7 @@ pub fn job_status(remote: &Remote, job: &str) -> Result<(i32, String)> {
     let pid = job_remote_path(remote, job, "pid");
     let status = job_remote_path(remote, job, "status");
     let script = format!(
-        "if test -f {pid} && kill -0 \"$(cat {pid})\" 2>/dev/null; then echo running; elif test -f {status}; then printf 'finished\\t'; cat {status}; elif test -f {pid}; then echo 'finished\\tunknown'; else echo missing; exit 1; fi"
+        "if test -f {pid} && ps -eo pgid= | tr -d ' ' | grep -qx \"$(cat {pid})\"; then echo running; elif test -f {status}; then printf 'finished\\t'; cat {status}; elif test -f {pid}; then echo 'finished\\tunknown'; else echo missing; exit 1; fi"
     );
     let (code, output) = ssh_output(remote, &script)?;
     Ok((code, output))
@@ -764,7 +764,7 @@ pub fn job_wait(remote: &Remote, job: &str) -> Result<i32> {
     let pid = job_remote_path(remote, job, "pid");
     let status = job_remote_path(remote, job, "status");
     let script = format!(
-        "while test -f {pid} && kill -0 \"$(cat {pid})\" 2>/dev/null; do sleep 1; done; if test -f {status}; then code=\"$(cat {status})\"; printf 'finished\\t%s\\n' \"$code\"; exit \"$code\"; fi; echo 'finished\\tunknown'; exit 1"
+        "while test -f {pid} && ps -eo pgid= | tr -d ' ' | grep -qx \"$(cat {pid})\"; do sleep 1; done; if test -f {status}; then code=\"$(cat {status})\"; printf 'finished\\t%s\\n' \"$code\"; exit \"$code\"; fi; echo 'finished\\tunknown'; exit 1"
     );
     let mut command = ssh_command(remote);
     command.arg(script);
@@ -776,7 +776,7 @@ pub fn job_stop(remote: &Remote, job: &str) -> Result<i32> {
     let pid = job_remote_path(remote, job, "pid");
     let mut command = ssh_command(remote);
     command.arg(format!(
-        "test -f {pid} && kill \"$(cat {pid})\" 2>/dev/null"
+        "if test -f {pid}; then jobpid=$(cat {pid}); kill -TERM -\"$jobpid\" 2>/dev/null || kill \"$jobpid\" 2>/dev/null; fi"
     ));
     run_status(&mut command, "ssh")
 }
@@ -833,7 +833,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             "{shell_command}\ncode=$?\nprintf '%s\\n' \"$code\" > {status_file}\nexit \"$code\""
         );
         let script = format!(
-            "cd {workspace} || exit 1\nmkdir -p {job_dir} || exit 1\nnohup sh -c {job_command} > {log} 2>&1 < /dev/null &\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
+            "cd {workspace} || exit 1\nmkdir -p {job_dir} || exit 1\nif command -v setsid >/dev/null 2>&1; then\n  setsid sh -c {job_command} > {log} 2>&1 < /dev/null &\nelse\n  nohup sh -c {job_command} > {log} 2>&1 < /dev/null &\nfi\npid=$!\nprintf '%s\\n' \"$pid\" | tee {pid_file}\n",
             workspace = remote_path(&remote.path),
             job_command = shell_quote(&job_command),
         );

@@ -1130,7 +1130,7 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     std::fs::write(
         bin.join("ssh"),
         format!(
-            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *'nohup sh -c'*) printf '12345\\n' ;;\n  *'kill -0'*) printf 'running\\n' ;;\nesac\n",
+            "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *'setsid sh -c'*) printf '12345\\n' ;;\n  *'ps -eo pgid='*) printf 'running\\n' ;;\nesac\n",
             log.display()
         ),
     )
@@ -1200,20 +1200,18 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     assert_eq!(run(&["job-stop", "builder", &job]).status.code(), Some(0));
 
     let ssh_log = std::fs::read_to_string(&log).unwrap();
-    assert!(ssh_log.contains("nohup sh -c"), "{ssh_log}");
+    assert!(ssh_log.contains("setsid sh -c"), "{ssh_log}");
     assert!(ssh_log.contains(".hyperlattice/jobs/"), "{ssh_log}");
     assert!(ssh_log.contains("output.log"), "{ssh_log}");
-    assert!(ssh_log.contains("kill -0"), "{ssh_log}");
+    assert!(ssh_log.contains("ps -eo pgid="), "{ssh_log}");
+    assert!(ssh_log.contains("kill -TERM -"), "{ssh_log}");
     assert!(ssh_log.contains("code=$?"), "{ssh_log}");
     assert!(ssh_log.contains("status"), "{ssh_log}");
     assert!(
         ssh_log.contains("cat 'cloud/project'/'.hyperlattice/jobs/"),
         "{ssh_log}"
     );
-    assert!(
-        ssh_log.contains("kill \"$(cat 'cloud/project'/'.hyperlattice/jobs/"),
-        "{ssh_log}"
-    );
+    assert!(ssh_log.contains("kill -TERM -\"$jobpid\""), "{ssh_log}");
 
     for invalid_job in ["../escape", ".", ".."] {
         let invalid = run(&["job-log", "builder", invalid_job]);
@@ -1294,7 +1292,7 @@ fn remote_job_list_reports_single_and_fleet_workspaces() {
     assert!(stdout.contains("two\tbuild-two\trunning\t-"), "{stdout}");
     let ssh_log = std::fs::read_to_string(&log).unwrap();
     assert!(ssh_log.contains(".hyperlattice/jobs"), "{ssh_log}");
-    assert!(ssh_log.matches("kill -0").count() >= 2, "{ssh_log}");
+    assert!(ssh_log.matches("ps -eo pgid=").count() >= 2, "{ssh_log}");
 
     let invalid = run(&["job-list", "--all", "one"]);
     assert_eq!(invalid.status.code(), Some(1));
@@ -1371,7 +1369,7 @@ fn remote_job_clean_supports_dry_run_json_and_fleets() {
     );
     let ssh_log = std::fs::read_to_string(&log).unwrap();
     assert!(ssh_log.contains("rm -rf"), "{ssh_log}");
-    assert!(ssh_log.matches("kill -0").count() >= 2, "{ssh_log}");
+    assert!(ssh_log.matches("ps -eo pgid=").count() >= 2, "{ssh_log}");
 
     let invalid = run(&["job-clean", "--all", "one"]);
     assert_eq!(invalid.status.code(), Some(1));
