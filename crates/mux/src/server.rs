@@ -1413,6 +1413,38 @@ fn capture(
     })
 }
 
+fn scan_logical_rows(
+    rows: impl Iterator<Item = (String, bool)>,
+    pattern: &str,
+    folded_pattern: Option<&str>,
+    first_index: usize,
+    limit: usize,
+) -> (Vec<(usize, String)>, usize) {
+    let mut matches = Vec::new();
+    let mut logical = String::new();
+    let mut logical_index = first_index;
+    for (row, wrapped) in rows {
+        logical.push_str(&row);
+        if wrapped {
+            continue;
+        }
+        let found = if let Some(folded) = folded_pattern {
+            contains_case_insensitive(&logical, pattern, folded)
+        } else {
+            logical.contains(pattern)
+        };
+        if found {
+            matches.push((logical_index + 1, logical.trim_end().to_owned()));
+            if matches.len() >= limit {
+                return (matches, logical_index + 1);
+            }
+        }
+        logical.clear();
+        logical_index += 1;
+    }
+    (matches, logical_index + usize::from(!logical.is_empty()))
+}
+
 fn logical_line_matches(
     screen: &vt100::Screen,
     pattern: &str,
@@ -1421,30 +1453,38 @@ fn logical_line_matches(
 ) -> Vec<(usize, String)> {
     let (_, cols) = screen.size();
     let folded_pattern = (!case_sensitive).then(|| caseless::default_case_fold_str(pattern));
-    let mut matches = Vec::new();
-    let mut logical = String::new();
-    let mut logical_index = 0_usize;
-    for (row, wrapped) in screen
-        .scrollback_rows_full_detailed()
-        .chain(screen.rows_detailed(0, cols))
-    {
-        logical.push_str(&row);
-        if wrapped {
-            continue;
-        }
-        let found = if case_sensitive {
-            logical.contains(pattern)
-        } else {
-            contains_case_insensitive(&logical, pattern, folded_pattern.as_deref().unwrap())
-        };
-        if found {
-            matches.push((logical_index + 1, logical.trim_end().to_owned()));
-            if matches.len() >= limit {
-                return matches;
-            }
-        }
-        logical.clear();
-        logical_index += 1;
+    let folded = folded_pattern.as_deref();
+    if !screen.alternate_screen() {
+        return scan_logical_rows(
+            screen
+                .scrollback_rows_full_detailed()
+                .chain(screen.rows_detailed(0, cols)),
+            pattern,
+            folded,
+            0,
+            limit,
+        )
+        .0;
+    }
+
+    let (mut matches, next_index) = scan_logical_rows(
+        screen
+            .scrollback_rows_full_detailed()
+            .chain(screen.primary_rows_detailed(0, cols)),
+        pattern,
+        folded,
+        0,
+        limit,
+    );
+    if matches.len() < limit {
+        let (alternate, _) = scan_logical_rows(
+            screen.rows_detailed(0, cols),
+            pattern,
+            folded,
+            next_index,
+            limit - matches.len(),
+        );
+        matches.extend(alternate);
     }
     matches
 }
@@ -2060,5 +2100,24 @@ mod tests {
     fn caseless_search_matches_greek_sigma_forms() {
         assert!(contains_case_insensitive("ΚΟΣΜΟΣ", "κοσμοσ", "κοσμοσ"));
         assert!(contains_case_insensitive("straße", "STRASSE", "strasse"));
+    }
+
+    #[test]
+    fn alternate_screen_rows_do_not_continue_primary_wrapped_lines() {
+        let mut parser = vt100::Parser::new(1, 5, 10);
+        parser.process(b"abcde");
+        parser.process(b"f");
+        parser.process(b"\x1b[?1049h");
+        parser.process(b"XYZ");
+        assert!(parser.screen().alternate_screen());
+        assert!(
+            super::logical_line_matches(parser.screen(), "eXYZ", true, 10).is_empty(),
+            "alternate-screen text was joined to primary scrollback"
+        );
+        assert_eq!(
+            super::logical_line_matches(parser.screen(), "abcdef", true, 10).len(),
+            1,
+            "primary visible rows no longer continue their scrollback"
+        );
     }
 }

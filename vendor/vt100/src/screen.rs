@@ -179,6 +179,20 @@ impl Screen {
         })
     }
 
+    /// Returns text contents and soft-wrap markers for rows on the primary
+    /// screen, even while the alternate screen is active.
+    pub fn primary_rows_detailed(
+        &self,
+        start: u16,
+        width: u16,
+    ) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.grid.visible_rows().map(move |row| {
+            let mut contents = String::new();
+            row.write_contents(&mut contents, start, width, false);
+            (contents, row.wrapped())
+        })
+    }
+
     /// Returns text contents and soft-wrap markers for retained scrollback rows,
     /// oldest first, without applying the screen's interactive scrollback offset.
     pub fn scrollback_rows_detailed(
