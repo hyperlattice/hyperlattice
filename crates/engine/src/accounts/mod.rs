@@ -213,9 +213,9 @@ impl Profiles {
             custom: true,
             home,
         };
-        self.accounts.push(record.clone());
         records.push(record.clone());
         self.write_records(&records)?;
+        self.accounts.push(record.clone());
         Ok(record)
     }
 
@@ -227,20 +227,26 @@ impl Profiles {
         else {
             return Ok(None);
         };
-        let removed = self.accounts.remove(index);
         let mut records = self.disk_records()?;
         records.retain(|entry| entry.id != id);
         self.write_records(&records)?;
+        let removed = self.accounts.remove(index);
         Ok(Some(removed))
     }
 
     pub fn set_home(&mut self, id: AccountId, home: PathBuf) -> std::io::Result<()> {
-        if let Some(entry) = self.accounts.iter_mut().find(|entry| entry.id == id) {
-            entry.home = Some(home.clone());
+        if self.accounts.iter().any(|entry| entry.id == id) {
             let mut records = self.disk_records()?;
-            if let Some(stored) = records.iter_mut().find(|entry| entry.id == id) {
-                stored.home = Some(home);
-                self.write_records(&records)?;
+            let Some(stored) = records.iter_mut().find(|entry| entry.id == id) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Account not found in the saved registry",
+                ));
+            };
+            stored.home = Some(home.clone());
+            self.write_records(&records)?;
+            if let Some(entry) = self.accounts.iter_mut().find(|entry| entry.id == id) {
+                entry.home = Some(home);
             }
         }
         Ok(())
@@ -688,6 +694,10 @@ mod tests {
         assert_eq!(added.slug, "codex-work-2");
         std::fs::write(data.path().join(HOMES_FILE), "account = [").unwrap();
         assert!(stale.add(ProviderId::Codex, "Other".into(), None).is_err());
+        assert!(stale.remove(added.id).is_err());
+        assert!(stale.get(added.id).is_some());
+        assert!(stale.set_home(added.id, data.path().to_owned()).is_err());
+        assert!(stale.get(added.id).unwrap().home.is_none());
     }
 
     #[test]
