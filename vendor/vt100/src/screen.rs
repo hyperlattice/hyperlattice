@@ -7,6 +7,26 @@ const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 
+const SGR_STACK_INTENSITY: u32 = 1 << 0;
+const SGR_STACK_ITALIC: u32 = 1 << 1;
+const SGR_STACK_UNDERLINE: u32 = 1 << 2;
+const SGR_STACK_INVERSE: u32 = 1 << 3;
+const SGR_STACK_FOREGROUND: u32 = 1 << 4;
+const SGR_STACK_BACKGROUND: u32 = 1 << 5;
+const SGR_STACK_ALL: u32 = SGR_STACK_INTENSITY
+    | SGR_STACK_ITALIC
+    | SGR_STACK_UNDERLINE
+    | SGR_STACK_INVERSE
+    | SGR_STACK_FOREGROUND
+    | SGR_STACK_BACKGROUND;
+const SGR_STACK_LIMIT: usize = 10;
+
+#[derive(Clone, Copy, Debug)]
+struct SavedSgrAttrs {
+    attrs: crate::attrs::Attrs,
+    selected: u32,
+}
+
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum MouseProtocolMode {
@@ -58,6 +78,8 @@ pub struct Screen {
 
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
+    sgr_stack: Vec<SavedSgrAttrs>,
+    sgr_stack_used: usize,
 
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
@@ -77,6 +99,8 @@ impl Screen {
 
             attrs: crate::attrs::Attrs::default(),
             saved_attrs: crate::attrs::Attrs::default(),
+            sgr_stack: Vec::new(),
+            sgr_stack_used: 0,
 
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
@@ -1132,6 +1156,76 @@ impl Screen {
     // ESC M
     pub(crate) fn ri(&mut self) {
         self.grid_mut().row_dec_scroll(1);
+    }
+
+    // CSI # { / CSI # p
+    pub(crate) fn xtpushsgr(&mut self, params: &vte::Params) {
+        let omitted = params.is_empty()
+            || (params.len() == 1 && params.iter().next().is_some_and(|param| param == &[0]));
+        let selected = if omitted {
+            SGR_STACK_ALL
+        } else {
+            let mut selected = 0;
+            for param in params.iter() {
+                for value in param {
+                    selected |= match value {
+                        1 | 2 => SGR_STACK_INTENSITY,
+                        3 => SGR_STACK_ITALIC,
+                        4 => SGR_STACK_UNDERLINE,
+                        7 => SGR_STACK_INVERSE,
+                        10 | 30 => SGR_STACK_FOREGROUND,
+                        11 | 31 => SGR_STACK_BACKGROUND,
+                        _ => 0,
+                    };
+                }
+            }
+            selected
+        };
+        if self.sgr_stack_used < SGR_STACK_LIMIT {
+            self.sgr_stack.push(SavedSgrAttrs {
+                attrs: self.attrs,
+                selected,
+            });
+        }
+        self.sgr_stack_used += 1;
+    }
+
+    // CSI # } / CSI # q
+    pub(crate) fn xtpopsgr(&mut self) {
+        if self.sgr_stack_used == 0 {
+            return;
+        }
+        let stored = self.sgr_stack_used <= SGR_STACK_LIMIT;
+        self.sgr_stack_used -= 1;
+        if !stored {
+            return;
+        }
+        let Some(saved) = self.sgr_stack.pop() else {
+            return;
+        };
+        if saved.selected & SGR_STACK_INTENSITY != 0 {
+            self.attrs.set_normal_intensity();
+            if saved.attrs.bold() {
+                self.attrs.set_bold();
+            } else if saved.attrs.dim() {
+                self.attrs.set_dim();
+            }
+        }
+        if saved.selected & SGR_STACK_ITALIC != 0 {
+            self.attrs.set_italic(saved.attrs.italic());
+        }
+        if saved.selected & SGR_STACK_UNDERLINE != 0 {
+            self.attrs.set_underline(saved.attrs.underline());
+        }
+        if saved.selected & SGR_STACK_INVERSE != 0 {
+            self.attrs.set_inverse(saved.attrs.inverse());
+        }
+        if saved.selected & SGR_STACK_FOREGROUND != 0 {
+            self.attrs.fgcolor = saved.attrs.fgcolor;
+        }
+        if saved.selected & SGR_STACK_BACKGROUND != 0 {
+            self.attrs.bgcolor = saved.attrs.bgcolor;
+        }
     }
 
     // ESC c
