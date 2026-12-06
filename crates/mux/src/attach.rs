@@ -291,10 +291,33 @@ fn draw_dividers(out: &mut impl std::io::Write, snapshot: &Snapshot) -> std::io:
 }
 
 pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
+    let modifier = 1
+        + u8::from(key.modifiers.contains(KeyModifiers::SHIFT))
+        + 2 * u8::from(key.modifiers.contains(KeyModifiers::ALT))
+        + 4 * u8::from(key.modifiers.contains(KeyModifiers::CONTROL));
+    let modified = modifier != 1;
+    let modified_navigation = modified
+        && matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Right
+                | KeyCode::Left
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Delete
+                | KeyCode::Insert
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        );
     let mut out = Vec::new();
-    if key.modifiers.contains(KeyModifiers::ALT) {
+    if key.modifiers.contains(KeyModifiers::ALT) && !modified_navigation {
         out.push(0x1b);
     }
+    let csi = |number: u8, final_byte: u8| {
+        format!("\x1b[{number};{modifier}{}", final_byte as char).into_bytes()
+    };
+    let tilde = |number: u8| format!("\x1b[{number};{modifier}~").into_bytes();
     match key.code {
         KeyCode::Char(ch) => {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -319,16 +342,56 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Tab => out.push(b'\t'),
         KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
         KeyCode::Esc => out.push(0x1b),
-        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
-        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
-        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
-        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
-        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
-        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
-        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
-        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
-        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
-        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
+        KeyCode::Up => out.extend_from_slice(&if modified {
+            csi(1, b'A')
+        } else {
+            b"\x1b[A".to_vec()
+        }),
+        KeyCode::Down => out.extend_from_slice(&if modified {
+            csi(1, b'B')
+        } else {
+            b"\x1b[B".to_vec()
+        }),
+        KeyCode::Right => out.extend_from_slice(&if modified {
+            csi(1, b'C')
+        } else {
+            b"\x1b[C".to_vec()
+        }),
+        KeyCode::Left => out.extend_from_slice(&if modified {
+            csi(1, b'D')
+        } else {
+            b"\x1b[D".to_vec()
+        }),
+        KeyCode::Home => out.extend_from_slice(&if modified {
+            csi(1, b'H')
+        } else {
+            b"\x1b[H".to_vec()
+        }),
+        KeyCode::End => out.extend_from_slice(&if modified {
+            csi(1, b'F')
+        } else {
+            b"\x1b[F".to_vec()
+        }),
+        KeyCode::Delete => out.extend_from_slice(&if modified {
+            tilde(3)
+        } else {
+            b"\x1b[3~".to_vec()
+        }),
+        KeyCode::Insert => out.extend_from_slice(&if modified {
+            tilde(2)
+        } else {
+            b"\x1b[2~".to_vec()
+        }),
+        KeyCode::PageUp => out.extend_from_slice(&if modified {
+            tilde(5)
+        } else {
+            b"\x1b[5~".to_vec()
+        }),
+        KeyCode::PageDown => out.extend_from_slice(&if modified {
+            tilde(6)
+        } else {
+            b"\x1b[6~".to_vec()
+        }),
         KeyCode::F(1) => out.extend_from_slice(b"\x1bOP"),
         KeyCode::F(2) => out.extend_from_slice(b"\x1bOQ"),
         KeyCode::F(3) => out.extend_from_slice(b"\x1bOR"),
@@ -337,4 +400,33 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modified_navigation_keys_use_xterm_parameters() {
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)).unwrap(),
+            b"\x1b[1;5D"
+        );
+        assert_eq!(
+            encode_key(KeyEvent::new(
+                KeyCode::Delete,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ))
+            .unwrap(),
+            b"\x1b[3;7~"
+        );
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)).unwrap(),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            encode_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)).unwrap(),
+            b"\x1bx"
+        );
+    }
 }
