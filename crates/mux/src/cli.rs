@@ -743,7 +743,12 @@ async fn send_input(
 ) -> Result<()> {
     let mut delivered = 0_usize;
     let mut first_error = None;
-    for chunk in bytes.chunks(32 * 1024 * 1024) {
+    let chunks: Vec<&[u8]> = if bytes.is_empty() {
+        vec![bytes]
+    } else {
+        bytes.chunks(32 * 1024 * 1024).collect()
+    };
+    for chunk in chunks {
         let data_base64 = base64::engine::general_purpose::STANDARD.encode(chunk);
         for pane in panes {
             let result = client
