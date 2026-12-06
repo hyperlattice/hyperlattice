@@ -205,3 +205,139 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+fn layout_shape(layout: &hl_mux::model::Layout) -> String {
+    match layout {
+        hl_mux::model::Layout::Pane(_) => "pane".into(),
+        hl_mux::model::Layout::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => format!(
+            "{axis:?}:{ratio}({},{})",
+            layout_shape(first),
+            layout_shape(second)
+        ),
+    }
+}
+
+#[tokio::test]
+async fn workspace_export_import_recreates_layout_and_launch_commands() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("portable".into()),
+            window_label: Some("main".into()),
+            spawn: SpawnRequest {
+                argv: vec!["/bin/sh".into()],
+                cwd: Some("/tmp".into()),
+                keep_open: false,
+                shell: None,
+                shell_none: true,
+                interactive: false,
+                env: Vec::new(),
+                label: Some("root-shell".into()),
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some(first.clone()),
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 25,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some(split.pane_ids[0].to_string()),
+            direction: Some(hl_mux::model::SplitDirection::Below),
+            ratio: 40,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+
+    let export_path = temp.path().join("workspace.json");
+    hl_mux::cli::run_mux(
+        root.clone(),
+        hl_mux::cli::MuxCommand::Workspace {
+            command: hl_mux::cli::WorkspaceCommand::Export {
+                session: Some(session.clone()),
+                output: Some(export_path.clone()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    hl_mux::cli::run_mux(
+        root,
+        hl_mux::cli::MuxCommand::Workspace {
+            command: hl_mux::cli::WorkspaceCommand::Import {
+                file: export_path,
+                label_prefix: Some("copy-".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(sessions.len(), 2);
+    let copied = sessions
+        .iter()
+        .find(|session| session.label.as_deref() == Some("copy-portable"))
+        .unwrap();
+    let Response::Session(inspection) = client
+        .request(Request::InspectSession {
+            target: copied.id.to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Session(original) = client
+        .request(Request::InspectSession {
+            target: session.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspection.panes.len(), 3);
+    assert_eq!(
+        layout_shape(inspection.windows[0].layout.as_ref().unwrap()),
+        layout_shape(original.windows[0].layout.as_ref().unwrap())
+    );
+    let root_shell = inspection
+        .panes
+        .iter()
+        .find(|pane| pane.label.as_deref() == Some("root-shell"))
+        .unwrap();
+    assert_eq!(root_shell.cwd.as_deref(), Some("/tmp"));
+    assert_eq!(root_shell.command, vec!["/bin/sh"]);
+}

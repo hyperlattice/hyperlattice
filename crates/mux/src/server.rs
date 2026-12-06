@@ -226,8 +226,7 @@ struct PaneHandle {
     id: PaneId,
     session: SessionId,
     label: RwLock<Option<String>>,
-    cwd: Option<String>,
-    argv: Vec<String>,
+    launch: crate::model::PaneLaunch,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -247,8 +246,9 @@ impl PaneHandle {
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
-            cwd: self.cwd.clone(),
-            command: self.argv.clone(),
+            cwd: self.launch.cwd.clone(),
+            command: self.launch.argv.clone(),
+            launch: Some(self.launch.clone()),
             title: core.title.clone(),
         }
     }
@@ -661,8 +661,16 @@ fn spawn_process(
         id: id.clone(),
         session: session.clone(),
         label: RwLock::new(spawn.label.clone()),
-        cwd: spawn.cwd.clone(),
-        argv: spawn.argv.clone(),
+        launch: crate::model::PaneLaunch {
+            argv: spawn.argv.clone(),
+            cwd: spawn.cwd.clone(),
+            keep_open: spawn.keep_open,
+            shell: spawn.shell.clone(),
+            shell_none: spawn.shell_none,
+            interactive: spawn.interactive,
+            env: spawn.env.clone(),
+            label: spawn.label.clone(),
+        },
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
@@ -1020,6 +1028,7 @@ fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInsp
             active: index == session.active_window,
             focused_pane: Some(window.focused.clone()),
             panes: window.layout.pane_ids(),
+            layout: Some(window.layout.clone()),
         })
         .collect();
     let mut panes = Vec::new();
@@ -1194,6 +1203,7 @@ fn list_windows(
             active: index == session.active_window,
             focused_pane: Some(window.focused.clone()),
             panes: window.layout.pane_ids(),
+            layout: Some(window.layout.clone()),
         })
         .collect())
 }

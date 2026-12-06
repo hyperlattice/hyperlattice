@@ -432,6 +432,20 @@ pub struct WindowInfo {
     pub active: bool,
     pub focused_pane: Option<PaneId>,
     pub panes: Vec<PaneId>,
+    #[serde(default)]
+    pub layout: Option<Layout>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneLaunch {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub keep_open: bool,
+    pub shell: Option<String>,
+    pub shell_none: bool,
+    pub interactive: bool,
+    pub env: Vec<String>,
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -446,6 +460,8 @@ pub struct PaneInfo {
     pub output_bytes: u64,
     pub cwd: Option<String>,
     pub command: Vec<String>,
+    #[serde(default)]
+    pub launch: Option<PaneLaunch>,
     pub title: Option<String>,
 }
 

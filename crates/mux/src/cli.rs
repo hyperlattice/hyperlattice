@@ -8,7 +8,9 @@ use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -155,6 +157,11 @@ pub enum MuxCommand {
     Pane {
         #[command(subcommand)]
         command: PaneCommand,
+    },
+    #[command(about = "Export and import portable multiplexor workspaces")]
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
     },
     #[command(about = "Manage the multiplexor server")]
     Server {
@@ -313,6 +320,100 @@ pub enum ServerCommand {
         json: bool,
     },
     Stop,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCommand {
+    #[command(about = "Write workspace layout and launch commands as JSON")]
+    Export {
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+    #[command(about = "Recreate a workspace exported on this or another machine")]
+    Import {
+        file: PathBuf,
+        #[arg(long, help = "Prefix imported session labels")]
+        label_prefix: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WorkspaceExport {
+    version: u32,
+    exported_at: String,
+    sessions: Vec<WorkspaceSession>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WorkspaceSession {
+    label: Option<String>,
+    windows: Vec<WorkspaceWindow>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WorkspaceWindow {
+    label: Option<String>,
+    active: bool,
+    focused_pane: Option<crate::model::PaneId>,
+    layout: crate::model::Layout,
+    panes: Vec<WorkspacePane>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WorkspacePane {
+    id: crate::model::PaneId,
+    launch: crate::model::PaneLaunch,
+}
+
+impl WorkspacePane {
+    fn spawn(&self) -> SpawnRequest {
+        SpawnRequest {
+            argv: self.launch.argv.clone(),
+            cwd: self.launch.cwd.clone(),
+            keep_open: self.launch.keep_open,
+            shell: self.launch.shell.clone(),
+            shell_none: self.launch.shell_none,
+            interactive: self.launch.interactive,
+            env: self.launch.env.clone(),
+            label: self.launch.label.clone(),
+        }
+    }
+}
+
+struct SplitAction {
+    anchor: crate::model::PaneId,
+    pane: crate::model::PaneId,
+    axis: crate::model::SplitAxis,
+    first_ratio: u8,
+}
+
+fn first_layout_pane(layout: &crate::model::Layout) -> crate::model::PaneId {
+    match layout {
+        crate::model::Layout::Pane(pane) => pane.clone(),
+        crate::model::Layout::Split { first, .. } => first_layout_pane(first),
+    }
+}
+
+fn split_actions(layout: &crate::model::Layout, actions: &mut Vec<SplitAction>) {
+    let crate::model::Layout::Split {
+        axis,
+        ratio,
+        first,
+        second,
+    } = layout
+    else {
+        return;
+    };
+    actions.push(SplitAction {
+        anchor: first_layout_pane(first),
+        pane: first_layout_pane(second),
+        axis: *axis,
+        first_ratio: *ratio,
+    });
+    split_actions(first, actions);
+    split_actions(second, actions);
 }
 
 pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
@@ -594,7 +695,247 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         }
         MuxCommand::Window { command } => window_command(&client, command).await?,
         MuxCommand::Pane { command } => pane_command(&client, command).await?,
+        MuxCommand::Workspace { command } => workspace_command(&client, command).await?,
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
+    }
+    Ok(())
+}
+
+async fn workspace_command(client: &Arc<MuxClient>, command: WorkspaceCommand) -> Result<()> {
+    match command {
+        WorkspaceCommand::Export { session, output } => {
+            let workspace = export_workspace(client, session).await?;
+            let text = format!("{}\n", serde_json::to_string_pretty(&workspace)?);
+            if let Some(output) = output {
+                std::fs::write(&output, text)?;
+            } else {
+                print!("{text}");
+            }
+        }
+        WorkspaceCommand::Import { file, label_prefix } => {
+            let text = std::fs::read_to_string(&file)?;
+            let workspace: WorkspaceExport = serde_json::from_str(&text)?;
+            for session in import_workspace(client, workspace, label_prefix).await? {
+                println!("{session}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn export_workspace(client: &MuxClient, session: Option<String>) -> Result<WorkspaceExport> {
+    let targets = if let Some(session) = session {
+        vec![session]
+    } else {
+        let Response::Sessions(sessions) = client.request(Request::ListSessions).await? else {
+            bail!("unexpected mux response");
+        };
+        sessions
+            .into_iter()
+            .map(|session| session.id.to_string())
+            .collect()
+    };
+    let mut exported = Vec::new();
+    for target in targets {
+        let Response::Session(inspection) =
+            client.request(Request::InspectSession { target }).await?
+        else {
+            bail!("unexpected mux response");
+        };
+        let pane_by_id: HashMap<_, _> = inspection
+            .panes
+            .iter()
+            .map(|pane| (pane.id.as_str().to_owned(), pane))
+            .collect();
+        let mut windows = Vec::new();
+        for window in inspection.windows {
+            let layout = window
+                .layout
+                .clone()
+                .ok_or_else(|| eyre!("mux server did not report window layouts"))?;
+            let panes = layout
+                .pane_ids()
+                .into_iter()
+                .map(|pane| {
+                    let info = pane_by_id
+                        .get(pane.as_str())
+                        .ok_or_else(|| eyre!("pane metadata is missing"))?;
+                    let launch = info.launch.clone().unwrap_or(crate::model::PaneLaunch {
+                        argv: info.command.clone(),
+                        cwd: info.cwd.clone(),
+                        keep_open: false,
+                        shell: None,
+                        shell_none: true,
+                        interactive: false,
+                        env: Vec::new(),
+                        label: info.label.clone(),
+                    });
+                    Ok(WorkspacePane {
+                        id: pane.clone(),
+                        launch,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            windows.push(WorkspaceWindow {
+                label: window.label,
+                active: window.active,
+                focused_pane: window.focused_pane,
+                layout,
+                panes,
+            });
+        }
+        exported.push(WorkspaceSession {
+            label: inspection.session.label,
+            windows,
+        });
+    }
+    Ok(WorkspaceExport {
+        version: 1,
+        exported_at: chrono::Utc::now().to_rfc3339(),
+        sessions: exported,
+    })
+}
+
+async fn import_workspace(
+    client: &MuxClient,
+    workspace: WorkspaceExport,
+    label_prefix: Option<String>,
+) -> Result<Vec<crate::model::SessionId>> {
+    if workspace.version != 1 {
+        bail!("unsupported workspace version {}", workspace.version);
+    }
+    let mut created_sessions = Vec::new();
+    for session in workspace.sessions {
+        let Some((first_window, remaining_windows)) = session.windows.split_first() else {
+            continue;
+        };
+        let label = match (&label_prefix, &session.label) {
+            (Some(prefix), Some(label)) => Some(format!("{prefix}{label}")),
+            (Some(prefix), None) => Some(prefix.trim_end().to_owned()),
+            (None, label) => label.clone(),
+        };
+        let mut pane_map = HashMap::new();
+        let mut pane_specs = HashMap::new();
+        for window in session.windows.iter() {
+            for pane in &window.panes {
+                pane_specs.insert(pane.id.as_str().to_owned(), pane.clone());
+            }
+        }
+        let first = first_layout_pane(&first_window.layout);
+        let first_spec = pane_specs
+            .get(first.as_str())
+            .ok_or_else(|| eyre!("workspace is missing the first pane launch command"))?;
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label,
+                window_label: first_window.label.clone(),
+                spawn: first_spec.spawn(),
+            })
+            .await?
+        else {
+            bail!("unexpected mux response")
+        };
+        let session_id = created.session_id.clone();
+        let session_target = session_id.to_string();
+        pane_map.insert(
+            first.as_str().to_owned(),
+            created.pane_ids[0].as_str().to_owned(),
+        );
+        import_window(
+            client,
+            &session_target,
+            first_window,
+            &mut pane_map,
+            &pane_specs,
+        )
+        .await?;
+        for window in remaining_windows {
+            let first = first_layout_pane(&window.layout);
+            let spec = pane_specs
+                .get(first.as_str())
+                .ok_or_else(|| eyre!("workspace is missing a pane launch command"))?;
+            let Response::CreatedPane(created_pane) = client
+                .request(Request::CreatePane {
+                    session: Some(session_target.clone()),
+                    window: None,
+                    anchor: None,
+                    direction: None,
+                    ratio: 50,
+                    new_window: true,
+                    focus: window.active,
+                    spawn: spec.spawn(),
+                })
+                .await?
+            else {
+                bail!("unexpected mux response")
+            };
+            pane_map.insert(
+                first.as_str().to_owned(),
+                created_pane.pane_ids[0].as_str().to_owned(),
+            );
+            import_window(client, &session_target, window, &mut pane_map, &pane_specs).await?;
+        }
+        for window in session.windows.iter() {
+            if window.active
+                && let Some(focused) = &window.focused_pane
+                && let Some(target) = pane_map.get(focused.as_str())
+            {
+                client
+                    .request(Request::Focus {
+                        session: Some(session_target.clone()),
+                        target: target.clone(),
+                    })
+                    .await?;
+            }
+        }
+        created_sessions.push(session_id);
+    }
+    Ok(created_sessions)
+}
+
+async fn import_window(
+    client: &MuxClient,
+    session: &str,
+    window: &WorkspaceWindow,
+    pane_map: &mut HashMap<String, String>,
+    pane_specs: &HashMap<String, WorkspacePane>,
+) -> Result<()> {
+    let mut actions = Vec::new();
+    split_actions(&window.layout, &mut actions);
+    for action in actions {
+        if pane_map.contains_key(action.pane.as_str()) {
+            continue;
+        }
+        let anchor = pane_map
+            .get(action.anchor.as_str())
+            .ok_or_else(|| eyre!("workspace split anchor was not imported"))?
+            .clone();
+        let spec = pane_specs
+            .get(action.pane.as_str())
+            .ok_or_else(|| eyre!("workspace is missing a split pane launch command"))?;
+        let direction = match action.axis {
+            crate::model::SplitAxis::Horizontal => SplitDirection::Right,
+            crate::model::SplitAxis::Vertical => SplitDirection::Below,
+        };
+        let Response::CreatedPane(created) = client
+            .request(Request::CreatePane {
+                session: Some(session.to_owned()),
+                window: None,
+                anchor: Some(anchor),
+                direction: Some(direction),
+                ratio: 100_u8.saturating_sub(action.first_ratio).clamp(1, 99),
+                new_window: false,
+                focus: false,
+                spawn: spec.spawn(),
+            })
+            .await?
+        else {
+            bail!("unexpected mux response")
+        };
+        pane_map.insert(
+            action.pane.as_str().to_owned(),
+            created.pane_ids[0].as_str().to_owned(),
+        );
     }
     Ok(())
 }
