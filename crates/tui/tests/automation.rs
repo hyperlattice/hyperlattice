@@ -915,3 +915,34 @@ fn reports_can_filter_to_failed_runs() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["success"], false);
 }
+
+#[test]
+fn failed_report_filter_applies_before_the_scan_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("data/automation-runs");
+    std::fs::create_dir_all(&reports).unwrap();
+    std::fs::write(
+        reports.join("20260101T090000.000Z-checks.json"),
+        r#"{"automation":"checks","success":false,"duration_ms":1,"steps":[{"status":"failed"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        reports.join("20260101T100000.000Z-checks.json"),
+        r#"{"automation":"checks","success":true,"duration_ms":1,"steps":[{"status":"success"}]}"#,
+    )
+    .unwrap();
+    let output = automation(
+        dir.path(),
+        &["reports", "--json", "--failed", "--limit", "1"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["success"], false);
+    assert!(
+        rows[0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("20260101T090000")
+    );
+}

@@ -543,10 +543,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     if limit == Some(0) {
                         bail!("--limit must be at least 1");
                     }
-                    let mut reports = automation::reports(&paths.data, limit)?;
-                    if failed {
-                        reports.retain(|report| !report.success);
-                    }
+                    let reports = automation::reports(&paths.data, limit, failed)?;
                     let stdout = stdout();
                     let mut out = std::io::BufWriter::new(stdout.lock());
                     for report in reports {

@@ -108,7 +108,7 @@ pub struct StoredReport {
     pub failed_steps: usize,
 }
 
-pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
+pub fn reports(data: &Path, limit: Option<usize>, failed_only: bool) -> Result<Vec<StoredReport>> {
     let dir = data.join("automation-runs");
     if !dir.is_dir() {
         return Ok(Vec::new());
@@ -142,10 +142,14 @@ pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
                 .filter(|step| step["status"].as_str() == Some("failed"))
                 .count()
         });
+        let success = report["success"].as_bool().unwrap_or_default();
+        if failed_only && success {
+            continue;
+        }
         reports.push(StoredReport {
             path,
             automation: automation.to_owned(),
-            success: report["success"].as_bool().unwrap_or_default(),
+            success,
             duration_ms: report["duration_ms"].as_u64().unwrap_or_default() as u128,
             steps,
             failed_steps,
