@@ -266,3 +266,61 @@ async fn attach_snapshots_include_mouse_protocol_state() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn attach_snapshots_include_focus_event_state() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("focus".into()),
+            window_label: None,
+            spawn: SpawnRequest {
+                argv: vec![
+                    "/bin/bash".into(),
+                    "-lc".into(),
+                    "printf '\\033[?1004h'; sleep 5".into(),
+                ],
+                cwd: None,
+                keep_open: false,
+                shell: None,
+                shell_none: true,
+                interactive: false,
+                env: Vec::new(),
+                label: None,
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::Attach(_) = client
+        .request(Request::Attach {
+            session: session.clone(),
+            rows: 20,
+            cols: 80,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let snapshots = client.snapshots();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let found = snapshots
+            .borrow()
+            .as_ref()
+            .and_then(|payload| hl_mux::render::decode_snapshot(payload))
+            .is_some_and(|snapshot| snapshot.panes.iter().any(|pane| pane.focus_events));
+        if found {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "snapshot did not include focus-event state"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

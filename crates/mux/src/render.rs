@@ -13,6 +13,7 @@ pub struct SnapshotPane {
     pub cursor_col: u16,
     pub cursor_visible: bool,
     pub application_cursor: bool,
+    pub focus_events: bool,
     pub cursor_shape: vt100::CursorShape,
     pub mouse_mode: vt100::MouseProtocolMode,
     pub mouse_encoding: vt100::MouseProtocolEncoding,
@@ -63,6 +64,11 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
     out.put_u16_le(snapshot.panes.len() as u16);
     for pane in &snapshot.panes {
         out.put_u8(u8::from(pane.application_cursor));
+    }
+    out.extend_from_slice(b"HMXF");
+    out.put_u16_le(snapshot.panes.len() as u16);
+    for pane in &snapshot.panes {
+        out.put_u8(u8::from(pane.focus_events));
     }
     out.extend_from_slice(b"HMXC");
     out.put_u16_le(snapshot.panes.len() as u16);
@@ -219,6 +225,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_col,
             cursor_visible,
             application_cursor: false,
+            focus_events: false,
             cursor_shape: vt100::CursorShape::Unspecified,
             mouse_mode: vt100::MouseProtocolMode::None,
             mouse_encoding: vt100::MouseProtocolEncoding::Default,
@@ -235,6 +242,17 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             pane.application_cursor = bytes.get_u8() != 0;
         }
         bytes.advance(count.saturating_sub(panes.len()));
+    }
+    if bytes.remaining() >= 6 && &bytes[..4] == b"HMXF" {
+        bytes.advance(4);
+        let count = usize::from(bytes.get_u16_le());
+        if bytes.remaining() < count {
+            return None;
+        }
+        for pane in panes.iter_mut().take(count) {
+            pane.focus_events = bytes.get_u8() != 0;
+        }
+        bytes.advance(count.saturating_sub(panes.len().min(count)));
     }
     if bytes.remaining() >= 6 && &bytes[..4] == b"HMXC" {
         bytes.advance(4);
@@ -647,6 +665,7 @@ mod tests {
             cursor_col: 4,
             cursor_visible: true,
             application_cursor: true,
+            focus_events: true,
             cursor_shape: vt100::CursorShape::SteadyBar,
             mouse_mode: vt100::MouseProtocolMode::AnyMotion,
             mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
@@ -665,6 +684,7 @@ mod tests {
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
         assert!(decoded.panes[0].application_cursor);
+        assert!(decoded.panes[0].focus_events);
         assert_eq!(decoded.panes[0].cursor_shape, vt100::CursorShape::SteadyBar);
         assert_eq!(
             decoded.panes[0].mouse_mode,
@@ -704,6 +724,15 @@ mod tests {
         assert_eq!(
             parser.screen().cursor_shape(),
             vt100::CursorShape::InitialResources
+        );
+        parser.process(b"\x1b[?1004h");
+        assert!(parser.screen().focus_events());
+        assert!(
+            parser
+                .screen()
+                .input_mode_formatted()
+                .windows(8)
+                .any(|window| window == b"\x1b[?1004h")
         );
     }
 

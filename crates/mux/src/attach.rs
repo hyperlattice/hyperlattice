@@ -2,8 +2,8 @@ use crate::client::MuxClient;
 use crate::render::{Snapshot, decode_snapshot};
 use crate::wire::{Request, Response, SpawnRequest};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton,
-    MouseEvent, MouseEventKind,
+    DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyCode,
+    KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
@@ -28,6 +28,7 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = std::io::stdout().write_all(cursor_restore_sequence());
+        let _ = execute!(std::io::stdout(), DisableFocusChange);
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
         let _ = execute!(
             std::io::stdout(),
@@ -57,11 +58,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         bail!("unexpected mux attach response");
     };
     let _guard = TerminalGuard::enter()?;
+    execute!(std::io::stdout(), EnableFocusChange)?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
     let mut host_cursor_shape = None;
     let mut mouse_capture = false;
     let mut mouse_drag_pane = None;
+    let mut host_focused = true;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
@@ -72,6 +75,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         if !mouse_capture {
             mouse_drag_pane = None;
         }
+        send_pane_focus_transition(&client, latest.as_ref(), &snapshot, host_focused).await;
         draw(&snapshot, &mut host_cursor_shape)?;
         latest = Some(snapshot);
     }
@@ -91,6 +95,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         if !mouse_capture {
                             mouse_drag_pane = None;
                         }
+                        send_pane_focus_transition(&client, latest.as_ref(), &snapshot, host_focused)
+                            .await;
                         draw(&snapshot, &mut host_cursor_shape)?;
                         latest = Some(snapshot);
                     }
@@ -130,6 +136,26 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     Some(Ok(Event::Paste(text))) => {
                         if let Some(pane) = latest.as_ref().and_then(focused_pane) {
                             client.input(&pane, text.as_bytes()).await?;
+                        }
+                    }
+                    Some(Ok(Event::FocusGained)) => {
+                        host_focused = true;
+                        if let Some(snapshot) = latest.as_ref()
+                            && let Some(pane) = focused_snapshot_pane(snapshot)
+                            && pane.focus_events
+                        {
+                            let pane = pane.id.clone();
+                            let _ = client.input(&pane, b"\x1b[I").await;
+                        }
+                    }
+                    Some(Ok(Event::FocusLost)) => {
+                        host_focused = false;
+                        if let Some(snapshot) = latest.as_ref()
+                            && let Some(pane) = focused_snapshot_pane(snapshot)
+                            && pane.focus_events
+                        {
+                            let pane = pane.id.clone();
+                            let _ = client.input(&pane, b"\x1b[O").await;
                         }
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
@@ -179,7 +205,6 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         }
                     }
                     Some(Err(_)) | None => break,
-                    _ => {}
                 }
             }
         }
@@ -218,6 +243,55 @@ fn sync_mouse_capture(snapshot: &Snapshot, enabled: &mut bool) -> Result<()> {
         *enabled = needed;
     }
     Ok(())
+}
+
+fn focused_snapshot_pane(snapshot: &Snapshot) -> Option<&crate::render::SnapshotPane> {
+    snapshot
+        .panes
+        .iter()
+        .find(|pane| pane.focused)
+        .or_else(|| snapshot.panes.first())
+}
+
+fn pane_focus_transition_events(
+    previous: Option<&Snapshot>,
+    next: &Snapshot,
+    host_focused: bool,
+) -> Vec<(crate::model::PaneId, &'static [u8])> {
+    if !host_focused {
+        return Vec::new();
+    }
+    let Some(previous) = previous.and_then(|snapshot| {
+        focused_snapshot_pane(snapshot).map(|pane| (pane.id.clone(), pane.focus_events))
+    }) else {
+        return Vec::new();
+    };
+    let Some(next) = focused_snapshot_pane(next).map(|pane| (pane.id.clone(), pane.focus_events))
+    else {
+        return Vec::new();
+    };
+    if previous.0 == next.0 {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    if previous.1 {
+        events.push((previous.0, b"\x1b[O".as_slice()));
+    }
+    if next.1 {
+        events.push((next.0, b"\x1b[I".as_slice()));
+    }
+    events
+}
+
+async fn send_pane_focus_transition(
+    client: &Arc<MuxClient>,
+    previous: Option<&Snapshot>,
+    next: &Snapshot,
+    host_focused: bool,
+) {
+    for (pane, bytes) in pane_focus_transition_events(previous, next, host_focused) {
+        let _ = client.input(&pane, bytes).await;
+    }
 }
 
 fn focused_pane_state(snapshot: &Snapshot) -> Option<(crate::model::PaneId, bool)> {
@@ -729,6 +803,7 @@ mod tests {
                 cursor_col: 0,
                 cursor_visible: true,
                 application_cursor: false,
+                focus_events: false,
                 cursor_shape: vt100::CursorShape::Unspecified,
                 mouse_mode: mode,
                 mouse_encoding: encoding,
@@ -884,5 +959,31 @@ mod tests {
             encode_key_for_mode(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL), true).unwrap(),
             b"\x1b[1;5A"
         );
+    }
+
+    #[test]
+    fn focus_transitions_leave_and_enter_capable_panes() {
+        let mut previous = mouse_snapshot(
+            vt100::MouseProtocolMode::None,
+            vt100::MouseProtocolEncoding::Default,
+        );
+        previous.panes[0].focus_events = true;
+        let mut capable_next = previous.clone();
+        capable_next.panes[0].focus_events = true;
+
+        assert!(pane_focus_transition_events(Some(&previous), &capable_next, false).is_empty());
+        assert!(
+            pane_focus_transition_events(Some(&previous), &capable_next, true).is_empty(),
+            "same focused pane should not produce events"
+        );
+
+        let mut different = capable_next.clone();
+        different.panes[0].id = crate::model::PaneId::new();
+        let events = pane_focus_transition_events(Some(&previous), &different, true);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, previous.panes[0].id);
+        assert_eq!(events[0].1, b"\x1b[O");
+        assert_eq!(events[1].0, different.panes[0].id);
+        assert_eq!(events[1].1, b"\x1b[I");
     }
 }
