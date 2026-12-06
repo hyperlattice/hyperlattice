@@ -337,6 +337,25 @@ enum RemoteCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Run a Hyperlattice agent prompt in an SSH workspace")]
+    Agent {
+        name: String,
+        prompt: String,
+        #[arg(long, default_value = ".")]
+        local: PathBuf,
+        #[arg(long, help = "Sync before running")]
+        sync: bool,
+        #[arg(long, help = "Delete remote files missing locally when syncing")]
+        delete: bool,
+        #[arg(long, help = "Additional rsync exclude pattern when syncing")]
+        exclude: Vec<String>,
+        #[arg(long, help = "Sync the remote workspace back after running")]
+        download: bool,
+        #[arg(long, help = "Set a remote environment variable as NAME=value")]
+        env: Vec<String>,
+        #[arg(last = true, help = "Additional hyperlattice exec arguments")]
+        exec_args: Vec<String>,
+    },
     #[command(about = "Run a command in an SSH workspace")]
     Run {
         name: String,
@@ -550,6 +569,33 @@ async fn run_cli(args: Args) -> Result<()> {
                         println!("remote-rsync\t{}", report.remote_rsync);
                     }
                     std::process::exit(if report.healthy() { 0 } else { 1 });
+                }
+                RemoteCommand::Agent {
+                    name,
+                    prompt,
+                    local,
+                    sync,
+                    delete,
+                    exclude,
+                    download,
+                    env,
+                    exec_args,
+                } => {
+                    let remote = remote::get(&paths.config, &name)?;
+                    let code = remote::agent(
+                        &remote,
+                        remote::RunOptions {
+                            local: Some(&local),
+                            sync_first: sync,
+                            download_back: download,
+                            delete,
+                            excludes: &exclude,
+                            env: &env,
+                        },
+                        &prompt,
+                        &exec_args,
+                    )?;
+                    std::process::exit(code);
                 }
                 RemoteCommand::Run {
                     name,

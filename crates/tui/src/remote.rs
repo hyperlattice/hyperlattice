@@ -492,6 +492,65 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
     Ok(code)
 }
 
+pub fn agent(
+    remote: &Remote,
+    options: RunOptions<'_>,
+    prompt: &str,
+    exec_args: &[String],
+) -> Result<i32> {
+    if prompt.trim().is_empty() {
+        bail!("remote agent prompt cannot be empty");
+    }
+    if options.sync_first {
+        let local = options
+            .local
+            .ok_or_else(|| eyre::eyre!("--sync needs a local workspace path"))?;
+        let code = sync(
+            remote,
+            local,
+            options.delete,
+            options.excludes,
+            false,
+            false,
+        )?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    let env = options
+        .env
+        .iter()
+        .map(|value| env_assignment(value))
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
+    let env = if env.is_empty() {
+        env
+    } else {
+        format!("{env} ")
+    };
+    let binary = remote_path("~/.local/bin/hyperlattice");
+    let mut parts = vec![binary, shell_quote("exec"), shell_quote(prompt)];
+    parts.extend(exec_args.iter().map(|arg| shell_quote(arg)));
+    let remote_command = format!(
+        "cd {} && {env}{}",
+        remote_path(&remote.path),
+        parts.join(" ")
+    );
+    let mut command = ssh_command(remote);
+    command.arg(remote_command);
+    let code = run_status(&mut command, "ssh")?;
+    if options.download_back {
+        let local = options
+            .local
+            .ok_or_else(|| eyre::eyre!("--download needs a local workspace path"))?;
+        let sync_code = sync(remote, local, options.delete, options.excludes, false, true)?;
+        if code == 0 && sync_code != 0 {
+            return Ok(sync_code);
+        }
+    }
+    Ok(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

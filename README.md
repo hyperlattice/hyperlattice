@@ -148,6 +148,7 @@ hyperlattice remote sync builder --delete --exclude ".large-cache/"
 hyperlattice remote sync builder --dry-run
 hyperlattice remote sync builder --download --local ./restored-workspace
 hyperlattice remote run builder --sync --download --env CARGO_TERM_COLOR=always -- cargo test --workspace
+hyperlattice remote agent builder "fix the failing cloud tests" --sync --download
 hyperlattice remote push builder ./result.tar.gz artifacts/result.tar.gz
 hyperlattice remote pull builder artifacts/result.tar.gz ./result.tar.gz
 hyperlattice remote tunnel builder --local 3000:localhost:3000
@@ -157,7 +158,7 @@ hyperlattice remote doctor builder --json
 hyperlattice remote list --json
 ```
 
-`remote bootstrap` copies the current Hyperlattice executable to `~/.local/bin/hyperlattice` when the remote operating system and architecture match, then verifies that it starts. Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted.
+`remote bootstrap` copies the current Hyperlattice executable to `~/.local/bin/hyperlattice` when the remote operating system and architecture match, then verifies that it starts. `remote agent` runs that bootstrapped executable in the workspace; forward extra `hyperlattice exec` options after `--`. Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted.
 
 ## Controls
 
