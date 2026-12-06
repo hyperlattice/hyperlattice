@@ -61,6 +61,8 @@ pub enum MuxCommand {
     #[command(about = "Type exact bytes into a multiplexor pane")]
     Send {
         text: Option<String>,
+        #[arg(long, help = "Append Enter to the input in the same atomic write")]
+        enter: bool,
         #[arg(long, short)]
         block: Option<String>,
         #[arg(long, short)]
@@ -441,12 +443,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         MuxCommand::Attach { session } => attach::attach(client, &session).await?,
         MuxCommand::Send {
             text,
+            enter,
             block,
             session,
             window,
         } => {
             let _ = window;
-            let bytes = match text {
+            let mut bytes = match text {
                 Some(text) => text.into_bytes(),
                 None => {
                     let mut bytes = Vec::new();
@@ -454,6 +457,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     bytes
                 }
             };
+            if enter {
+                bytes.push(b'\r');
+            }
             input(&client, block, session, &bytes).await?;
         }
         MuxCommand::SendKey {
