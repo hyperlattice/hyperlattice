@@ -92,6 +92,17 @@ fn push_colors(output: &mut Vec<u8>, fg: CrosstermColor, bg: CrosstermColor) {
     output.push(b'm');
 }
 
+fn push_color(
+    output: &mut Vec<u8>,
+    prefix: &'static [u8],
+    reset: &'static [u8],
+    color: CrosstermColor,
+) {
+    output.extend_from_slice(b"\x1b[");
+    push_colored(output, prefix, reset, color);
+    output.push(b'm');
+}
+
 fn push_underline_color(output: &mut Vec<u8>, color: CrosstermColor) {
     output.extend_from_slice(b"\x1b[");
     push_colored(output, b"58;", b"59", color);
@@ -238,13 +249,29 @@ impl<W: Write> Backend for BatchBackend<W> {
                 Self::queue_modifier_diff(output, modifier, cell.modifier)?;
                 modifier = cell.modifier;
             }
-            if cell.fg != fg || cell.bg != bg {
+            let fg_changed = cell.fg != fg;
+            let bg_changed = cell.bg != bg;
+            if fg_changed && bg_changed {
                 if !text.is_empty() {
                     output.extend_from_slice(text.as_bytes());
                     text.clear();
                 }
                 push_colors(output, cell.fg.into_crossterm(), cell.bg.into_crossterm());
                 fg = cell.fg;
+                bg = cell.bg;
+            } else if fg_changed {
+                if !text.is_empty() {
+                    output.extend_from_slice(text.as_bytes());
+                    text.clear();
+                }
+                push_color(output, b"38;", b"39", cell.fg.into_crossterm());
+                fg = cell.fg;
+            } else if bg_changed {
+                if !text.is_empty() {
+                    output.extend_from_slice(text.as_bytes());
+                    text.clear();
+                }
+                push_color(output, b"48;", b"49", cell.bg.into_crossterm());
                 bg = cell.bg;
             }
             if cell.underline_color != underline_color {
@@ -379,9 +406,10 @@ mod tests {
     fn draw_matches_crossterm_output_bytes() {
         let styles = [
             Style::default(),
-            Style::default().fg(Color::Red),
+            Style::default().fg(Color::Red).bg(Color::Black),
             Style::default()
                 .fg(Color::Cyan)
+                .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
         ];
         let mut cells = Vec::new();
@@ -407,6 +435,34 @@ mod tests {
             batch_writer.0.lock().unwrap().as_slice(),
             crossterm_writer.0.lock().unwrap().as_slice()
         );
+    }
+
+    #[test]
+    fn unchanged_color_channels_are_not_reemitted() {
+        let writer = SharedWriter::default();
+        let mut backend = BatchBackend::new(writer.clone());
+        let mut first = Cell::default();
+        first.set_symbol("a");
+        first.set_style(Style::default().fg(Color::Red));
+        let mut second = Cell::default();
+        second.set_symbol("b");
+        second.set_style(Style::default().fg(Color::Cyan));
+        let cells = [first, second];
+        backend
+            .draw(
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(|(x, cell)| (x as u16, 0, cell)),
+            )
+            .unwrap();
+        let bytes = writer.0.lock().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("\x1b[38;5;1m"));
+        assert!(text.contains("\x1b[38;5;6m"));
+        let first_color = text.find("\x1b[38;5;1m").unwrap();
+        let first_reset = text.find("\x1b[39m").unwrap();
+        assert!(!text[first_color..first_reset].contains("49"));
     }
 
     #[test]
