@@ -116,17 +116,12 @@ fn remote_path(path: &str) -> String {
     }
 }
 
-fn control_path(forward_agent: bool) -> Option<PathBuf> {
-    let name = if forward_agent {
-        "hyperlattice-agent-%C"
-    } else {
-        "hyperlattice-%C"
-    };
-    dirs::home_dir().map(|home| home.join(".ssh").join(name))
+fn control_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".ssh").join("hyperlattice-%C"))
 }
 
 fn ensure_control_dir() {
-    if let Some(path) = control_path(false).and_then(|path| path.parent().map(Path::to_owned)) {
+    if let Some(path) = control_path().and_then(|path| path.parent().map(Path::to_owned)) {
         let _ = std::fs::create_dir_all(&path);
         #[cfg(unix)]
         {
@@ -160,11 +155,13 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
             .arg("-o")
             .arg(format!("ServerAliveInterval={keepalive}"));
     }
-    if let Some(persist) = remote.control_persist {
+    if let Some(persist) = remote.control_persist
+        && !remote.forward_agent
+    {
         ensure_control_dir();
         command.arg("-o").arg("ControlMaster=auto");
         command.arg("-o").arg(format!("ControlPersist={persist}"));
-        if let Some(path) = control_path(remote.forward_agent) {
+        if let Some(path) = control_path() {
             command
                 .arg("-o")
                 .arg(format!("ControlPath={}", path.display()));
@@ -199,12 +196,14 @@ fn ssh_shell_string(remote: &Remote) -> String {
         parts.push("-o".into());
         parts.push(format!("ServerAliveInterval={keepalive}"));
     }
-    if let Some(persist) = remote.control_persist {
+    if let Some(persist) = remote.control_persist
+        && !remote.forward_agent
+    {
         parts.push("-o".into());
         parts.push("ControlMaster=auto".into());
         parts.push("-o".into());
         parts.push(format!("ControlPersist={persist}"));
-        if let Some(path) = control_path(remote.forward_agent) {
+        if let Some(path) = control_path() {
             parts.push("-o".into());
             parts.push(format!("ControlPath={}", path.display()));
         }
@@ -869,6 +868,7 @@ mod tests {
         assert!(shell.contains("'ServerAliveInterval=30'"));
         assert!(shell.contains("'ControlMaster=auto'"));
         assert!(shell.contains("'ControlPersist=60'"));
+        assert!(shell.contains("ControlPath="));
     }
 
     #[test]
@@ -895,13 +895,10 @@ mod tests {
             control_persist: None,
             forward_agent: true,
         };
-        assert!(ssh_shell_string(&remote).contains("'-A'"));
-        assert!(
-            control_path(true)
-                .unwrap()
-                .to_string_lossy()
-                .contains("agent")
-        );
+        let shell = ssh_shell_string(&remote);
+        assert!(shell.contains("'-A'"));
+        assert!(!shell.contains("ControlMaster"));
+        assert!(!shell.contains("ControlPath"));
     }
 
     #[test]
