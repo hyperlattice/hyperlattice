@@ -33,7 +33,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
+pub async fn attach(client: Arc<MuxClient>, session: &str, read_only: bool) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdin())
         || !std::io::IsTerminal::is_terminal(&std::io::stdout())
     {
@@ -60,7 +60,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
-        draw(&snapshot)?;
+        draw(&snapshot, read_only)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -75,7 +75,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot)?;
+                        draw(&snapshot, read_only)?;
                         latest = Some(snapshot);
                     }
             }
@@ -84,14 +84,15 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest).await? {
+                            if handle_prefix(&client, session, key, &latest, read_only).await? {
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
                             prefix = true;
                         } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                             break;
-                        } else if let Some(bytes) = encode_key(key)
+                        } else if !read_only
+                            && let Some(bytes) = encode_key(key)
                             && let Some(pane) = latest.as_ref().and_then(focused_pane)
                         {
                             client.input(&pane, &bytes).await?;
@@ -111,7 +112,9 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         });
                     }
                     Some(Ok(Event::Paste(text))) => {
-                        if let Some(pane) = latest.as_ref().and_then(focused_pane) {
+                        if !read_only
+                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                        {
                             client.input(&pane, text.as_bytes()).await?;
                         }
                     }
@@ -134,12 +137,20 @@ fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
         .or_else(|| snapshot.panes.first().map(|pane| pane.id.clone()))
 }
 
+fn prefix_key_allowed(key: KeyEvent, read_only: bool) -> bool {
+    !read_only || key.code == KeyCode::Char('d')
+}
+
 async fn handle_prefix(
     client: &Arc<MuxClient>,
     session: &str,
     key: KeyEvent,
     latest: &Option<Snapshot>,
+    read_only: bool,
 ) -> Result<bool> {
+    if !prefix_key_allowed(key, read_only) {
+        return Ok(false);
+    }
     match key.code {
         KeyCode::Char('d') => return Ok(true),
         KeyCode::Char('c') => {
@@ -204,7 +215,7 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot) -> Result<()> {
+fn draw(snapshot: &Snapshot, read_only: bool) -> Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(b"\x1b[?25l")?;
     for pane in &snapshot.panes {
@@ -225,8 +236,16 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
-        snapshot.session_label, snapshot.window_label
+        " {} / {}{}  |  Ctrl-B d detach{}{}",
+        snapshot.session_label,
+        snapshot.window_label,
+        if read_only { " [read-only]" } else { "" },
+        if read_only {
+            ""
+        } else {
+            "  c window  n/p pane  z zoom  x close"
+        },
+        if read_only { " (input ignored)" } else { "" }
     );
     out.write_all(status.as_bytes())?;
     out.write_all(b"\x1b[m")?;
@@ -337,4 +356,19 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix_key_allowed;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn read_only_attach_only_allows_detach_prefix() {
+        let detach = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::empty());
+        let close = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty());
+        assert!(prefix_key_allowed(detach, true));
+        assert!(!prefix_key_allowed(close, true));
+        assert!(prefix_key_allowed(close, false));
+    }
 }

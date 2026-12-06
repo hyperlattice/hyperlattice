@@ -57,7 +57,13 @@ pub enum MuxCommand {
         wait: bool,
     },
     #[command(about = "Attach this terminal to a multiplexor session")]
-    Attach { session: String },
+    Attach {
+        session: String,
+        #[arg(long, help = "Observe without forwarding input or control commands")]
+        read_only: bool,
+    },
+    #[command(about = "Observe a multiplexor session without forwarding input")]
+    Watch { session: String },
     #[command(about = "Type exact bytes into a multiplexor pane")]
     Send {
         text: Option<String>,
@@ -438,7 +444,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         } => {
             run_or_split(&client, pane, Some(split), false, json, wait).await?;
         }
-        MuxCommand::Attach { session } => attach::attach(client, &session).await?,
+        MuxCommand::Attach { session, read_only } => {
+            attach::attach(client, &session, read_only).await?
+        }
+        MuxCommand::Watch { session } => attach::attach(client, &session, true).await?,
         MuxCommand::Send {
             text,
             block,
