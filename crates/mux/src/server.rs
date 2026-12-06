@@ -1637,17 +1637,32 @@ fn list_sessions(state: &Arc<ServerState>) -> Vec<SessionInfo> {
         .collect()
 }
 
+fn starts_with_ignoring_hyphens(value: &str, target: &str) -> bool {
+    let mut expected = target.chars();
+    for actual in value.chars().filter(|ch| *ch != '-') {
+        match expected.next() {
+            Some(ch) if ch == actual => {}
+            None => return true,
+            _ => return false,
+        }
+    }
+    expected.next().is_none()
+}
+
 fn matches_id(id: &str, target: &str) -> bool {
     id == target
         || id.ends_with(target)
         || id
             .split_once(':')
-            .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
+            .is_some_and(|(_, suffix)| starts_with_ignoring_hyphens(suffix, target))
 }
 
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
     let inner = state.inner.read().unwrap();
     if let Some(target) = target {
+        if let Some(session) = inner.sessions.get(target) {
+            return Ok(session.id.clone());
+        }
         let matches: Vec<_> = inner
             .sessions
             .values()
@@ -1728,6 +1743,13 @@ fn resolve_pane(
     }
     let target = target.unwrap();
     let inner = state.inner.read().unwrap();
+    if let Some(pane) = inner.panes.get(target)
+        && session_filter
+            .as_ref()
+            .is_none_or(|session| pane.session == *session)
+    {
+        return Ok(pane.clone());
+    }
     let matches: Vec<_> = inner
         .panes
         .values()
@@ -3301,6 +3323,22 @@ fn target_state(
     let session_filter =
         session_target.and_then(|target| resolve_session(state, Some(target)).ok());
     let inner = state.inner.read().unwrap();
+    if let Some(pane) = inner.panes.get(target)
+        && session_filter
+            .as_ref()
+            .is_none_or(|session| pane.session == *session)
+    {
+        let status = pane.core.lock().unwrap().status.clone();
+        return Some((
+            "pane".into(),
+            match status {
+                PaneStatus::Exited(code) => Some(code),
+                _ => None,
+            },
+            !matches!(status, PaneStatus::Running),
+            pane.id.as_str().to_owned(),
+        ));
+    }
     for pane in inner.panes.values() {
         if pane.id.as_str() == target
             || matches_id(pane.id.as_str(), target)
@@ -3327,6 +3365,14 @@ fn target_state(
         if matches_id(id, target) {
             return Some((kind.clone(), *status, true, id.clone()));
         }
+    }
+    if let Some(session) = inner.sessions.get(target) {
+        return Some((
+            "session".into(),
+            None,
+            false,
+            session.id.as_str().to_owned(),
+        ));
     }
     for session in inner.sessions.values() {
         if session.id.as_str() == target
@@ -3549,6 +3595,7 @@ mod tests {
     use super::*;
     use super::{Layout, Window};
     use crate::model::{PaneId, WindowId};
+    use super::matches_id;
 
     #[test]
     fn device_attribute_queries_receive_replies() {
@@ -3747,5 +3794,15 @@ mod tests {
         let first = window.previous_focused.clone().unwrap();
         window.focus_pane(&first);
         assert_eq!(window.zoomed, None);
+    }
+
+    #[test]
+    fn id_prefix_matching_ignores_uuid_hyphens() {
+        let id = "pane:123e4567-e89b-42d3-a456-426614174000";
+        assert!(matches_id(id, id));
+        assert!(matches_id(id, "4174000"));
+        assert!(matches_id(id, "123e4567e89b"));
+        assert!(!matches_id(id, "123e-4567"));
+        assert!(!matches_id(id, "999"));
     }
 }

@@ -404,6 +404,45 @@ async fn directional_focus_uses_pane_geometry() {
 }
 
 #[tokio::test]
+async fn exact_pane_id_outside_session_does_not_shadow_labels() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec!["/bin/sleep".into(), "5".into()];
+    let Response::CreatedSession(first) = client
+        .request(Request::NewSession {
+            label: Some("first".into()),
+            window_label: None,
+            spawn: spawn.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let external_id = first.pane_ids[0].to_string();
+    spawn.label = Some(external_id.clone());
+    let Response::CreatedSession(second) = client
+        .request(Request::NewSession {
+            label: Some("second".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::Input {
+            pane: external_id,
+            session: Some(second.session_id.to_string()),
+            data_base64: String::new(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
