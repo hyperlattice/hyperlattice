@@ -1433,12 +1433,20 @@ fn rendered_rows(
         show_thinking: state.show_thinking,
         cleared_from: state.cleared_from,
     };
-    let stable_items = transcript
-        .items
-        .iter()
-        .rposition(|item| matches!(item, Item::TurnEnd(_)))
-        .map_or(0, |index| index + 1);
     let previous = state.rows_cache.borrow_mut().take();
+    let scan_from = previous
+        .as_ref()
+        .filter(|cache| {
+            cache.key.session == active
+                && cache.key.generation == transcript.generation
+                && cache.stable_items <= transcript.items.len()
+        })
+        .map_or(0, |cache| cache.stable_items);
+    let stable_items = scan_from
+        + transcript.items[scan_from..]
+            .iter()
+            .rposition(|item| matches!(item, Item::TurnEnd(_)))
+            .map_or(0, |index| index + 1);
     let mut start_item = 0;
     let mut initial = Vec::new();
     if let Some(cache) = previous.filter(|cache| {
