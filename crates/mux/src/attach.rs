@@ -443,14 +443,17 @@ impl ScrollbackView {
 
     fn clamp(&mut self, rows: u16) {
         self.offset = self.offset.min(self.max_offset(rows));
+        self.current_match = None;
     }
 
     fn scroll_up(&mut self, amount: usize, rows: u16) {
         self.offset = (self.offset + amount).min(self.max_offset(rows));
+        self.current_match = None;
     }
 
     fn scroll_down(&mut self, amount: usize) {
         self.offset = self.offset.saturating_sub(amount);
+        self.current_match = None;
     }
 
     fn scroll_to_line(&mut self, line: usize, rows: u16) {
@@ -620,8 +623,14 @@ fn handle_scrollback_key(view: &mut ScrollbackView, key: KeyEvent, rows: u16) ->
         KeyCode::Down | KeyCode::Char('j') => view.scroll_down(1),
         KeyCode::PageUp => view.scroll_up(page, rows),
         KeyCode::PageDown => view.scroll_down(page),
-        KeyCode::Home | KeyCode::Char('g') => view.offset = view.max_offset(rows),
-        KeyCode::End | KeyCode::Char('G') => view.offset = 0,
+        KeyCode::Home | KeyCode::Char('g') => {
+            view.offset = view.max_offset(rows);
+            view.current_match = None;
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            view.offset = 0;
+            view.current_match = None;
+        }
         KeyCode::Char('/') => {
             view.editing_search = true;
             view.draft = view.query.clone().unwrap_or_default();
@@ -1196,6 +1205,17 @@ mod tests {
         let mut view = ScrollbackView::new("one\n".into());
         append_search_text(&mut view, "he\nllo\t!");
         assert_eq!(view.draft, "he llo !");
+    }
+
+    #[test]
+    fn scrollback_manual_scrolling_reanchors_repeat_search() {
+        let mut view = ScrollbackView::new("match\n1\n2\nmatch\n4\n5".into());
+        view.query = Some("match".into());
+        view.scroll_to_line(3, 2);
+        view.scroll_up(1, 2);
+        assert_eq!(view.current_match, None);
+        view.search_next(3, true);
+        assert_eq!(view.current_match, Some(0));
     }
 
     #[test]
