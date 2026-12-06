@@ -161,6 +161,13 @@ fn push_html_escaped(out: &mut String, text: &str) {
     out.push_str(&text[copied..]);
 }
 
+fn shrink_completed_string(text: &mut String) {
+    let len = text.len();
+    if text.capacity() > len + len / 4 + 256 {
+        text.shrink_to_fit();
+    }
+}
+
 impl Transcript {
     pub fn apply(&mut self, event: &AgentEvent) {
         self.revision += 1;
@@ -269,7 +276,22 @@ impl Transcript {
                 });
             }
             AgentEvent::StatusNote(note) => self.items.push(Item::StatusNote(note.clone())),
-            AgentEvent::TurnEnded(reason) => self.items.push(Item::TurnEnd(*reason)),
+            AgentEvent::TurnEnded(reason) => {
+                let turn_start = self
+                    .items
+                    .iter()
+                    .rposition(|item| matches!(item, Item::User(_)))
+                    .map_or(0, |index| index + 1);
+                for item in &mut self.items[turn_start..] {
+                    match item {
+                        Item::Assistant(text) | Item::Thought(text) => {
+                            shrink_completed_string(text);
+                        }
+                        _ => {}
+                    }
+                }
+                self.items.push(Item::TurnEnd(*reason));
+            }
             AgentEvent::Error(error) => self.items.push(Item::Error(error.clone())),
         }
     }
@@ -2970,5 +2992,30 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, AgentEvent::ReviewResult(result) if result.findings[0].title == "Preserve queued input"))
         );
+    }
+}
+
+#[cfg(test)]
+mod turn_memory_tests {
+    use super::*;
+
+    #[test]
+    fn turn_end_releases_excess_streaming_capacity() {
+        let mut transcript = Transcript::default();
+        transcript.apply(&AgentEvent::UserMessage("go".into()));
+        for _ in 0..5000 {
+            transcript.apply(&AgentEvent::TextDelta("x".into()));
+        }
+        let before = match transcript.items.last() {
+            Some(Item::Assistant(text)) => text.capacity(),
+            other => panic!("unexpected item: {other:?}"),
+        };
+        assert!(before > 5000 + 1024, "capacity before shrink: {before}");
+        transcript.apply(&AgentEvent::TurnEnded(StopReason::EndTurn));
+        let after = match transcript.items.get(1) {
+            Some(Item::Assistant(text)) => text.capacity(),
+            other => panic!("unexpected item: {other:?}"),
+        };
+        assert!(after < before, "before {before}, after {after}");
     }
 }
