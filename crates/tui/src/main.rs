@@ -1463,6 +1463,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     output_last_message,
                     json,
                     prefs_path: paths.prefs(),
+                    data_dir: paths.data.clone(),
                 },
             )
             .await?;

@@ -6,9 +6,9 @@ use hl_core::{
     TokenUsage, UsageState,
 };
 use hl_engine::{EngineHandle, history};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
 
@@ -40,6 +40,7 @@ pub struct ExecOptions {
     pub output_last_message: Option<PathBuf>,
     pub json: bool,
     pub prefs_path: PathBuf,
+    pub data_dir: PathBuf,
 }
 
 fn image_mime(data: &[u8]) -> Option<&'static str> {
@@ -245,54 +246,201 @@ fn context_label_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-async fn load_session_context(
-    engine: &mut EngineHandle,
-    snapshot: &hl_core::Snapshot,
-    selector: &str,
+const CONTEXT_CACHE_VERSION: u8 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct ContextCacheEntry {
+    version: u8,
+    session: SessionId,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    max_chars: usize,
+    query: Option<String>,
+    excerpt: String,
+}
+
+fn stable_hash(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn context_cache_path(
+    data: &Path,
+    session: SessionId,
     max_chars: usize,
     query: Option<&str>,
+) -> PathBuf {
+    let key = serde_json::json!({
+        "version": CONTEXT_CACHE_VERSION,
+        "session": session,
+        "max_chars": max_chars,
+        "query": query,
+    })
+    .to_string();
+    data.join("context-cache")
+        .join(format!("{:016x}.json", stable_hash(&key)))
+}
+
+fn load_context_cache(
+    data: &Path,
+    meta: &hl_core::SessionMeta,
+    max_chars: usize,
+    query: Option<&str>,
+) -> Option<String> {
+    let bytes = std::fs::read(context_cache_path(data, meta.id, max_chars, query)).ok()?;
+    let entry: ContextCacheEntry = serde_json::from_slice(&bytes).ok()?;
+    if entry.version == CONTEXT_CACHE_VERSION
+        && entry.session == meta.id
+        && entry.updated_at == meta.updated_at
+        && entry.max_chars == max_chars
+        && entry.query.as_deref() == query
+    {
+        Some(entry.excerpt)
+    } else {
+        None
+    }
+}
+
+fn store_context_cache(
+    data: &Path,
+    meta: &hl_core::SessionMeta,
+    max_chars: usize,
+    query: Option<&str>,
+    excerpt: &str,
+) {
+    let path = context_cache_path(data, meta.id, max_chars, query);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let entry = ContextCacheEntry {
+        version: CONTEXT_CACHE_VERSION,
+        session: meta.id,
+        updated_at: meta.updated_at,
+        max_chars,
+        query: query.map(str::to_owned),
+        excerpt: excerpt.to_owned(),
+    };
+    let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
+        return;
+    };
+    if serde_json::to_writer(&mut temporary, &entry).is_err() {
+        return;
+    }
+    let _ = temporary.persist(path);
+}
+
+fn validate_context_excerpt(excerpt: &str, allow_empty: bool, query: Option<&str>) -> Result<()> {
+    if !excerpt.is_empty() || allow_empty {
+        return Ok(());
+    }
+    if query.is_some() {
+        bail!("the context session has no transcript text matching --context-query");
+    }
+    bail!("the context session has no reusable transcript text")
+}
+
+struct ContextRequest {
+    meta: hl_core::SessionMeta,
+    max_chars: usize,
     allow_empty: bool,
-) -> Result<(hl_core::SessionMeta, String)> {
-    let meta = if selector == "@last" {
-        snapshot
+}
+
+fn resolve_context_session(
+    snapshot: &hl_core::Snapshot,
+    selector: &str,
+) -> Result<hl_core::SessionMeta> {
+    if selector == "@last" {
+        return snapshot
             .sessions
             .iter()
             .max_by_key(|session| session.updated_at)
             .cloned()
-            .ok_or_else(|| eyre::eyre!("no sessions are available for --context"))?
-    } else {
-        let id = selector
-            .parse::<SessionId>()
-            .map_err(|_| eyre::eyre!("invalid context session id {selector}"))?;
-        snapshot
-            .sessions
-            .iter()
-            .find(|session| session.id == id)
-            .cloned()
-            .ok_or_else(|| eyre::eyre!("no context session matches {selector}"))?
-    };
-    engine
-        .commands
-        .send(EngineCommand::LoadHistory { session: meta.id })?;
+            .ok_or_else(|| eyre::eyre!("no sessions are available for --context"));
+    }
+    let id = selector
+        .parse::<SessionId>()
+        .map_err(|_| eyre::eyre!("invalid context session id {selector}"))?;
+    snapshot
+        .sessions
+        .iter()
+        .find(|session| session.id == id)
+        .cloned()
+        .ok_or_else(|| eyre::eyre!("no context session matches {selector}"))
+}
+
+async fn load_session_contexts(
+    engine: &mut EngineHandle,
+    snapshot: &hl_core::Snapshot,
+    selectors: &[(String, bool)],
+    max_chars: usize,
+    query: Option<&str>,
+    data: &Path,
+) -> Result<Vec<(hl_core::SessionMeta, String)>> {
+    let count = selectors.len();
+    let mut remaining = max_chars;
+    let mut requests = Vec::with_capacity(count);
+    for (index, (selector, automatic)) in selectors.iter().enumerate() {
+        let allowance = (remaining / (count - index)).max(1);
+        remaining = remaining.saturating_sub(allowance + 64);
+        requests.push(ContextRequest {
+            meta: resolve_context_session(snapshot, selector)?,
+            max_chars: allowance,
+            allow_empty: *automatic,
+        });
+    }
+    let mut excerpts: Vec<Option<String>> = (0..requests.len()).map(|_| None).collect();
+    for (index, request) in requests.iter().enumerate() {
+        if let Some(excerpt) = load_context_cache(data, &request.meta, request.max_chars, query) {
+            validate_context_excerpt(&excerpt, request.allow_empty, query)?;
+            excerpts[index] = Some(excerpt);
+        }
+    }
+    let missing: Vec<SessionId> = requests
+        .iter()
+        .zip(&excerpts)
+        .filter_map(|(request, excerpt)| excerpt.is_none().then_some(request.meta.id))
+        .collect();
+    let mut pending: std::collections::HashMap<SessionId, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, request) in requests.iter().enumerate() {
+        if excerpts[index].is_none() {
+            pending.entry(request.meta.id).or_default().push(index);
+        }
+    }
+    let timeout_seconds = 10 * missing.len().max(1) as u64;
+    if !missing.is_empty() {
+        engine.commands.send(EngineCommand::LoadHistoryBatch {
+            sessions: missing,
+            tool_content: false,
+        })?;
+    }
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(10) {
+    while !pending.is_empty() {
+        if started.elapsed() >= Duration::from_secs(timeout_seconds) {
+            bail!("session context loading timed out");
+        }
         match timeout(Duration::from_secs(1), engine.events.recv()).await {
-            Ok(Some(EngineEvent::History { session, events })) if session == meta.id => {
-                let excerpt = context_excerpt(&events, max_chars, query);
-                if excerpt.is_empty() {
-                    if allow_empty {
-                        return Ok((meta, excerpt));
-                    }
-                    if query.is_some() {
-                        bail!(
-                            "the context session has no transcript text matching --context-query"
-                        );
-                    }
-                    bail!("the context session has no reusable transcript text");
+            Ok(Some(EngineEvent::History { session, events })) => {
+                let Some(indices) = pending.remove(&session) else {
+                    continue;
+                };
+                for index in indices {
+                    let request = &requests[index];
+                    let excerpt = context_excerpt(&events, request.max_chars, query);
+                    store_context_cache(data, &request.meta, request.max_chars, query, &excerpt);
+                    validate_context_excerpt(&excerpt, request.allow_empty, query)?;
+                    excerpts[index] = Some(excerpt);
                 }
-                return Ok((meta, excerpt));
             }
-            Ok(Some(EngineEvent::HistoryError { session, error })) if session == meta.id => {
+            Ok(Some(EngineEvent::HistoryError { session, error }))
+                if pending.contains_key(&session) =>
+            {
                 bail!(error)
             }
             Ok(Some(_)) => {}
@@ -300,7 +448,16 @@ async fn load_session_context(
             Err(_) => {}
         }
     }
-    bail!("session context loading timed out")
+    requests
+        .into_iter()
+        .zip(excerpts)
+        .map(|(request, excerpt)| {
+            Ok((
+                request.meta,
+                excerpt.expect("pending context requests are complete"),
+            ))
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -432,26 +589,21 @@ async fn execute(
         if !(100..=100_000).contains(&max_chars) {
             bail!("--context-chars must be between 100 and 100000");
         }
-        let mut remaining = max_chars;
-        let count = context_selectors.len();
-        for (index, (selector, automatic)) in context_selectors.iter().enumerate() {
-            let allowance = (remaining / (count - index)).max(1);
-            let (meta, excerpt) = load_session_context(
-                &mut engine,
-                &snapshot,
-                selector,
-                allowance,
-                options.context_query.as_deref(),
-                *automatic,
-            )
-            .await?;
+        let contexts = load_session_contexts(
+            &mut engine,
+            &snapshot,
+            &context_selectors,
+            max_chars,
+            options.context_query.as_deref(),
+            &options.data_dir,
+        )
+        .await?;
+        for (meta, excerpt) in contexts {
             if excerpt.is_empty() {
                 continue;
             }
             let title = meta.title.as_str().trim();
             let title = if title.is_empty() { "untitled" } else { title };
-            let used = excerpt.len().min(allowance);
-            remaining = remaining.saturating_sub(used + 64);
             sections.push(format!(
                 "<context session=\"{}\" title=\"{}\">\n{excerpt}\n</context>",
                 meta.id,
@@ -926,7 +1078,50 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
 
 #[cfg(test)]
 mod tests {
-    use super::{image_mime, load_attachments};
+    use super::{image_mime, load_attachments, load_context_cache, store_context_cache};
+
+    fn context_meta(updated_at: chrono::DateTime<chrono::Utc>) -> hl_core::SessionMeta {
+        hl_core::SessionMeta {
+            id: hl_core::SessionId::from_u128(1),
+            account: hl_core::AccountId::from_u128(2),
+            project: hl_core::ProjectId::from_u128(3),
+            title: "context".into(),
+            cwd: std::path::PathBuf::from("/tmp/workspace"),
+            branch: None,
+            updated_at,
+            archived: false,
+            worktree: false,
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn context_cache_round_trips_and_invalidates_updated_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let updated = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let meta = context_meta(updated);
+        store_context_cache(dir.path(), &meta, 1000, Some("deploy"), "cached excerpt");
+        assert_eq!(
+            load_context_cache(dir.path(), &meta, 1000, Some("deploy")).as_deref(),
+            Some("cached excerpt")
+        );
+        assert_eq!(
+            load_context_cache(dir.path(), &meta, 1000, Some("other")),
+            None
+        );
+        assert_eq!(
+            load_context_cache(dir.path(), &meta, 500, Some("deploy")),
+            None
+        );
+        let mut changed = meta.clone();
+        changed.updated_at = updated + chrono::Duration::seconds(1);
+        assert_eq!(
+            load_context_cache(dir.path(), &changed, 1000, Some("deploy")),
+            None
+        );
+    }
 
     #[test]
     fn image_mime_reads_common_magic_bytes() {
