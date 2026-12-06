@@ -717,6 +717,14 @@ fn validate_job_id(job: &str) -> Result<()> {
     }
 }
 
+pub fn job_list(remote: &Remote) -> Result<(i32, String)> {
+    let workspace = remote_path(&remote.path);
+    let script = format!(
+        "cd {workspace} || exit 1\nroot='.hyperlattice/jobs'\ntest -d \"$root\" || exit 0\nfor dir in \"$root\"/*; do\n  test -d \"$dir\" || continue\n  job=${{dir##*/}}\n  pidfile=\"$dir/pid\"\n  statusfile=\"$dir/status\"\n  if test -f \"$pidfile\" && kill -0 \"$(cat \"$pidfile\")\" 2>/dev/null; then\n    state=running\n    exit_status=-\n  elif test -f \"$statusfile\"; then\n    state=finished\n    exit_status=$(cat \"$statusfile\")\n  elif test -f \"$pidfile\"; then\n    state=finished\n    exit_status=unknown\n  else\n    state=unknown\n    exit_status=unknown\n  fi\n  printf '%s\\t%s\\t%s\\n' \"$job\" \"$state\" \"$exit_status\"\ndone\n"
+    );
+    ssh_output(remote, &script)
+}
+
 pub fn job_log(remote: &Remote, job: &str) -> Result<i32> {
     validate_job_id(job)?;
     let mut command = ssh_command(remote);

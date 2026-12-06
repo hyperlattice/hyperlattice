@@ -1225,3 +1225,77 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
         );
     }
 }
+
+#[test]
+fn remote_job_list_reports_single_and_fleet_workspaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("job-list-ssh-log");
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\necho ssh \"$@\" >> {}\nprintf 'build-one\\tfinished\\t0\\nbuild-two\\trunning\\t-\\n'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for name in ["one", "two"] {
+        assert_eq!(
+            remote(
+                dir.path(),
+                &["add", name, "example.com", "--path", "cloud/project"]
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .current_dir(dir.path())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), path.to_string_lossy()),
+            )
+            .arg("--config-dir")
+            .arg(dir.path().join("config"))
+            .arg("--data-dir")
+            .arg(dir.path().join("data"))
+            .arg("remote")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["job-list", "one", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|row| row["workspace"] == "one"));
+    assert_eq!(rows[0]["job"], "build-one");
+    assert_eq!(rows[0]["state"], "finished");
+    assert_eq!(rows[0]["exit_status"], "0");
+    assert_eq!(rows[1]["state"], "running");
+
+    let output = run(&["job-list", "--all"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("one\tbuild-one\tfinished\t0"), "{stdout}");
+    assert!(stdout.contains("two\tbuild-two\trunning\t-"), "{stdout}");
+    let ssh_log = std::fs::read_to_string(&log).unwrap();
+    assert!(ssh_log.contains(".hyperlattice/jobs"), "{ssh_log}");
+    assert!(ssh_log.matches("kill -0").count() >= 2, "{ssh_log}");
+
+    let invalid = run(&["job-list", "--all", "one"]);
+    assert_eq!(invalid.status.code(), Some(1));
+}
