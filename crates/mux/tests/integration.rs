@@ -168,6 +168,72 @@ async fn session_split_input_capture_resize_and_close() {
 }
 
 #[tokio::test]
+async fn search_uses_original_width_of_narrowed_scrollback() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("narrow-search".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let marker = format!("{}narrow-end", "n".repeat(70));
+    let command = format!("printf '{marker}\n'; for i in $(seq 1 40); do echo fill-$i; done\n");
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                command.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    client
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 24,
+            cols: 20,
+        })
+        .await
+        .unwrap();
+    let query = format!("{}narrow-end", "n".repeat(20));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::SearchResults(matches) = client
+            .request(Request::Search {
+                pattern: query.clone(),
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                all_sessions: false,
+                case_sensitive: true,
+                limit: 10,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if matches.iter().any(|result| result.text.contains(&query)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "search missed wide archived scrollback"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {

@@ -186,7 +186,7 @@ impl Row {
         }
     }
 
-    fn cols(&self) -> u16 {
+    pub(crate) fn cols(&self) -> u16 {
         match &self.storage {
             RowStorage::Fresh(cols) => *cols,
             RowStorage::Cells(cells) => cells.len().try_into().unwrap(),

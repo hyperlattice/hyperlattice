@@ -193,6 +193,17 @@ impl Screen {
         })
     }
 
+    /// Returns complete text contents and soft-wrap markers for retained scrollback
+    /// rows, using each archived row's original width rather than the terminal's
+    /// current width.
+    pub fn scrollback_rows_full_detailed(&self) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.grid().scrollback_row_iter().map(|row| {
+            let mut contents = String::new();
+            row.write_contents(&mut contents, 0, row.cols(), false);
+            (contents, row.wrapped())
+        })
+    }
+
     /// Returns the maximum number of scrollback rows retained by this screen.
     #[must_use]
     pub fn scrollback_capacity(&self) -> usize {

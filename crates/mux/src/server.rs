@@ -1424,7 +1424,7 @@ fn logical_line_matches(
     let mut logical = String::new();
     let mut logical_index = 0_usize;
     for (row, wrapped) in screen
-        .scrollback_rows_detailed(0, cols)
+        .scrollback_rows_full_detailed()
         .chain(screen.rows_detailed(0, cols))
     {
         logical.push_str(&row);
