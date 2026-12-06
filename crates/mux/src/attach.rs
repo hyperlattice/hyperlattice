@@ -155,6 +155,7 @@ async fn handle_prefix(
                     spawn: SpawnRequest {
                         argv: Vec::new(),
                         cwd: None,
+                        inherit_cwd: true,
                         keep_open: false,
                         shell: None,
                         shell_none: false,

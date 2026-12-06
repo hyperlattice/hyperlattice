@@ -180,6 +180,60 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    cwd: Option<String>,
+}
+
+fn matching_hostname(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || left
+            .strip_suffix('.')
+            .is_some_and(|host| host.eq_ignore_ascii_case(right))
+        || right
+            .strip_suffix('.')
+            .is_some_and(|host| host.eq_ignore_ascii_case(left))
+}
+
+fn osc7_host_is_local(host: &[u8]) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case(b"localhost") {
+        return true;
+    }
+    let Ok(host) = std::str::from_utf8(host) else {
+        return false;
+    };
+    let local = gethostname::gethostname();
+    matching_hostname(host, &local.to_string_lossy())
+}
+
+fn osc7_working_directory(uri: &[u8]) -> Option<String> {
+    let rest = uri.strip_prefix(b"file://")?;
+    let slash = rest.iter().position(|byte| *byte == b'/')?;
+    if !osc7_host_is_local(&rest[..slash]) {
+        return None;
+    }
+    let path = &rest[slash..];
+    let end = path
+        .iter()
+        .position(|byte| matches!(byte, b'?' | b'#'))
+        .unwrap_or(path.len());
+    let path = &path[..end];
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut index = 0;
+    while index < path.len() {
+        if path[index] == b'%' {
+            if index + 2 >= path.len() {
+                return None;
+            }
+            let high = (path[index + 1] as char).to_digit(16)?;
+            let low = (path[index + 2] as char).to_digit(16)?;
+            decoded.push((high * 16 + low) as u8);
+            index += 3;
+        } else {
+            decoded.push(path[index]);
+            index += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).ok()?;
+    path.starts_with('/').then_some(path)
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -211,6 +265,14 @@ impl vt100::Callbacks for PaneCallbacks {
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
     }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if let [b"7", uri] = params
+            && let Some(cwd) = osc7_working_directory(uri)
+        {
+            self.cwd = Some(cwd);
+        }
+    }
 }
 
 struct PaneCore {
@@ -220,13 +282,13 @@ struct PaneCore {
     cols: u16,
     output_bytes: u64,
     title: Option<String>,
+    cwd: Option<String>,
 }
 
 struct PaneHandle {
     id: PaneId,
     session: SessionId,
     label: RwLock<Option<String>>,
-    cwd: Option<String>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
@@ -247,7 +309,7 @@ impl PaneHandle {
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
-            cwd: self.cwd.clone(),
+            cwd: core.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
         }
@@ -661,7 +723,6 @@ fn spawn_process(
         id: id.clone(),
         session: session.clone(),
         label: RwLock::new(spawn.label.clone()),
-        cwd: spawn.cwd.clone(),
         argv: spawn.argv.clone(),
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
@@ -675,6 +736,7 @@ fn spawn_process(
             cols,
             output_bytes: 0,
             title: None,
+            cwd: spawn.cwd.clone(),
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -703,6 +765,9 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                if let Some(cwd) = callbacks.cwd.take() {
+                    core.cwd = Some(cwd);
+                }
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
@@ -1086,6 +1151,24 @@ fn kill_sessions(state: &Arc<ServerState>, targets: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn creation_cwd(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    window_target: Option<&str>,
+    anchor_target: Option<&str>,
+) -> Option<String> {
+    let inner = state.inner.read().unwrap();
+    let session = inner.sessions.get(session_id)?;
+    let anchor = if let Some(target) = anchor_target {
+        PaneId::from_str_lenient(target)
+    } else {
+        let window_index = resolve_window_in(session, window_target).ok()?;
+        session.windows.get(window_index)?.focused.clone()
+    };
+    let pane = inner.panes.get(&anchor)?;
+    pane.core.lock().unwrap().cwd.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_pane(
     state: &Arc<ServerState>,
@@ -1102,6 +1185,15 @@ fn create_pane(
         bail!("--ratio must be between 1 and 99");
     }
     let session_id = resolve_session(state, session_target.as_deref())?;
+    let mut spawn = spawn;
+    if spawn.inherit_cwd && spawn.cwd.is_none() {
+        spawn.cwd = creation_cwd(
+            state,
+            &session_id,
+            window_target.as_deref(),
+            anchor_target.as_deref(),
+        );
+    }
     let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
     let pane_id = pane.id.clone();
     let (window_id, revision) = {
@@ -1901,4 +1993,30 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{matching_hostname, osc7_working_directory};
+
+    #[test]
+    fn osc7_paths_are_percent_decoded() {
+        assert_eq!(
+            osc7_working_directory(b"file://localhost/tmp/two%20words"),
+            Some("/tmp/two words".into())
+        );
+        assert_eq!(
+            osc7_working_directory(b"file:///tmp/plain"),
+            Some("/tmp/plain".into())
+        );
+        assert_eq!(osc7_working_directory(b"file://%ff/tmp"), None);
+        assert_eq!(osc7_working_directory(b"https://localhost/tmp"), None);
+    }
+
+    #[test]
+    fn hostnames_match_with_optional_trailing_dot() {
+        assert!(matching_hostname("host", "host."));
+        assert!(matching_hostname("HOST", "host"));
+        assert!(!matching_hostname("host", "other"));
+    }
 }

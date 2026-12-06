@@ -201,6 +201,7 @@ impl SpawnArgs {
         SpawnRequest {
             argv,
             cwd: self.cwd.as_ref().map(|path| path.display().to_string()),
+            inherit_cwd: false,
             keep_open: self.keep_open,
             shell: self.shell.clone().filter(|shell| shell != "none"),
             shell_none: self.shell_none.as_deref() == Some("none")
@@ -226,6 +227,8 @@ pub struct PaneArgs {
     pub window: Option<String>,
     #[arg(long, default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub focus: bool,
+    #[arg(long, help = "Start in the anchor or focused pane's current directory")]
+    pub inherit_cwd: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -607,7 +610,9 @@ async fn run_or_split(
     json: bool,
     wait: bool,
 ) -> Result<()> {
-    let spawn = pane.spawn.request();
+    let inherit_cwd = pane.inherit_cwd;
+    let mut spawn = pane.spawn.request();
+    spawn.inherit_cwd = inherit_cwd;
     let response = client
         .request(Request::CreatePane {
             session: pane.session,

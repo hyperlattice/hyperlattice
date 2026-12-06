@@ -164,6 +164,8 @@ pub enum Request {
 pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub inherit_cwd: bool,
     pub keep_open: bool,
     pub shell: Option<String>,
     pub shell_none: bool,

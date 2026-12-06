@@ -8,6 +8,7 @@ fn shell_spawn() -> SpawnRequest {
     SpawnRequest {
         argv: vec!["/bin/bash".into()],
         cwd: None,
+        inherit_cwd: false,
         keep_open: false,
         shell: None,
         shell_none: true,
@@ -173,6 +174,7 @@ async fn wait_reports_command_exit_status() {
     let spawn = SpawnRequest {
         argv: vec!["/bin/bash".into(), "-lc".into(), "exit 23".into()],
         cwd: None,
+        inherit_cwd: false,
         keep_open: false,
         shell: None,
         shell_none: true,
@@ -204,4 +206,123 @@ async fn wait_reports_command_exit_status() {
     };
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
+}
+
+#[tokio::test]
+async fn osc7_cwd_is_reported_and_can_be_inherited() {
+    let (temp, client) = server_client().await;
+    let cwd = temp.path().join("directory with spaces");
+    std::fs::create_dir(&cwd).unwrap();
+    let expected_cwd = cwd.display().to_string();
+    let encoded_cwd = expected_cwd.replace(' ', "%20");
+
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].to_string();
+    let printf_cwd = encoded_cwd.replace('%', "%%");
+    let osc_input = format!("printf '\\033]7;file://{}\\007'\n", printf_cwd);
+    client
+        .request(Request::Input {
+            pane: first.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                osc_input.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: first.clone(),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if info.cwd.as_deref() == Some(expected_cwd.as_str()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "OSC 7 working directory was not reported: {:?}",
+            info.cwd
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let inherited_spawn = SpawnRequest {
+        argv: vec!["/bin/sh".into(), "-c".into(), "pwd; sleep 5".into()],
+        cwd: None,
+        inherit_cwd: true,
+        keep_open: true,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    };
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: inherited_spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = split.pane_ids[0].to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(second.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains(&expected_cwd) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "inherited pane did not print {expected_cwd}: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

@@ -818,6 +818,7 @@ dependencies = [
  "crossterm",
  "eyre",
  "futures-util",
+ "gethostname",
  "portable-pty",
  "serde",
  "serde_json",
