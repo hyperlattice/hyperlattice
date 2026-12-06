@@ -199,3 +199,54 @@ fn alternate_screen_and_edit_controls_retain_contents() {
     assert_eq!(cell(&parser, 0, 3).contents(), "n");
     assert!(!cell(&parser, 0, 4).has_contents());
 }
+
+#[test]
+fn erasing_compressed_rows_preserves_observable_cells() {
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"abcdefgh\x1b[1;3H\x1b[2X");
+    assert_eq!(cell(&parser, 0, 0).contents(), "a");
+    assert_eq!(cell(&parser, 0, 1).contents(), "b");
+    assert!(!cell(&parser, 0, 2).has_contents());
+    assert!(!cell(&parser, 0, 3).has_contents());
+    assert_eq!(cell(&parser, 0, 4).contents(), "e");
+    assert_eq!(cell(&parser, 0, 7).contents(), "h");
+
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"\x1b[31mabcdefgh\x1b[1;1H\x1b[3X");
+    for col in 0..3 {
+        let erased = cell(&parser, 0, col);
+        assert!(!erased.has_contents(), "column {col} should be erased");
+        assert_eq!(erased.fgcolor(), Color::Idx(1), "column {col}");
+    }
+    assert_eq!(cell(&parser, 0, 3).contents(), "d");
+    assert_eq!(cell(&parser, 0, 3).fgcolor(), Color::Idx(1));
+}
+
+#[test]
+fn erasing_a_styled_tail_preserves_unerased_default_gaps() {
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"\x1b[31mab\x1b[1;6H\x1b[K");
+
+    assert_eq!(cell(&parser, 0, 0).contents(), "a");
+    assert_eq!(cell(&parser, 0, 1).contents(), "b");
+    for col in 2..5 {
+        let gap = cell(&parser, 0, col);
+        assert!(
+            !gap.has_contents(),
+            "column {col} should remain a default gap"
+        );
+        assert_eq!(gap.fgcolor(), Color::Default, "column {col}");
+    }
+    for col in 5..8 {
+        let erased = cell(&parser, 0, col);
+        assert!(!erased.has_contents(), "column {col} should be erased");
+        assert_eq!(erased.fgcolor(), Color::Idx(1), "column {col}");
+    }
+
+    parser.process(b"\x1b[1;1H\x1b[K");
+    for col in 0..8 {
+        let erased = cell(&parser, 0, col);
+        assert!(!erased.has_contents(), "column {col} should be erased");
+        assert_eq!(erased.fgcolor(), Color::Idx(1), "column {col}");
+    }
+}
