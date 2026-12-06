@@ -182,7 +182,7 @@ async fn capture_scrollback(
             window: None,
             format: CaptureFormat::Text,
             trim: false,
-            unwrap: true,
+            unwrap: false,
         })
         .await?
     else {
