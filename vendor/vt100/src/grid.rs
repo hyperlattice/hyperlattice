@@ -813,6 +813,11 @@ impl Grid {
         self.col_clamp();
     }
 
+    pub fn col_back_tab(&mut self) {
+        let remainder = self.pos.col % 8;
+        self.pos.col = self.pos.col.saturating_sub(if remainder == 0 { 8 } else { remainder });
+    }
+
     pub fn col_set(&mut self, i: u16) {
         self.pos.col = i;
         self.col_clamp();

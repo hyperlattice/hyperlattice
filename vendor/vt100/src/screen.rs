@@ -1264,6 +1264,13 @@ impl Screen {
         self.grid_mut().scroll_down(count);
     }
 
+    // CSI Z
+    pub(crate) fn cbt(&mut self, count: u16) {
+        for _ in 0..count {
+            self.grid_mut().col_back_tab();
+        }
+    }
+
     // CSI X
     pub(crate) fn ech(&mut self, count: u16) {
         let attrs = self.attrs;
