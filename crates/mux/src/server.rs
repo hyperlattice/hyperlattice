@@ -2,6 +2,9 @@ use crate::model::{
     CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
     SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
 };
+use crate::program_status::{
+    ProgramStatusSignal, clear_records, drop_active_records, parse_osc, sorted_records,
+};
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
 };
@@ -180,6 +183,7 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    program_status_signals: Vec<ProgramStatusSignal>,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -211,6 +215,29 @@ impl vt100::Callbacks for PaneCallbacks {
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
     }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if let Some(signal) = parse_osc(params) {
+            if signal == ProgramStatusSignal::Query {
+                self.replies
+                    .extend_from_slice(crate::program_status::feature_reply());
+            } else {
+                self.program_status_signals.push(signal);
+            }
+        }
+    }
+
+    fn unhandled_escape(
+        &mut self,
+        _: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        final_char: u8,
+    ) {
+        if first.is_none() && second.is_none() && final_char == b'c' {
+            self.program_status_signals.push(ProgramStatusSignal::Reset);
+        }
+    }
 }
 
 struct PaneCore {
@@ -220,6 +247,46 @@ struct PaneCore {
     cols: u16,
     output_bytes: u64,
     title: Option<String>,
+    program_status: HashMap<String, crate::model::ProgramStatusRecord>,
+}
+
+fn apply_program_status_signal(
+    core: &mut PaneCore,
+    signal: ProgramStatusSignal,
+) -> Option<serde_json::Value> {
+    match signal {
+        ProgramStatusSignal::Upsert(record) => {
+            core.program_status
+                .insert(record.id.clone(), record.clone());
+            Some(serde_json::json!({"action": "upsert", "record": record}))
+        }
+        ProgramStatusSignal::Clear { id } => {
+            let removed = clear_records(&mut core.program_status, &id);
+            Some(serde_json::json!({
+                "action": "clear",
+                "id": id,
+                "removed": removed.into_iter().map(|record| record.id).collect::<Vec<_>>(),
+            }))
+        }
+        ProgramStatusSignal::ShellPrompt => {
+            let removed = drop_active_records(&mut core.program_status);
+            (!removed.is_empty()).then(|| {
+                serde_json::json!({
+                    "action": "drop_active",
+                    "reason": "shell_prompt",
+                    "removed": removed.into_iter().map(|record| record.id).collect::<Vec<_>>(),
+                })
+            })
+        }
+        ProgramStatusSignal::Reset => {
+            let removed = clear_records(&mut core.program_status, "");
+            Some(serde_json::json!({
+                "action": "reset",
+                "removed": removed.into_iter().map(|record| record.id).collect::<Vec<_>>(),
+            }))
+        }
+        ProgramStatusSignal::Query => None,
+    }
 }
 
 struct PaneHandle {
@@ -250,6 +317,7 @@ impl PaneHandle {
             cwd: self.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
+            program_status: sorted_records(&core.program_status),
         }
     }
 
@@ -675,6 +743,7 @@ fn spawn_process(
             cols,
             output_bytes: 0,
             title: None,
+            program_status: HashMap::new(),
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -695,18 +764,27 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title, resize, program_status_changes) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
-                let callbacks = core.parser.callbacks_mut();
-                let replies = std::mem::take(&mut callbacks.replies);
-                let title = callbacks.title.take();
-                let resize = callbacks.resize.take();
+                let (replies, title, resize, signals) = {
+                    let callbacks = core.parser.callbacks_mut();
+                    (
+                        std::mem::take(&mut callbacks.replies),
+                        callbacks.title.take(),
+                        callbacks.resize.take(),
+                        std::mem::take(&mut callbacks.program_status_signals),
+                    )
+                };
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                let program_status_changes = signals
+                    .into_iter()
+                    .filter_map(|signal| apply_program_status_signal(&mut core, signal))
+                    .collect::<Vec<_>>();
+                (replies, title, resize, program_status_changes)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -727,6 +805,15 @@ fn spawn_process(
                     serde_json::json!({"title": String::from_utf8_lossy(&title)}),
                 );
             }
+            for change in program_status_changes {
+                state_for_read.event_for(
+                    "program_status_changed",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    change,
+                );
+            }
         }
     });
     let exit_core = Arc::clone(&handle.core);
@@ -738,11 +825,25 @@ fn spawn_process(
     std::thread::spawn(move || {
         let status = child.wait();
         let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
-        {
+        let removed_status = {
             let mut core = exit_core.lock().unwrap();
             if matches!(core.status, PaneStatus::Running) {
                 core.status = PaneStatus::Exited(code);
             }
+            drop_active_records(&mut core.program_status)
+        };
+        if !removed_status.is_empty() {
+            exit_state.event_for(
+                "program_status_changed",
+                Some(&exit_session),
+                None,
+                Some(&exit_pane),
+                serde_json::json!({
+                    "action": "drop_active",
+                    "reason": "process_exit",
+                    "removed": removed_status.into_iter().map(|record| record.id).collect::<Vec<_>>(),
+                }),
+            );
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
         exit_state.event_for(

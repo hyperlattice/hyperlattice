@@ -434,6 +434,17 @@ pub struct WindowInfo {
     pub panes: Vec<PaneId>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusRecord {
+    pub id: String,
+    pub state: String,
+    pub kind: Option<String>,
+    pub progress: Option<u8>,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaneInfo {
     pub id: PaneId,
@@ -447,6 +458,8 @@ pub struct PaneInfo {
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub title: Option<String>,
+    #[serde(default)]
+    pub program_status: Vec<ProgramStatusRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

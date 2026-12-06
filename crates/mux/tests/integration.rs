@@ -205,3 +205,96 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn osc7501_updates_and_clears_program_status() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("status".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let write_report =
+        "printf '\\033]7501;state=working:app=cargo:progress=42:msg=YnVpbGRpbmc=\\033\\\\'\n";
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                write_report.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: pane.clone(),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if let Some(record) = info
+            .program_status
+            .iter()
+            .find(|record| record.id.is_empty())
+            && record.state == "working"
+        {
+            assert_eq!(record.app.as_deref(), Some("cargo"));
+            assert_eq!(record.progress, Some(42));
+            assert_eq!(record.msg.as_deref(), Some("building"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "program status did not appear: {:?}",
+            info.program_status
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let clear_report = "printf '\\033]7501;state=clear\\033\\\\'\n";
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                clear_report.as_bytes(),
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: pane.clone(),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if info.program_status.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "program status did not clear");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

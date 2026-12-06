@@ -849,13 +849,14 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             if json {
                 println!("{}", serde_json::to_string_pretty(&panes)?);
             } else {
-                println!("ID\tLABEL\tSTATUS\tSIZE\tWINDOW");
+                println!("ID\tLABEL\tSTATUS\tPROGRAM\tSIZE\tWINDOW");
                 for pane in panes {
                     println!(
-                        "{}\t{}\t{}\t{}x{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}x{}\t{}",
                         pane.id.short(),
                         pane.label.unwrap_or_else(|| "-".into()),
                         status_text(&pane.status),
+                        program_status_text(&pane.program_status),
                         pane.cols,
                         pane.rows,
                         pane.window
@@ -892,6 +893,10 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("size: {}x{}", pane.cols, pane.rows);
                 println!("output-bytes: {}", pane.output_bytes);
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
+                println!(
+                    "program-status: {}",
+                    program_status_text(&pane.program_status)
+                );
                 println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
                 println!("command: {}", pane.command.join(" "));
             }
@@ -911,6 +916,37 @@ fn status_text(status: &PaneStatus) -> String {
         PaneStatus::Exited(code) => format!("exited({code})"),
         PaneStatus::Closed => "closed".into(),
     }
+}
+
+fn program_status_text(records: &[crate::model::ProgramStatusRecord]) -> String {
+    let Some(record) = records
+        .iter()
+        .min_by_key(|record| match record.state.as_str() {
+            "blocked" => 0,
+            "error" => 1,
+            "done" => 2,
+            "working" => 3,
+            "idle" => 4,
+            _ => 5,
+        })
+    else {
+        return "-".into();
+    };
+    let mut text = record.state.clone();
+    if let Some(progress) = record.progress {
+        text.push_str(&format!(" {progress}%"));
+    }
+    if let Some(kind) = &record.kind {
+        text.push_str(&format!(" ({kind})"));
+    }
+    if let Some(msg) = &record.msg {
+        text.push_str(&format!(": {msg}"));
+    } else if let Some(title) = &record.title {
+        text.push_str(&format!(": {title}"));
+    } else if let Some(app) = &record.app {
+        text.push_str(&format!(": {app}"));
+    }
+    text
 }
 
 fn print_created(response: Response, json: bool) -> Result<()> {
