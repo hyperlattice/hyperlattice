@@ -78,3 +78,13 @@ fn unsupported_hyperlink_targets_do_not_reuse_previous_destinations() {
     parser.process(b"x");
     assert_eq!(parser.screen().cell(0, 0).unwrap().hyperlink(), None);
 }
+
+#[test]
+fn sgr_reset_does_not_clear_hyperlink_state() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b]8;;https://example.com\x1b\\\x1b[0mx");
+    assert_eq!(
+        parser.screen().cell(0, 0).unwrap().hyperlink(),
+        Some("https://example.com")
+    );
+}
