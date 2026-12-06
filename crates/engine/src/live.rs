@@ -235,12 +235,16 @@ fn load_cleared_native(data: &Path) -> HashSet<String> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedTitle {
-    native: String,
+    key: String,
     title: String,
 }
 
-fn session_title_path(data: &Path, native: &str) -> PathBuf {
-    let digest = Sha256::digest(native.as_bytes());
+fn title_key(slug: &str, native: &str) -> String {
+    format!("{slug}\0{native}")
+}
+
+fn session_title_path(data: &Path, key: &str) -> PathBuf {
+    let digest = Sha256::digest(key.as_bytes());
     let name = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -256,7 +260,7 @@ fn load_session_titles(data: &Path) -> HashMap<String, String> {
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
         .filter_map(|text| serde_json::from_str::<SavedTitle>(&text).ok())
-        .map(|saved| (saved.native, saved.title))
+        .map(|saved| (saved.key, saved.title))
         .collect()
 }
 
@@ -707,9 +711,6 @@ impl Live {
     }
 
     fn insert(&mut self, mut found: Found, honor_superseded: bool) -> (SessionMeta, bool, bool) {
-        if let Some(title) = self.titles.get(&found.native_id) {
-            found.title = title.clone();
-        }
         if let Some(owner) = self
             .owners
             .get(&found.native_id)
@@ -721,6 +722,12 @@ impl Live {
                 provider: owner.provider,
                 slug: owner.slug.clone(),
             };
+        }
+        if let Some(title) = self
+            .titles
+            .get(&title_key(&found.account.slug, &found.native_id))
+        {
+            found.title = title.clone();
         }
         if honor_superseded
             && let Some(replacement) = self
@@ -797,26 +804,30 @@ impl Live {
     }
 
     fn rename_session(&mut self, session: SessionId, title: String) {
-        if let Some(native) = self
+        let binding = self
             .sessions
             .get(&session)
-            .and_then(|entry| entry.native.clone())
-        {
-            self.remember_title(native, title.clone());
+            .and_then(|entry| entry.native.clone().map(|native| (native, entry.account)));
+        if let Some((native, account)) = binding {
+            if let Some(account) = self.account_ref(account) {
+                self.remember_title(title_key(&account.slug, &native), title.clone());
+            } else {
+                self.renamed.insert(session);
+            }
         } else {
             self.renamed.insert(session);
         }
         self.update(session, |meta| meta.title = title);
     }
 
-    fn remember_title(&mut self, native: String, title: String) {
-        self.titles.insert(native.clone(), title.clone());
+    fn remember_title(&mut self, key: String, title: String) {
+        self.titles.insert(key.clone(), title.clone());
         let saved = SavedTitle {
-            native: native.clone(),
+            key: key.clone(),
             title,
         };
         let saved = serde_json::to_string(&saved).ok().is_some_and(|text| {
-            write_atomic(&session_title_path(&self.profiles.data, &native), &text).is_ok()
+            write_atomic(&session_title_path(&self.profiles.data, &key), &text).is_ok()
         });
         if !saved {
             self.notice(
@@ -1400,12 +1411,24 @@ impl Live {
     }
 
     fn restore_revert(&mut self, session: SessionId) {
+        let mut renamed = None;
         if let Some(pending) = self.reverting.remove(&session)
             && let Some(entry) = self.sessions.get_mut(&session)
         {
-            entry.native = Some(pending.thread_id);
+            entry.native = Some(pending.thread_id.clone());
             entry.fork = None;
             entry.history_cutoff = None;
+            if self.renamed.remove(&session) {
+                renamed = self.profiles.get(entry.account).map(|record| {
+                    (
+                        title_key(&record.slug, &pending.thread_id),
+                        entry.meta.title.clone(),
+                    )
+                });
+            }
+        }
+        if let Some((key, title)) = renamed {
+            self.remember_title(key, title);
         }
     }
 
@@ -1484,6 +1507,12 @@ impl Live {
                 "This chat does not expose a native checkpoint for that turn yet.",
             );
         };
+        if self.account_ref(account).is_some_and(|account| {
+            self.titles
+                .contains_key(&title_key(&account.slug, &native_id))
+        }) {
+            self.renamed.insert(session);
+        }
         self.close_agent(session);
         let fork = ForkLaunch {
             thread_id: native_id,
@@ -1983,7 +2012,12 @@ impl Live {
                     let account = entry.account;
                     archived = entry.meta.archived.then(|| native_id.clone());
                     if self.renamed.remove(&session) {
-                        renamed_title = Some(entry.meta.title.clone());
+                        renamed_title = self.profiles.get(account).map(|record| {
+                            (
+                                title_key(&record.slug, &native_id),
+                                entry.meta.title.clone(),
+                            )
+                        });
                     }
                     if account != AccountSlot::DevinMain.id()
                         && let Some(record) = self.profiles.get(account)
@@ -1994,8 +2028,8 @@ impl Live {
                         }
                     }
                 }
-                if let Some(title) = renamed_title {
-                    self.remember_title(native_id, title);
+                if let Some((key, title)) = renamed_title {
+                    self.remember_title(key, title);
                 }
                 if let Some(native) = archived {
                     self.remember_archived(native, true);
@@ -2293,7 +2327,11 @@ impl Live {
             }
             return self.load_history(session, None);
         }
-        let (account, cwd) = (entry.account, entry.meta.cwd.clone());
+        let (account, cwd, draft_title) = (
+            entry.account,
+            entry.meta.cwd.clone(),
+            entry.meta.title.clone(),
+        );
         let Some(target_ref) = self.account_ref(account) else {
             return;
         };
@@ -2325,6 +2363,11 @@ impl Live {
         }
         if self.cleared_native.contains(&item.native_id) {
             return;
+        }
+        let renamed_title = self.renamed.remove(&session).then(|| draft_title.clone());
+        let key = title_key(&item.account.slug, &item.native_id);
+        if let Some(title) = renamed_title {
+            self.remember_title(key, title);
         }
         let (meta, new_project, _) = self.insert(item, false);
         if new_project && let Some(project) = self.projects.get(&meta.project) {
@@ -3585,6 +3628,117 @@ mod tests {
                 None => panic!("the engine stopped"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn renamed_cli_drafts_keep_custom_titles_when_history_binds() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let account = AccountSlot::CodexMain.id();
+        let slug = live.profiles.get(account).unwrap().slug.clone();
+        let draft = SessionId::random();
+        let cwd = PathBuf::from("/code/api");
+        live.sessions.insert(
+            draft,
+            Entry {
+                meta: SessionMeta {
+                    id: draft,
+                    account,
+                    project: ProjectId::random(),
+                    title: "Release investigation".into(),
+                    cwd: cwd.clone(),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        live.renamed.insert(draft);
+        let found = Found {
+            account: AccountRef {
+                id: account,
+                provider: ProviderId::Codex,
+                slug: slug.clone(),
+            },
+            native_id: "cli-thread".into(),
+            title: "provider title".into(),
+            cwd,
+            updated_at: Utc::now(),
+            source: Source::Codex(PathBuf::from("/missing-rollout.jsonl")),
+        };
+
+        live.resolve(&mut vec![found], draft, Utc::now());
+
+        let imported = history::session_id(&slug, "cli-thread");
+        assert!(!live.sessions.contains_key(&draft));
+        assert_eq!(live.sessions[&imported].meta.title, "Release investigation");
+        assert_eq!(
+            live.titles.get(&title_key(&slug, "cli-thread")),
+            Some(&"Release investigation".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_carries_custom_titles_to_the_rewound_thread() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let workspace = tempfile::tempdir().unwrap();
+        let (session, _, _) = codex_rewind_fixture(&mut live, workspace.path());
+        let slug = live
+            .profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        live.rename_session(session, "Rewind investigation".into());
+        assert!(live.titles.contains_key(&title_key(&slug, "native-1")));
+
+        live.revert_session(session, 1, 2, RevertScope::ConversationOnly);
+        live.handle_notice(SessionNotice::Bound {
+            session,
+            native_id: "fork-thread".into(),
+        });
+
+        assert_eq!(
+            live.titles.get(&title_key(&slug, "fork-thread")),
+            Some(&"Rewind investigation".to_owned())
+        );
+    }
+
+    #[test]
+    fn custom_titles_are_scoped_to_each_imported_copy() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let first_account = AccountRef {
+            id: AccountSlot::CodexMain.id(),
+            provider: ProviderId::Codex,
+            slug: "codex".into(),
+        };
+        let second_account = AccountRef {
+            id: AccountId::random(),
+            provider: ProviderId::Codex,
+            slug: "codex-alt".into(),
+        };
+        live.titles
+            .insert(title_key("codex", "shared-native"), "First copy".into());
+        let found = |account: AccountRef| Found {
+            account,
+            native_id: "shared-native".into(),
+            title: "provider title".into(),
+            cwd: PathBuf::from("/code/api"),
+            updated_at: Utc::now(),
+            source: Source::Codex(PathBuf::from("/missing-rollout.jsonl")),
+        };
+
+        let (first, _, _) = live.insert(found(first_account), false);
+        let (second, _, _) = live.insert(found(second_account), false);
+
+        assert_eq!(first.title, "First copy");
+        assert_eq!(second.title, "provider title");
     }
 
     #[tokio::test]
