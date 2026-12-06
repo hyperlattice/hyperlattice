@@ -55,9 +55,12 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
 impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn print_ascii(&mut self, text: &str) {
         if self.screen.graphics_active() {
-            for &byte in text.as_bytes() {
-                self.print(char::from(byte));
+            self.flush_printable();
+            let bytes = text.as_bytes();
+            if let Some(&byte) = bytes.last() {
+                self.repeatable = self.screen.translate_graphic(byte);
             }
+            self.screen.text_graphic_batch(bytes);
             return;
         }
         self.note_ascii(text);
@@ -69,9 +72,12 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
 
     fn print_ascii_large(&mut self, text: &str) {
         if self.screen.graphics_active() {
-            for &byte in text.as_bytes() {
-                self.print(char::from(byte));
+            self.flush_printable();
+            let bytes = text.as_bytes();
+            if let Some(&byte) = bytes.last() {
+                self.repeatable = self.screen.translate_graphic(byte);
             }
+            self.screen.text_graphic_batch(bytes);
             return;
         }
         self.note_ascii(text);

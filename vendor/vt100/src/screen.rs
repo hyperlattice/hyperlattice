@@ -56,6 +56,44 @@ enum Charset {
     DecGraphics,
 }
 
+fn dec_graphic(byte: u8) -> char {
+    match byte {
+        0x5f => ' ',
+        0x60 => '◆',
+        0x61 => '▒',
+        0x62 => '\u{2409}',
+        0x63 => '\u{240c}',
+        0x64 => '\u{240d}',
+        0x65 => '\u{240a}',
+        0x66 => '°',
+        0x67 => '±',
+        0x68 => '\u{2424}',
+        0x69 => '\u{240b}',
+        0x6a => '┘',
+        0x6b => '┐',
+        0x6c => '┌',
+        0x6d => '└',
+        0x6e => '┼',
+        0x6f => '⎺',
+        0x70 => '⎻',
+        0x71 => '─',
+        0x72 => '⎼',
+        0x73 => '⎽',
+        0x74 => '├',
+        0x75 => '┤',
+        0x76 => '┴',
+        0x77 => '┬',
+        0x78 => '│',
+        0x79 => '≤',
+        0x7a => '≥',
+        0x7b => 'π',
+        0x7c => '≠',
+        0x7d => '£',
+        0x7e => '·',
+        _ => char::from(byte),
+    }
+}
+
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
 pub struct Screen {
@@ -133,41 +171,7 @@ impl Screen {
         if !self.graphics_active() {
             return None;
         }
-        Some(match byte {
-            0x5f => ' ',
-            0x60 => '◆',
-            0x61 => '▒',
-            0x62 => '\u{2409}',
-            0x63 => '\u{240c}',
-            0x64 => '\u{240d}',
-            0x65 => '\u{240a}',
-            0x66 => '°',
-            0x67 => '±',
-            0x68 => '\u{2424}',
-            0x69 => '\u{240b}',
-            0x6a => '┘',
-            0x6b => '┐',
-            0x6c => '┌',
-            0x6d => '└',
-            0x6e => '┼',
-            0x6f => '⎺',
-            0x70 => '⎻',
-            0x71 => '─',
-            0x72 => '⎼',
-            0x73 => '⎽',
-            0x74 => '├',
-            0x75 => '┤',
-            0x76 => '┴',
-            0x77 => '┬',
-            0x78 => '│',
-            0x79 => '≤',
-            0x7a => '≥',
-            0x7b => 'π',
-            0x7c => '≠',
-            0x7d => '£',
-            0x7e => '·',
-            _ => char::from(byte),
-        })
+        Some(dec_graphic(byte))
     }
 
 
@@ -885,6 +889,68 @@ impl Screen {
 }
 
 impl Screen {
+    pub(crate) fn text_graphic_batch(&mut self, bytes: &[u8]) {
+        let mut index = 0;
+        while index < bytes.len() {
+            let pos = self.grid().pos();
+            let size = self.grid().size();
+            if pos.col >= size.cols {
+                let last_cell = self
+                    .grid()
+                    .drawing_cell(crate::grid::Pos {
+                        row: pos.row,
+                        col: size.cols - 1,
+                    })
+                    .unwrap();
+                let wrap = last_cell.has_contents() || last_cell.is_wide_continuation();
+                self.grid_mut().col_wrap(1, wrap);
+                continue;
+            }
+
+            let attrs = self.attrs;
+            let available = usize::from(size.cols - pos.col).min(bytes.len() - index);
+            let mut written = 0usize;
+            {
+                let grid = self.grid_mut();
+                let row = grid.drawing_row_mut(pos.row).unwrap();
+                while written < available {
+                    let col = pos.col + written as u16;
+                    let c = dec_graphic(bytes[index + written]);
+                    if c.width().unwrap_or(1) != 1 {
+                        break;
+                    }
+                    if c.is_ascii() {
+                        if row
+                            .get(col)
+                            .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
+                            && row.write_ascii(col, c as u8, attrs)
+                        {
+                            written += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if row
+                        .get(col)
+                        .is_some_and(|cell| cell.is_wide() || cell.is_wide_continuation())
+                    {
+                        break;
+                    }
+                    row.get_mut(col).unwrap().set(c, attrs);
+                    written += 1;
+                }
+                if written > 0 {
+                    grid.col_inc(written as u16);
+                }
+            }
+            index += written;
+            if written < available {
+                self.text(dec_graphic(bytes[index]));
+                index += 1;
+            }
+        }
+    }
+
     pub(crate) fn text_ascii_batch(&mut self, bytes: &[u8]) {
         let mut index = 0;
         while index < bytes.len() {
