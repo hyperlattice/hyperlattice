@@ -1,6 +1,6 @@
 use crate::remote;
 use eyre::{Context as _, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -27,7 +27,86 @@ pub struct VmListEntry {
     pub workspace: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VmSpec {
+    pub image: Option<String>,
+    pub cpus: Option<u16>,
+    pub memory: Option<String>,
+    pub disk: Option<String>,
+    pub identity: Option<PathBuf>,
+    pub workspace_path: Option<String>,
+    pub bootstrap: Option<bool>,
+    pub bootstrap_script: Option<PathBuf>,
+    pub forward_agent: Option<bool>,
+    pub packages: Vec<String>,
+    pub networks: Vec<String>,
+    pub bridged: Option<bool>,
+    pub timeout_seconds: Option<u64>,
+    pub count: Option<u8>,
+}
+
+pub const EXAMPLE_SPEC: &str = r##"# Hyperlattice cloud VM fleet spec
+image = "lts"
+cpus = 2
+memory = "2G"
+disk = "10G"
+workspace_path = "hyperlattice-workspace"
+count = 1
+timeout_seconds = 90
+# Installs the local Hyperlattice binary; enable only when the host OS and
+# architecture match the Ubuntu VM (or provide a matching bootstrap_script).
+# bootstrap = true
+# identity = "keys/builder"
+# bootstrap_script = "setup.sh"
+# forward_agent = true  # requires passing --forward-agent for confirmation
+packages = ["git", "ripgrep"]
+# networks = ["name=br0"]
+# bridged = true
+"##;
+
+pub fn write_spec(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!("{} exists; pass --force to replace it", path.display());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, EXAMPLE_SPEC)
+        .with_context(|| format!("could not write VM spec {}", path.display()))
+}
+
+pub fn load_spec(path: &Path) -> Result<VmSpec> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read VM spec {}", path.display()))?;
+    let mut spec: VmSpec = toml::from_str(&text)
+        .with_context(|| format!("could not parse VM spec {}", path.display()))?;
+    let absolute_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let base = absolute_path.parent().unwrap_or_else(|| Path::new("."));
+    for path in [&mut spec.identity, &mut spec.bootstrap_script]
+        .into_iter()
+        .flatten()
+    {
+        if path.is_relative() {
+            *path = base.join(&path);
+        }
+    }
+    Ok(spec)
+}
+
+pub fn resolve_forward_agent(
+    cli_forward_agent: bool,
+    spec_forward_agent: Option<bool>,
+) -> Result<bool> {
+    if spec_forward_agent == Some(true) && !cli_forward_agent {
+        bail!("VM spec requests SSH agent forwarding; pass --forward-agent to confirm it")
+    }
+    Ok(cli_forward_agent)
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CreateOptions {
     pub name: String,
     pub image: String,
@@ -47,7 +126,7 @@ pub struct CreateOptions {
     pub timeout_seconds: u64,
 }
 
-pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
+fn validate_create_options(options: &CreateOptions) -> Result<()> {
     validate_name(&options.name)?;
     if options.cpus == Some(0) {
         bail!("--cpus must be at least 1");
@@ -62,13 +141,33 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         bail!("--path cannot be empty");
     }
     for (flag, value) in [("--memory", &options.memory), ("--disk", &options.disk)] {
-        if value
-            .as_deref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            bail!("{flag} cannot be empty");
+        if let Some(value) = value.as_deref() {
+            if value.trim().is_empty() {
+                bail!("{flag} cannot be empty");
+            }
+            if !valid_launch_size(value) {
+                bail!("{flag} must be a positive size such as 2G or 512M");
+            }
         }
     }
+    for package in &options.packages {
+        if package.trim().is_empty() || package.chars().any(char::is_control) {
+            bail!("--package values cannot be empty or contain control characters");
+        }
+    }
+    for network in &options.networks {
+        if network.trim().is_empty() || network.chars().any(char::is_control) {
+            bail!("--network values cannot be empty or contain control characters");
+        }
+        if !valid_network_spec(network) {
+            bail!("--network values must be interface names or comma-separated key=value settings");
+        }
+    }
+    Ok(())
+}
+
+pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
+    validate_create_options(options)?;
     if remote::load(config)?.remotes.contains_key(&options.name) && !options.force {
         bail!(
             "remote {} already exists; pass --force to replace its registration",
@@ -109,6 +208,7 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         Some(&identity),
         VM_USER,
         options.timeout_seconds,
+        true,
     )?;
     let host = info
         .ipv4
@@ -139,11 +239,7 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
     Ok(info)
 }
 
-pub fn create_fleet(
-    config: &Path,
-    options: &CreateOptions,
-    count: u8,
-) -> Result<Vec<(String, VmInfo)>> {
+pub fn plan_fleet(config: &Path, options: &CreateOptions, count: u8) -> Result<Vec<CreateOptions>> {
     let names = fleet_names(&options.name, count)?;
     let remotes = remote::load(config)?.remotes;
     if !options.force {
@@ -153,10 +249,26 @@ pub fn create_fleet(
             }
         }
     }
+    names
+        .into_iter()
+        .map(|name| {
+            let mut item = options.clone();
+            item.name = name;
+            item.bootstrap |= item.bootstrap_script.is_some();
+            validate_create_options(&item)?;
+            Ok(item)
+        })
+        .collect()
+}
+
+pub fn create_fleet(
+    config: &Path,
+    options: &CreateOptions,
+    count: u8,
+) -> Result<Vec<(String, VmInfo)>> {
     let mut created = Vec::new();
-    for name in names {
-        let mut item = options.clone();
-        item.name = name.clone();
+    for item in plan_fleet(config, options, count)? {
+        let name = item.name.clone();
         let info = create(config, &item)?;
         created.push((name, info));
     }
@@ -194,7 +306,7 @@ pub fn clone(
     multipass_status(&["start", name], "start cloned VM")?;
     let user = source_remote.user.as_deref().unwrap_or(VM_USER).to_owned();
     let identity = source_remote.identity.clone();
-    let info = wait_ready(name, identity.as_deref(), &user, timeout_seconds)?;
+    let info = wait_ready(name, identity.as_deref(), &user, timeout_seconds, false)?;
     let host = info
         .ipv4
         .first()
@@ -401,6 +513,38 @@ fn launch_args(options: &CreateOptions, cloud_init: &Path) -> Vec<String> {
     }
     args.push(options.image.clone());
     args
+}
+
+fn valid_launch_size(value: &str) -> bool {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    if number.is_empty() || number.parse::<f64>().is_ok_and(|number| number <= 0.0) {
+        return false;
+    }
+    if number.parse::<f64>().is_err() {
+        return false;
+    }
+    unit.is_empty()
+        || matches!(
+            unit.to_ascii_lowercase().as_str(),
+            "b" | "k" | "kb" | "m" | "mb" | "g" | "gb" | "t" | "tb"
+        )
+}
+
+fn valid_network_spec(value: &str) -> bool {
+    value.split(',').all(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some((key, setting)) = part.split_once('=') {
+            !key.is_empty() && !setting.is_empty()
+        } else {
+            !part.contains('=')
+        }
+    })
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -641,16 +785,23 @@ fn wait_ready(
     identity: Option<&Path>,
     user: &str,
     timeout_seconds: u64,
+    wait_cloud_init: bool,
 ) -> Result<VmInfo> {
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut last_error = "VM is not running yet".to_owned();
+    let mut ssh_ready = false;
     while Instant::now() < deadline {
         match info(name) {
             Ok(info) if info.state == "Running" && !info.ipv4.is_empty() => {
-                if probe_ssh(&info, identity, user) {
-                    return Ok(info);
+                ssh_ready = ssh_ready || probe_ssh(&info, identity, user);
+                if ssh_ready {
+                    if !wait_cloud_init || probe_cloud_init(&info, identity, user) {
+                        return Ok(info);
+                    }
+                    last_error = "VM is running but cloud-init is not finished yet".to_owned();
+                } else {
+                    last_error = "VM is running but SSH is not ready yet".to_owned();
                 }
-                last_error = "VM is running but SSH is not ready yet".to_owned();
             }
             Ok(info) => {
                 last_error = format!("VM state is {}", info.state);
@@ -664,25 +815,49 @@ fn wait_ready(
     bail!("timed out waiting for VM {name}: {last_error}")
 }
 
+fn ssh_probe_args(
+    info: &VmInfo,
+    identity: Option<&Path>,
+    user: &str,
+    remote_command: &str,
+) -> Option<Vec<String>> {
+    let host = info.ipv4.first()?;
+    let mut args = Vec::new();
+    if let Some(identity) = identity {
+        args.push("-i".into());
+        args.push(identity.to_string_lossy().into_owned());
+    }
+    args.extend([
+        "-p".into(),
+        "22".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=3".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        format!("{user}@{host}"),
+        remote_command.into(),
+    ]);
+    Some(args)
+}
+
 fn probe_ssh(info: &VmInfo, identity: Option<&Path>, user: &str) -> bool {
-    let Some(host) = info.ipv4.first() else {
+    let Some(args) = ssh_probe_args(info, identity, user, "true") else {
         return false;
     };
-    let mut command = Command::new(SSH);
-    if let Some(identity) = identity {
-        command.arg("-i").arg(identity);
-    }
-    command
-        .arg("-p")
-        .arg("22")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=3")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg(format!("{user}@{host}"))
-        .arg("true")
+    Command::new(SSH)
+        .args(args)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn probe_cloud_init(info: &VmInfo, identity: Option<&Path>, user: &str) -> bool {
+    let Some(args) = ssh_probe_args(info, identity, user, "cloud-init status --wait") else {
+        return false;
+    };
+    Command::new(SSH)
+        .args(args)
         .output()
         .is_ok_and(|output| output.status.success())
 }
@@ -690,6 +865,25 @@ fn probe_ssh(info: &VmInfo, identity: Option<&Path>, user: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_init_probe_waits_for_completion() {
+        let info = VmInfo {
+            name: "builder".into(),
+            state: "Running".into(),
+            ipv4: vec!["192.0.2.10".into()],
+        };
+        let args = ssh_probe_args(
+            &info,
+            Some(Path::new("/tmp/id_ed25519")),
+            "ubuntu",
+            "cloud-init status --wait",
+        )
+        .unwrap();
+        assert_eq!(args.last(), Some(&"cloud-init status --wait".to_owned()));
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+        assert!(args.iter().any(|arg| arg == "ubuntu@192.0.2.10"));
+    }
 
     #[test]
     fn cloud_init_quotes_public_keys() {
@@ -717,6 +911,95 @@ mod tests {
             reuse: false,
             timeout_seconds: 90,
         }
+    }
+
+    #[test]
+    fn vm_specs_parse_and_resolve_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("builder.toml");
+        std::fs::write(
+            &spec_path,
+            r##"
+image = "lts"
+cpus = 4
+memory = "4G"
+identity = "keys/builder"
+workspace_path = "workspace"
+bootstrap = true
+bootstrap_script = "setup.sh"
+packages = ["git", "ripgrep"]
+networks = ["name=br0"]
+count = 3
+timeout_seconds = 120
+forward_agent = true
+"##,
+        )
+        .unwrap();
+        let spec = load_spec(&spec_path).unwrap();
+        assert_eq!(spec.cpus, Some(4));
+        assert_eq!(spec.identity, Some(dir.path().join("keys/builder")));
+        assert_eq!(spec.bootstrap_script, Some(dir.path().join("setup.sh")));
+        assert_eq!(spec.packages, vec!["git", "ripgrep"]);
+        assert_eq!(spec.count, Some(3));
+        assert_eq!(spec.forward_agent, Some(true));
+        std::fs::write(dir.path().join("bad.toml"), "unknown = true").unwrap();
+        assert!(load_spec(&dir.path().join("bad.toml")).is_err());
+    }
+
+    #[test]
+    fn relative_vm_specs_resolve_paths_absolutely() {
+        let name = format!("hyperlattice-test-spec-{}.toml", uuid::Uuid::new_v4());
+        let spec_path = Path::new(&name);
+        std::fs::write(spec_path, "identity = \"keys/builder\"\n").unwrap();
+        let spec = load_spec(spec_path).unwrap();
+        std::fs::remove_file(spec_path).unwrap();
+        let identity = spec.identity.unwrap();
+        assert!(identity.is_absolute());
+        assert!(identity.ends_with(Path::new("keys").join("builder")));
+    }
+
+    #[test]
+    fn spec_agent_forwarding_requires_cli_confirmation() {
+        assert!(!resolve_forward_agent(false, None).unwrap());
+        assert!(resolve_forward_agent(true, None).unwrap());
+        assert!(resolve_forward_agent(true, Some(true)).unwrap());
+        assert!(resolve_forward_agent(false, Some(true)).is_err());
+        assert!(!resolve_forward_agent(false, Some(false)).unwrap());
+    }
+
+    #[test]
+    fn fleet_plans_validate_without_creating_vms() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut options = create_options();
+        options.packages.push("git".into());
+        let plan = plan_fleet(&config, &options, 2).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].name, "builder-1");
+        let mut invalid = create_options();
+        invalid.networks.push("bad\nnetwork".into());
+        assert!(plan_fleet(&config, &invalid, 1).is_err());
+    }
+
+    #[test]
+    fn launch_validation_rejects_invalid_sizes_and_networks() {
+        let mut options = create_options();
+        options.memory = Some("four".into());
+        assert!(plan_fleet(Path::new("/tmp"), &options, 1).is_err());
+        options.memory = Some("2G".into());
+        options.disk = Some("10G".into());
+        options.networks = vec!["name=".into()];
+        assert!(plan_fleet(Path::new("/tmp"), &options, 1).is_err());
+        options.networks = vec!["name=br0,mode=manual".into(), "br1".into()];
+        assert!(plan_fleet(Path::new("/tmp"), &options, 1).is_ok());
+    }
+
+    #[test]
+    fn provisioning_preview_reflects_script_bootstrap() {
+        let mut options = create_options();
+        options.bootstrap_script = Some(PathBuf::from("setup.sh"));
+        let plan = plan_fleet(Path::new("/tmp"), &options, 1).unwrap();
+        assert!(plan[0].bootstrap);
     }
 
     #[test]
@@ -833,5 +1116,23 @@ mod tests {
         let info = parse_info("builder", output).unwrap();
         assert_eq!(info.state, "Stopped");
         assert!(info.ipv4.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spec_init_tests {
+    use super::*;
+
+    #[test]
+    fn initialized_specs_are_valid_and_force_is_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.toml");
+        write_spec(&path, false).unwrap();
+        assert!(write_spec(&path, false).is_err());
+        let spec = load_spec(&path).unwrap();
+        assert_eq!(spec.cpus, Some(2));
+        assert_eq!(spec.count, Some(1));
+        assert!(!spec.bootstrap.unwrap_or(false));
+        write_spec(&path, true).unwrap();
     }
 }

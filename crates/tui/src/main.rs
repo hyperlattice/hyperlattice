@@ -452,11 +452,24 @@ enum RemoteCommand {
 
 #[derive(Debug, Subcommand)]
 enum RemoteVmCommand {
+    #[command(about = "Write an example cloud VM TOML spec")]
+    InitSpec {
+        path: PathBuf,
+        #[arg(long, help = "Replace an existing spec file")]
+        force: bool,
+    },
     #[command(about = "Create a Multipass VM and register it as a cloud workspace")]
     Create {
         name: String,
-        #[arg(long, default_value = "lts", help = "Multipass image name or alias")]
-        image: String,
+        #[arg(long, help = "Multipass image name or alias")]
+        image: Option<String>,
+        #[arg(long, help = "Read VM defaults from a TOML spec file")]
+        spec: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Print the resolved VM plan as JSON without creating anything"
+        )]
+        dry_run: bool,
         #[arg(long, help = "Number of virtual CPUs")]
         cpus: Option<u16>,
         #[arg(long, help = "VM memory size such as 2G")]
@@ -465,16 +478,16 @@ enum RemoteVmCommand {
         disk: Option<String>,
         #[arg(long, help = "SSH private key to authorize in the VM")]
         identity: Option<PathBuf>,
-        #[arg(long, default_value = "hyperlattice-workspace")]
-        path: String,
+        #[arg(long)]
+        path: Option<String>,
         #[arg(long, help = "Replace an existing workspace registration")]
         force: bool,
         #[arg(long, help = "Adopt and start an existing Multipass VM")]
         reuse: bool,
-        #[arg(long, default_value_t = 90, help = "Seconds to wait for SSH readiness")]
-        timeout: u64,
-        #[arg(long, default_value_t = 1, help = "Number of VMs to create")]
-        count: u8,
+        #[arg(long, help = "Seconds to wait for SSH readiness")]
+        timeout: Option<u64>,
+        #[arg(long, help = "Number of VMs to create")]
+        count: Option<u8>,
         #[arg(long, help = "Install Hyperlattice in each VM after registration")]
         bootstrap: bool,
         #[arg(long, help = "Run a local setup script after bootstrapping each VM")]
@@ -626,13 +639,29 @@ async fn run_cli(args: Args) -> Result<()> {
             return Ok(());
         }
         Some(CliCommand::Remote { command }) => {
-            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let preview = matches!(
+                &command,
+                RemoteCommand::Vm {
+                    command: RemoteVmCommand::Create { dry_run: true, .. }
+                }
+            );
+            let paths = if preview {
+                Paths::select(args.config_dir, args.data_dir, args.home)?
+            } else {
+                Paths::resolve(args.config_dir, args.data_dir, args.home)?
+            };
             match command {
                 RemoteCommand::Vm { command } => {
                     match command {
+                        RemoteVmCommand::InitSpec { path, force } => {
+                            remote_vm::write_spec(&path, force)?;
+                            println!("Wrote VM spec {}", path.display());
+                        }
                         RemoteVmCommand::Create {
                             name,
                             image,
+                            spec,
+                            dry_run,
                             cpus,
                             memory,
                             disk,
@@ -649,28 +678,45 @@ async fn run_cli(args: Args) -> Result<()> {
                             network,
                             bridged,
                         } => {
-                            let created = remote_vm::create_fleet(
-                                &paths.config,
-                                &remote_vm::CreateOptions {
-                                    name: name.clone(),
-                                    image,
-                                    cpus,
-                                    memory,
-                                    disk,
-                                    identity,
-                                    workspace_path: path,
-                                    bootstrap,
-                                    bootstrap_script: script,
+                            let spec = spec
+                                .as_deref()
+                                .map(remote_vm::load_spec)
+                                .transpose()?
+                                .unwrap_or_default();
+                            let mut packages = spec.packages;
+                            packages.extend(package);
+                            let mut networks = spec.networks;
+                            networks.extend(network);
+                            let options = remote_vm::CreateOptions {
+                                name: name.clone(),
+                                image: image.or(spec.image).unwrap_or_else(|| "lts".into()),
+                                cpus: cpus.or(spec.cpus),
+                                memory: memory.or(spec.memory),
+                                disk: disk.or(spec.disk),
+                                identity: identity.or(spec.identity),
+                                workspace_path: path
+                                    .or(spec.workspace_path)
+                                    .unwrap_or_else(|| "hyperlattice-workspace".into()),
+                                bootstrap: bootstrap || spec.bootstrap.unwrap_or(false),
+                                bootstrap_script: script.or(spec.bootstrap_script),
+                                forward_agent: remote_vm::resolve_forward_agent(
                                     forward_agent,
-                                    packages: package,
-                                    networks: network,
-                                    bridged,
-                                    force,
-                                    reuse,
-                                    timeout_seconds: timeout,
-                                },
-                                count,
-                            )?;
+                                    spec.forward_agent,
+                                )?,
+                                packages,
+                                networks,
+                                bridged: bridged || spec.bridged.unwrap_or(false),
+                                force,
+                                reuse,
+                                timeout_seconds: timeout.or(spec.timeout_seconds).unwrap_or(90),
+                            };
+                            let count = count.or(spec.count).unwrap_or(1);
+                            if dry_run {
+                                let plan = remote_vm::plan_fleet(&paths.config, &options, count)?;
+                                println!("{}", serde_json::to_string_pretty(&plan)?);
+                                return Ok(());
+                            }
+                            let created = remote_vm::create_fleet(&paths.config, &options, count)?;
                             for (vm_name, info) in created {
                                 println!(
                                     "Created VM {vm_name} at {}; added remote workspace {vm_name}.",
