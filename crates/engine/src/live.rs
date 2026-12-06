@@ -79,6 +79,7 @@ pub struct LiveOptions {
     pub adopt: bool,
     pub workspace: Option<PathBuf>,
     pub scan_history: bool,
+    pub recover_login: bool,
     pub startup_usage: bool,
     pub startup_spend: bool,
 }
@@ -489,7 +490,7 @@ async fn run(
         signing_in: None,
         events,
     };
-    if options.adopt {
+    if options.recover_login {
         live.recover_devin_swap();
     }
     let found = if options.scan_history {
@@ -3447,6 +3448,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                recover_login: false,
                 startup_usage: true,
                 startup_spend: true,
             },
@@ -3502,6 +3504,7 @@ mod tests {
                 adopt: false,
                 workspace: None,
                 scan_history: true,
+                recover_login: false,
                 startup_usage: true,
                 startup_spend: true,
             },
@@ -3756,6 +3759,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                recover_login: false,
                 startup_usage: true,
                 startup_spend: true,
             },
@@ -3809,6 +3813,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                recover_login: false,
                 startup_usage: true,
                 startup_spend: true,
             },
@@ -3941,6 +3946,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                recover_login: false,
                 startup_usage: true,
                 startup_spend: true,
             },
@@ -4097,6 +4103,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                recover_login: false,
                 startup_usage: true,
                 startup_spend: true,
             },
@@ -4215,6 +4222,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                recover_login: false,
                 startup_usage: true,
                 startup_spend: true,
             },
@@ -4291,6 +4299,7 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                recover_login: false,
                 startup_usage: true,
                 startup_spend: true,
             },
