@@ -10,6 +10,7 @@ use crate::wire::{
     ResponseEnvelope, ServerStatus, WaitResult,
 };
 use base64::Engine as _;
+use bytes::Bytes;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -219,7 +220,7 @@ impl vt100::Callbacks for PaneCallbacks {
 
 enum PaneInput {
     Data {
-        bytes: Vec<u8>,
+        bytes: Bytes,
         _permit: tokio::sync::OwnedSemaphorePermit,
     },
     Reply(Vec<u8>),
@@ -228,7 +229,8 @@ enum PaneInput {
 impl PaneInput {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Data { bytes, .. } | Self::Reply(bytes) => bytes,
+            Self::Data { bytes, .. } => bytes.as_ref(),
+            Self::Reply(bytes) => bytes,
         }
     }
 }
@@ -275,7 +277,7 @@ impl PaneHandle {
         }
     }
 
-    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+    fn write_input(&self, bytes: Bytes) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -284,23 +286,24 @@ impl PaneHandle {
         let Some(input) = input else {
             bail!("pane {} is closed", self.id);
         };
-        let chunks = bytes.chunks(INPUT_CHUNK_BYTES);
+        let chunk_count = bytes.len().div_ceil(INPUT_CHUNK_BYTES);
         let mut user_permits = Arc::clone(&self.input_permits)
-            .try_acquire_many_owned(chunks.len() as u32)
+            .try_acquire_many_owned(chunk_count as u32)
             .map_err(|_| eyre!("pane {} input queue is full", self.id))?;
-        let mut channel_permits = input.try_reserve_many(chunks.len()).map_err(|error| {
+        let mut channel_permits = input.try_reserve_many(chunk_count).map_err(|error| {
             if matches!(error, tokio::sync::mpsc::error::TrySendError::Closed(())) {
                 eyre!("pane {} input is closed", self.id)
             } else {
                 eyre!("pane {} input queue is full", self.id)
             }
         })?;
-        for chunk in chunks {
+        for start in (0..bytes.len()).step_by(INPUT_CHUNK_BYTES) {
+            let end = (start + INPUT_CHUNK_BYTES).min(bytes.len());
             channel_permits
                 .next()
                 .expect("reserved input channel capacity")
                 .send(PaneInput::Data {
-                    bytes: chunk.to_vec(),
+                    bytes: bytes.slice(start..end),
                     _permit: user_permits.split(1).expect("reserved input capacity"),
                 });
         }
@@ -575,7 +578,7 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.write_input(&bytes)?;
+            pane.write_input(Bytes::from(bytes))?;
             Ok(Response::Done)
         }
         Request::Capture {
