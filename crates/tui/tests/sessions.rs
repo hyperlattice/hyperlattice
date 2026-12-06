@@ -347,3 +347,13 @@ fn sessions_can_print_only_ids_for_scripts() {
     assert_eq!(rows.len(), 2, "{stdout}");
     assert!(rows.iter().all(|row| uuid::Uuid::parse_str(row).is_ok()));
 }
+
+#[test]
+fn sessions_can_list_only_archived_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--archived-only", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    let conflict = sessions(dir.path(), &["--archived-only", "--archived"]);
+    assert_eq!(conflict.status.code(), Some(2));
+}

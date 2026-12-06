@@ -131,6 +131,12 @@ enum CliCommand {
         ids: bool,
         #[arg(long, help = "Include archived sessions")]
         archived: bool,
+        #[arg(
+            long,
+            conflicts_with = "archived",
+            help = "Only list archived sessions"
+        )]
+        archived_only: bool,
         #[arg(long, help = "Only list sessions for an account or provider")]
         account: Option<String>,
         #[arg(long, help = "Only list sessions for a project name, id, or folder")]
@@ -524,6 +530,7 @@ async fn run_cli(args: Args) -> Result<()> {
             json,
             ids,
             archived,
+            archived_only,
             account,
             project,
             search,
@@ -632,7 +639,13 @@ async fn run_cli(args: Args) -> Result<()> {
             let mut sessions: Vec<_> = snapshot
                 .sessions
                 .iter()
-                .filter(|session| archived || !session.archived)
+                .filter(|session| {
+                    if archived_only {
+                        session.archived
+                    } else {
+                        archived || !session.archived
+                    }
+                })
                 .filter(|session| {
                     wanted.as_ref().is_none_or(|wanted| {
                         snapshot
