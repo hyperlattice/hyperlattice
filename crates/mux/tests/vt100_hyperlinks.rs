@@ -69,3 +69,12 @@ fn hyperlink_interning_accepts_more_than_four_thousand_targets() {
         Some("https://example.com/final")
     );
 }
+
+#[test]
+fn unsupported_hyperlink_targets_do_not_reuse_previous_destinations() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b]8;;https://example.com\x1b\\");
+    parser.process(format!("\x1b]8;;https://example.com/{}\x1b\\", "x".repeat(600)).as_bytes());
+    parser.process(b"x");
+    assert_eq!(parser.screen().cell(0, 0).unwrap().hyperlink(), None);
+}

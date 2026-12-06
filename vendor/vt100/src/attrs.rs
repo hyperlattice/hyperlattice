@@ -158,10 +158,12 @@ impl Attrs {
             self.hyperlink = [0, 0];
         } else if uri.len() <= HYPERLINK_URI_LEN
             && uri.iter().all(|byte| (0x20..0x7f).contains(byte))
+            && std::str::from_utf8(uri).is_ok()
         {
-            if let Ok(uri) = std::str::from_utf8(uri) {
-                self.hyperlink = intern_hyperlink(uri).to_le_bytes();
-            }
+            let uri = std::str::from_utf8(uri).unwrap();
+            self.hyperlink = intern_hyperlink(uri).to_le_bytes();
+        } else {
+            self.hyperlink = [0, 0];
         }
     }
 
