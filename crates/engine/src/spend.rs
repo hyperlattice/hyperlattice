@@ -97,8 +97,8 @@ impl Tally {
         while let Ok((count, true)) = read_capped_line(&mut reader, &mut line) {
             self.offset += count as u64;
             if line.len() <= MAX_LOG_LINE_BYTES
+                && memchr::memmem::find(&line, marker.as_bytes()).is_some()
                 && let Ok(text) = std::str::from_utf8(&line)
-                && text.contains(marker)
             {
                 self.record(text, format);
             }
