@@ -247,6 +247,7 @@ fn context_label_escape(text: &str) -> String {
 }
 
 const CONTEXT_CACHE_VERSION: u8 = 1;
+const MAX_CONTEXT_CACHE_ENTRIES: usize = 128;
 
 #[derive(Serialize, Deserialize)]
 struct ContextCacheEntry {
@@ -341,7 +342,49 @@ fn store_context_cache(
     if serde_json::to_writer(&mut temporary, &entry).is_err() {
         return;
     }
-    let _ = temporary.persist(path);
+    if temporary.persist(path).is_ok() {
+        prune_context_cache(data);
+    }
+}
+
+fn cache_file_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.len() == 21
+        && name.ends_with(".json")
+        && name[..16]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+}
+
+fn prune_context_cache(data: &Path) {
+    let directory = data.join("context-cache");
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(cache_file_name)
+                && path.metadata().is_ok_and(|metadata| metadata.is_file())
+        })
+        .collect();
+    if entries.len() <= MAX_CONTEXT_CACHE_ENTRIES {
+        return;
+    }
+    entries.sort_by_key(|path| {
+        path.metadata()
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    });
+    for path in entries
+        .iter()
+        .take(entries.len() - MAX_CONTEXT_CACHE_ENTRIES)
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn validate_context_excerpt(excerpt: &str, allow_empty: bool, query: Option<&str>) -> Result<()> {
@@ -1087,7 +1130,9 @@ fn permission_mode(capabilities: Option<&Capabilities>, requested: Permission) -
 
 #[cfg(test)]
 mod tests {
-    use super::{image_mime, load_attachments, load_context_cache, store_context_cache};
+    use super::{
+        image_mime, load_attachments, load_context_cache, prune_context_cache, store_context_cache,
+    };
 
     fn context_meta(updated_at: chrono::DateTime<chrono::Utc>) -> hl_core::SessionMeta {
         hl_core::SessionMeta {
@@ -1102,6 +1147,21 @@ mod tests {
             worktree: false,
             parent: None,
         }
+    }
+
+    #[test]
+    fn context_cache_retention_bounds_stored_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("context-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        for index in 0..130 {
+            std::fs::write(cache.join(format!("{index:016x}.json")), "{}").unwrap();
+        }
+        std::fs::write(cache.join("not-a-cache-entry.json"), "{}").unwrap();
+        prune_context_cache(dir.path());
+        let entries: Vec<_> = std::fs::read_dir(&cache).unwrap().collect();
+        assert_eq!(entries.len(), 129);
+        assert!(cache.join("not-a-cache-entry.json").is_file());
     }
 
     #[test]
