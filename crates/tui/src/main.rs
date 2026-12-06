@@ -316,6 +316,13 @@ enum ClipboardCommand {
         #[arg(long, default_value_t = 0, help = "Keep this many newest entries")]
         keep: usize,
     },
+    #[command(about = "Record system clipboard text as it changes")]
+    Watch {
+        #[arg(long, default_value_t = 500, help = "Polling interval in milliseconds")]
+        interval_ms: u64,
+        #[arg(long, help = "Record the current text once and exit")]
+        once: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -2160,6 +2167,18 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             let count = clipboard::clear_history(&data, keep)
                 .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
             println!("Cleared {count} clipboard history entries.");
+        }
+        ClipboardCommand::Watch { interval_ms, once } => {
+            if !(50..=60_000).contains(&interval_ms) {
+                bail!("--interval-ms must be between 50 and 60000");
+            }
+            clipboard::watch_system_text(
+                &data,
+                Duration::from_millis(interval_ms),
+                once,
+                |entry| println!("Recorded clipboard entry {}", entry.id),
+            )
+            .map_err(|error| eyre!("could not watch the system clipboard: {error}"))?;
         }
     }
     Ok(())

@@ -246,3 +246,21 @@ fn clipboard_remove_deletes_entries_by_index_or_search() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
     }
 }
+
+#[test]
+fn clipboard_watch_validates_its_interval_before_touching_the_system_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    for interval in ["1", "60001"] {
+        let output = clipboard(
+            dir.path(),
+            &["watch", "--once", "--interval-ms", interval],
+            None,
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("--interval-ms must be between 50 and 60000")
+        );
+    }
+}

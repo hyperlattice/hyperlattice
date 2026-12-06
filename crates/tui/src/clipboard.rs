@@ -151,6 +151,32 @@ pub fn clear_history(data: &Path, keep: usize) -> Result<usize, String> {
     Ok(removed)
 }
 
+pub fn watch_system_text(
+    data: &Path,
+    interval: std::time::Duration,
+    once: bool,
+    mut recorded: impl FnMut(&ClipboardEntry),
+) -> Result<u64, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    let mut count = 0;
+    loop {
+        match clipboard.get_text() {
+            Ok(text) => {
+                if let Some(entry) = record_text(data, &text)? {
+                    count += 1;
+                    recorded(&entry);
+                }
+            }
+            Err(arboard::Error::ContentNotAvailable) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        if once {
+            return Ok(count);
+        }
+        std::thread::sleep(interval);
+    }
+}
+
 pub fn read() -> Result<Clip, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     match clipboard.get_text() {

@@ -194,11 +194,12 @@ hyperlattice clipboard list
 hyperlattice clipboard list --json --limit 20 --search "build output"
 hyperlattice clipboard paste --search "build output"
 hyperlattice clipboard paste --index 2
+hyperlattice clipboard watch --interval-ms 500
 hyperlattice clipboard remove --search "temporary token"
 hyperlattice clipboard clear --keep 20
 ```
 
-`clipboard copy` also mirrors text to the operating-system clipboard when one is available. `clipboard paste` prints the exact stored text, so it works in pipes and on machines without a desktop clipboard; add `--system` to mirror it back to the operating-system clipboard. Entries are numbered newest first. `clipboard remove --index` or `--search` deletes one sensitive or stale entry without clearing the rest.
+`clipboard copy` also mirrors text to the operating-system clipboard when one is available. `clipboard watch` runs in a supervised terminal, automation, or mux window and records system clipboard text as it changes; use `--once` for a single manual import. Because watching records copied text, run it only where clipboard contents may be retained in history. `clipboard paste` prints the exact stored text, so it works in pipes and on machines without a desktop clipboard; add `--system` to mirror it back to the operating-system clipboard. Entries are numbered newest first. `clipboard remove --index` or `--search` deletes one sensitive or stale entry without clearing the rest.
 
 ## Connect usage accounts
 
