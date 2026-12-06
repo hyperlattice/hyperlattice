@@ -22,11 +22,26 @@ pub struct MuxClient {
 
 impl MuxClient {
     pub async fn connect_root(root: &Path, autostart: bool) -> Result<Self> {
+        Self::connect_root_inner(root, autostart, false).await
+    }
+
+    pub async fn connect_root_read_only(root: &Path, autostart: bool) -> Result<Self> {
+        Self::connect_root_inner(root, autostart, true).await
+    }
+
+    async fn connect_root_inner(root: &Path, autostart: bool, read_only: bool) -> Result<Self> {
         if autostart {
             ensure_server(root).await?;
         }
         let file = read_server_file(root).ok_or_else(|| eyre!("mux server is not running"))?;
-        Self::connect(&file.endpoint, &file.token).await
+        let token = if read_only {
+            file.read_only_token.as_deref().ok_or_else(|| {
+                eyre!("mux server does not have a read-only token; restart it with this version")
+            })?
+        } else {
+            &file.token
+        };
+        Self::connect(&file.endpoint, token).await
     }
 
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {

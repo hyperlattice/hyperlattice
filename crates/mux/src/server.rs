@@ -28,6 +28,8 @@ pub struct ServerFile {
     pub pid: u32,
     pub endpoint: String,
     pub token: String,
+    #[serde(default)]
+    pub read_only_token: Option<String>,
     pub version: String,
     pub started: chrono::DateTime<chrono::Utc>,
 }
@@ -53,6 +55,7 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
         pid: std::process::id(),
         endpoint: endpoint.clone(),
         token: Uuid::new_v4().to_string(),
+        read_only_token: Some(Uuid::new_v4().to_string()),
         version: env!("CARGO_PKG_VERSION").into(),
         started: chrono::Utc::now(),
     };
@@ -60,6 +63,7 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
     let state = Arc::new(ServerState::new(
         endpoint,
         file.token.clone(),
+        file.read_only_token.clone(),
         scrollback,
         file.started,
     ));
@@ -316,6 +320,7 @@ pub struct ServerState {
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
+    read_only_token: Option<String>,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
 }
@@ -324,6 +329,7 @@ impl ServerState {
     fn new(
         endpoint: String,
         token: String,
+        read_only_token: Option<String>,
         scrollback: usize,
         started: chrono::DateTime<chrono::Utc>,
     ) -> Self {
@@ -338,6 +344,7 @@ impl ServerState {
             shutdown: Arc::new(Notify::new()),
             endpoint,
             token,
+            read_only_token,
             scrollback,
             started,
         }
@@ -372,6 +379,29 @@ impl ServerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientAccess {
+    Admin,
+    ReadOnly,
+}
+
+fn read_only_request(op: &Request) -> bool {
+    matches!(
+        op,
+        Request::Ping
+            | Request::ServerStatus
+            | Request::ListSessions
+            | Request::InspectSession { .. }
+            | Request::ListWindows { .. }
+            | Request::ListPanes { .. }
+            | Request::InspectPane { .. }
+            | Request::Capture { .. }
+            | Request::Attach { .. }
+            | Request::Wait { .. }
+            | Request::SubscribeEvents { .. }
+    )
+}
+
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -382,9 +412,17 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         bail!("first frame was not hello");
     }
     let hello: wire::Hello = hello_frame.parse_json()?;
-    if hello.token != state.token {
+    let access = if hello.token == state.token {
+        ClientAccess::Admin
+    } else if state
+        .read_only_token
+        .as_deref()
+        .is_some_and(|token| hello.token == token)
+    {
+        ClientAccess::ReadOnly
+    } else {
         bail!("bad mux server token");
-    }
+    };
     if hello.protocol != crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
@@ -421,8 +459,13 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
+                    let response = match if access == ClientAccess::ReadOnly
+                        && !read_only_request(&envelope.op)
                     {
+                        Err(eyre!("read-only mux clients cannot modify sessions"))
+                    } else {
+                        handle_request(state, envelope.op, outgoing.clone(), access).await
+                    } {
                         Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
                         Err(error) => {
                             ResponseEnvelope::error(envelope.request_id, error.to_string())
@@ -434,6 +477,9 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 });
             }
             wire::FRAME_INPUT => {
+                if access == ClientAccess::ReadOnly {
+                    continue;
+                }
                 if let Some((pane, bytes)) = wire::decode_input(&frame.payload) {
                     let pane_id = PaneId::from_str_lenient(&pane);
                     let handle = {
@@ -476,6 +522,7 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    access: ClientAccess,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -573,7 +620,7 @@ async fn handle_request(
             rows,
             cols,
         } => {
-            let accepted = attach(&state, &session, rows, cols)?;
+            let accepted = attach(&state, &session, rows, cols, access == ClientAccess::Admin)?;
             tokio::spawn(render_attached(
                 Arc::clone(&state),
                 accepted.session.clone(),
@@ -1555,9 +1602,17 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
     }
 }
 
-fn attach(state: &Arc<ServerState>, target: &str, rows: u16, cols: u16) -> Result<AttachAccept> {
+fn attach(
+    state: &Arc<ServerState>,
+    target: &str,
+    rows: u16,
+    cols: u16,
+    resize: bool,
+) -> Result<AttachAccept> {
     let session_id = resolve_session(state, Some(target))?;
-    apply_window_size(state, &session_id, rows, cols)?;
+    if resize {
+        apply_window_size(state, &session_id, rows, cols)?;
+    }
     let inner = state.inner.read().unwrap();
     let session = inner
         .sessions

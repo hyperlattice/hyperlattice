@@ -357,7 +357,18 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             command: ServerCommand::Status { .. } | ServerCommand::Stop
         }
     );
-    let client = Arc::new(MuxClient::connect_root(&root, autostart).await?);
+    let read_only_attach = matches!(
+        command,
+        MuxCommand::Attach {
+            read_only: true,
+            ..
+        }
+    );
+    let client = Arc::new(if read_only_attach {
+        MuxClient::connect_root_read_only(&root, autostart).await?
+    } else {
+        MuxClient::connect_root(&root, autostart).await?
+    });
     match command {
         MuxCommand::New {
             label,

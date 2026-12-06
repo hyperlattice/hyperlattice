@@ -205,3 +205,136 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn read_only_clients_can_observe_but_not_modify() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let file = hl_mux::server::read_server_file(&root).unwrap();
+    assert!(file.read_only_token.is_some());
+    assert_ne!(file.read_only_token.as_deref(), Some(file.token.as_str()));
+
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("readonly-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let read_only = MuxClient::connect_root_read_only(&root, false)
+        .await
+        .unwrap();
+
+    let Response::Sessions(sessions) = read_only.request(Request::ListSessions).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(sessions.iter().any(|item| item.id == created.session_id));
+
+    let input_error = read_only
+        .request(Request::Input {
+            pane: pane.to_string(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo forbidden\n",
+            ),
+        })
+        .await
+        .unwrap_err();
+    assert!(input_error.to_string().contains("read-only"));
+    let resize_error = read_only
+        .request(Request::AttachResize {
+            session: session.clone(),
+            rows: 30,
+            cols: 100,
+        })
+        .await
+        .unwrap_err();
+    assert!(resize_error.to_string().contains("read-only"));
+    let create_error = read_only
+        .request(Request::NewSession {
+            label: Some("forbidden".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap_err();
+    assert!(create_error.to_string().contains("read-only"));
+
+    read_only
+        .input(&pane, b"echo read-only-frame-forbidden\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let Response::Capture(capture) = read_only
+        .request(Request::Capture {
+            pane: Some(pane.to_string()),
+            session: Some(session.clone()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &capture.bytes_base64,
+    )
+    .unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("read-only-frame-forbidden"));
+
+    client
+        .input(&pane, b"echo admin-frame-allowed\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.to_string()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        if String::from_utf8_lossy(&bytes).contains("admin-frame-allowed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "admin input did not reach the pane"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
