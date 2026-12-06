@@ -198,6 +198,9 @@ struct HtmlCellStyle {
     italic: bool,
     underline: bool,
     inverse: bool,
+    blink: bool,
+    conceal: bool,
+    strikethrough: bool,
 }
 
 impl HtmlCellStyle {
@@ -210,6 +213,9 @@ impl HtmlCellStyle {
             italic: cell.italic(),
             underline: cell.underline(),
             inverse: cell.inverse(),
+            blink: cell.blink(),
+            conceal: cell.conceal(),
+            strikethrough: cell.strikethrough(),
         }
     }
 
@@ -238,11 +244,20 @@ impl HtmlCellStyle {
         if self.italic {
             css.push_str("font-style:italic;");
         }
-        if self.underline {
-            css.push_str("text-decoration:underline;");
+        match (self.underline, self.strikethrough) {
+            (true, true) => css.push_str("text-decoration:underline line-through;"),
+            (true, false) => css.push_str("text-decoration:underline;"),
+            (false, true) => css.push_str("text-decoration:line-through;"),
+            (false, false) => {}
         }
         if self.inverse {
             css.push_str("filter:invert(1);");
+        }
+        if self.blink {
+            css.push_str("animation:hl-terminal-blink 1s steps(2,start) infinite;");
+        }
+        if self.conceal {
+            css.push_str("visibility:hidden;");
         }
         css
     }
@@ -380,6 +395,15 @@ fn style_sgr(style: HtmlCellStyle) -> Vec<u8> {
     if style.inverse {
         codes.push(b"7".to_vec());
     }
+    if style.blink {
+        codes.push(b"5".to_vec());
+    }
+    if style.conceal {
+        codes.push(b"8".to_vec());
+    }
+    if style.strikethrough {
+        codes.push(b"9".to_vec());
+    }
     let mut color = Vec::new();
     push_sgr_color(&mut color, style.fg, false);
     if !color.is_empty() {
@@ -432,12 +456,10 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
 pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
     let (rows, cols) = screen.size();
     let mut rendered = Vec::new();
-    for row in 0..screen.scrollback_rows() {
+    for row in screen.scrollback_row_views() {
         let mut bytes = Vec::new();
-        if let Some(cells) = screen.scrollback_row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
-        }
-        rendered.push((bytes, screen.scrollback_row_wrapped(row)));
+        render_vt_row(&mut bytes, row.cells(), cols);
+        rendered.push((bytes, row.wrapped()));
     }
     for row in 0..rows {
         let mut bytes = Vec::new();
@@ -467,11 +489,9 @@ pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
     let (rows, cols) = screen.size();
     let mut body = String::new();
-    for row in 0..screen.scrollback_rows() {
-        if let Some(cells) = screen.scrollback_row_cells(row) {
-            render_html_row(&mut body, cells, cols);
-        }
-        if !(unwrap && screen.scrollback_row_wrapped(row)) {
+    for row in screen.scrollback_row_views() {
+        render_html_row(&mut body, row.cells(), cols);
+        if !(unwrap && row.wrapped()) {
             body.push('\n');
         }
     }
@@ -495,7 +515,7 @@ pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
         body.push('\n');
     }
     let mut html = String::from(
-        "<pre class=\"terminal\" style=\"background:#111;color:#d3d7cf;line-height:1.15\">",
+        "<style>@keyframes hl-terminal-blink{50%{visibility:hidden}}</style><pre class=\"terminal\" style=\"background:#111;color:#d3d7cf;line-height:1.15\">",
     );
     html.push_str(&body);
     html.push_str("</pre>\n");
@@ -503,19 +523,28 @@ pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
 }
 
 pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
-    screen
-        .rows_formatted(0, cols)
-        .take(usize::from(rows))
-        .map(|mut row| {
-            row.extend_from_slice(b"\x1b[m");
-            Bytes::from(row)
-        })
-        .collect()
+    let mut data = Vec::new();
+    let mut ranges = screen.write_inline_rows(cols, rows, b"\x1b[m", &mut data);
+    while ranges.len() < usize::from(rows) {
+        let start = data.len();
+        data.extend_from_slice(b"\x1b[m");
+        ranges.push(start..data.len());
+    }
+    let data = Bytes::from(data);
+    ranges.into_iter().map(|range| data.slice(range)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn visual_contents(cell: &vt100::Cell) -> &str {
+        if !cell.has_contents() && !cell.is_wide_continuation() {
+            " "
+        } else {
+            cell.contents()
+        }
+    }
 
     #[test]
     fn snapshot_roundtrip() {
@@ -548,6 +577,66 @@ mod tests {
         assert_eq!(decoded.session_id, snapshot.session_id);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+    }
+
+    #[test]
+    fn pane_rows_reproduce_visible_cells_when_positioned_and_cleared() {
+        let mut parser = vt100::Parser::new(4, 16, 0);
+        parser.process(b"\x1b[1;1Hab\x1b[1;8Hcd");
+        parser.process(b"\x1b[2;1H\x1b[31mred\x1b[2;6H\x1b[44m  bg");
+        parser.process("\x1b[3;2H漢字x".as_bytes());
+
+        let rows = pane_rows(parser.screen(), 16, 4);
+        let mut rendered = vt100::Parser::new(4, 16, 0);
+        for (row, bytes) in rows.iter().enumerate() {
+            rendered.process(format!("\x1b[{};1H\x1b[K", row + 1).as_bytes());
+            rendered.process(bytes);
+        }
+
+        for row in 0..4 {
+            for col in 0..16 {
+                let rendered = rendered.screen().cell(row, col).unwrap();
+                let expected = parser.screen().cell(row, col).unwrap();
+                assert_eq!(
+                    rendered.fgcolor(),
+                    expected.fgcolor(),
+                    "row {row} col {col}"
+                );
+                assert_eq!(
+                    rendered.bgcolor(),
+                    expected.bgcolor(),
+                    "row {row} col {col}"
+                );
+                assert_eq!(rendered.bold(), expected.bold(), "row {row} col {col}");
+                assert_eq!(rendered.dim(), expected.dim(), "row {row} col {col}");
+                assert_eq!(rendered.italic(), expected.italic(), "row {row} col {col}");
+                assert_eq!(
+                    rendered.underline(),
+                    expected.underline(),
+                    "row {row} col {col}"
+                );
+                assert_eq!(
+                    rendered.inverse(),
+                    expected.inverse(),
+                    "row {row} col {col}"
+                );
+                assert_eq!(
+                    visual_contents(rendered),
+                    visual_contents(expected),
+                    "row {row} col {col}"
+                );
+                assert_eq!(
+                    rendered.is_wide(),
+                    expected.is_wide(),
+                    "row {row} col {col}"
+                );
+                assert_eq!(
+                    rendered.is_wide_continuation(),
+                    expected.is_wide_continuation(),
+                    "row {row} col {col}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -618,5 +707,17 @@ mod tests {
         assert!(vt.windows(4).any(|bytes| bytes == b"\x1b[0m"));
         assert!(vt.windows(4).any(|bytes| bytes == b"1;32"));
         assert!(vt.ends_with(b"\r\n"));
+    }
+
+    #[test]
+    fn captures_preserve_blink_conceal_and_strikethrough() {
+        let mut parser = vt100::Parser::new(3, 20, 10);
+        parser.process(b"\x1b[5;8;9msecret");
+        let html = capture_html(parser.screen(), false, false);
+        assert!(html.contains("text-decoration:line-through"));
+        assert!(html.contains("animation:hl-terminal-blink"));
+        assert!(html.contains("visibility:hidden"));
+        let vt = capture_vt(parser.screen(), false, false);
+        assert!(vt.windows(5).any(|bytes| bytes == b"\x1b[5;8"));
     }
 }
