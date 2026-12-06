@@ -646,6 +646,7 @@ impl ServerState {
                         == Some(automation.id.as_str());
                 !(self_completion || (completion && chain_depth >= MAX_AUTOMATION_CHAIN_DEPTH))
                     && event_pattern_matches(&automation.event, &event.kind)
+                    && event_payload_matches(&automation.event_match, &event.data)
                     && automation.session.as_ref().is_none_or(|filter| {
                         self.automation_session_matches(filter, event.session.as_ref())
                     })
@@ -1181,6 +1182,7 @@ async fn handle_request(
         Request::AutomationAdd {
             name,
             event,
+            event_match,
             session,
             once,
             no_overlap,
@@ -1215,6 +1217,14 @@ async fn handle_request(
             if cwd.as_deref().is_some_and(str::is_empty) {
                 bail!("automation working directory cannot be empty");
             }
+            for rule in &event_match {
+                let Some((key, _)) = rule.split_once('=') else {
+                    bail!("automation event match must be KEY=VALUE: {rule}");
+                };
+                if key.is_empty() {
+                    bail!("automation event match key cannot be empty");
+                }
+            }
             for assignment in &env {
                 let Some((name, _)) = assignment.split_once('=') else {
                     bail!("automation environment assignment must be NAME=VALUE: {assignment}");
@@ -1232,6 +1242,7 @@ async fn handle_request(
                 id: format!("automation:{}", Uuid::new_v4()),
                 name,
                 event,
+                event_match,
                 session,
                 once,
                 no_overlap,
@@ -1646,6 +1657,31 @@ fn matches_id(id: &str, target: &str) -> bool {
         || id
             .split_once(':')
             .is_some_and(|(_, suffix)| compacted_ascii_startswith(suffix, target))
+}
+
+fn event_payload_matches(rules: &[String], data: &serde_json::Value) -> bool {
+    rules.iter().all(|rule| {
+        let Some((path, expected)) = rule.split_once('=') else {
+            return false;
+        };
+        event_payload_value(data, path).is_some_and(|value| match value {
+            serde_json::Value::String(actual) => actual == expected,
+            serde_json::Value::Bool(actual) => actual.to_string() == expected,
+            serde_json::Value::Number(actual) => actual.to_string() == expected,
+            serde_json::Value::Null => expected == "null",
+            _ => false,
+        })
+    })
+}
+
+fn event_payload_value<'a>(
+    mut value: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    for part in path.split('.') {
+        value = value.get(part)?;
+    }
+    Some(value)
 }
 
 fn event_pattern_matches(pattern: &str, kind: &str) -> bool {
@@ -2694,7 +2730,7 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
 
 #[cfg(test)]
 mod tests {
-    use super::event_pattern_matches;
+    use super::{event_pattern_matches, event_payload_matches};
 
     #[test]
     fn automation_event_patterns_support_wildcards() {
@@ -2716,5 +2752,27 @@ mod tests {
             "custom.deploy",
             "custom.deploy.finished"
         ));
+    }
+
+    #[test]
+    fn automation_payload_matches_dot_paths_and_scalars() {
+        let data = serde_json::json!({
+            "deploy": {"environment": "production", "version": 42, "canary": true},
+            "missing_null": null,
+        });
+        assert!(event_payload_matches(
+            &[
+                "deploy.environment=production".into(),
+                "deploy.version=42".into(),
+                "deploy.canary=true".into(),
+                "missing_null=null".into(),
+            ],
+            &data
+        ));
+        assert!(!event_payload_matches(
+            &["deploy.environment=staging".into()],
+            &data
+        ));
+        assert!(!event_payload_matches(&["deploy.missing=x".into()], &data));
     }
 }

@@ -267,6 +267,12 @@ pub struct AutomationAddArgs {
     name: String,
     #[arg(long, short)]
     event: Option<String>,
+    #[arg(
+        long = "match",
+        value_name = "KEY=VALUE",
+        help = "Require a matching event payload value; keys may use dot paths"
+    )]
+    event_match: Vec<String>,
     #[arg(long, short)]
     session: Option<String>,
     #[arg(long, help = "Remove the automation after its first match")]
@@ -870,6 +876,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
             let AutomationAddArgs {
                 name,
                 event,
+                event_match,
                 session,
                 once,
                 no_overlap,
@@ -946,6 +953,7 @@ async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand)
                 .request(Request::AutomationAdd {
                     name,
                     event,
+                    event_match,
                     session,
                     once,
                     no_overlap,

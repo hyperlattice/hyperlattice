@@ -167,6 +167,8 @@ pub enum Request {
     AutomationAdd {
         name: String,
         event: String,
+        #[serde(default)]
+        event_match: Vec<String>,
         session: Option<String>,
         once: bool,
         #[serde(default)]
@@ -249,6 +251,8 @@ pub struct AutomationInfo {
     pub id: String,
     pub name: String,
     pub event: String,
+    #[serde(default)]
+    pub event_match: Vec<String>,
     pub session: Option<String>,
     pub once: bool,
     #[serde(default)]

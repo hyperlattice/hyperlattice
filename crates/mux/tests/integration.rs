@@ -218,6 +218,7 @@ async fn server_automation_runs_for_matching_events() {
         .request(Request::AutomationAdd {
             name: "write-event".into(),
             event: "session_created".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -303,6 +304,7 @@ async fn automations_survive_server_restart() {
         .request(Request::AutomationAdd {
             name: "persistent".into(),
             event: "pane_exited".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -358,6 +360,7 @@ async fn scheduled_automation_runs_without_an_event() {
         .request(Request::AutomationAdd {
             name: "scheduled".into(),
             event: "automation_scheduled".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -425,6 +428,7 @@ async fn automation_can_be_triggered_manually() {
         .request(Request::AutomationAdd {
             name: "manual".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -465,6 +469,7 @@ async fn no_overlap_automation_skips_concurrent_runs() {
         .request(Request::AutomationAdd {
             name: "exclusive".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: true,
@@ -500,6 +505,7 @@ async fn automation_timeout_stops_runaway_command() {
         .request(Request::AutomationAdd {
             name: "timeout".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -558,6 +564,7 @@ async fn automation_timeout_kills_process_group_children() {
         .request(Request::AutomationAdd {
             name: "timeout-group".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -630,6 +637,7 @@ async fn automation_retries_failed_commands() {
         .request(Request::AutomationAdd {
             name: "retry".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -689,6 +697,7 @@ async fn automation_captures_stdout_and_stderr() {
         .request(Request::AutomationAdd {
             name: "capture".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -746,6 +755,7 @@ async fn automation_output_is_bounded_to_the_tail() {
         .request(Request::AutomationAdd {
             name: "capture-large".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -805,6 +815,7 @@ async fn automation_uses_configured_cwd_and_environment() {
         .request(Request::AutomationAdd {
             name: "context".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -856,6 +867,7 @@ async fn automation_templates_render_event_context() {
         .request(Request::AutomationAdd {
             name: "template".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -909,6 +921,7 @@ async fn automation_cooldown_skips_rapid_restarts() {
         .request(Request::AutomationAdd {
             name: "cooldown".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -945,6 +958,7 @@ async fn automation_completion_events_chain_automations() {
         .request(Request::AutomationAdd {
             name: "first".into(),
             event: "never_matches".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -968,6 +982,7 @@ async fn automation_completion_events_chain_automations() {
         .request(Request::AutomationAdd {
             name: "chained".into(),
             event: "automation_completed".into(),
+            event_match: Vec::new(),
             session: None,
             once: false,
             no_overlap: false,
@@ -1011,6 +1026,7 @@ async fn automation_completion_chains_are_depth_limited() {
             .request(Request::AutomationAdd {
                 name: name.into(),
                 event: "automation_completed".into(),
+                event_match: Vec::new(),
                 session: None,
                 once: false,
                 no_overlap: false,
@@ -1111,6 +1127,7 @@ async fn custom_events_reach_subscribers_and_trigger_automations() {
         .request(Request::AutomationAdd {
             name: "custom-event".into(),
             event: "custom.integration_*".into(),
+            event_match: Vec::new(),
             session: Some(session.clone()),
             once: true,
             no_overlap: false,
@@ -1166,6 +1183,84 @@ async fn custom_events_reach_subscribers_and_trigger_automations() {
         assert!(
             Instant::now() < deadline,
             "custom event did not trigger automation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn automation_payload_filters_gate_custom_events() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("payload-filter-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let output = temp.path().join("payload-filter.out");
+    client
+        .request(Request::AutomationAdd {
+            name: "payload-filter".into(),
+            event: "custom.deploy".into(),
+            event_match: vec![
+                "deploy.environment=production".into(),
+                "deploy.version=42".into(),
+            ],
+            session: Some(session.clone()),
+            once: true,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: Some(2),
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("printf payload-fired > '{}'", output.display()),
+            ],
+        })
+        .await
+        .unwrap();
+    for data in [
+        serde_json::json!({"deploy": {"environment": "staging", "version": 42}}),
+        serde_json::json!({"deploy": {"environment": "production", "version": 41}}),
+    ] {
+        client
+            .request(Request::EmitEvent {
+                kind: "custom.deploy".into(),
+                session: Some(session.clone()),
+                pane: None,
+                data,
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!output.exists(), "nonmatching payload triggered automation");
+    client
+        .request(Request::EmitEvent {
+            kind: "custom.deploy".into(),
+            session: Some(session),
+            pane: None,
+            data: serde_json::json!({"deploy": {"environment": "production", "version": 42}}),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_to_string(&output).ok().as_deref() != Some("payload-fired") {
+        assert!(
+            Instant::now() < deadline,
+            "matching payload did not trigger"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
