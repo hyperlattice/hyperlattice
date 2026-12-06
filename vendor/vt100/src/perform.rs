@@ -44,6 +44,28 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
     }
 }
 
+
+fn osc9_progress(parts: &[&[u8]]) -> bool {
+    let [text] = parts else {
+        return false;
+    };
+    let mut fields = text.split(|byte| *byte == b';');
+    if fields.next() != Some(b"4") {
+        return false;
+    }
+    let state_is_valid = fields
+        .next()
+        .is_some_and(|state| state.len() == 1 && state[0].is_ascii_digit());
+    if !state_is_valid {
+        return false;
+    }
+    match (fields.next(), fields.next()) {
+        (None, None) => true,
+        (Some(progress), None) => !progress.is_empty() && progress.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
 impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn print_ascii(&mut self, text: &str) {
         if self.printable.len() + text.len() > self.printable.capacity() {
@@ -245,7 +267,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             [b"2", s] => {
                 self.callbacks.set_window_title(&mut self.screen, s);
             }
-            [b"9", parts @ ..] if !parts.is_empty() && parts[0] != b"4" => {
+            [b"9", parts @ ..] if !parts.is_empty() && !osc9_progress(parts) => {
                 self.callbacks.notification(&mut self.screen, b"9", parts);
             }
             [b"777", b"notify", parts @ ..] => {

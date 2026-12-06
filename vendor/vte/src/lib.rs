@@ -64,6 +64,7 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_raw: Vec<u8>,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
+    osc_param_limit: Option<usize>,
     ignoring: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
@@ -380,6 +381,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             0x5D => {
                 self.osc_raw.clear();
                 self.osc_num_params = 0;
+                self.osc_param_limit = None;
                 self.state = State::OscString
             },
             0x5E..=0x5F => self.state = State::SosPmApcString,
@@ -436,7 +438,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                         return;
                     }
                 }
-                self.action_osc_put_param()
+                self.action_osc_put_param(true)
             },
             _ => self.action_osc_put(byte),
         }
@@ -526,10 +528,27 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     /// Add OSC param separator.
     #[inline]
-    fn action_osc_put_param(&mut self) {
+    fn action_osc_put_param(&mut self, separator: bool) {
         let idx = self.osc_raw.len();
-
         let param_idx = self.osc_num_params;
+
+        if param_idx == 0 {
+            self.osc_param_limit = (self.osc_raw == b"9").then_some(2);
+        } else if param_idx == 1 && self.osc_params[0] == (0, 3) {
+            let first_end = self.osc_params[0].1;
+            if self.osc_raw[..first_end] == *b"777" && self.osc_raw[first_end..] == *b"notify" {
+                self.osc_param_limit = Some(4);
+            }
+        }
+        if separator
+            && self
+                .osc_param_limit
+                .is_some_and(|limit| param_idx + 1 == limit)
+        {
+            self.action_osc_put(b';');
+            return;
+        }
+
         match param_idx {
             // First param is special - 0 to current byte index.
             0 => self.osc_params[param_idx] = (0, idx),
@@ -560,10 +579,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
-        self.action_osc_put_param();
+        self.action_osc_put_param(false);
         self.osc_dispatch(performer, byte);
         self.osc_raw.clear();
         self.osc_num_params = 0;
+        self.osc_param_limit = None;
     }
 
     /// Reset escape sequence parameters and intermediates.
@@ -992,6 +1012,43 @@ mod tests {
             Sequence::Osc(params, _) => {
                 assert_eq!(params.len(), MAX_OSC_PARAMS);
                 assert!(params.iter().all(Vec::is_empty));
+            },
+            _ => panic!("expected osc sequence"),
+        }
+    }
+
+
+    #[test]
+    fn osc_notifications_preserve_semicolons_in_text() {
+        let input: Vec<u8> = b"\x1b]9;build;complete;final\x07".into();
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+        parser.advance(&mut dispatcher, &input);
+        match &dispatcher.dispatched[0] {
+            Sequence::Osc(params, _) => {
+                assert_eq!(
+                    params,
+                    &vec![vec![b'9'], b"build;complete;final".to_vec()]
+                );
+            },
+            _ => panic!("expected osc sequence"),
+        }
+
+        let input: Vec<u8> = b"\x1b]777;notify;Build;Passed;clean;final\x07".into();
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+        parser.advance(&mut dispatcher, &input);
+        match &dispatcher.dispatched[0] {
+            Sequence::Osc(params, _) => {
+                assert_eq!(
+                    params,
+                    &vec![
+                        b"777".to_vec(),
+                        b"notify".to_vec(),
+                        b"Build".to_vec(),
+                        b"Passed;clean;final".to_vec()
+                    ]
+                );
             },
             _ => panic!("expected osc sequence"),
         }

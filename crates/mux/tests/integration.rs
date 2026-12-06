@@ -366,7 +366,7 @@ async fn terminal_notifications_emit_mux_events() {
     client
         .input(
             &pane,
-            b"printf '\\e]9;4;1;25\\a\\e]9;build complete\\a\\e]777;notify;Build;Passed clean\\a'\n",
+            b"printf '\\e]9;4;1;25\\a\\e]9;build;complete;final\\a\\e]777;notify;Build;Passed;clean;final\\a'\n",
         )
         .await
         .unwrap();
@@ -384,8 +384,8 @@ async fn terminal_notifications_emit_mux_events() {
         }
     }
     assert_eq!(seen[0]["format"], serde_json::json!("osc9"));
-    assert_eq!(seen[0]["text"], serde_json::json!("build complete"));
+    assert_eq!(seen[0]["text"], serde_json::json!("build;complete;final"));
     assert_eq!(seen[1]["format"], serde_json::json!("osc777"));
     assert_eq!(seen[1]["title"], serde_json::json!("Build"));
-    assert_eq!(seen[1]["body"], serde_json::json!("Passed clean"));
+    assert_eq!(seen[1]["body"], serde_json::json!("Passed;clean;final"));
 }
