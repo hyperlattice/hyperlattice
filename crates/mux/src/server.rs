@@ -1360,7 +1360,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 Some(&session_id),
                 None,
                 None,
-                serde_json::json!({"exit_status": exit_status}),
+                serde_json::json!({"exit_status": if explicit { None } else { exit_status }}),
             );
         }
         (session_id, window_id)

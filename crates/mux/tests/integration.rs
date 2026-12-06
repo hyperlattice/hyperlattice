@@ -1,6 +1,7 @@
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -326,6 +327,64 @@ async fn wait_reports_session_command_exit_status() {
         panic!("unexpected response");
     };
     assert_eq!(result.exit_status, Some(0));
+    assert!(!result.timed_out);
+}
+
+#[tokio::test]
+async fn killed_session_wait_does_not_report_stale_success() {
+    let (_temp, client) = server_client().await;
+    let client = Arc::new(client);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("killed".into()),
+            window_label: None,
+            spawn: command_spawn("sleep 5"),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let mut exited = command_spawn("exit 0");
+    exited.keep_open = true;
+    client
+        .request(Request::CreatePane {
+            session: Some(created.session_id.to_string()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: false,
+            spawn: exited,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waiter = {
+        let client = Arc::clone(&client);
+        let session = created.session_id.to_string();
+        tokio::spawn(async move {
+            client
+                .request(Request::WaitAny {
+                    targets: vec![session],
+                    session: None,
+                    timeout_ms: Some(3_000),
+                })
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .request(Request::KillSessions {
+            targets: vec![created.session_id.to_string()],
+        })
+        .await
+        .unwrap();
+    let Response::Wait(result) = waiter.await.unwrap().unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(result.exit_status, None);
     assert!(!result.timed_out);
 }
 
