@@ -99,6 +99,8 @@ pub struct RunReport {
     pub path: PathBuf,
     pub success: bool,
     pub duration_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<PathBuf>,
     pub steps: Vec<StepResult>,
 }
 
@@ -196,6 +198,14 @@ pub fn prune_reports(
         }
         removed += 1;
         if !dry_run {
+            if let Ok(bytes) = std::fs::read(path)
+                && let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(artifacts) = report["artifacts"].as_str().map(PathBuf::from)
+                && artifacts.parent() == Some(data.join("automation-artifacts").as_path())
+                && artifacts.is_dir()
+            {
+                std::fs::remove_dir_all(artifacts)?;
+            }
             std::fs::remove_file(path)?;
         }
     }
@@ -650,14 +660,30 @@ async fn command_output(
     }
 }
 
+#[derive(Clone, Copy)]
+struct StepExecution<'a> {
+    runner: &'a Runner,
+    base: &'a Path,
+    defaults: &'a StepDefaults,
+    env: &'a [(String, String)],
+    variables: &'a [(String, String)],
+    artifact_dir: Option<&'a Path>,
+}
+
 async fn execute_step_once(
-    runner: &Runner,
+    context: StepExecution<'_>,
     step: &Step,
-    base: &Path,
-    defaults: &StepDefaults,
-    env: &[(String, String)],
-    variables: &[(String, String)],
+    ordinal: usize,
+    attempt: u32,
 ) -> StepResult {
+    let StepExecution {
+        runner,
+        base,
+        defaults,
+        env,
+        variables,
+        artifact_dir,
+    } = context;
     let started = Instant::now();
     let kind = step_kind(step);
     let merged = merged(step, defaults);
@@ -748,6 +774,17 @@ async fn execute_step_once(
 
     match result {
         Ok((output, agent)) => {
+            let artifact_error = artifact_dir.and_then(|dir| {
+                write_step_artifacts(
+                    dir,
+                    ordinal,
+                    attempt,
+                    &step.name,
+                    &output.stdout,
+                    &output.stderr,
+                )
+                .err()
+            });
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let mut response = None;
@@ -776,7 +813,7 @@ async fn execute_step_once(
                     break;
                 }
             }
-            let error = agent_error.or_else(|| {
+            let mut error = agent_error.or_else(|| {
                 (!output.status.success()).then(|| {
                     let detail = tail(stderr.trim());
                     if detail.is_empty() {
@@ -786,6 +823,13 @@ async fn execute_step_once(
                     }
                 })
             });
+            if let Some(artifact_error) = artifact_error {
+                let artifact_error = format!("could not write step artifacts: {artifact_error}");
+                error = Some(match error {
+                    Some(error) => format!("{error}; {artifact_error}"),
+                    None => artifact_error,
+                });
+            }
             StepResult {
                 name: step.name.clone(),
                 kind: kind.to_owned(),
@@ -820,25 +864,19 @@ async fn execute_step_once(
     }
 }
 
-async fn execute_step(
-    runner: &Runner,
-    step: &Step,
-    base: &Path,
-    defaults: &StepDefaults,
-    env: &[(String, String)],
-    variables: &[(String, String)],
-) -> StepResult {
+async fn execute_step(context: StepExecution<'_>, step: &Step, ordinal: usize) -> StepResult {
+    let defaults = context.defaults;
     let merged = merged(step, defaults);
     let retries = merged.retries.unwrap_or(0).min(10);
     let retry_delay = merged.retry_delay.unwrap_or(0).min(300);
-    let mut result = execute_step_once(runner, step, base, defaults, env, variables).await;
+    let mut result = execute_step_once(context, step, ordinal, 1).await;
     let mut attempts = 1;
     while result.status == StepStatus::Failed && attempts <= retries {
         attempts += 1;
         if retry_delay > 0 {
             tokio::time::sleep(Duration::from_secs(retry_delay)).await;
         }
-        let next = execute_step_once(runner, step, base, defaults, env, variables).await;
+        let next = execute_step_once(context, step, ordinal, attempts).await;
         result.status = next.status;
         result.exit_code = next.exit_code;
         result.duration_ms += next.duration_ms;
@@ -931,6 +969,34 @@ fn skipped_step(step: &Step) -> StepResult {
     }
 }
 
+fn slug(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn write_step_artifacts(
+    dir: &Path,
+    ordinal: usize,
+    attempt: u32,
+    step: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let prefix = format!("{:03}-{}.attempt{}", ordinal + 1, slug(step), attempt);
+    std::fs::write(dir.join(format!("{prefix}.stdout")), stdout)?;
+    std::fs::write(dir.join(format!("{prefix}.stderr")), stderr)?;
+    Ok(())
+}
+
 fn save_report(data: &Path, report: &RunReport, output: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = output {
         if let Some(parent) = path.parent()
@@ -943,17 +1009,7 @@ fn save_report(data: &Path, report: &RunReport, output: Option<&Path>) -> Result
     }
     let dir = data.join("automation-runs");
     std::fs::create_dir_all(&dir)?;
-    let slug: String = report
-        .automation
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let slug = slug(&report.automation);
     let path = dir.join(format!(
         "{}-{slug}.json",
         Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
@@ -973,6 +1029,7 @@ pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
         StepRange::default(),
         None,
         None,
+        false,
     )
     .await
 }
@@ -993,11 +1050,19 @@ pub async fn run_file_with_variables(
     step_range: StepRange<'_>,
     report_output: Option<&Path>,
     resume_report: Option<&Path>,
+    capture_artifacts: bool,
 ) -> Result<i32> {
     let started = Instant::now();
     let (automation, name) = plan_file(path, variables)?;
     let (mut step_start, step_end) = selected_step_range(&automation.steps, step_range)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let artifact_dir = capture_artifacts.then(|| {
+        runner.data.join("automation-artifacts").join(format!(
+            "{}-{}",
+            Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+            uuid::Uuid::new_v4()
+        ))
+    });
     let mut results = Vec::new();
     if let Some(resume_report) = resume_report {
         let bytes = std::fs::read(resume_report)
@@ -1085,12 +1150,16 @@ pub async fn run_file_with_variables(
             let result = match render_runtime_step(step, &runtime_variables) {
                 Ok(rendered) => {
                     execute_step(
-                        runner,
+                        StepExecution {
+                            runner,
+                            base,
+                            defaults: &automation.defaults,
+                            env,
+                            variables: &runtime_variables,
+                            artifact_dir: artifact_dir.as_deref(),
+                        },
                         &rendered,
-                        base,
-                        &automation.defaults,
-                        env,
-                        &runtime_variables,
+                        index,
                     )
                     .await
                 }
@@ -1147,19 +1216,29 @@ pub async fn run_file_with_variables(
                 }
             }
         }
-        let tasks = rendered_steps.iter().map(|(offset, rendered)| async {
-            (
-                *offset,
-                execute_step(
-                    runner,
-                    rendered,
-                    base,
-                    &automation.defaults,
-                    env,
-                    &runtime_variables,
+        let defaults = &automation.defaults;
+        let runtime_variables = &runtime_variables;
+        let artifact_dir = artifact_dir.as_deref();
+        let tasks = rendered_steps.iter().map(|(offset, rendered)| {
+            let offset = *offset;
+            async move {
+                (
+                    offset,
+                    execute_step(
+                        StepExecution {
+                            runner,
+                            base,
+                            defaults,
+                            env,
+                            variables: runtime_variables,
+                            artifact_dir,
+                        },
+                        rendered,
+                        group_start + offset,
+                    )
+                    .await,
                 )
-                .await,
-            )
+            }
         });
         for (offset, result) in futures_util::future::join_all(tasks).await {
             group_results[offset] = Some(result);
@@ -1188,6 +1267,7 @@ pub async fn run_file_with_variables(
         path: path.to_owned(),
         success,
         duration_ms: started.elapsed().as_millis(),
+        artifacts: artifact_dir.clone(),
         steps: results,
     };
     let report_path = save_report(&runner.data, &report, report_output)?;
