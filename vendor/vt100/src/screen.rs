@@ -193,6 +193,17 @@ impl Screen {
         })
     }
 
+    /// Returns whether each retained scrollback row has a cell beyond `width`,
+    /// oldest first, without applying the screen's interactive scrollback offset.
+    pub fn scrollback_rows_exceed(
+        &self,
+        width: u16,
+    ) -> impl Iterator<Item = bool> + '_ {
+        self.grid()
+            .scrollback_row_iter()
+            .map(move |row| row.get(width).is_some())
+    }
+
     /// Returns the maximum number of scrollback rows retained by this screen.
     #[must_use]
     pub fn scrollback_capacity(&self) -> usize {

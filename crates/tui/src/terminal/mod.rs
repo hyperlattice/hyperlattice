@@ -675,30 +675,6 @@ fn search_normalized(text: &str) -> String {
     text.to_lowercase().replace('ς', "σ")
 }
 
-fn row_contents(screen: &vt100::Screen, row: u16, cols: u16) -> String {
-    let mut contents = String::new();
-    let mut previous_wide = false;
-    let mut previous_col = 0;
-    for col in 0..cols {
-        let Some(cell) = screen.cell(row, col) else {
-            break;
-        };
-        if previous_wide {
-            previous_wide = false;
-            continue;
-        }
-        previous_wide = cell.is_wide();
-        if cell.has_contents() {
-            for _ in previous_col..col {
-                contents.push(' ');
-            }
-            contents.push_str(cell.contents());
-            previous_col = col + if cell.is_wide() { 2 } else { 1 };
-        }
-    }
-    contents
-}
-
 fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     let needle = search_normalized(query);
     if needle.is_empty() {
@@ -707,49 +683,34 @@ fn search_scrollback(parser: &mut vt100::Parser<Replies>, query: &str) -> bool {
     let screen = parser.screen_mut();
     let (rows, cols) = screen.size();
     let original = screen.scrollback();
-    screen.set_scrollback(usize::MAX);
-    let furthest = screen.scrollback();
-    let bottom = rows.saturating_sub(1);
+    let furthest = screen.scrollback_rows();
     let start_offset = original.min(furthest);
     let cutoff = furthest.saturating_sub(start_offset) + usize::from(rows.saturating_sub(1));
     let mut normalized = String::new();
-    let mut row_positions = Vec::with_capacity(usize::from(rows) + furthest);
+    let physical_rows = furthest + usize::from(rows);
+    let mut row_positions = Vec::with_capacity(physical_rows);
     let mut physical_index = 0;
-    let scan_row = |screen: &vt100::Screen,
-                    row: u16,
-                    joined: bool,
-                    normalized: &mut String,
-                    row_positions: &mut Vec<(usize, usize)>,
-                    physical_index: usize| {
+    {
+        let mut clipped_rows = screen.scrollback_rows_exceed(cols);
+        for (contents, wrapped) in screen.scrollback_rows_detailed(0, cols) {
+            row_positions.push((normalized.len(), physical_index));
+            normalized.push_str(&search_normalized(&contents));
+            let clipped = clipped_rows.next().unwrap_or(false);
+            if !wrapped || clipped {
+                normalized.push('\n');
+            }
+            physical_index += 1;
+        }
+    }
+    screen.set_scrollback(0);
+    for (index, (contents, wrapped)) in screen.rows_detailed(0, cols).enumerate() {
         row_positions.push((normalized.len(), physical_index));
-        normalized.push_str(&search_normalized(&row_contents(screen, row, cols)));
-        if !joined {
+        normalized.push_str(&search_normalized(&contents));
+        let row = u16::try_from(index).unwrap_or(u16::MAX);
+        let clipped = screen.cell(row, cols).is_some();
+        if !wrapped || clipped {
             normalized.push('\n');
         }
-    };
-    for index in 0..rows {
-        let clipped = screen.cell(index, cols).is_some();
-        scan_row(
-            screen,
-            index,
-            screen.row_wrapped(index) && !clipped,
-            &mut normalized,
-            &mut row_positions,
-            physical_index,
-        );
-        physical_index += 1;
-    }
-    for offset in (0..furthest).rev() {
-        screen.set_scrollback(offset);
-        let clipped = screen.cell(bottom, cols).is_some();
-        scan_row(
-            screen,
-            bottom,
-            screen.row_wrapped(bottom) && !clipped,
-            &mut normalized,
-            &mut row_positions,
-            physical_index,
-        );
         physical_index += 1;
     }
     let mut matched_row = None;
@@ -2964,6 +2925,32 @@ mod tests {
             .parse::<usize>()
             .ok()?;
         Some(kb * 1024)
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_scrollback_search_profile() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 2_000, Replies::default());
+        for index in 0..2_100 {
+            parser.process(
+                format!("ordinary filler output row {index} with terminal text\r\n").as_bytes(),
+            );
+        }
+        parser.process(b"a needle near the oldest retained row\r\n");
+        for index in 0..1_000 {
+            parser.process(format!("later filler output row {index}\r\n").as_bytes());
+        }
+        let start = std::time::Instant::now();
+        let iterations = 20;
+        for _ in 0..iterations {
+            parser.screen_mut().set_scrollback(0);
+            assert!(super::search_scrollback(&mut parser, "needle"));
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "scrollback-search: {:.2} searches/s ({iterations} searches in {elapsed:?})",
+            iterations as f64 / elapsed.as_secs_f64()
+        );
     }
 
     #[test]
