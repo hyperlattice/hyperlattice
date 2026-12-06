@@ -206,7 +206,17 @@ impl Grid {
     }
 
     pub fn visible_row(&self, row: u16) -> Option<&crate::row::Row> {
-        self.visible_rows().nth(usize::from(row))
+        let index = usize::from(row);
+        let rows_len = self.rows.len();
+        if index >= rows_len {
+            return None;
+        }
+        let scrollback_rows = rows_len.min(self.scrollback_offset);
+        if index < scrollback_rows {
+            let first = self.scrollback_row_count.saturating_sub(self.scrollback_offset);
+            return self.scrollback_row(first + index);
+        }
+        self.rows.get(index - scrollback_rows)
     }
 
     pub fn drawing_row(&self, row: u16) -> Option<&crate::row::Row> {
