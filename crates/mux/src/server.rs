@@ -542,6 +542,16 @@ async fn handle_request(
             trim,
             unwrap,
         } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        Request::JoinPane {
+            pane,
+            session,
+            window,
+            direction,
+            ratio,
+        } => {
+            join_pane(&state, pane, session, window, direction, ratio)?;
+            Ok(Response::Done)
+        }
         Request::ResizePane {
             pane,
             session,
@@ -1001,6 +1011,89 @@ fn resolve_pane(
         1 => Ok(matches[0].clone()),
         _ => Err(eyre!("pane target is ambiguous: {target}")),
     }
+}
+
+fn join_pane(
+    state: &Arc<ServerState>,
+    pane_target: Option<String>,
+    session_target: Option<String>,
+    window_target: Option<String>,
+    direction: Option<SplitDirection>,
+    ratio: u8,
+) -> Result<()> {
+    if !(1..=99).contains(&ratio) {
+        bail!("--ratio must be between 1 and 99");
+    }
+    let pane = resolve_pane(state, pane_target.as_deref(), session_target.as_deref())?;
+    let direction = direction.unwrap_or(SplitDirection::Right);
+    let (source_window, source_exists, target_window) = {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&pane.session)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let source_index = session
+            .windows
+            .iter()
+            .position(|window| window.layout.contains(&pane.id))
+            .ok_or_else(|| eyre!("pane is not present in a window layout"))?;
+        let target_index = resolve_window_in(session, window_target.as_deref())?;
+        if source_index == target_index {
+            bail!("pane is already in the target window");
+        }
+        let source_window = session.windows[source_index].id.clone();
+        let target_id = session.windows[target_index].id.clone();
+        let anchor = session.windows[target_index].focused.clone();
+        if !session.windows[target_index].layout.contains(&anchor) {
+            bail!("target window focus is invalid");
+        }
+
+        let mut source_exists = true;
+        if matches!(&session.windows[source_index].layout, Layout::Pane(id) if id == &pane.id) {
+            session.windows.remove(source_index);
+            source_exists = false;
+        } else {
+            let source = &mut session.windows[source_index];
+            source.layout.remove(&pane.id);
+            if source.focused == pane.id
+                && let Some(focused) = source.layout.first_pane()
+            {
+                source.focused = focused;
+            }
+            if source.zoomed.as_ref() == Some(&pane.id) {
+                source.zoomed = None;
+            }
+        }
+
+        let target_index = session
+            .windows
+            .iter()
+            .position(|window| window.id == target_id)
+            .ok_or_else(|| eyre!("target window not found"))?;
+        let target = &mut session.windows[target_index];
+        if !target
+            .layout
+            .split(&anchor, pane.id.clone(), direction, ratio)
+        {
+            bail!("target window focus is not in its layout");
+        }
+        target.focused = pane.id.clone();
+        session.active_window = target_index;
+        session.revision += 1;
+        (source_window, source_exists, target_id)
+    };
+    if source_exists {
+        resize_window_panes(state, &pane.session, &source_window);
+    }
+    resize_window_panes(state, &pane.session, &target_window);
+    state.event_for(
+        "pane_joined",
+        Some(&pane.session),
+        Some(&target_window),
+        Some(&pane.id),
+        serde_json::json!({"source_window": source_window}),
+    );
+    Ok(())
 }
 
 fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {

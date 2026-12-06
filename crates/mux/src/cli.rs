@@ -68,6 +68,18 @@ pub enum MuxCommand {
         #[arg(long, short)]
         window: Option<String>,
     },
+    #[command(about = "Move a pane into another window as a split")]
+    JoinPane {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, short)]
+        window: Option<String>,
+        #[arg(long, default_value = "right")]
+        split: SplitDirection,
+        #[arg(long, default_value_t = 50)]
+        ratio: u8,
+    },
     #[command(about = "Send key presses to a multiplexor pane")]
     SendKey {
         keys: Vec<String>,
@@ -455,6 +467,23 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 }
             };
             input(&client, block, session, &bytes).await?;
+        }
+        MuxCommand::JoinPane {
+            target,
+            session,
+            window,
+            split,
+            ratio,
+        } => {
+            client
+                .request(Request::JoinPane {
+                    pane: target,
+                    session,
+                    window,
+                    direction: Some(split),
+                    ratio,
+                })
+                .await?;
         }
         MuxCommand::SendKey {
             keys,

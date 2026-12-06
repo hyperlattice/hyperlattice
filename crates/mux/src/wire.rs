@@ -119,6 +119,13 @@ pub enum Request {
         trim: bool,
         unwrap: bool,
     },
+    JoinPane {
+        pane: Option<String>,
+        session: Option<String>,
+        window: Option<String>,
+        direction: Option<SplitDirection>,
+        ratio: u8,
+    },
     ResizePane {
         pane: String,
         session: Option<String>,
