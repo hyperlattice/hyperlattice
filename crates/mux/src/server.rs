@@ -180,9 +180,18 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    bells: Vec<&'static str>,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bells.push("audible");
+    }
+
+    fn visual_bell(&mut self, _: &mut vt100::Screen) {
+        self.bells.push("visual");
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -695,7 +704,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title, resize, bells) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -703,10 +712,11 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                let bells = std::mem::take(&mut callbacks.bells);
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                (replies, title, resize, bells)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -725,6 +735,15 @@ fn spawn_process(
                     None,
                     Some(&pane_for_read),
                     serde_json::json!({"title": String::from_utf8_lossy(&title)}),
+                );
+            }
+            for bell in bells {
+                state_for_read.event_for(
+                    "pane_bell",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    serde_json::json!({"bell": bell}),
                 );
             }
         }

@@ -41,6 +41,16 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     }
     let (cols, rows) = terminal::size()?;
     let workspace_rows = rows.saturating_sub(1).max(1);
+    let mut mux_events = client.events();
+    let Response::EventsSubscribed = client
+        .request(Request::SubscribeEvents {
+            session: Some(session.to_owned()),
+            all: false,
+        })
+        .await?
+    else {
+        bail!("unexpected mux event subscription response");
+    };
     let response = client
         .request(Request::Attach {
             session: session.to_owned(),
@@ -64,7 +74,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         latest = Some(snapshot);
     }
     let mut prefix = false;
-    let mut events = event::EventStream::new();
+    let mut host_events = event::EventStream::new();
     use futures_util::StreamExt as _;
     loop {
         tokio::select! {
@@ -79,7 +89,14 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         latest = Some(snapshot);
                     }
             }
-            key = events.next() => {
+            mux_event = mux_events.recv() => {
+                match mux_event {
+                    Ok(event) if event.kind == "pane_bell" => ring_host_bell(),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            key = host_events.next() => {
                 match key {
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
@@ -123,6 +140,12 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     }
     let _ = client.detach().await;
     Ok(())
+}
+
+fn ring_host_bell() {
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(b"\x07");
+    let _ = stdout.flush();
 }
 
 fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {

@@ -205,3 +205,60 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn bells_publish_pane_events() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("bells".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"printf '\\007\\033g'\n",
+            ),
+        })
+        .await
+        .unwrap();
+
+    let seen = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            match events.recv().await {
+                Ok(event)
+                    if event.kind == "pane_bell"
+                        && event.pane.as_ref().is_some_and(|id| id.as_str() == pane) =>
+                {
+                    seen.push(event.data["bell"].as_str().unwrap_or_default().to_owned());
+                }
+                Ok(_) => {}
+                Err(error) => panic!("event stream failed: {error}"),
+            }
+        }
+        seen
+    })
+    .await
+    .expect("timed out waiting for pane bell events");
+    assert_eq!(seen, ["audible", "visual"]);
+}
