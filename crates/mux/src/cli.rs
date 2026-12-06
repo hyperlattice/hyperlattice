@@ -656,8 +656,7 @@ async fn run_or_split(
 const DIRECT_INPUT_MIN_BYTES: usize = 64 * 1024;
 
 fn full_pane_id(value: &str) -> Option<crate::model::PaneId> {
-    let suffix = value.strip_prefix("pane:")?;
-    uuid::Uuid::parse_str(suffix).ok()?;
+    value.strip_prefix("pane:")?;
     value.parse().ok()
 }
 
@@ -671,23 +670,21 @@ async fn input(
         Some(block) => block,
         None => focused_pane(client, session.clone()).await?,
     };
-    if bytes.len() >= DIRECT_INPUT_MIN_BYTES {
-        let pane_id = match full_pane_id(&pane) {
-            Some(id) => id,
-            None => {
-                let Response::Pane(info) = client
-                    .request(Request::InspectPane {
-                        target: pane,
-                        session,
-                    })
-                    .await?
-                else {
-                    bail!("unexpected mux response");
-                };
-                info.id
-            }
-        };
+    if let Some(pane_id) = full_pane_id(&pane) {
         client.input(&pane_id, bytes).await?;
+        return Ok(());
+    }
+    if bytes.len() >= DIRECT_INPUT_MIN_BYTES {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: pane,
+                session,
+            })
+            .await?
+        else {
+            bail!("unexpected mux response");
+        };
+        client.input(&info.id, bytes).await?;
         return Ok(());
     }
     client
