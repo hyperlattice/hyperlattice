@@ -819,6 +819,7 @@ dependencies = [
  "open",
  "rayon",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -62,6 +62,14 @@ fn load_options(data: &Path, capabilities: &mut HashMap<AccountId, Capabilities>
     }
 }
 
+fn lock_archived(data: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(data)?;
+    let file = std::fs::File::open(data)?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
+    Ok(file)
+}
+
 fn read_archived(data: &Path) -> std::io::Result<BTreeSet<String>> {
     match std::fs::read_to_string(data.join(ARCHIVED_FILE)) {
         Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
@@ -772,7 +780,14 @@ impl Live {
     }
 
     fn remember_archived(&mut self, native: String, archived: bool) {
-        let saved = read_archived(&self.profiles.data);
+        // Coordinate every process before reading and replacing the shared
+        // archive file. The lock is advisory, but all Hyperlattice writers use it.
+        let _lock = lock_archived(&self.profiles.data);
+        let saved = if _lock.is_ok() {
+            read_archived(&self.profiles.data)
+        } else {
+            Err(std::io::Error::other("couldn't lock archived chats"))
+        };
         let (mut set, readable) = match saved {
             Ok(saved) => (saved, true),
             Err(_) => (std::mem::take(&mut self.archived), false),

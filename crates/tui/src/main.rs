@@ -5,6 +5,10 @@ use hl_core::{
     AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, ProviderId, SessionId,
     SessionMeta, UsageState,
 };
+use hl_core::{
+    AccountId, EngineCommand, EngineEvent, LoginMethod, NoticeLevel, ProviderId, SessionId,
+    SessionMeta, UsageState,
+};
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
@@ -308,6 +312,16 @@ enum CliCommand {
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
     },
+    #[command(about = "Archive an imported session")]
+    Archive {
+        #[arg(help = "Session id, or @last for the most recently updated active session")]
+        session: String,
+    },
+    #[command(about = "Restore an archived imported session")]
+    Unarchive {
+        #[arg(help = "Session id, or @last for the most recently updated archived session")]
+        session: String,
+    },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
         prompt: String,
@@ -576,6 +590,115 @@ async fn delete_session(
     }
     println!("Deleted {id} {title}");
     let _ = engine.commands.send(EngineCommand::Shutdown);
+    Ok(())
+}
+async fn run_set_archived(
+    engine_kind: EngineKind,
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
+    adopt_defaults: bool,
+    target: &str,
+    archived: bool,
+) -> Result<()> {
+    let last = target == "@last";
+    let wanted = (!last)
+        .then(|| {
+            target
+                .parse::<SessionId>()
+                .map_err(|_| eyre!("invalid session id {target}"))
+        })
+        .transpose()?;
+    let paths = Paths::resolve(config_dir, data_dir, home)?;
+    let workspace = std::env::current_dir().ok();
+    let mut engine = match engine_kind {
+        EngineKind::Live => live::spawn(LiveOptions {
+            data: paths.data.clone(),
+            adopt: adopt_defaults,
+            workspace,
+            scan_history: true,
+            startup_usage: false,
+            startup_spend: false,
+        }),
+        EngineKind::Fake => fake::spawn(FakeOptions {
+            fixture_root: workspace,
+            ..FakeOptions::default()
+        }),
+    };
+    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+        Ok(None) => bail!("engine stopped before startup completed"),
+        Err(_) => bail!("engine startup timed out"),
+    };
+    let meta = if last {
+        snapshot
+            .sessions
+            .iter()
+            .filter(|meta| meta.archived != archived)
+            .max_by_key(|meta| meta.updated_at)
+    } else {
+        snapshot
+            .sessions
+            .iter()
+            .find(|meta| Some(meta.id) == wanted)
+    };
+    let Some(meta) = meta else {
+        let _ = engine.commands.send(EngineCommand::Shutdown);
+        if last {
+            if archived {
+                bail!("no active sessions are available to archive");
+            }
+            bail!("no archived sessions are available to restore");
+        }
+        bail!("no session matches {target}");
+    };
+    let session = meta.id;
+    if meta.archived != archived {
+        if archived {
+            engine
+                .commands
+                .send(EngineCommand::ArchiveSession { session })?;
+        } else {
+            engine
+                .commands
+                .send(EngineCommand::UnarchiveSession { session })?;
+        }
+        loop {
+            match timeout(Duration::from_secs(10), engine.events.recv()).await {
+                Ok(Some(EngineEvent::SessionUpserted(updated)))
+                    if updated.id == session && updated.archived == archived =>
+                {
+                    break;
+                }
+                Ok(Some(EngineEvent::Notice(notice)))
+                    if notice.level == NoticeLevel::Warning
+                        && notice.text.contains("archived chats") =>
+                {
+                    bail!("couldn't save the archived state: {}", notice.text);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => bail!("engine stopped while updating the session"),
+                Err(_) => bail!("updating the session timed out"),
+            }
+        }
+    }
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+    if meta.archived == archived {
+        println!(
+            "{} {session}",
+            if archived {
+                "Already archived"
+            } else {
+                "Already active"
+            }
+        );
+    } else {
+        println!(
+            "{} {session}",
+            if archived { "Archived" } else { "Unarchived" }
+        );
+    }
     Ok(())
 }
 
@@ -1784,6 +1907,30 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             out.flush()?;
             return Ok(());
+        }
+        Some(CliCommand::Archive { session }) => {
+            return run_set_archived(
+                args.engine,
+                args.config_dir,
+                args.data_dir,
+                args.home,
+                adopt_defaults,
+                &session,
+                true,
+            )
+            .await;
+        }
+        Some(CliCommand::Unarchive { session }) => {
+            return run_set_archived(
+                args.engine,
+                args.config_dir,
+                args.data_dir,
+                args.home,
+                adopt_defaults,
+                &session,
+                false,
+            )
+            .await;
         }
         Some(CliCommand::ExportAll {
             output_dir,
