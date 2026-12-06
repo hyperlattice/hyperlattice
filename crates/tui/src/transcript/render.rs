@@ -1,7 +1,7 @@
-use super::{Fold, Item, State, StoredToolContent, Transcript, math};
+use super::{Fold, Item, State, StoredFileDiff, StoredToolContent, Transcript, math};
 use crate::theme::{Role, Theme};
 use hashbrown::HashMap;
-use hl_core::{FileDiff, PlanStatus, ToolKind, ToolStatus};
+use hl_core::{PlanStatus, ToolKind, ToolStatus};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -1128,9 +1128,10 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
     body
 }
 
-fn diff_lines(diff: &FileDiff, theme: &Theme) -> Vec<Line<'static>> {
-    let changes =
-        TextDiff::from_lines(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text);
+fn diff_lines(diff: &StoredFileDiff, theme: &Theme) -> Vec<Line<'static>> {
+    let old_text = diff.old_text();
+    let new_text = diff.new_text();
+    let changes = TextDiff::from_lines(old_text.as_deref().unwrap_or_default(), new_text.as_ref());
     changes
         .unified_diff()
         .to_string()

@@ -205,6 +205,33 @@ impl From<&str> for CompressedText {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StoredFileDiff {
+    pub path: std::path::PathBuf,
+    old_text: Option<CompressedText>,
+    new_text: CompressedText,
+}
+
+impl StoredFileDiff {
+    pub fn old_text(&self) -> Option<Cow<'_, str>> {
+        self.old_text.as_ref().map(CompressedText::text)
+    }
+
+    pub fn new_text(&self) -> Cow<'_, str> {
+        self.new_text.text()
+    }
+}
+
+impl From<FileDiff> for StoredFileDiff {
+    fn from(diff: FileDiff) -> Self {
+        Self {
+            path: diff.path,
+            old_text: diff.old_text.map(CompressedText::new),
+            new_text: CompressedText::new(diff.new_text),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoredTerminalOutput {
     pub command: String,
     pub output: CompressedText,
@@ -214,7 +241,7 @@ pub struct StoredTerminalOutput {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StoredToolContent {
     Text(CompressedText),
-    Diff(Box<FileDiff>),
+    Diff(Box<StoredFileDiff>),
     Terminal(Box<StoredTerminalOutput>),
 }
 
@@ -222,7 +249,7 @@ impl From<ToolContent> for StoredToolContent {
     fn from(content: ToolContent) -> Self {
         match content {
             ToolContent::Text(text) => Self::Text(CompressedText::new(text)),
-            ToolContent::Diff(diff) => Self::Diff(diff),
+            ToolContent::Diff(diff) => Self::Diff(Box::new((*diff).into())),
             ToolContent::Terminal(terminal) => {
                 let hl_core::TerminalOutput {
                     command,
@@ -266,7 +293,7 @@ pub enum Item {
     Assistant(CompressedText),
     Thought(CompressedText),
     Tool(StoredToolCall),
-    Diff(FileDiff),
+    Diff(StoredFileDiff),
     Plan(Vec<PlanItem>),
     PlanProposal(PlanProposalItem),
     Permission(PermissionPrompt),
@@ -408,7 +435,7 @@ impl Transcript {
                     }
                 }
             }
-            AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff.clone())),
+            AgentEvent::Diff(diff) => self.items.push(Item::Diff(diff.clone().into())),
             AgentEvent::Plan(plan) => {
                 let turn_start = self
                     .items
@@ -530,7 +557,7 @@ impl Transcript {
             }
             AgentEvent::Diff(diff) => {
                 self.revision += 1;
-                self.items.push(Item::Diff(diff));
+                self.items.push(Item::Diff(diff.into()));
             }
             AgentEvent::Plan(plan) => {
                 self.revision += 1;
@@ -955,7 +982,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         (title, cwd, events)
     }
 
-    pub fn diffs(&self) -> Vec<&FileDiff> {
+    pub fn diffs(&self) -> Vec<&StoredFileDiff> {
         let mut out = Vec::new();
         for item in &self.items {
             match item {
@@ -2728,6 +2755,51 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("UNIQUE_TOOL_OUTPUT"));
         assert!(rendered.contains("UNIQUE_TERMINAL_OUTPUT"));
+    }
+
+    #[test]
+    fn large_diffs_are_compressed_and_preserve_rendering() {
+        let old_text = format!(
+            "{}OLD_DIFF_SENTINEL\n",
+            "unchanged repeated diff context\n".repeat(180)
+        );
+        let new_text = format!(
+            "{}NEW_DIFF_SENTINEL\n",
+            "unchanged repeated diff context\n".repeat(180)
+        );
+        let transcript = replay(&[AgentEvent::Diff(hl_core::FileDiff {
+            path: "src/lib.rs".into(),
+            old_text: Some(old_text.clone()),
+            new_text: new_text.clone(),
+        })]);
+        let Some(Item::Diff(diff)) = transcript.items.first() else {
+            panic!("missing diff");
+        };
+        assert!(diff.old_text.as_ref().unwrap().compressed_len().is_some());
+        assert!(diff.new_text.compressed_len().is_some());
+        assert_eq!(diff.old_text().as_deref(), Some(old_text.as_str()));
+        assert_eq!(diff.new_text().as_ref(), new_text);
+
+        let state = State {
+            verbose: true,
+            ..State::default()
+        };
+        let (rows, _) = render::rows(
+            &state,
+            &transcript,
+            &crate::theme::Theme::dark(),
+            100,
+            0,
+            Vec::new(),
+            0,
+        );
+        let rendered = rows
+            .iter()
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("OLD_DIFF_SENTINEL"));
+        assert!(rendered.contains("NEW_DIFF_SENTINEL"));
     }
 
     #[test]
