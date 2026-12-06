@@ -2087,17 +2087,24 @@ fn event_stream_filter(path: &str) -> Result<EventStreamFilter> {
     Ok(filter)
 }
 
+async fn write_sse(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.write_all(bytes))
+        .await
+        .map_err(|_| eyre!("webhook event stream write timed out"))??;
+    Ok(())
+}
+
 async fn stream_webhook_events(
     mut stream: TcpStream,
     state: Arc<ServerState>,
     filter: EventStreamFilter,
 ) -> Result<()> {
     let mut events = state.events.subscribe();
-    stream
-        .write_all(
-            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n: connected\n\n",
-        )
-        .await?;
+    write_sse(
+        &mut stream,
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n: connected\n\n",
+    )
+    .await?;
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
     let mut frame = Vec::with_capacity(256);
     loop {
@@ -2114,18 +2121,20 @@ async fn stream_webhook_events(
                         frame.extend_from_slice(b"\ndata: ");
                         serde_json::to_writer(&mut frame, &event)?;
                         frame.extend_from_slice(b"\n\n");
-                        stream.write_all(&frame).await?;
+                        write_sse(&mut stream, &frame).await?;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        stream
-                            .write_all(format!(": skipped {skipped} events\n\n").as_bytes())
-                            .await?;
+                        write_sse(
+                            &mut stream,
+                            format!(": skipped {skipped} events\n\n").as_bytes(),
+                        )
+                        .await?;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             _ = heartbeat.tick() => {
-                stream.write_all(b": heartbeat\n\n").await?;
+                write_sse(&mut stream, b": heartbeat\n\n").await?;
             }
             () = state.shutdown.notified() => break,
         }
