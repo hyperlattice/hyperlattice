@@ -7,12 +7,22 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, oneshot, watch};
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
+type TransportReader = Box<dyn AsyncRead + Unpin + Send>;
+type TransportWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
+struct Transport {
+    reader: TransportReader,
+    writer: TransportWriter,
+    _child: Option<tokio::process::Child>,
+}
 
 pub struct MuxClient {
-    writer: tokio::sync::Mutex<tokio::io::WriteHalf<tokio::net::TcpStream>>,
+    writer: tokio::sync::Mutex<TransportWriter>,
+    _transport_child: Option<tokio::process::Child>,
     pending: PendingRequests,
     next: AtomicU64,
     events: broadcast::Sender<Event>,
@@ -30,9 +40,11 @@ impl MuxClient {
     }
 
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {
-        let stream = connect_stream(endpoint).await?;
-        stream.set_nodelay(true)?;
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let Transport {
+            mut reader,
+            mut writer,
+            _child,
+        } = open_transport(endpoint).await?;
         wire::write_frame(
             &mut writer,
             &Frame::json(
@@ -94,6 +106,7 @@ impl MuxClient {
         });
         Ok(Self {
             writer: tokio::sync::Mutex::new(writer),
+            _transport_child: _child,
             pending,
             next: AtomicU64::new(1),
             events,
@@ -146,6 +159,90 @@ impl MuxClient {
     }
 }
 
+fn parse_ssh_endpoint(endpoint: &str) -> Result<(String, Option<String>, String)> {
+    let Some(rest) = endpoint.strip_prefix("ssh://") else {
+        bail!("not an ssh endpoint");
+    };
+    let (target, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if target.is_empty() || target.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        bail!("invalid ssh mux endpoint target");
+    }
+    let remote = if path.is_empty() {
+        "127.0.0.1:7411".to_owned()
+    } else {
+        path.trim_start_matches('/').to_owned()
+    };
+    if remote.is_empty()
+        || remote.contains('/')
+        || remote.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        bail!("invalid ssh mux remote address");
+    }
+    let (login, hostport) = target
+        .rsplit_once('@')
+        .map_or((None, target), |(login, host)| (Some(login), host));
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((host, port))
+            if !host.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            (host, Some(port.to_owned()))
+        }
+        _ => (hostport, None),
+    };
+    if host.is_empty() {
+        bail!("invalid ssh mux endpoint host");
+    }
+    let target = match login {
+        Some(login) => format!("{login}@{host}"),
+        None => host.to_owned(),
+    };
+    Ok((target, port, remote))
+}
+
+async fn open_transport(endpoint: &str) -> Result<Transport> {
+    if endpoint.starts_with("ssh://") {
+        let (target, port, remote) = parse_ssh_endpoint(endpoint)?;
+        let mut command = tokio::process::Command::new("ssh");
+        command
+            .arg("-T")
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg("-W")
+            .arg(remote);
+        if let Some(port) = port {
+            command.arg("-p").arg(port);
+        }
+        command
+            .arg(target)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| eyre!("ssh stdout was not piped"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| eyre!("ssh stdin was not piped"))?;
+        return Ok(Transport {
+            reader: Box::new(stdout),
+            writer: Box::new(stdin),
+            _child: Some(child),
+        });
+    }
+    let stream = connect_stream(endpoint).await?;
+    stream.set_nodelay(true)?;
+    let (reader, writer) = tokio::io::split(stream);
+    Ok(Transport {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        _child: None,
+    })
+}
+
 pub async fn ensure_server(root: &Path) -> Result<()> {
     if read_server_file(root).is_some() {
         let file = read_server_file(root).unwrap();
@@ -168,4 +265,29 @@ pub async fn ensure_server(root: &Path) -> Result<()> {
         }
     }
     bail!("mux server did not start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ssh_endpoint;
+
+    #[test]
+    fn parses_ssh_mux_endpoints() {
+        assert_eq!(
+            parse_ssh_endpoint("ssh://builder@example.com/10.0.0.2:7411").unwrap(),
+            ("builder@example.com".into(), None, "10.0.0.2:7411".into())
+        );
+        assert_eq!(
+            parse_ssh_endpoint("ssh://builder@example.com:2222/127.0.0.1:9000").unwrap(),
+            (
+                "builder@example.com".into(),
+                Some("2222".into()),
+                "127.0.0.1:9000".into()
+            )
+        );
+        assert_eq!(
+            parse_ssh_endpoint("ssh://example.com").unwrap(),
+            ("example.com".into(), None, "127.0.0.1:7411".into())
+        );
+    }
 }
