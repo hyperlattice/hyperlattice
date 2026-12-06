@@ -370,6 +370,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec!["exclusive_attach".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -526,6 +527,22 @@ fn list_clients(state: &Arc<ServerState>) -> Vec<wire::ClientInfo> {
     clients
 }
 
+fn close_attached_clients(state: &Arc<ServerState>, session: &SessionId, except: &str) {
+    let closes: Vec<_> = state
+        .clients
+        .read()
+        .unwrap()
+        .iter()
+        .filter(|(id, client)| {
+            id.as_str() != except && client.info.session.as_ref() == Some(session)
+        })
+        .map(|(_, client)| Arc::clone(&client.close))
+        .collect();
+    for close in closes {
+        close.notify_one();
+    }
+}
+
 fn close_client(state: &Arc<ServerState>, target: &str) -> Result<()> {
     let close = {
         let clients = state.clients.read().unwrap();
@@ -651,8 +668,12 @@ async fn handle_request(
             session,
             rows,
             cols,
+            exclusive,
         } => {
             let accepted = attach(&state, &session, rows, cols)?;
+            if exclusive {
+                close_attached_clients(&state, &accepted.session, client_id);
+            }
             if let Some(client) = state.clients.write().unwrap().get_mut(client_id) {
                 client.info.session = Some(accepted.session.clone());
             }
