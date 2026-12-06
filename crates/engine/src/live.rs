@@ -610,9 +610,6 @@ impl Live {
         let mut codex: Vec<(AccountRef, PathBuf)> = Vec::new();
         let mut claude: Vec<(AccountRef, PathBuf)> = Vec::new();
         for record in self.profiles.accounts() {
-            if !wanted(record.id) {
-                continue;
-            }
             match record.provider {
                 ProviderId::Codex => {
                     if let Some(home) = self.profiles.codex_store(record.id)
@@ -646,6 +643,8 @@ impl Live {
                 ProviderId::Devin => {}
             }
         }
+        codex.retain(|(account_ref, _)| wanted(account_ref.id));
+        claude.retain(|(account_ref, _)| wanted(account_ref.id));
         let devin_wanted = account
             .and_then(|id| self.provider_of(id))
             .is_none_or(|provider| provider == ProviderId::Devin);
@@ -3068,6 +3067,29 @@ mod tests {
             events,
         };
         (data, live, event_rx, notice_rx)
+    }
+
+    #[test]
+    fn scoped_stores_keep_shared_profile_logs_with_their_first_owner() {
+        let (_data, mut live, _events, _notices) =
+            test_live(mock_connector(Vec::new(), |_, _| async move {}));
+        let shared = tempfile::tempdir().unwrap();
+        live.profiles
+            .set_home(AccountSlot::CodexMain.id(), shared.path().to_owned())
+            .unwrap();
+        live.profiles
+            .set_home(AccountSlot::CodexAlt.id(), shared.path().to_owned())
+            .unwrap();
+        assert_eq!(
+            live.stores(Some(AccountSlot::CodexMain.id())).codex.len(),
+            1
+        );
+        assert!(
+            live.stores(Some(AccountSlot::CodexAlt.id()))
+                .codex
+                .is_empty()
+        );
+        assert_eq!(live.stores(None).codex.len(), 1);
     }
 
     #[test]
