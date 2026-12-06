@@ -191,3 +191,52 @@ fn validation_rejects_conflicting_step_types() {
             .contains("cannot contain both")
     );
 }
+
+#[test]
+fn run_substitutes_variables_before_executing_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("variables.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "variables"
+[defaults]
+cwd = "{{workspace}}"
+[[step]]
+name = "write"
+command = "printf '{{target}}' > variable-output.txt"
+"##,
+    )
+    .unwrap();
+    let missing = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    let stderr = String::from_utf8(missing.stderr).unwrap();
+    assert!(
+        stderr.contains("missing automation variable workspace"),
+        "{stderr}"
+    );
+    assert!(!dir.path().join("variable-output.txt").exists());
+
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--json",
+            "--var",
+            &format!("workspace={}", dir.path().display()),
+            "--var",
+            "target=release ready",
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("variable-output.txt")).unwrap(),
+        "release ready"
+    );
+}
