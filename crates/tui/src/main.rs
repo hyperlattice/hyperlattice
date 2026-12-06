@@ -168,6 +168,13 @@ enum CliCommand {
         #[arg(long, help = "Only list models for an account or provider")]
         account: Option<String>,
     },
+    #[command(about = "Compact a session transcript to free context window space")]
+    Compact {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+        #[arg(help = "Optional focus instructions for the summary")]
+        instructions: Option<String>,
+    },
     #[command(about = "Print account quota usage without the UI")]
     Usage {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -743,6 +750,14 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             out.flush()?;
             return Ok(());
+        }
+        Some(CliCommand::Compact {
+            session,
+            instructions,
+        }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return compact_session(paths, args.engine, adopt_defaults, &session, instructions)
+                .await;
         }
         Some(CliCommand::Usage {
             json,
@@ -1942,6 +1957,85 @@ fn cli_api_key(argument: Option<String>) -> Result<String> {
         return Ok(key);
     }
     bail!("Run interactively to enter the key, or set {API_KEY_ENV} when using --method api-key")
+}
+
+async fn compact_session(
+    paths: Paths,
+    engine_kind: EngineKind,
+    adopt_defaults: bool,
+    session: &str,
+    instructions: Option<String>,
+) -> Result<()> {
+    let workspace = std::env::current_dir().ok();
+    let mut engine = match engine_kind {
+        EngineKind::Live => live::spawn(LiveOptions {
+            data: paths.data.clone(),
+            adopt: adopt_defaults,
+            workspace,
+            scan_history: true,
+            startup_usage: false,
+            startup_spend: false,
+        }),
+        EngineKind::Fake => fake::spawn(FakeOptions::default()),
+    };
+    let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+        Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+        Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+        Ok(None) => bail!("engine stopped before startup completed"),
+        Err(_) => bail!("engine startup timed out"),
+    };
+    let id = if session == "@last" {
+        snapshot
+            .sessions
+            .iter()
+            .max_by_key(|meta| meta.updated_at)
+            .map(|meta| meta.id)
+            .ok_or_else(|| eyre!("no sessions are available"))?
+    } else {
+        session
+            .parse::<SessionId>()
+            .map_err(|_| eyre!("invalid session id {session}"))?
+    };
+    if !snapshot.sessions.iter().any(|meta| meta.id == id) {
+        let _ = engine.commands.send(EngineCommand::Shutdown);
+        bail!("no session matches {id}");
+    }
+    engine.commands.send(EngineCommand::CompactSession {
+        session: id,
+        instructions,
+    })?;
+    loop {
+        match timeout(Duration::from_secs(120), engine.events.recv()).await {
+            Ok(Some(EngineEvent::Agent {
+                session,
+                event:
+                    hl_core::AgentEvent::Compacted {
+                        before_tokens,
+                        after_tokens,
+                        ..
+                    },
+            })) if session == id => {
+                match (before_tokens, after_tokens) {
+                    (Some(before), Some(after)) => {
+                        println!("Compacted {id} from {before} to {after} tokens");
+                    }
+                    _ => println!("Compacted {id}"),
+                }
+                break;
+            }
+            Ok(Some(EngineEvent::Agent {
+                session,
+                event: hl_core::AgentEvent::Error(error),
+            })) if session == id => {
+                bail!("compacting the session failed: {}", error.message);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => bail!("engine stopped while compacting the session"),
+            Err(_) => bail!("compacting the session timed out"),
+        }
+    }
+    let _ = engine.commands.send(EngineCommand::Shutdown);
+    Ok(())
 }
 
 async fn run_cli_login(
