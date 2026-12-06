@@ -462,6 +462,7 @@ mod tests {
     fn snapshot(row_zero: &str) -> Snapshot {
         let pane_id = crate::model::PaneId::new();
         Snapshot {
+            session_id: None,
             revision: 1,
             cols: 80,
             rows: 24,
