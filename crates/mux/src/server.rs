@@ -2067,7 +2067,7 @@ pub async fn render_attached(
         let snapshot = build_snapshot(&state, &session_id);
         match snapshot {
             Some((version, snapshot)) => {
-                if last == Some(version) {
+                if last.as_ref() == Some(&version) {
                     continue;
                 }
                 last = Some(version);
@@ -2091,13 +2091,24 @@ pub async fn render_attached(
     }
 }
 
-fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
-    let (revision, session_label, window_label, layout, focused, zoomed, area) = {
+#[derive(Debug, Eq, PartialEq)]
+struct SnapshotVersion {
+    revision: u64,
+    window: WindowId,
+    panes: Vec<(PaneId, u64)>,
+}
+
+fn build_snapshot(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+) -> Option<(SnapshotVersion, Snapshot)> {
+    let (revision, window_id, session_label, window_label, layout, focused, zoomed, area) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
         (
             session.revision,
+            window.id.clone(),
             session
                 .label
                 .clone()
@@ -2119,7 +2130,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
     };
     let rects = layout_rects(&layout, area);
     let mut panes = Vec::new();
-    let mut dirty_version = revision;
+    let mut pane_versions = Vec::new();
     for (pane_id, mut rect) in rects {
         let handle = {
             let inner = state.inner.read().unwrap();
@@ -2128,7 +2139,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
         let Some(handle) = handle else {
             continue;
         };
-        dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+        pane_versions.push((pane_id.clone(), handle.dirty.load(Ordering::Relaxed)));
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
@@ -2154,7 +2165,11 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
         });
     }
     Some((
-        dirty_version,
+        SnapshotVersion {
+            revision,
+            window: window_id,
+            panes: pane_versions,
+        },
         Snapshot {
             revision,
             cols: area.cols,
