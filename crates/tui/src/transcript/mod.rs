@@ -21,6 +21,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -1569,6 +1570,40 @@ fn work_rows(rows: &Rows) -> Vec<(usize, Fold)> {
     targets
 }
 
+fn row_text(row: &render::Row) -> Cow<'_, str> {
+    if row.line.spans.len() == 1 {
+        Cow::Borrowed(row.line.spans[0].content.as_ref())
+    } else {
+        Cow::Owned(row.line.to_string())
+    }
+}
+
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if !haystack.is_ascii() || !needle.is_ascii() {
+        return haystack.to_lowercase().contains(needle);
+    }
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let first = first.to_ascii_lowercase();
+    let first_upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while offset + needle.len() <= haystack.len() {
+        let end = haystack.len() - needle.len() + 1;
+        let Some(position) = memchr::memchr2(first, first_upper, &haystack[offset..end]) else {
+            return false;
+        };
+        let start = offset + position;
+        if haystack[start + 1..start + needle.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 fn search_matches(
     cache: &RefCell<Option<SearchMatchesCache>>,
     rows: &Rows,
@@ -1598,7 +1633,7 @@ fn search_matches(
     {
         return Arc::clone(matches);
     }
-    let matches_row = |row: &render::Row| row.line.to_string().to_lowercase().contains(&needle);
+    let matches_row = |row: &render::Row| contains_case_insensitive(&row_text(row), &needle);
     let matches = Arc::new(
         if let Some((query, previous)) = previous
             && needle.starts_with(&query)
@@ -2814,6 +2849,22 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::CopyText(t) if t.contains("retries with backoff")))
         );
+    }
+
+    #[test]
+    fn case_insensitive_search_matches_ascii_without_lowercase_allocation() {
+        assert!(contains_case_insensitive(
+            "Ordinary Needle answer",
+            "needle"
+        ));
+        assert!(contains_case_insensitive("needle answer", "NEEDLE"));
+        assert!(!contains_case_insensitive("ordinary answer", "needle"));
+    }
+
+    #[test]
+    fn case_insensitive_search_preserves_unicode_fallback() {
+        assert!(contains_case_insensitive("RÉSUMÉ details", "sumé"));
+        assert!(contains_case_insensitive("Straße details", "straße"));
     }
 
     #[test]
