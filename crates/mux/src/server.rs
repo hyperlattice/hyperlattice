@@ -1827,12 +1827,27 @@ fn build_snapshot(
     session_id: &SessionId,
     unchanged_version: Option<u64>,
 ) -> Option<(u64, Option<Snapshot>)> {
-    let (revision, session_label, window_label, layout, focused, zoomed, area) = {
+    let (revision, dirty_version, session_label, window_label, focused, zoomed, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
+        let area = Rect {
+            x: 0,
+            y: 0,
+            cols: session.cols,
+            rows: session.rows,
+        };
+        let pane_rects = layout_rects(&window.layout, area);
+        let mut dirty_version = session.revision;
+        let mut pane_handles = Vec::with_capacity(pane_rects.len());
+        for (pane_id, rect) in pane_rects {
+            let handle = inner.panes.get(&pane_id).cloned()?;
+            dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+            pane_handles.push((pane_id, rect, handle));
+        }
         (
             session.revision,
+            dirty_version,
             session
                 .label
                 .clone()
@@ -1841,28 +1856,13 @@ fn build_snapshot(
                 .label
                 .clone()
                 .unwrap_or_else(|| window.id.short().to_owned()),
-            window.layout.clone(),
             window.focused.clone(),
             window.zoomed.clone(),
-            Rect {
-                x: 0,
-                y: 0,
-                cols: session.cols,
-                rows: session.rows,
-            },
+            area,
+            pane_handles,
         )
     };
-    let rects = layout_rects(&layout, area);
-    let mut handles = Vec::with_capacity(rects.len());
-    let mut dirty_version = revision;
-    for (pane_id, rect) in rects {
-        let handle = {
-            let inner = state.inner.read().unwrap();
-            inner.panes.get(&pane_id).cloned()
-        }?;
-        dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
-        handles.push((pane_id, rect, handle));
-    }
+    let handles = pane_handles;
     if unchanged_version == Some(dirty_version) {
         return Some((dirty_version, None));
     }
