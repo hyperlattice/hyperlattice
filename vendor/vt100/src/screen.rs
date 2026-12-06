@@ -870,22 +870,25 @@ impl Screen {
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && pos.col < size.cols {
             let autowrap = self.autowrap();
-            if self.insert_mode() {
-                self.grid_mut().insert_cells(1);
-            }
-            let grid = self.grid_mut();
-            let row = grid.drawing_row_mut(pos.row).unwrap();
-            if row
-                .get(pos.col)
-                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
-                && row.write_ascii(pos.col, c as u8, attrs)
-            {
-                if autowrap {
-                    grid.col_inc(1);
-                } else {
-                    grid.col_inc_clamp(1);
+            let can_write_ascii = self
+                .grid()
+                .drawing_row(pos.row)
+                .and_then(|row| row.get(pos.col))
+                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation());
+            if can_write_ascii {
+                if self.insert_mode() {
+                    self.grid_mut().insert_cells(1);
                 }
-                return;
+                let grid = self.grid_mut();
+                let row = grid.drawing_row_mut(pos.row).unwrap();
+                if row.write_ascii(pos.col, c as u8, attrs) {
+                    if autowrap {
+                        grid.col_inc(1);
+                    } else {
+                        grid.col_inc_clamp(1);
+                    }
+                    return;
+                }
             }
         }
 
@@ -918,22 +921,25 @@ impl Screen {
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && width == 1 {
             let autowrap = self.autowrap();
-            if self.insert_mode() {
-                self.grid_mut().insert_cells(1);
-            }
-            let grid = self.grid_mut();
-            let row = grid.drawing_row_mut(pos.row).unwrap();
-            if row
-                .get(pos.col)
-                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
-                && row.write_ascii(pos.col, c as u8, attrs)
-            {
-                if autowrap {
-                    grid.col_inc(1);
-                } else {
-                    grid.col_inc_clamp(1);
+            let can_write_ascii = self
+                .grid()
+                .drawing_row(pos.row)
+                .and_then(|row| row.get(pos.col))
+                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation());
+            if can_write_ascii {
+                if self.insert_mode() {
+                    self.grid_mut().insert_cells(1);
                 }
-                return;
+                let grid = self.grid_mut();
+                let row = grid.drawing_row_mut(pos.row).unwrap();
+                if row.write_ascii(pos.col, c as u8, attrs) {
+                    if autowrap {
+                        grid.col_inc(1);
+                    } else {
+                        grid.col_inc_clamp(1);
+                    }
+                    return;
+                }
             }
         }
 
@@ -1003,6 +1009,26 @@ impl Screen {
                 }
             }
         } else {
+            if self.insert_mode()
+                && self
+                    .grid()
+                    .drawing_cell(pos)
+                    .unwrap()
+                    .is_wide_continuation()
+            {
+                let prev_cell = self
+                    .grid_mut()
+                    .drawing_cell_mut(crate::grid::Pos {
+                        row: pos.row,
+                        col: pos.col - 1,
+                    })
+                    .unwrap();
+                prev_cell.clear(attrs);
+                self.grid_mut()
+                    .drawing_cell_mut(pos)
+                    .unwrap()
+                    .set_wide_continuation(false);
+            }
             if self.insert_mode() {
                 self.grid_mut().insert_cells(width);
             }

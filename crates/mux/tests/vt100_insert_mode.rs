@@ -33,3 +33,11 @@ fn insert_mode_reserves_both_cells_for_a_wide_character() {
     parser.process("\u{754c}".as_bytes());
     assert_eq!(parser.screen().rows(0, 5).next().unwrap(), "\u{754c}abc");
 }
+
+#[test]
+fn insert_mode_at_a_wide_continuation_removes_the_split_glyph() {
+    let mut parser = vt100::Parser::new(2, 6, 0);
+    parser.process("a\u{754c}bc".as_bytes());
+    parser.process(b"\x1b[3G\x1b[4hX");
+    assert_eq!(parser.screen().rows(0, 6).next().unwrap(), "a X bc");
+}
