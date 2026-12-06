@@ -818,6 +818,9 @@ impl World {
                 let config = config.clone();
                 self.emit(EngineEvent::SessionConfig { session, config });
             }
+            EngineCommand::RefreshTokenSpend { .. } => {
+                self.emit(EngineEvent::TokenSpendComplete);
+            }
             EngineCommand::RefreshUsage { account } => {
                 for (id, state) in &mut self.usage {
                     if account.is_some_and(|wanted| wanted != *id) {
