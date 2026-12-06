@@ -613,44 +613,72 @@ impl Model {
         }
     }
 
-    pub fn attention(&self, session: SessionId) -> Option<Attention> {
-        if self.status_of(session) == SessionStatus::WaitingPermission
-            || self.attention_pending.contains(&session)
-        {
+    fn attention_with_status(
+        &self,
+        session: SessionId,
+        status: SessionStatus,
+    ) -> Option<Attention> {
+        if status == SessionStatus::WaitingPermission || self.attention_pending.contains(&session) {
             return Some(Attention::Waiting);
         }
-        if self.status_of(session) == SessionStatus::Failed
-            && !self.acknowledged_failures.contains(&session)
-        {
+        if status == SessionStatus::Failed && !self.acknowledged_failures.contains(&session) {
             return Some(Attention::Failed);
         }
-        if self.status_of(session) == SessionStatus::Idle && self.unread.contains(&session) {
+        if status == SessionStatus::Idle && self.unread.contains(&session) {
             return Some(Attention::Unread);
         }
         None
     }
 
+    pub fn attention(&self, session: SessionId) -> Option<Attention> {
+        self.attention_with_status(session, self.status_of(session))
+    }
+
     pub fn attention_count(&self) -> usize {
-        let mut candidates = HashSet::new();
-        candidates.extend(self.attention_pending.iter().copied());
-        candidates.extend(self.unread.iter().copied());
-        candidates.extend(self.status.iter().filter_map(|(&session, status)| {
+        let lookup = self.lookup();
+        let counts = |session| {
+            lookup
+                .sessions
+                .get(&session)
+                .and_then(|&index| self.sessions.get(index))
+                .is_some_and(|meta| {
+                    !meta.archived
+                        && Some(session) != self.active
+                        && self
+                            .attention_with_status(session, self.status_of(session))
+                            .is_some()
+                })
+        };
+        let needs_attention = |status: &SessionStatus| {
             matches!(
                 status,
                 SessionStatus::WaitingPermission | SessionStatus::Failed
             )
-            .then_some(session)
-        }));
-        candidates
-            .into_iter()
-            .filter(|&session| {
-                self.session(session).is_some_and(|meta| {
-                    !meta.archived
-                        && Some(session) != self.active
-                        && self.attention(session).is_some()
-                })
+        };
+        let pending = self
+            .attention_pending
+            .iter()
+            .filter(|&&session| counts(session))
+            .count();
+        let unread = self
+            .unread
+            .iter()
+            .filter(|&&session| {
+                !self.attention_pending.contains(&session)
+                    && !self.status.get(&session).is_some_and(needs_attention)
+                    && counts(session)
             })
-            .count()
+            .count();
+        let status = self
+            .status
+            .iter()
+            .filter(|(session, status)| {
+                needs_attention(status)
+                    && !self.attention_pending.contains(*session)
+                    && counts(**session)
+            })
+            .count();
+        pending + unread + status
     }
 
     pub fn attention_inbox(&self) -> Vec<(Attention, &SessionMeta)> {
@@ -1143,6 +1171,74 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "fresh"))
         );
+    }
+
+    #[test]
+    fn attention_count_matches_the_candidate_union_across_overlapping_states() {
+        fn reference(model: &Model) -> usize {
+            let mut candidates = HashSet::new();
+            candidates.extend(model.attention_pending.iter().copied());
+            candidates.extend(model.unread.iter().copied());
+            candidates.extend(model.status.iter().filter_map(|(&session, status)| {
+                matches!(
+                    status,
+                    SessionStatus::WaitingPermission | SessionStatus::Failed
+                )
+                .then_some(session)
+            }));
+            candidates
+                .into_iter()
+                .filter(|&session| {
+                    model.session(session).is_some_and(|meta| {
+                        !meta.archived
+                            && Some(session) != model.active
+                            && model.attention(session).is_some()
+                    })
+                })
+                .count()
+        }
+
+        let proj = project(1, "app");
+        let waiting = session(2, proj.id, 1, false);
+        let failed = session(3, proj.id, 2, false);
+        let unread = session(4, proj.id, 3, false);
+        let archived = session(5, proj.id, 4, true);
+        let missing = SessionId::from_u128(6);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![
+                waiting.clone(),
+                failed.clone(),
+                unread.clone(),
+                archived.clone(),
+            ],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+        model.active = Some(waiting.id);
+        model
+            .attention_pending
+            .extend([waiting.id, failed.id, missing]);
+        model
+            .unread
+            .extend([waiting.id, unread.id, archived.id, missing]);
+        model
+            .status
+            .insert(waiting.id, SessionStatus::WaitingPermission);
+        model.status.insert(failed.id, SessionStatus::Failed);
+        model.status.insert(archived.id, SessionStatus::Failed);
+        model
+            .status
+            .insert(missing, SessionStatus::WaitingPermission);
+        assert_eq!(model.attention_count(), reference(&model));
+
+        model.active = None;
+        assert_eq!(model.attention_count(), reference(&model));
+        model.acknowledged_failures.insert(failed.id);
+        assert_eq!(model.attention_count(), reference(&model));
     }
 
     #[test]

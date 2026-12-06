@@ -71,14 +71,28 @@ fn main() {
     let mut new_total = 0.0;
     for _ in 0..iterations {
         let start = Instant::now();
-        black_box(
-            model
-                .sessions()
-                .filter(|session| !session.archived)
-                .filter(|session| Some(session.id) != model.active)
-                .filter(|session| model.attention(session.id).is_some())
-                .count(),
-        );
+        black_box({
+            let mut candidates = std::collections::HashSet::new();
+            candidates.extend(model.attention_pending.iter().copied());
+            candidates.extend(model.unread.iter().copied());
+            candidates.extend(model.status.iter().filter_map(|(&session, status)| {
+                matches!(
+                    status,
+                    SessionStatus::WaitingPermission | SessionStatus::Failed
+                )
+                .then_some(session)
+            }));
+            candidates
+                .into_iter()
+                .filter(|&session| {
+                    model.session(session).is_some_and(|meta| {
+                        !meta.archived
+                            && Some(session) != model.active
+                            && model.attention(session).is_some()
+                    })
+                })
+                .count()
+        });
         old_total += start.elapsed().as_secs_f64();
         let start = Instant::now();
         black_box(model.attention_count());
