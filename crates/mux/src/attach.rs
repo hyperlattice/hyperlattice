@@ -461,8 +461,34 @@ impl ScrollbackView {
     }
 }
 
+fn position_ascii_case_insensitive(text: &str, query: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let query = query.as_bytes();
+    let (&first, rest) = query.split_first()?;
+    let mut offset = 0;
+    while let Some(found) = memchr::memchr2(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        &bytes[offset..],
+    ) {
+        let at = offset + found;
+        if bytes.len() - at < query.len() {
+            return None;
+        }
+        if bytes[at + 1..at + query.len()].eq_ignore_ascii_case(rest) {
+            return Some(at);
+        }
+        offset = at + 1;
+    }
+    None
+}
+
 fn line_matches(line: &str, query: &str) -> bool {
-    line.to_lowercase().contains(&query.to_lowercase())
+    if query.is_ascii() {
+        position_ascii_case_insensitive(line, query).is_some()
+    } else {
+        line.to_lowercase().contains(query)
+    }
 }
 
 fn find_backward(lines: &[String], query: &str, before: usize) -> Option<usize> {
