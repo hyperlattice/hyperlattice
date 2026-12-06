@@ -1190,6 +1190,87 @@ async fn custom_events_reach_subscribers_and_trigger_automations() {
 }
 
 #[tokio::test]
+async fn webhook_server_rejects_a_live_root() {
+    let (temp, client) = server_client().await;
+    let before = hl_mux::server::read_server_file(temp.path()).unwrap();
+    let error = run_server_with_webhook(temp.path().to_path_buf(), 100, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("mux server is already running"),
+        "{error}"
+    );
+    let after = hl_mux::server::read_server_file(temp.path()).unwrap();
+    assert_eq!(after.endpoint, before.endpoint);
+    assert_eq!(after.token, before.token);
+    let Response::Sessions(_) = client.request(Request::ListSessions).await.unwrap() else {
+        panic!("original server did not remain usable");
+    };
+}
+
+#[tokio::test]
+async fn automation_large_events_are_passed_by_file() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("large-event".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let output = temp.path().join("large-event.out");
+    client
+        .request(Request::AutomationAdd {
+            name: "large-event".into(),
+            event: "custom.large".into(),
+            event_match: Vec::new(),
+            session: Some(session.clone()),
+            once: true,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: Some(2),
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "test -f \"$HL_MUX_EVENT_FILE\" && grep -q large-marker \"$HL_MUX_EVENT_FILE\" && test -z \"$HL_MUX_EVENT_JSON\" && printf large-ok > '{}'",
+                    output.display()
+                ),
+            ],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::EmitEvent {
+            kind: "custom.large".into(),
+            session: Some(session),
+            pane: None,
+            data: serde_json::json!({"report": format!("large-marker-{}", "x".repeat(200_000))}),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&output).ok().as_deref() != Some("large-ok") {
+        assert!(
+            Instant::now() < deadline,
+            "large event did not trigger automation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn automation_payload_filters_gate_custom_events() {
     let (temp, client) = server_client().await;
     let Response::CreatedSession(created) = client

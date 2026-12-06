@@ -58,6 +58,16 @@ pub async fn run_server_with_webhook(
 ) -> Result<()> {
     std::fs::create_dir_all(&root)
         .with_context(|| format!("could not create {}", root.display()))?;
+    if let Some(existing) = read_server_file(&root)
+        && crate::client::MuxClient::connect(&existing.endpoint, &existing.token)
+            .await
+            .is_ok()
+    {
+        bail!(
+            "mux server is already running for {}; stop it before starting another server",
+            root.display()
+        );
+    }
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let webhook_listener = if let Some(address) = webhook_listen {
         Some(
@@ -828,7 +838,18 @@ impl ServerState {
             let output_capture = automation
                 .capture_output
                 .then(AutomationOutputCapture::default);
-            command.env("HL_MUX_EVENT_JSON", event_json);
+            let mut event_file = tempfile::NamedTempFile::new().ok();
+            if let Some(file) = event_file.as_mut()
+                && (file.write_all(event_json.as_bytes()).is_err() || file.flush().is_err())
+            {
+                event_file = None;
+            }
+            if let Some(file) = &event_file {
+                command.env("HL_MUX_EVENT_FILE", file.path());
+            }
+            if event_json.len() <= 100_000 {
+                command.env("HL_MUX_EVENT_JSON", &event_json);
+            }
             command.env("HL_MUX_EVENT_KIND", event_kind);
             command.env("HL_MUX_AUTOMATION_ID", &automation_id);
             if let Some(session) = event_session {
