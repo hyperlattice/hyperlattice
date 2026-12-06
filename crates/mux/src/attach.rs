@@ -235,16 +235,15 @@ fn render_frame(snapshot: &Snapshot, previous: Option<&Snapshot>) -> std::io::Re
     if structural_change {
         out.write_all(b"\x1b[2J")?;
     }
-    for pane in &snapshot.panes {
+    for (pane_index, pane) in snapshot.panes.iter().enumerate() {
         if pane.rect.is_empty() {
             continue;
         }
-        let previous_pane = previous.and_then(|previous| {
-            previous
-                .panes
-                .iter()
-                .find(|old| old.id == pane.id && old.rect == pane.rect)
-        });
+        let previous_pane = if structural_change {
+            None
+        } else {
+            previous.and_then(|previous| previous.panes.get(pane_index))
+        };
         for row in 0..pane.rect.rows {
             let bytes = pane.rows.get(usize::from(row));
             let unchanged = !structural_change
