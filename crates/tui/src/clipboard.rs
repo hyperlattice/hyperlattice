@@ -546,6 +546,43 @@ fn remote_hyperlattice_command(arguments: &str) -> String {
     )
 }
 
+#[cfg(unix)]
+fn clipboard_control_socket(
+    destination: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+) -> Option<PathBuf> {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let uid = rustix::process::geteuid().as_raw();
+    let directory = std::env::temp_dir().join(format!("hl-ssh-{uid}"));
+    std::fs::create_dir_all(&directory).ok()?;
+    let metadata = std::fs::metadata(&directory).ok()?;
+    if metadata.uid() != uid {
+        return None;
+    }
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).ok()?;
+    static INVOCATION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let invocation = INVOCATION.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
+    let mut hasher = Sha256::new();
+    for field in [
+        invocation.as_str(),
+        destination,
+        &port.map_or_else(String::new, |port| port.to_string()),
+        &identity.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+    ] {
+        hasher.update(field.len().to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hash = String::with_capacity(32);
+    for byte in &digest[..16] {
+        hash.push_str(&format!("{byte:02x}"));
+    }
+    Some(directory.join(format!("clipboard-{hash}")))
+}
+
 fn ssh_clipboard_command(
     destination: &str,
     port: Option<u16>,
@@ -556,15 +593,17 @@ fn ssh_clipboard_command(
         return Err("ssh destination cannot be empty".to_owned());
     }
     let mut command = Command::new(SSH);
-    command
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ControlMaster=auto")
-        .arg("-o")
-        .arg("ControlPersist=60")
-        .arg("-o")
-        .arg("ControlPath=~/.ssh/hyperlattice-%C");
+    command.arg("-o").arg("BatchMode=yes");
+    #[cfg(unix)]
+    if let Some(socket) = clipboard_control_socket(destination, port, identity) {
+        command
+            .arg("-o")
+            .arg("ControlMaster=auto")
+            .arg("-o")
+            .arg("ControlPersist=60")
+            .arg("-o")
+            .arg(format!("ControlPath={}", socket.display()));
+    }
     if let Some(port) = port {
         command.arg("-p").arg(port.to_string());
     }
@@ -911,6 +950,44 @@ mod tests {
         );
         let entries = load_history(&history_path(dir.path()));
         assert!(entries[0].ingested_at.unwrap().to_rfc3339() != "2026-01-02T03:04:05+00:00");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_control_sockets_are_scoped_and_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let socket = clipboard_control_socket("office", None, None).unwrap();
+        assert_eq!(
+            socket,
+            clipboard_control_socket("office", None, None).unwrap()
+        );
+        assert_ne!(socket, clipboard_control_socket("lab", None, None).unwrap());
+        assert_ne!(
+            socket,
+            clipboard_control_socket("office", Some(2222), None).unwrap()
+        );
+        assert_ne!(
+            socket,
+            clipboard_control_socket("office", None, Some(Path::new("/tmp/key"))).unwrap()
+        );
+        assert!(socket.as_os_str().len() < 100);
+        let mode = std::fs::metadata(socket.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        let command = ssh_clipboard_command("office", None, None, "true").unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "ControlMaster=auto"));
+        assert!(
+            args.iter()
+                .any(|arg| arg == &format!("ControlPath={}", socket.display()))
+        );
     }
 
     #[test]
