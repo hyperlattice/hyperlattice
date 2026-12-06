@@ -2,6 +2,8 @@ use crate::model::{PaneId, PaneStatus, Rect};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX1";
+pub const SNAPSHOT_INTERNED_MAGIC: &[u8; 4] = b"HMX2";
+const ROW_REFERENCE: u32 = 1 << 31;
 
 #[derive(Clone, Debug)]
 pub struct SnapshotPane {
@@ -27,13 +29,15 @@ pub struct Snapshot {
 
 pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
     let mut out = BytesMut::new();
-    out.extend_from_slice(SNAPSHOT_MAGIC);
+    out.extend_from_slice(SNAPSHOT_INTERNED_MAGIC);
     out.put_u64_le(snapshot.revision);
     out.put_u16_le(snapshot.cols);
     out.put_u16_le(snapshot.rows);
     put_string(&mut out, &snapshot.session_label);
     put_string(&mut out, &snapshot.window_label);
     out.put_u16_le(snapshot.panes.len() as u16);
+    let mut row_ids = std::collections::HashMap::<Bytes, u32>::new();
+    let mut row_count = 0u32;
     for pane in &snapshot.panes {
         put_string(&mut out, pane.id.as_str());
         out.put_u16_le(pane.rect.x);
@@ -51,8 +55,14 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
         out.put_u8(u8::from(pane.cursor_visible));
         out.put_u16_le(pane.rows.len() as u16);
         for row in &pane.rows {
-            out.put_u32_le(row.len() as u32);
-            out.extend_from_slice(row);
+            if let Some(index) = row_ids.get(row) {
+                out.put_u32_le(ROW_REFERENCE | index);
+            } else {
+                out.put_u32_le(row.len() as u32);
+                out.extend_from_slice(row);
+                row_ids.insert(row.clone(), row_count);
+                row_count += 1;
+            }
         }
     }
     out.freeze()
@@ -76,9 +86,16 @@ fn take_string(data: &mut &[u8]) -> Option<String> {
 }
 
 pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
-    if bytes.remaining() < 4 || &bytes[..4] != SNAPSHOT_MAGIC {
+    if bytes.remaining() < 4 {
         return None;
     }
+    let interned = if &bytes[..4] == SNAPSHOT_MAGIC {
+        false
+    } else if &bytes[..4] == SNAPSHOT_INTERNED_MAGIC {
+        true
+    } else {
+        return None;
+    };
     bytes.advance(4);
     if bytes.remaining() < 12 {
         return None;
@@ -93,6 +110,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     }
     let pane_count = usize::from(bytes.get_u16_le());
     let mut panes = Vec::with_capacity(pane_count);
+    let mut row_pool: Vec<Bytes> = Vec::new();
     for _ in 0..pane_count {
         let id = take_string(&mut bytes)?.parse().ok()?;
         if bytes.remaining() < 17 {
@@ -122,11 +140,21 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             if bytes.remaining() < 4 {
                 return None;
             }
-            let len = bytes.get_u32_le() as usize;
+            let len = bytes.get_u32_le();
+            if interned && len & ROW_REFERENCE != 0 {
+                let index = (len & !ROW_REFERENCE) as usize;
+                rows.push(row_pool.get(index)?.clone());
+                continue;
+            }
+            let len = len as usize;
             if bytes.remaining() < len {
                 return None;
             }
-            rows.push(bytes.copy_to_bytes(len));
+            let row = bytes.copy_to_bytes(len);
+            if interned {
+                row_pool.push(row.clone());
+            }
+            rows.push(row);
         }
         panes.push(SnapshotPane {
             id,
@@ -536,6 +564,74 @@ mod tests {
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+    }
+
+    #[test]
+    fn snapshot_encoding_interns_repeated_rows() {
+        let repeated = Bytes::from(vec![b'x'; 80]);
+        let pane = SnapshotPane {
+            id: PaneId::new(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 100,
+            },
+            focused: true,
+            status: PaneStatus::Running,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            rows: vec![repeated; 100],
+        };
+        let snapshot = Snapshot {
+            revision: 1,
+            cols: 80,
+            rows: 100,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![pane],
+        };
+        let encoded = encode_snapshot(&snapshot);
+        assert!(
+            encoded.len() < 600,
+            "interned snapshot was {} bytes",
+            encoded.len()
+        );
+        let decoded = decode_snapshot(&encoded).unwrap();
+        assert_eq!(decoded.panes[0].rows.len(), 100);
+        assert!(decoded.panes[0].rows.iter().all(|row| row.len() == 80));
+    }
+
+    #[test]
+    fn snapshot_decoder_accepts_uninterned_snapshots() {
+        let pane = SnapshotPane {
+            id: PaneId::new(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 1,
+            },
+            focused: true,
+            status: PaneStatus::Running,
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            rows: vec![Bytes::from_static(b"legacy")],
+        };
+        let snapshot = Snapshot {
+            revision: 1,
+            cols: 80,
+            rows: 1,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![pane],
+        };
+        let mut encoded = encode_snapshot(&snapshot).to_vec();
+        encoded[..4].copy_from_slice(SNAPSHOT_MAGIC);
+        let decoded = decode_snapshot(&encoded).unwrap();
+        assert_eq!(decoded.panes[0].rows[0].as_ref(), b"legacy");
     }
 
     #[test]
