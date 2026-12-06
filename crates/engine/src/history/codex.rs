@@ -1,7 +1,9 @@
 use super::{
-    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, OutputText, Source, lines,
-    parallel_filter_map, scan_header, tail_values, text_of, title_from, user_text,
+    AccountRef, Builder, FileFingerprint, Found, HeaderScanCache, MAX_OUTPUT, OutputText, Source,
+    StreamHistoryError, clip, lines, parallel_filter_map, scan_header, tail_values, text_of,
+    title_from, tool_kind, tool_title, user_text,
 };
+use hl_core::{AgentEvent, StopReason, ToolCall, ToolCallId, ToolContent, ToolStatus, ToolUpdate};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -208,47 +210,209 @@ pub(super) fn load_light(path: &Path) -> Result<Builder, String> {
     ))
 }
 
+trait ApplyRecord {
+    fn user(&mut self, text: &str) -> Result<(), StreamHistoryError>;
+    fn assistant(&mut self, text: &str) -> Result<(), StreamHistoryError>;
+    fn thought(&mut self, text: &str) -> Result<(), StreamHistoryError>;
+    fn tool(&mut self, id: &str, name: &str, input: &Value) -> Result<(), StreamHistoryError>;
+    fn output_clipped(&mut self, id: &str, output: String) -> Result<(), StreamHistoryError>;
+}
+
+impl ApplyRecord for Builder {
+    fn user(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        Builder::user(self, text);
+        Ok(())
+    }
+
+    fn assistant(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        Builder::assistant(self, text);
+        Ok(())
+    }
+
+    fn thought(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        Builder::thought(self, text);
+        Ok(())
+    }
+
+    fn tool(&mut self, id: &str, name: &str, input: &Value) -> Result<(), StreamHistoryError> {
+        Builder::tool(self, id, name, input);
+        Ok(())
+    }
+
+    fn output_clipped(&mut self, id: &str, output: String) -> Result<(), StreamHistoryError> {
+        Builder::output_clipped(self, id, output);
+        Ok(())
+    }
+}
+
+struct StreamingBuilder<F>
+where
+    F: FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+{
+    sink: F,
+    open_turn: bool,
+    last_text: bool,
+}
+
+impl<F> StreamingBuilder<F>
+where
+    F: FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+{
+    fn new(sink: F) -> Self {
+        Self {
+            sink,
+            open_turn: false,
+            last_text: false,
+        }
+    }
+
+    fn emit(&mut self, event: AgentEvent) -> Result<(), StreamHistoryError> {
+        self.last_text = matches!(event, AgentEvent::TextDelta(_));
+        (self.sink)(event)
+    }
+
+    fn finish(mut self) -> Result<(), StreamHistoryError> {
+        if self.open_turn {
+            self.emit(AgentEvent::TurnEnded(StopReason::EndTurn))?;
+        }
+        Ok(())
+    }
+}
+
+impl<F> ApplyRecord for StreamingBuilder<F>
+where
+    F: FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+{
+    fn user(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        let Some(text) = user_text(text) else {
+            return Ok(());
+        };
+        if self.open_turn {
+            self.emit(AgentEvent::TurnEnded(StopReason::EndTurn))?;
+        }
+        self.emit(AgentEvent::UserMessage(text))?;
+        self.open_turn = true;
+        Ok(())
+    }
+
+    fn assistant(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let text = if self.last_text {
+            format!("\n\n{text}")
+        } else {
+            text.to_owned()
+        };
+        self.emit(AgentEvent::TextDelta(text))
+    }
+
+    fn thought(&mut self, text: &str) -> Result<(), StreamHistoryError> {
+        let text = text.replace("**", "");
+        let text = text.trim();
+        if !text.is_empty() {
+            self.emit(AgentEvent::ThoughtDelta(clip(text, MAX_OUTPUT)))?;
+        }
+        Ok(())
+    }
+
+    fn tool(&mut self, id: &str, name: &str, input: &Value) -> Result<(), StreamHistoryError> {
+        self.emit(AgentEvent::ToolCall(ToolCall {
+            id: ToolCallId::new(id),
+            kind: tool_kind(name),
+            title: tool_title(name, input),
+            status: ToolStatus::Completed,
+            content: Vec::new(),
+        }))
+    }
+
+    fn output_clipped(&mut self, id: &str, output: String) -> Result<(), StreamHistoryError> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        self.emit(AgentEvent::ToolUpdate(ToolUpdate {
+            id: ToolCallId::new(id),
+            status: None,
+            title: None,
+            content: Some(vec![ToolContent::Text(output)]),
+        }))
+    }
+}
+
+fn apply_record(builder: &mut impl ApplyRecord, entry: Record) -> Result<(), StreamHistoryError> {
+    if entry.kind.as_deref() != Some("response_item") {
+        return Ok(());
+    }
+    let Some(item) = entry.payload else {
+        return Ok(());
+    };
+    let call = item.call_id.as_deref().unwrap_or_default();
+    match item.kind.as_deref().unwrap_or_default() {
+        "message" => match item.role.as_deref() {
+            Some("user") => {
+                let content = &item.content;
+                if user_text(&content.text).is_some() {
+                    builder.user(&content.text)?;
+                } else if content.attachment {
+                    builder.user("[attachment]")?;
+                }
+            }
+            Some("assistant") => builder.assistant(&item.content.text)?,
+            _ => {}
+        },
+        "reasoning" => builder.thought(&item.summary.text)?,
+        "function_call" => builder.tool(
+            call,
+            item.name.as_deref().unwrap_or("tool"),
+            &item.arguments,
+        )?,
+        "custom_tool_call" => {
+            builder.tool(call, item.name.as_deref().unwrap_or("tool"), &item.input)?
+        }
+        "local_shell_call" => builder.tool(call, "shell", &item.action)?,
+        "web_search_call" => builder.tool(call, "web search", &item.action)?,
+        "function_call_output" | "custom_tool_call_output" => {
+            builder.output_clipped(call, item.output.0)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(super) fn build(entries: impl IntoIterator<Item = Record>) -> Builder {
     let mut builder = Builder::default();
     for entry in entries {
-        if entry.kind.as_deref() != Some("response_item") {
-            continue;
-        }
-        let Some(item) = entry.payload else {
-            continue;
-        };
-        let call = item.call_id.as_deref().unwrap_or_default();
-        match item.kind.as_deref().unwrap_or_default() {
-            "message" => match item.role.as_deref() {
-                Some("user") => {
-                    let content = &item.content;
-                    if user_text(&content.text).is_some() {
-                        builder.user(&content.text);
-                    } else if content.attachment {
-                        builder.user("[attachment]");
-                    }
-                }
-                Some("assistant") => builder.assistant(&item.content.text),
-                _ => {}
-            },
-            "reasoning" => builder.thought(&item.summary.text),
-            "function_call" => builder.tool(
-                call,
-                item.name.as_deref().unwrap_or("tool"),
-                &item.arguments,
-            ),
-            "custom_tool_call" => {
-                builder.tool(call, item.name.as_deref().unwrap_or("tool"), &item.input)
-            }
-            "local_shell_call" => builder.tool(call, "shell", &item.action),
-            "web_search_call" => builder.tool(call, "web search", &item.action),
-            "function_call_output" | "custom_tool_call_output" => {
-                builder.output_clipped(call, item.output.0);
-            }
-            _ => {}
-        }
+        let _ = apply_record(&mut builder, entry);
     }
     builder
+}
+
+pub(super) fn stream_light_complete(
+    path: &Path,
+    sink: impl FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+) -> Result<(), StreamHistoryError> {
+    stream_build(
+        super::lines_transformed::<LightRecord>(
+            path,
+            &["\"response_item\""],
+            super::strip_light_outputs,
+        )
+        .map_err(StreamHistoryError::Message)?
+        .map(|record| record.0),
+        sink,
+    )
+}
+
+pub(super) fn stream_build(
+    entries: impl IntoIterator<Item = Record>,
+    sink: impl FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+) -> Result<(), StreamHistoryError> {
+    let mut builder = StreamingBuilder::new(sink);
+    for entry in entries {
+        apply_record(&mut builder, entry)?;
+    }
+    builder.finish()
 }
 
 #[derive(Default)]
@@ -846,4 +1010,36 @@ mod tests {
         assert_eq!(events[3], AgentEvent::TextDelta("Done.".into()));
         assert_eq!(events[5], AgentEvent::UserMessage("[attachment]".into()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn streamed_light_history_matches_buffered_events() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+            file.path(),
+            concat!(
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"question"}]}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"continued"}]}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call","call_id":"tool-1","name":"shell","arguments":"{\"command\":\"ls\"}"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"tool-1","output":"output"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+    let expected = load_light_complete(file.path()).unwrap().finish_unbounded();
+    let mut streamed = Vec::new();
+    stream_light_complete(file.path(), |event| {
+        streamed.push(event);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(streamed, expected);
 }

@@ -555,6 +555,43 @@ pub fn load_complete(source: &Source, tool_content: bool) -> Result<Vec<AgentEve
     Ok(builder.finish_unbounded())
 }
 
+#[derive(Debug)]
+pub enum StreamHistoryError {
+    Message(String),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for StreamHistoryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(message) => formatter.write_str(message),
+            Self::Io(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for StreamHistoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Message(_) => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+pub fn stream_complete_without_tool_outputs(
+    source: &Source,
+    sink: impl FnMut(AgentEvent) -> Result<(), StreamHistoryError>,
+) -> Result<bool, StreamHistoryError> {
+    match source {
+        Source::Codex(path) => {
+            codex::stream_light_complete(path, sink)?;
+            Ok(true)
+        }
+        Source::Claude(_) | Source::Devin { .. } => Ok(false),
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedEvents {
     len: u64,

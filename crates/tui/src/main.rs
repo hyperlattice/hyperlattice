@@ -7,6 +7,7 @@ use hl_core::{
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
+use hl_engine::history;
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
@@ -1076,6 +1077,24 @@ async fn run_cli(args: Args) -> Result<()> {
             let format = format.unwrap_or(export::ExportFormat::Markdown);
             let mut results = std::collections::HashMap::new();
             let mut queue = std::collections::VecDeque::new();
+            let stream_sources: std::collections::HashMap<SessionId, history::Source> =
+                if matches!(format, export::ExportFormat::Jsonl)
+                    && matches!(args.engine, EngineKind::Live)
+                {
+                    let stores = live::history_stores(paths.data.clone(), adopt_defaults);
+                    history::scan_cached(&stores, &paths.data.join("history-scan"))
+                        .into_iter()
+                        .filter(|found| matches!(found.source, history::Source::Codex(_)))
+                        .map(|found| (found.session_id(), found.source))
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                };
+            let (rendered_tx, rendered_rx) = std::sync::mpsc::channel::<(
+                SessionId,
+                Result<(std::path::PathBuf, usize), String>,
+            )>();
+            let mut rendered_pending = 0usize;
             let cached: Vec<_> = selected
                 .par_iter()
                 .map(|meta| {
@@ -1094,17 +1113,26 @@ async fn run_cli(args: Args) -> Result<()> {
                         results.insert(meta.id, (path, bytes));
                     }
                     Some(Err(error)) => return Err(error.into()),
-                    None => queue.push_back(meta),
+                    None => {
+                        if let Some(source) = stream_sources.get(&meta.id).cloned() {
+                            spawn_export_render(
+                                meta,
+                                ExportInput::Stream(source),
+                                paths.data.clone(),
+                                output_dir.clone(),
+                                format,
+                                rendered_tx.clone(),
+                            );
+                            rendered_pending += 1;
+                        } else {
+                            queue.push_back(meta);
+                        }
+                    }
                 }
             }
             // Export renderers do not display tool payload contents.
             let tool_content = false;
             let mut pending = std::collections::HashMap::new();
-            let (rendered_tx, rendered_rx) = std::sync::mpsc::channel::<(
-                SessionId,
-                Result<(std::path::PathBuf, usize), String>,
-            )>();
-            let mut rendered_pending = 0usize;
             let batch_len = jobs.max(1) * 2;
             let mut sessions = Vec::new();
             for _ in 0..batch_len {
@@ -1137,41 +1165,14 @@ async fn run_cli(args: Args) -> Result<()> {
                             results.insert(session, (path, bytes));
                             rendered_pending -= 1;
                         }
-                        let rendered_tx = rendered_tx.clone();
-                        let data = paths.data.clone();
-                        let output_dir = output_dir.clone();
-                        rayon::spawn(move || {
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let key = export_cache_key(&meta, format.name());
-                                    let path = output_dir.join(export::filename(
-                                        &meta.title,
-                                        session,
-                                        format,
-                                    ));
-                                    let file = std::fs::File::create(&path)
-                                        .map_err(|error| error.to_string())?;
-                                    let mut writer = std::io::BufWriter::new(file);
-                                    write_export_events(
-                                        events,
-                                        &meta.title,
-                                        Some(&meta.cwd),
-                                        format,
-                                        &mut writer,
-                                    )
-                                    .map_err(|error| error.to_string())?;
-                                    writer.flush().map_err(|error| error.to_string())?;
-                                    drop(writer);
-                                    write_export_cache_file(&data, &key, &path);
-                                    let bytes = std::fs::metadata(&path)
-                                        .map_err(|error| error.to_string())?
-                                        .len()
-                                        as usize;
-                                    Ok((path, bytes))
-                                }))
-                                .unwrap_or_else(|_| Err("export rendering panicked".into()));
-                            let _ = rendered_tx.send((session, result));
-                        });
+                        spawn_export_render(
+                            meta,
+                            ExportInput::Events(events),
+                            paths.data.clone(),
+                            output_dir.clone(),
+                            format,
+                            rendered_tx.clone(),
+                        );
                         rendered_pending += 1;
                         if pending.is_empty() && !queue.is_empty() {
                             let mut sessions = Vec::new();
@@ -1303,6 +1304,43 @@ async fn run_cli(args: Args) -> Result<()> {
                 result?;
                 let _ = engine.commands.send(EngineCommand::Shutdown);
                 println!("Exported {} to {}", meta.title, output.display());
+                return Ok(());
+            }
+            let stream_source = if matches!(format, export::ExportFormat::Jsonl)
+                && matches!(args.engine, EngineKind::Live)
+            {
+                find_history_source(&paths, adopt_defaults, meta.id)
+                    .filter(|source| matches!(source, history::Source::Codex(_)))
+            } else {
+                None
+            };
+            if let Some(source) = stream_source {
+                let _ = engine.commands.send(EngineCommand::Shutdown);
+                if to_stdout {
+                    let cache_dir = paths.data.join("export-cache");
+                    std::fs::create_dir_all(&cache_dir)?;
+                    let mut temporary = tempfile::NamedTempFile::new_in(&cache_dir)?;
+                    let stdout = stdout();
+                    let mut out = stdout.lock();
+                    {
+                        let mut tee = TeeWriter {
+                            left: &mut out,
+                            right: temporary.as_file_mut(),
+                        };
+                        stream_jsonl_history(&source, &meta.title, Some(&meta.cwd), &mut tee)?;
+                        tee.flush()?;
+                    }
+                    temporary.persist(export_cache_path(&paths.data, &key))?;
+                } else {
+                    let file = std::fs::File::create(&output)?;
+                    let mut writer = std::io::BufWriter::new(file);
+                    stream_jsonl_history(&source, &meta.title, Some(&meta.cwd), &mut writer)?;
+                    writer.flush()?;
+                    drop(writer);
+                    write_export_cache_file(&paths.data, &key, &output);
+                    println!("Exported {} to {}", meta.title, output.display());
+                }
+                prune_cache_files(&paths.data.join("export-cache"), 256);
                 return Ok(());
             }
             engine.commands.send(EngineCommand::LoadHistoryUncached {
@@ -1624,6 +1662,76 @@ fn export_cache_key(meta: &SessionMeta, format: &str) -> String {
 
 fn export_cache_path(data: &Path, key: &str) -> PathBuf {
     data.join("export-cache").join(key)
+}
+
+fn find_history_source(paths: &Paths, adopt: bool, session: SessionId) -> Option<history::Source> {
+    let stores = live::history_stores(paths.data.clone(), adopt);
+    history::scan_cached(&stores, &paths.data.join("history-scan"))
+        .into_iter()
+        .find(|found| found.session_id() == session)
+        .map(|found| found.source)
+}
+
+type ExportRenderSender = std::sync::mpsc::Sender<(SessionId, Result<(PathBuf, usize), String>)>;
+
+enum ExportInput {
+    Events(Vec<hl_core::AgentEvent>),
+    Stream(history::Source),
+}
+
+fn spawn_export_render(
+    meta: SessionMeta,
+    input: ExportInput,
+    data: PathBuf,
+    output_dir: PathBuf,
+    format: export::ExportFormat,
+    rendered_tx: ExportRenderSender,
+) {
+    rayon::spawn(move || {
+        let session = meta.id;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let key = export_cache_key(&meta, format.name());
+            let path = output_dir.join(export::filename(&meta.title, session, format));
+            let file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+            let mut writer = std::io::BufWriter::new(file);
+            match input {
+                ExportInput::Events(events) => {
+                    write_export_events(events, &meta.title, Some(&meta.cwd), format, &mut writer)
+                        .map_err(|error| error.to_string())?
+                }
+                ExportInput::Stream(source) => {
+                    stream_jsonl_history(&source, &meta.title, Some(&meta.cwd), &mut writer)
+                        .map_err(|error| error.to_string())?
+                }
+            }
+            writer.flush().map_err(|error| error.to_string())?;
+            drop(writer);
+            write_export_cache_file(&data, &key, &path);
+            let bytes = std::fs::metadata(&path)
+                .map_err(|error| error.to_string())?
+                .len() as usize;
+            Ok((path, bytes))
+        }))
+        .unwrap_or_else(|_| Err("export rendering panicked".into()));
+        let _ = rendered_tx.send((session, result));
+    });
+}
+
+fn stream_jsonl_history<W: Write>(
+    source: &history::Source,
+    title: &str,
+    cwd: Option<&Path>,
+    out: W,
+) -> Result<()> {
+    let mut writer = export::JsonlExportWriter::new(out, title, cwd)?;
+    let streamed = history::stream_complete_without_tool_outputs(source, |event| {
+        writer.event(event).map_err(history::StreamHistoryError::Io)
+    })?;
+    if !streamed {
+        bail!("history source does not support streaming export");
+    }
+    writer.finish()?;
+    Ok(())
 }
 
 struct TeeWriter<'a> {

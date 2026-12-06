@@ -132,7 +132,7 @@ impl TextRole {
     }
 }
 
-struct JsonlExportWriter<W: Write> {
+pub struct JsonlExportWriter<W: Write> {
     out: W,
     open_text: Option<TextRole>,
     tools: HashSet<hl_core::ToolCallId>,
@@ -173,7 +173,7 @@ fn write_json_value<W: Write, T: serde::Serialize>(out: &mut W, value: &T) -> st
 }
 
 impl<W: Write> JsonlExportWriter<W> {
-    fn new(out: W, title: &str, cwd: Option<&Path>) -> std::io::Result<Self> {
+    pub fn new(out: W, title: &str, cwd: Option<&Path>) -> std::io::Result<Self> {
         let mut writer = Self {
             out,
             open_text: None,
@@ -269,7 +269,7 @@ impl<W: Write> JsonlExportWriter<W> {
         Ok(())
     }
 
-    fn event(&mut self, event: AgentEvent) -> std::io::Result<()> {
+    pub fn event(&mut self, event: AgentEvent) -> std::io::Result<()> {
         match event {
             AgentEvent::UserMessage(text) => {
                 self.plan_in_turn = false;
@@ -323,7 +323,7 @@ impl<W: Write> JsonlExportWriter<W> {
         }
     }
 
-    fn finish(mut self) -> std::io::Result<()> {
+    pub fn finish(mut self) -> std::io::Result<()> {
         self.finish_text()?;
         self.out.flush()
     }

@@ -574,6 +574,78 @@ async fn run(
     }
 }
 
+pub fn history_stores(data: PathBuf, adopt: bool) -> Stores {
+    let profiles = accounts::Profiles::load(data, adopt);
+    stores_for_profiles(&profiles, None)
+}
+
+fn stores_for_profiles(profiles: &accounts::Profiles, account: Option<AccountId>) -> Stores {
+    let wanted = |candidate: AccountId| account.is_none_or(|id| id == candidate);
+    let mut codex: Vec<(AccountRef, PathBuf)> = Vec::new();
+    let mut claude: Vec<(AccountRef, PathBuf)> = Vec::new();
+    for record in profiles.accounts() {
+        if !wanted(record.id) {
+            continue;
+        }
+        match record.provider {
+            ProviderId::Codex => {
+                if let Some(home) = profiles.codex_store(record.id)
+                    && !codex.iter().any(|(_, known)| same_dir(known, &home))
+                {
+                    codex.push((
+                        AccountRef {
+                            id: record.id,
+                            provider: record.provider,
+                            slug: record.slug.clone(),
+                        },
+                        home,
+                    ));
+                }
+            }
+            ProviderId::Claude => {
+                if let Some(home) = profiles.claude_store(record.id)
+                    && home.join("projects").is_dir()
+                    && !claude.iter().any(|(_, known)| same_dir(known, &home))
+                {
+                    claude.push((
+                        AccountRef {
+                            id: record.id,
+                            provider: record.provider,
+                            slug: record.slug.clone(),
+                        },
+                        home,
+                    ));
+                }
+            }
+            ProviderId::Devin => {}
+        }
+    }
+    let devin_wanted = account
+        .and_then(|id| profiles.get(id).map(|record| record.provider))
+        .is_none_or(|provider| provider == ProviderId::Devin);
+    let devin = if profiles.adopt && devin_wanted {
+        Stores::default_devin_db().and_then(|db| {
+            profiles.get(AccountSlot::DevinMain.id()).map(|record| {
+                (
+                    AccountRef {
+                        id: record.id,
+                        provider: record.provider,
+                        slug: record.slug.clone(),
+                    },
+                    db,
+                )
+            })
+        })
+    } else {
+        None
+    };
+    Stores {
+        codex,
+        claude,
+        devin,
+    }
+}
+
 impl Live {
     fn emit(&self, event: EngineEvent) {
         let _ = self.events.send(event);
@@ -606,62 +678,7 @@ impl Live {
     }
 
     fn stores(&self, account: Option<AccountId>) -> Stores {
-        let wanted = |candidate: AccountId| account.is_none_or(|id| id == candidate);
-        let mut codex: Vec<(AccountRef, PathBuf)> = Vec::new();
-        let mut claude: Vec<(AccountRef, PathBuf)> = Vec::new();
-        for record in self.profiles.accounts() {
-            if !wanted(record.id) {
-                continue;
-            }
-            match record.provider {
-                ProviderId::Codex => {
-                    if let Some(home) = self.profiles.codex_store(record.id)
-                        && !codex.iter().any(|(_, known)| same_dir(known, &home))
-                    {
-                        codex.push((
-                            AccountRef {
-                                id: record.id,
-                                provider: record.provider,
-                                slug: record.slug.clone(),
-                            },
-                            home,
-                        ));
-                    }
-                }
-                ProviderId::Claude => {
-                    if let Some(home) = self.profiles.claude_store(record.id)
-                        && home.join("projects").is_dir()
-                        && !claude.iter().any(|(_, known)| same_dir(known, &home))
-                    {
-                        claude.push((
-                            AccountRef {
-                                id: record.id,
-                                provider: record.provider,
-                                slug: record.slug.clone(),
-                            },
-                            home,
-                        ));
-                    }
-                }
-                ProviderId::Devin => {}
-            }
-        }
-        let devin_wanted = account
-            .and_then(|id| self.provider_of(id))
-            .is_none_or(|provider| provider == ProviderId::Devin);
-        let devin = if self.profiles.adopt && devin_wanted {
-            Stores::default_devin_db().and_then(|db| {
-                self.account_ref(AccountSlot::DevinMain.id())
-                    .map(|account_ref| (account_ref, db))
-            })
-        } else {
-            None
-        };
-        Stores {
-            codex,
-            claude,
-            devin,
-        }
+        stores_for_profiles(&self.profiles, account)
     }
 
     fn project_for(&mut self, dir: &Path) -> ProjectId {
