@@ -699,7 +699,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 sessions.retain(|session| session.updated_at >= since);
             }
             if let Some(before) = before {
-                sessions.retain(|session| session.updated_at <= before);
+                sessions.retain(|session| session.updated_at < before);
             }
             if !tag_filters.is_empty() {
                 sessions.retain(|session| {
@@ -1359,7 +1359,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 selected.retain(|session| session.updated_at >= since);
             }
             if let Some(before) = before {
-                selected.retain(|session| session.updated_at <= before);
+                selected.retain(|session| session.updated_at < before);
             }
             if let Some(limit) = limit {
                 selected.truncate(limit);

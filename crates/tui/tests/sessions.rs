@@ -187,6 +187,39 @@ fn sessions_filters_by_recency_and_limit() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["title"], "refactor-db");
 
+    let output = sessions(dir.path(), &["--json", "--project", "api"]);
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let cutoff = rows
+        .iter()
+        .find(|row| row["title"] == "refactor-db")
+        .unwrap()["updated_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let output = sessions(dir.path(), &["--json", "--before", &cutoff]);
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter().all(|row| row["title"] != "refactor-db"),
+        "{rows:?}"
+    );
+    let output = sessions(dir.path(), &["--json", "--since", &cutoff]);
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter().any(|row| row["title"] == "refactor-db"),
+        "{rows:?}"
+    );
     let output = sessions(dir.path(), &["--since", "30m", "--before", "2h"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(
