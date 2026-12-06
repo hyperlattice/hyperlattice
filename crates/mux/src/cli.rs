@@ -799,13 +799,25 @@ fn key_bytes(key: &str) -> Option<Vec<u8>> {
             }
         }
         "enter" | "return" => vec![b'\r'],
+        "tab" if shift => b"\x1b[Z".to_vec(),
         "tab" => vec![b'\t'],
         "escape" | "esc" => vec![0x1b],
         "backspace" => vec![0x7f],
+        "space" if ctrl => vec![0],
         "space" => vec![b' '],
         _ if rest.len() == 1 => {
             if ctrl && rest.as_bytes()[0].is_ascii_lowercase() {
                 vec![rest.as_bytes()[0] - b'a' + 1]
+            } else if ctrl {
+                match rest.as_bytes()[0] {
+                    b'@' => vec![0],
+                    b'[' => vec![0x1b],
+                    b'\\' => vec![0x1c],
+                    b']' => vec![0x1d],
+                    b'^' => vec![0x1e],
+                    b'_' => vec![0x1f],
+                    _ => rest.as_bytes().to_vec(),
+                }
             } else if shift && rest.as_bytes()[0].is_ascii_lowercase() {
                 rest.to_ascii_uppercase().into_bytes()
             } else {
@@ -1069,6 +1081,9 @@ mod tests {
         assert_eq!(key_bytes("ctrl+alt+delete").unwrap(), b"\x1b[3;7~");
         assert_eq!(key_bytes("alt+x").unwrap(), b"\x1bx");
         assert_eq!(key_bytes("ctrl+a").unwrap(), vec![1]);
+        assert_eq!(key_bytes("shift+tab").unwrap(), b"\x1b[Z");
+        assert_eq!(key_bytes("ctrl+space").unwrap(), vec![0]);
+        assert_eq!(key_bytes("ctrl+[").unwrap(), vec![0x1b]);
         assert_eq!(key_bytes("left").unwrap(), b"\x1b[D");
     }
 }
