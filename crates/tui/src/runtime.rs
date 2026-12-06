@@ -509,7 +509,7 @@ async fn event_loop(
                         keymap,
                         theme: theme.for_terminal(color_depth),
                         themes,
-                        prefs,
+                        prefs: Box::new(prefs),
                     });
                     keymap_warnings
                         .into_iter()

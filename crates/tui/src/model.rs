@@ -81,6 +81,7 @@ pub struct Model {
     pub configs: HashMap<SessionId, SessionConfig>,
     pub goals: HashMap<SessionId, SessionGoal>,
     pub tags: HashMap<SessionId, Vec<String>>,
+    pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
@@ -155,6 +156,7 @@ impl Model {
             configs: HashMap::new(),
             goals: HashMap::new(),
             tags: HashMap::new(),
+            notes: HashMap::new(),
             transcripts: HashMap::new(),
             prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
@@ -249,6 +251,7 @@ impl Model {
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
                 self.tags.remove(&session);
+                self.notes.remove(&session);
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
@@ -283,6 +286,9 @@ impl Model {
                 upsert(&mut self.sessions, new, |s| s.id);
                 if let Some(tags) = self.tags.remove(&old) {
                     self.tags.entry(id).or_insert(tags);
+                }
+                if let Some(note) = self.notes.remove(&old) {
+                    self.notes.entry(id).or_insert(note);
                 }
                 self.session_order_revision += 1;
                 if self.active == Some(old) {
@@ -581,6 +587,46 @@ impl Model {
             }
         }
         self.session_order_revision += 1;
+    }
+
+    pub fn session_note(&self, session: SessionId) -> Option<&str> {
+        self.notes.get(&session).map(String::as_str)
+    }
+
+    pub fn set_session_note(&mut self, session: SessionId, note: &str) -> bool {
+        let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            let changed = self.notes.remove(&session).is_some();
+            if changed {
+                self.session_order_revision += 1;
+            }
+            return changed;
+        }
+        if self.session_note(session) == Some(normalized.as_str()) {
+            return false;
+        }
+        self.notes.insert(session, normalized);
+        self.session_order_revision += 1;
+        true
+    }
+
+    pub fn apply_note_prefs(&mut self, prefs: &Prefs) {
+        self.notes.clear();
+        for (&session, note) in &prefs.session_notes {
+            let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !normalized.is_empty() {
+                self.notes.insert(session, normalized);
+            }
+        }
+        self.session_order_revision += 1;
+    }
+
+    pub fn write_note_prefs(&self, prefs: &mut Prefs) {
+        prefs.session_notes = self
+            .notes
+            .iter()
+            .map(|(&session, note)| (session, note.clone()))
+            .collect();
     }
 
     pub fn write_tag_prefs(&self, prefs: &mut Prefs) {
@@ -1193,5 +1239,42 @@ mod tests {
         assert_eq!(model.session_tags(replaced.id), &["urgent"]);
         model.apply(EngineEvent::SessionRemoved(replaced.id));
         assert!(model.session_tags(replaced.id).is_empty());
+    }
+
+    #[test]
+    fn session_notes_normalize_migrate_and_round_trip_through_prefs() {
+        let proj = project(1, "app");
+        let first = session(10, proj.id, 5, false);
+        let replaced = session(12, proj.id, 1, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::SessionUpserted(first.clone()));
+
+        assert!(model.set_session_note(first.id, "  investigate\n billing   regression  "));
+        assert_eq!(
+            model.session_note(first.id),
+            Some("investigate billing regression")
+        );
+        assert!(!model.set_session_note(first.id, "investigate billing regression"));
+
+        let mut prefs = Prefs::default();
+        model.write_note_prefs(&mut prefs);
+        let mut reloaded = Model::new(Utc::now());
+        reloaded.apply_note_prefs(&prefs);
+        assert_eq!(
+            reloaded.session_note(first.id),
+            Some("investigate billing regression")
+        );
+
+        model.apply(EngineEvent::SessionReplaced {
+            old: first.id,
+            new: replaced.clone(),
+        });
+        assert!(model.session_note(first.id).is_none());
+        assert_eq!(
+            model.session_note(replaced.id),
+            Some("investigate billing regression")
+        );
+        assert!(model.set_session_note(replaced.id, ""));
+        assert!(model.session_note(replaced.id).is_none());
     }
 }

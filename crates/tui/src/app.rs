@@ -119,7 +119,7 @@ pub enum Action {
         keymap: Keymap,
         theme: Theme,
         themes: Vec<String>,
-        prefs: Prefs,
+        prefs: Box<Prefs>,
     },
     SessionImported {
         title: String,
@@ -359,6 +359,7 @@ impl AppState {
         palette::apply_prefs(&mut palette, &options.prefs);
         let mut model = Model::new(options.now);
         model.apply_tag_prefs(&options.prefs);
+        model.apply_note_prefs(&options.prefs);
         let chat_open = options.prefs.chat_open;
         let mut state = Self {
             model,
@@ -425,6 +426,7 @@ impl AppState {
         terminal::write_prefs(&self.terminal, &mut prefs);
         palette::write_prefs(&self.palette, &mut prefs);
         self.model.write_tag_prefs(&mut prefs);
+        self.model.write_note_prefs(&mut prefs);
         prefs
     }
 
@@ -669,6 +671,7 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
         ("session.tag", "Session: add or remove tag"),
+        ("session.note", "Session: view, set, or clear note"),
         ("session.untag", "Session: remove tag"),
         ("session.name", "Session: view or set session display name"),
         ("session.archive", "Session: archive"),
@@ -1126,6 +1129,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             terminal::apply_prefs(&mut state.terminal, &prefs);
             palette::apply_prefs(&mut state.palette, &prefs);
             state.model.apply_tag_prefs(&prefs);
+            state.model.apply_note_prefs(&prefs);
             state.chat_open = prefs.chat_open;
             state.auto_verify = prefs.auto_verify;
             vec![notice(
@@ -1433,13 +1437,17 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         }
         EngineEvent::SessionRemoved(session) => {
             state.context_alerts.remove(session);
-            if !state.model.session_tags(*session).is_empty() {
+            if !state.model.session_tags(*session).is_empty()
+                || state.model.session_note(*session).is_some()
+            {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
             follow_ups.push(Action::Composer(composer::Msg::SessionRemoved(*session)));
         }
         EngineEvent::SessionReplaced { old, .. } => {
-            if !state.model.session_tags(*old).is_empty() {
+            if !state.model.session_tags(*old).is_empty()
+                || state.model.session_note(*old).is_some()
+            {
                 follow_ups.push(Action::Effect(Effect::SavePrefs));
             }
         }
@@ -2018,11 +2026,19 @@ fn resume_picker_items(state: &AppState) -> Arc<[picker::Item]> {
                 .model
                 .project(session.project)
                 .map(|project| project.name.as_str());
-            let detail = match (project, tags.is_empty()) {
-                (Some(name), true) => name.to_owned(),
-                (Some(name), false) => format!("{name}  {}", crate::model::format_tags(tags)),
-                (None, true) => String::new(),
-                (None, false) => crate::model::format_tags(tags),
+            let note = state.model.session_note(session.id);
+            let meta = match tags.is_empty() {
+                true => note.map(str::to_owned),
+                false => Some(match note {
+                    Some(note) => format!("{}  ·  {note}", crate::model::format_tags(tags)),
+                    None => crate::model::format_tags(tags),
+                }),
+            };
+            let detail = match (project, meta) {
+                (Some(name), Some(meta)) => format!("{name}  {meta}"),
+                (Some(name), None) => name.to_owned(),
+                (None, Some(meta)) => meta,
+                (None, None) => String::new(),
             };
             if detail.is_empty() {
                 item
@@ -2854,6 +2870,24 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 })]
             }),
         },
+        "session.note" => match &command.arg {
+            Some(arg) if arg.parse::<SessionId>().is_err() => {
+                command_session(state, &command).map(|session| apply_note_input(state, session, arg))
+            }
+            _ => target_session(state, &command).map(|session| {
+                vec![Action::OpenPicker(picker::Spec {
+                    title: "Session note (empty clears)".into(),
+                    kind: picker::Kind::Input {
+                        initial: state
+                            .model
+                            .session_note(session)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    },
+                    purpose: Purpose::SessionNote(session),
+                })]
+            }),
+        },
         "session.archive" => target_session(state, &command)
             .map(|session| vec![engine(EngineCommand::ArchiveSession { session })]),
         "session.unarchive" => match &command.arg {
@@ -3461,6 +3495,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             state.compare = None;
             Vec::new()
         }
+        Purpose::SessionNote(session) => apply_note_input(state, session, &value),
         Purpose::TagSession(session) => {
             if value == "__new__" {
                 vec![Action::OpenPicker(picker::Spec {
@@ -3711,6 +3746,19 @@ fn open_tag_picker(state: &AppState, session: SessionId) -> Vec<Action> {
         },
         purpose: Purpose::TagSession(session),
     })]
+}
+
+fn apply_note_input(state: &mut AppState, session: SessionId, raw: &str) -> Vec<Action> {
+    if state.model.set_session_note(session, raw) {
+        let message = if state.model.session_note(session).is_some() {
+            notice(NoticeLevel::Success, "Session note saved.")
+        } else {
+            notice(NoticeLevel::Info, "Session note cleared.")
+        };
+        vec![Action::Effect(Effect::SavePrefs), message]
+    } else {
+        Vec::new()
+    }
 }
 
 fn apply_tag_input(
@@ -6105,6 +6153,57 @@ mod tests {
     }
 
     #[test]
+    fn session_notes_persist_render_and_filter_resume_picker() {
+        let mut state = booted(140, 32);
+        let active = state.model.active.unwrap();
+        let other = state
+            .model
+            .sessions()
+            .find(|session| session.title == "pricing-table")
+            .unwrap()
+            .id;
+
+        type_text(&mut state, "/note investigate billing regression");
+        let effects = press(&mut state, "enter");
+        assert_eq!(effects, vec![Effect::SavePrefs]);
+        assert_eq!(
+            state.prefs().session_notes.get(&active).map(String::as_str),
+            Some("investigate billing regression")
+        );
+
+        let header = render(&state).lines().next().unwrap().to_owned();
+        assert!(
+            header.contains("investigate billing regression"),
+            "{header}"
+        );
+
+        let saved_prefs = state.prefs();
+        let reloaded = crate::testing::booted_with_prefs(140, 32, saved_prefs);
+        assert_eq!(
+            reloaded.model.session_note(active),
+            Some("investigate billing regression")
+        );
+
+        update(
+            &mut state,
+            Action::Command(
+                Command::with_arg("session.note", "pricing blocker").for_session(other),
+            ),
+        );
+        type_text(&mut state, "/resume");
+        press(&mut state, "enter");
+        type_text(&mut state, "pricing blocker");
+        let picker_screen = render(&state);
+        assert!(picker_screen.contains("pricing-table"), "{picker_screen}");
+        assert!(picker_screen.contains("pricing blocker"), "{picker_screen}");
+
+        press(&mut state, "esc");
+        type_text(&mut state, "/note");
+        press(&mut state, "enter");
+        assert!(render(&state).contains("investigate billing regression"));
+    }
+
+    #[test]
     fn tag_picker_adds_and_removes_tags_interactively() {
         let mut state = booted(120, 30);
         let active = state.model.active.unwrap();
@@ -6170,7 +6269,7 @@ mod tests {
         let reload = Action::ConfigReloaded {
             theme: state.theme.clone(),
             keymap: state.keymap.clone(),
-            prefs: saved,
+            prefs: Box::new(saved),
             themes: state.themes.clone(),
         };
         update(&mut state, reload);

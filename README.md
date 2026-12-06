@@ -152,6 +152,7 @@ The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates 
 | `Ctrl+C` | Close a menu, interrupt a turn, or clear an idle draft |
 | `Ctrl+D` or `Ctrl+Q` | Exit from an empty, idle prompt with `Ctrl+D`. Exit from any pane with `Ctrl+Q`. |
 | `/` | List commands such as `/new`, `/resume`, `/model`, and `/permissions` |
+| `/note [text]` | Attach a searchable note to the current session; submit an empty note to clear it |
 | `Alt+P` and `Shift+Tab` | Open the model or permission picker |
 | `Ctrl+P` or `Ctrl+Shift+P` | Search commands, projects, sessions, and settings. Use `Ctrl+Shift+P` when the shell has focus. |
 | `Ctrl+B` or `«` | Hide the session sidebar. `Ctrl+B` or `≡` shows it again |

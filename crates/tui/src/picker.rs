@@ -77,6 +77,7 @@ pub enum Purpose {
     Compare,
     RenameSession(SessionId),
     TagSession(SessionId),
+    SessionNote(SessionId),
     AddTagInput(SessionId),
     UntagSession(SessionId),
     FilterTag,
