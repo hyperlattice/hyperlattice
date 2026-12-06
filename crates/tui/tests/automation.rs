@@ -469,6 +469,71 @@ command = "printf '{{target}}' > variable-output.txt"
 }
 
 #[test]
+fn steps_can_use_prior_step_output_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("outputs.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "outputs"
+[[step]]
+name = "produce"
+command = "printf token"
+[[step]]
+name = "consume"
+command = "test '{{steps.produce.stdout_tail}}' = token && printf consumed > consumed.txt"
+[[step]]
+name = "fail"
+command = "printf broken >&2; exit 3"
+[[step]]
+name = "recover"
+command = "test '{{steps.fail.stderr_tail}}' = broken && test '{{steps.fail.exit_code}}' = 3 && printf recovered > recovered.txt"
+when = "failure"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("consumed.txt")).unwrap(),
+        "consumed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("recovered.txt")).unwrap(),
+        "recovered"
+    );
+
+    let plan = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--dry-run", "--json"],
+    );
+    assert_eq!(plan.status.code(), Some(0));
+    let stdout = String::from_utf8(plan.stdout).unwrap();
+    assert!(stdout.contains("{{steps.produce.stdout_tail}}"), "{stdout}");
+
+    let reserved = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--var",
+            "steps.produce.stdout_tail=wrong",
+        ],
+    );
+    assert_eq!(reserved.status.code(), Some(1));
+    assert!(
+        String::from_utf8(reserved.stderr)
+            .unwrap()
+            .contains("steps. are reserved")
+    );
+}
+
+#[test]
 fn serve_once_runs_scheduled_automations_and_exits() {
     let dir = tempfile::tempdir().unwrap();
     let installed = dir.path().join("config/automations");

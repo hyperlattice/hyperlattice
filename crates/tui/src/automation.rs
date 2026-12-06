@@ -225,10 +225,21 @@ pub fn parse_variable(value: &str) -> Result<(String, String)> {
     {
         bail!("invalid automation variable name {name}");
     }
+    if name.starts_with("steps.") {
+        bail!("automation variable names starting with steps. are reserved");
+    }
     Ok((name.to_owned(), text.to_owned()))
 }
 
 fn render_text(text: &str, variables: &[(String, String)]) -> Result<String> {
+    render_text_inner(text, variables, false)
+}
+
+fn render_text_inner(
+    text: &str,
+    variables: &[(String, String)],
+    allow_step_refs: bool,
+) -> Result<String> {
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
     while let Some(relative) = text[copied..].find("{{") {
@@ -250,6 +261,11 @@ fn render_text(text: &str, variables: &[(String, String)]) -> Result<String> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
         if valid {
             let Some((_, value)) = variables.iter().find(|(key, _)| key == name) else {
+                if allow_step_refs && name.starts_with("steps.") {
+                    output.push_str(&text[start..end + 2]);
+                    copied = end + 2;
+                    continue;
+                }
                 bail!("missing automation variable {name}");
             };
             output.push_str(value);
@@ -265,6 +281,16 @@ fn render_text(text: &str, variables: &[(String, String)]) -> Result<String> {
 fn render_optional(value: &mut Option<String>, variables: &[(String, String)]) -> Result<()> {
     if let Some(text) = value {
         *text = render_text(text, variables)?;
+    }
+    Ok(())
+}
+
+fn render_optional_deferred(
+    value: &mut Option<String>,
+    variables: &[(String, String)],
+) -> Result<()> {
+    if let Some(text) = value {
+        *text = render_text_inner(text, variables, true)?;
     }
     Ok(())
 }
@@ -288,8 +314,8 @@ pub fn render_variables(
     render_optional(&mut automation.defaults.effort, variables)?;
     render_optional(&mut automation.defaults.permission, variables)?;
     for step in &mut automation.steps {
-        render_optional(&mut step.command, variables)?;
-        render_optional(&mut step.prompt, variables)?;
+        render_optional_deferred(&mut step.command, variables)?;
+        render_optional_deferred(&mut step.prompt, variables)?;
         render_path(&mut step.cwd, variables)?;
         render_optional(&mut step.account, variables)?;
         render_optional(&mut step.model, variables)?;
@@ -596,6 +622,67 @@ async fn execute_step(
     result
 }
 
+fn step_output_variables(results: &[StepResult]) -> Vec<(String, String)> {
+    let mut variables = Vec::new();
+    for result in results {
+        let prefix = format!("steps.{}", result.name);
+        variables.push((
+            format!("{prefix}.status"),
+            match result.status {
+                StepStatus::Success => "success",
+                StepStatus::Failed => "failed",
+                StepStatus::Skipped => "skipped",
+            }
+            .to_owned(),
+        ));
+        variables.push((
+            format!("{prefix}.exit_code"),
+            result
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_default(),
+        ));
+        variables.push((format!("{prefix}.stdout_tail"), result.stdout_tail.clone()));
+        variables.push((format!("{prefix}.stderr_tail"), result.stderr_tail.clone()));
+        variables.push((
+            format!("{prefix}.response"),
+            result.response.clone().unwrap_or_default(),
+        ));
+        variables.push((
+            format!("{prefix}.session"),
+            result.session.clone().unwrap_or_default(),
+        ));
+        variables.push((
+            format!("{prefix}.error"),
+            result.error.clone().unwrap_or_default(),
+        ));
+    }
+    variables
+}
+
+fn render_runtime_step(step: &Step, variables: &[(String, String)]) -> Result<Step> {
+    let mut step = step.clone();
+    render_optional(&mut step.command, variables)?;
+    render_optional(&mut step.prompt, variables)?;
+    Ok(step)
+}
+
+fn configuration_error_step(step: &Step, error: eyre::Report) -> StepResult {
+    StepResult {
+        name: step.name.clone(),
+        kind: step_kind(step),
+        status: StepStatus::Failed,
+        exit_code: None,
+        duration_ms: 0,
+        attempts: 0,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        response: None,
+        session: None,
+        error: Some(error.to_string()),
+    }
+}
+
 fn skipped_step(step: &Step) -> StepResult {
     StepResult {
         name: step.name.clone(),
@@ -699,7 +786,12 @@ pub async fn run_file_with_variables(
         } else {
             println!("run\t{}", step.name);
         }
-        let result = execute_step(runner, step, base, &automation.defaults, env).await;
+        let mut runtime_variables = variables.to_vec();
+        runtime_variables.extend(step_output_variables(&results));
+        let result = match render_runtime_step(step, &runtime_variables) {
+            Ok(rendered) => execute_step(runner, &rendered, base, &automation.defaults, env).await,
+            Err(error) => configuration_error_step(step, error),
+        };
         if result.status == StepStatus::Failed {
             failed_before = true;
         }
