@@ -516,16 +516,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             println!("uploaded {offset} bytes to {remote}");
         }
         MuxCommand::Download { remote, local } => {
-            let mut file = local
-                .as_ref()
-                .map(std::fs::File::create)
-                .transpose()
-                .map_err(|error| {
-                    eyre!(
-                        "could not create {}: {error}",
-                        local.as_ref().unwrap().display()
-                    )
-                })?;
+            let mut file = None;
             let mut stdout = std::io::stdout();
             let mut offset = 0_u64;
             loop {
@@ -540,8 +531,13 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     bail!("unexpected mux response");
                 };
                 let bytes = base64::engine::general_purpose::STANDARD.decode(&chunk.data_base64)?;
-                if let Some(file) = file.as_mut() {
-                    file.write_all(&bytes)?;
+                if let Some(local) = local.as_ref() {
+                    if file.is_none() {
+                        file = Some(std::fs::File::create(local).map_err(|error| {
+                            eyre!("could not create {}: {error}", local.display())
+                        })?);
+                    }
+                    file.as_mut().unwrap().write_all(&bytes)?;
                 } else {
                     stdout.write_all(&bytes)?;
                     stdout.flush()?;
