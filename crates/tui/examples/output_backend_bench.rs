@@ -5,6 +5,20 @@ use ratatui::style::{Color, Modifier, Style};
 use std::hint::black_box;
 use std::time::Instant;
 
+#[derive(Clone, Default)]
+struct SharedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn main() {
     let width: u16 = std::env::args()
         .nth(1)
@@ -37,7 +51,12 @@ fn main() {
         rows.push(row);
     }
 
-    let mut crossterm = CrosstermBackend::new(Vec::new());
+    let crossterm_writer = SharedWriter::default();
+    let mut crossterm = CrosstermBackend::new(crossterm_writer.clone());
+    crossterm
+        .draw(rows.iter().flatten().map(|(x, y, cell)| (*x, *y, cell)))
+        .unwrap();
+    let crossterm_bytes = crossterm_writer.0.lock().unwrap().len();
     let started = Instant::now();
     for _ in 0..frames {
         crossterm
@@ -46,7 +65,12 @@ fn main() {
     }
     let crossterm_elapsed = started.elapsed();
 
-    let mut batch = BatchBackend::new(Vec::new());
+    let batch_writer = SharedWriter::default();
+    let mut batch = BatchBackend::new(batch_writer.clone());
+    batch
+        .draw(rows.iter().flatten().map(|(x, y, cell)| (*x, *y, cell)))
+        .unwrap();
+    let batch_bytes = batch_writer.0.lock().unwrap().len();
     let started = Instant::now();
     for _ in 0..frames {
         batch
@@ -58,9 +82,10 @@ fn main() {
     black_box(&mut crossterm);
     black_box(&mut batch);
     println!(
-        "size={width}x{height} frames={frames} crossterm_ms={:.3} batch_ms={:.3} speedup={:.2}x",
+        "size={width}x{height} frames={frames} crossterm_ms={:.3} batch_ms={:.3} speedup={:.2}x crossterm_bytes={crossterm_bytes} batch_bytes={batch_bytes} byte_ratio={:.3}",
         crossterm_elapsed.as_secs_f64() * 1000.0,
         batch_elapsed.as_secs_f64() * 1000.0,
         crossterm_elapsed.as_secs_f64() / batch_elapsed.as_secs_f64(),
+        batch_bytes as f64 / crossterm_bytes as f64,
     );
 }
