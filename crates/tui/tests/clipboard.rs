@@ -187,3 +187,25 @@ fn clipboard_clear_can_keep_newest_entries() {
     assert_eq!(rows[0]["text"], "third");
     assert_eq!(rows[1]["text"], "second");
 }
+
+#[test]
+fn clipboard_copy_can_skip_history_or_system_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = clipboard(dir.path(), &["copy", "history only", "--no-system"], None);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = clipboard(dir.path(), &["list", "--json"], None);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("history only"), "{stdout}");
+
+    let output = clipboard(dir.path(), &["copy", "system only", "--no-history"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let output = clipboard(dir.path(), &["list", "--json"], None);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("system only"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}

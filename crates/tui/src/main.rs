@@ -267,7 +267,17 @@ enum CliCommand {
 #[derive(Debug, Subcommand)]
 enum ClipboardCommand {
     #[command(about = "Copy text or standard input into shared clipboard history")]
-    Copy { text: Option<String> },
+    Copy {
+        text: Option<String>,
+        #[arg(long, help = "Record history without writing the system clipboard")]
+        no_system: bool,
+        #[arg(
+            long,
+            conflicts_with = "no_system",
+            help = "Write the system clipboard without recording history"
+        )]
+        no_history: bool,
+    },
     #[command(about = "Print an entry from shared clipboard history")]
     Paste {
         #[arg(
@@ -2009,7 +2019,11 @@ fn clipboard_preview(text: &str) -> String {
 
 fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
     match command {
-        ClipboardCommand::Copy { text } => {
+        ClipboardCommand::Copy {
+            text,
+            no_system,
+            no_history,
+        } => {
             let text = match text {
                 Some(text) => text,
                 None => {
@@ -2021,12 +2035,18 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             if text.is_empty() {
                 bail!("clipboard text cannot be empty");
             }
-            let entry = clipboard::record_text(&data, &text)
-                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
-            if let Err(error) = clipboard::copy_text(&text) {
+            let entry = if no_history {
+                None
+            } else {
+                clipboard::record_text(&data, &text)
+                    .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+            };
+            if !no_system && let Err(error) = clipboard::copy_text(&text) {
                 eprintln!("warning: system clipboard unavailable: {error}");
             }
-            if entry.is_some() {
+            if no_history {
+                println!("Copied to the system clipboard without recording history.");
+            } else if entry.is_some() {
                 println!("Copied to shared clipboard history.");
             } else {
                 println!("Copied to the system clipboard.");
