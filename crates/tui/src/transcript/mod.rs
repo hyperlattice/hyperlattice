@@ -180,6 +180,29 @@ impl CompressedText {
         };
     }
 
+    fn compressed_identity(&self) -> Option<(Arc<[u8]>, usize)> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Compressed {
+                data,
+                uncompressed_len,
+            } => Some((Arc::clone(data), *uncompressed_len)),
+        }
+    }
+
+    fn markdown_source(&self, plaintext: &str) -> MarkdownSource {
+        match self {
+            Self::Inline(_) => MarkdownSource::Text(Arc::from(plaintext)),
+            Self::Compressed {
+                data,
+                uncompressed_len,
+            } => MarkdownSource::Compressed {
+                data: Arc::clone(data),
+                uncompressed_len: *uncompressed_len,
+            },
+        }
+    }
+
     pub fn memory_bytes(&self) -> usize {
         match self {
             Self::Inline(text) => text.capacity(),
@@ -1609,10 +1632,50 @@ struct SearchMatchesCache {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum MarkdownSource {
+    Text(Arc<str>),
+    Compressed {
+        data: Arc<[u8]>,
+        uncompressed_len: usize,
+    },
+}
+
+impl MarkdownSource {
+    fn cost_bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Compressed {
+                uncompressed_len, ..
+            } => *uncompressed_len,
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text.as_ref()),
+            Self::Compressed { .. } => None,
+        }
+    }
+
+    fn matches_compressed(&self, data: &Arc<[u8]>, uncompressed_len: usize) -> bool {
+        match self {
+            Self::Compressed {
+                data: cached,
+                uncompressed_len: cached_len,
+            } => {
+                *cached_len == uncompressed_len
+                    && (Arc::ptr_eq(cached, data) || cached.as_ref() == data.as_ref())
+            }
+            Self::Text(_) => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct MarkdownEntry {
     theme: Theme,
     width: u16,
-    source: Arc<str>,
+    source: MarkdownSource,
     rows: Arc<Vec<render::Row>>,
     stable_len: usize,
     stable_rows: usize,
@@ -1651,21 +1714,21 @@ impl MarkdownCache {
             self.order.remove(position);
         }
         let entry = self.entries.remove(&key)?;
-        self.bytes = self.bytes.saturating_sub(entry.source.len());
+        self.bytes = self.bytes.saturating_sub(entry.source.cost_bytes());
         Some(entry)
     }
 
     fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
         if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.source.len());
+            self.bytes = self.bytes.saturating_sub(old.source.cost_bytes());
         }
-        self.bytes += entry.source.len();
+        self.bytes += entry.source.cost_bytes();
         self.entries.insert(key, entry);
         self.touch(key);
         while self.entries.len() > Self::LIMIT || self.bytes > Self::BYTE_LIMIT {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(entry) = self.entries.remove(&oldest) {
-                    self.bytes = self.bytes.saturating_sub(entry.source.len());
+                    self.bytes = self.bytes.saturating_sub(entry.source.cost_bytes());
                 }
             } else {
                 self.entries.clear();
