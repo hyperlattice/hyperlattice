@@ -1554,9 +1554,14 @@ fn snippet_at(text: &str, query: &str) -> Option<String> {
     let query = query.to_lowercase();
     let mut folded = String::new();
     let mut original_starts = Vec::new();
-    for (original_start, ch) in text.char_indices() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((original_start, ch)) = chars.next() {
         original_starts.push((folded.len(), original_start));
-        folded.extend(ch.to_lowercase());
+        if ch == 'Σ' && !chars.peek().is_some_and(|(_, next)| next.is_alphabetic()) {
+            folded.push('ς');
+        } else {
+            folded.extend(ch.to_lowercase());
+        }
     }
     let at = folded.find(&query)?;
     let bytes = folded.as_bytes();
@@ -2225,6 +2230,10 @@ mod tests {
         assert_eq!(
             snippet_at("aller au CAFÉ maintenant", "café").as_deref(),
             Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("status ΟΣ complete", "ος").as_deref(),
+            Some("status ΟΣ complete")
         );
     }
 
