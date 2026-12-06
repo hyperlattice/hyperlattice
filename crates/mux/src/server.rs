@@ -1833,17 +1833,16 @@ fn snapshot_version(state: &Arc<ServerState>, session_id: &SessionId) -> Option<
     let inner = state.inner.read().unwrap();
     let session = inner.sessions.get(session_id)?;
     let window = session.windows.get(session.active_window)?;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        cols: session.cols,
-        rows: session.rows,
-    };
     let mut version = session.revision;
-    for (pane_id, _) in layout_rects(&window.layout, area) {
-        version = version.wrapping_add(inner.panes.get(&pane_id)?.dirty.load(Ordering::Relaxed));
-    }
-    Some(version)
+    let mut missing = false;
+    window.layout.for_each_pane(|pane_id| {
+        if let Some(handle) = inner.panes.get(pane_id) {
+            version = version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+        } else {
+            missing = true;
+        }
+    });
+    (!missing).then_some(version)
 }
 
 fn encoded_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Bytes)> {

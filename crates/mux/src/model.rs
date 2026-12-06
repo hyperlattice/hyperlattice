@@ -136,6 +136,19 @@ impl Layout {
         out
     }
 
+    pub fn for_each_pane(&self, mut visit: impl FnMut(&PaneId)) {
+        fn walk<'a>(layout: &'a Layout, visit: &mut dyn FnMut(&'a PaneId)) {
+            match layout {
+                Layout::Pane(id) => visit(id),
+                Layout::Split { first, second, .. } => {
+                    walk(first, visit);
+                    walk(second, visit);
+                }
+            }
+        }
+        walk(self, &mut visit);
+    }
+
     fn collect_panes(&self, out: &mut Vec<PaneId>) {
         match self {
             Self::Pane(id) => out.push(id.clone()),
