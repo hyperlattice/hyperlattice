@@ -1,7 +1,10 @@
 use crate::client::MuxClient;
 use crate::render::{Snapshot, decode_snapshot};
 use crate::wire::{Request, Response, SpawnRequest};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind,
+};
 use crossterm::{cursor, event, execute, terminal};
 use eyre::{Result, bail};
 use std::io::Write as _;
@@ -24,6 +27,8 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = std::io::stdout().write_all(cursor_restore_sequence());
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
         let _ = execute!(
             std::io::stdout(),
             cursor::Show,
@@ -54,13 +59,20 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
+    let mut host_cursor_shape = None;
+    let mut mouse_capture = false;
+    let mut mouse_drag_pane = None;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
-        draw(&snapshot)?;
+        sync_mouse_capture(&snapshot, &mut mouse_capture)?;
+        if !mouse_capture {
+            mouse_drag_pane = None;
+        }
+        draw(&snapshot, &mut host_cursor_shape)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -75,7 +87,11 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot)?;
+                        sync_mouse_capture(&snapshot, &mut mouse_capture)?;
+                        if !mouse_capture {
+                            mouse_drag_pane = None;
+                        }
+                        draw(&snapshot, &mut host_cursor_shape)?;
                         latest = Some(snapshot);
                     }
             }
@@ -116,6 +132,52 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             client.input(&pane, text.as_bytes()).await?;
                         }
                     }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        if let Some(snapshot) = latest.as_ref() {
+                            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                                mouse_drag_pane = None;
+                            }
+                            let encoded = if matches!(
+                                mouse.kind,
+                                MouseEventKind::Drag(_) | MouseEventKind::Up(_)
+                            ) && let Some(target) = mouse_drag_pane.as_ref()
+                            {
+                                encode_mouse_in_target(snapshot, mouse, target)
+                            } else {
+                                encode_mouse(snapshot, mouse)
+                            };
+                            if let Some((pane, bytes)) = encoded {
+                                if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                                    mouse_drag_pane = Some((*pane).clone());
+                                    if !snapshot.panes.iter().any(|target| {
+                                        target.id == *pane && target.focused
+                                    }) {
+                                        client
+                                            .request(Request::Focus {
+                                                session: Some(session.to_owned()),
+                                                target: pane.to_string(),
+                                            })
+                                            .await?;
+                                    }
+                                }
+                                client.input(pane, &bytes).await?;
+                            } else if matches!(mouse.kind, MouseEventKind::Down(_))
+                                && let Some(pane) = mouse_target(snapshot, mouse.column, mouse.row)
+                                && !pane.focused
+                            {
+                                mouse_drag_pane = None;
+                                client
+                                    .request(Request::Focus {
+                                        session: Some(session.to_owned()),
+                                        target: pane.id.to_string(),
+                                    })
+                                    .await?;
+                            }
+                            if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                                mouse_drag_pane = None;
+                            }
+                        }
+                    }
                     Some(Err(_)) | None => break,
                     _ => {}
                 }
@@ -123,6 +185,38 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         }
     }
     let _ = client.detach().await;
+    Ok(())
+}
+
+fn cursor_restore_sequence() -> &'static [u8] {
+    let term_program = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let term = std::env::var("TERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let xterm = if term_program.is_empty() {
+        term == "xterm" || (term.starts_with("xterm-") && term != "xterm-kitty")
+    } else {
+        term_program == "xterm"
+    };
+    if xterm { b"\x1b[7 q" } else { b"\x1b[0 q" }
+}
+
+fn sync_mouse_capture(snapshot: &Snapshot, enabled: &mut bool) -> Result<()> {
+    let needed = snapshot.panes.iter().any(|pane| {
+        pane.status == crate::model::PaneStatus::Running
+            && pane.mouse_mode != vt100::MouseProtocolMode::None
+            && !pane.rect.is_empty()
+    });
+    if needed != *enabled {
+        if needed {
+            execute!(std::io::stdout(), EnableMouseCapture)?;
+        } else {
+            execute!(std::io::stdout(), DisableMouseCapture)?;
+        }
+        *enabled = needed;
+    }
     Ok(())
 }
 
@@ -209,7 +303,7 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot) -> Result<()> {
+fn draw(snapshot: &Snapshot, host_cursor_shape: &mut Option<vt100::CursorShape>) -> Result<()> {
     let mut out = std::io::stdout().lock();
     out.write_all(b"\x1b[?25l")?;
     for pane in &snapshot.panes {
@@ -243,6 +337,24 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
         && pane.cursor_row < pane.rect.rows
         && pane.cursor_col < pane.rect.cols
     {
+        if pane.cursor_shape == vt100::CursorShape::Unspecified {
+            if host_cursor_shape.take().is_some() {
+                out.write_all(cursor_restore_sequence())?;
+            }
+        } else if *host_cursor_shape != Some(pane.cursor_shape) {
+            let shape = match pane.cursor_shape {
+                vt100::CursorShape::Unspecified => unreachable!(),
+                vt100::CursorShape::BlinkingBlock => 1,
+                vt100::CursorShape::SteadyBlock => 2,
+                vt100::CursorShape::BlinkingUnderline => 3,
+                vt100::CursorShape::SteadyUnderline => 4,
+                vt100::CursorShape::BlinkingBar => 5,
+                vt100::CursorShape::SteadyBar => 6,
+                vt100::CursorShape::InitialResources => 7,
+            };
+            write!(out, "\x1b[{shape} q")?;
+            *host_cursor_shape = Some(pane.cursor_shape);
+        }
         write_move(
             &mut out,
             pane.rect.x + pane.cursor_col,
@@ -293,6 +405,148 @@ fn draw_dividers(out: &mut impl std::io::Write, snapshot: &Snapshot) -> std::io:
         }
     }
     Ok(())
+}
+
+fn mouse_target(
+    snapshot: &Snapshot,
+    column: u16,
+    row: u16,
+) -> Option<&crate::render::SnapshotPane> {
+    snapshot.panes.iter().find(|pane| {
+        !pane.rect.is_empty()
+            && u32::from(column) >= u32::from(pane.rect.x)
+            && u32::from(column) < u32::from(pane.rect.x) + u32::from(pane.rect.cols)
+            && u32::from(row) >= u32::from(pane.rect.y)
+            && u32::from(row) < u32::from(pane.rect.y) + u32::from(pane.rect.rows)
+    })
+}
+
+fn encode_mouse(
+    snapshot: &Snapshot,
+    event: MouseEvent,
+) -> Option<(&crate::model::PaneId, Vec<u8>)> {
+    let pane = mouse_target(snapshot, event.column, event.row)?;
+    encode_mouse_in_pane(pane, event).map(|bytes| (&pane.id, bytes))
+}
+
+fn encode_mouse_in_target<'a>(
+    snapshot: &'a Snapshot,
+    event: MouseEvent,
+    target: &crate::model::PaneId,
+) -> Option<(&'a crate::model::PaneId, Vec<u8>)> {
+    let pane = snapshot.panes.iter().find(|pane| &pane.id == target)?;
+    encode_mouse_in_pane(pane, event).map(|bytes| (&pane.id, bytes))
+}
+
+fn encode_mouse_in_pane(pane: &crate::render::SnapshotPane, event: MouseEvent) -> Option<Vec<u8>> {
+    if pane.status != crate::model::PaneStatus::Running
+        || pane.mouse_mode == vt100::MouseProtocolMode::None
+    {
+        return None;
+    }
+    let motion_allowed = match pane.mouse_mode {
+        vt100::MouseProtocolMode::None => false,
+        vt100::MouseProtocolMode::Press | vt100::MouseProtocolMode::PressRelease => false,
+        vt100::MouseProtocolMode::ButtonMotion => {
+            matches!(event.kind, MouseEventKind::Drag(_))
+        }
+        vt100::MouseProtocolMode::AnyMotion => true,
+    };
+    if pane.mouse_mode == vt100::MouseProtocolMode::Press
+        && !matches!(event.kind, MouseEventKind::Down(_))
+    {
+        return None;
+    }
+    match event.kind {
+        MouseEventKind::Drag(_) | MouseEventKind::Moved if !motion_allowed => return None,
+        _ => {}
+    }
+
+    let max_x = pane.rect.x.saturating_add(pane.rect.cols.saturating_sub(1));
+    let max_y = pane.rect.y.saturating_add(pane.rect.rows.saturating_sub(1));
+    let x = event.column.clamp(pane.rect.x, max_x) - pane.rect.x + 1;
+    let y = event.row.clamp(pane.rect.y, max_y) - pane.rect.y + 1;
+    let mut button = match event.kind {
+        MouseEventKind::Down(button) | MouseEventKind::Drag(button) => mouse_button_code(button),
+        MouseEventKind::Up(button) => {
+            if pane.mouse_encoding == vt100::MouseProtocolEncoding::Sgr {
+                mouse_button_code(button)
+            } else {
+                3
+            }
+        }
+        MouseEventKind::Moved => 35,
+        MouseEventKind::ScrollUp => 64,
+        MouseEventKind::ScrollDown => 65,
+        MouseEventKind::ScrollLeft => 66,
+        MouseEventKind::ScrollRight => 67,
+    };
+    if matches!(event.kind, MouseEventKind::Drag(_)) {
+        button += 32;
+    }
+    if pane.mouse_mode != vt100::MouseProtocolMode::Press {
+        if event.modifiers.contains(KeyModifiers::SHIFT) {
+            button += 4;
+        }
+        if event.modifiers.contains(KeyModifiers::ALT) {
+            button += 8;
+        }
+        if event.modifiers.contains(KeyModifiers::CONTROL) {
+            button += 16;
+        }
+    }
+
+    let release = matches!(event.kind, MouseEventKind::Up(_));
+    let bytes = if pane.mouse_encoding == vt100::MouseProtocolEncoding::Sgr {
+        use std::io::Write as _;
+        let mut bytes = Vec::with_capacity(24);
+        write!(
+            bytes,
+            "\x1b[<{button};{x};{y}{}",
+            if release { 'm' } else { 'M' }
+        )
+        .unwrap();
+        bytes
+    } else {
+        let utf8 = pane.mouse_encoding == vt100::MouseProtocolEncoding::Utf8;
+        let mut bytes = b"\x1b[M".to_vec();
+        if !push_mouse_value(&mut bytes, button, utf8)
+            || !push_mouse_value(&mut bytes, x, utf8)
+            || !push_mouse_value(&mut bytes, y, utf8)
+        {
+            return None;
+        }
+        bytes
+    };
+    Some(bytes)
+}
+
+fn mouse_button_code(button: MouseButton) -> u16 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+fn push_mouse_value(out: &mut Vec<u8>, value: u16, utf8: bool) -> bool {
+    if utf8 {
+        if value > 2015 {
+            return false;
+        }
+        let scalar = u32::from(value) + 32;
+        let Some(ch) = char::from_u32(scalar) else {
+            return false;
+        };
+        let mut encoded = [0_u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+    } else {
+        if value > 223 {
+            return false;
+        }
+        out.push((value + 32) as u8);
+    }
+    true
 }
 
 pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
@@ -450,6 +704,155 @@ fn encode_key_for_mode(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mouse_snapshot(
+        mode: vt100::MouseProtocolMode,
+        encoding: vt100::MouseProtocolEncoding,
+    ) -> Snapshot {
+        Snapshot {
+            revision: 1,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![crate::render::SnapshotPane {
+                id: crate::model::PaneId::new(),
+                rect: crate::model::Rect {
+                    x: 10,
+                    y: 5,
+                    cols: 20,
+                    rows: 10,
+                },
+                focused: true,
+                status: crate::model::PaneStatus::Running,
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: true,
+                application_cursor: false,
+                cursor_shape: vt100::CursorShape::Unspecified,
+                mouse_mode: mode,
+                mouse_encoding: encoding,
+                rows: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn mouse_events_use_pane_local_sgr_coordinates() {
+        let snapshot = mouse_snapshot(
+            vt100::MouseProtocolMode::PressRelease,
+            vt100::MouseProtocolEncoding::Sgr,
+        );
+        let (_, bytes) = encode_mouse(
+            &snapshot,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 12,
+                row: 7,
+                modifiers: KeyModifiers::NONE,
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, b"\x1b[<0;3;3M");
+        let (_, bytes) = encode_mouse(
+            &snapshot,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 12,
+                row: 7,
+                modifiers: KeyModifiers::CONTROL,
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, b"\x1b[<16;3;3m");
+
+        let target = snapshot.panes[0].id.clone();
+        let (_, bytes) = encode_mouse_in_target(
+            &snapshot,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 35,
+                row: 7,
+                modifiers: KeyModifiers::NONE,
+            },
+            &target,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"\x1b[<0;20;3m");
+    }
+
+    #[test]
+    fn mouse_events_use_legacy_encoding_and_respect_motion_modes() {
+        let snapshot = mouse_snapshot(
+            vt100::MouseProtocolMode::PressRelease,
+            vt100::MouseProtocolEncoding::Default,
+        );
+        let event = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (_, bytes) = encode_mouse(&snapshot, event).unwrap();
+        assert_eq!(bytes, [0x1b, b'[', b'M', 32, 35, 35]);
+        assert!(
+            encode_mouse(
+                &snapshot,
+                MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 12,
+                    row: 7,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )
+            .is_none()
+        );
+
+        let snapshot = mouse_snapshot(
+            vt100::MouseProtocolMode::AnyMotion,
+            vt100::MouseProtocolEncoding::Default,
+        );
+        assert!(
+            encode_mouse(
+                &snapshot,
+                MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 12,
+                    row: 7,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )
+            .is_some()
+        );
+
+        let x10 = mouse_snapshot(
+            vt100::MouseProtocolMode::Press,
+            vt100::MouseProtocolEncoding::Default,
+        );
+        assert!(
+            encode_mouse(
+                &x10,
+                MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: 12,
+                    row: 7,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )
+            .is_none()
+        );
+        let (_, bytes) = encode_mouse(
+            &x10,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 12,
+                row: 7,
+                modifiers: KeyModifiers::CONTROL,
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, [0x1b, b'[', b'M', 32, 35, 35]);
+    }
 
     #[test]
     fn modified_navigation_keys_use_xterm_parameters() {

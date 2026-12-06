@@ -35,6 +35,56 @@ pub enum MouseProtocolMode {
     // DecLocator,
 }
 
+/// The terminal cursor shape requested by an application.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum CursorShape {
+    /// No cursor shape has been explicitly requested.
+    #[default]
+    Unspecified,
+    /// Blinking block cursor.
+    BlinkingBlock,
+    /// Steady block cursor.
+    SteadyBlock,
+    /// Blinking underline cursor.
+    BlinkingUnderline,
+    /// Steady underline cursor.
+    SteadyUnderline,
+    /// Blinking bar cursor.
+    BlinkingBar,
+    /// Steady bar cursor.
+    SteadyBar,
+    /// Restore the host terminal's initially configured cursor shape.
+    InitialResources,
+}
+
+impl CursorShape {
+    fn param(self) -> Option<u16> {
+        match self {
+            Self::Unspecified => None,
+            Self::BlinkingBlock => Some(1),
+            Self::SteadyBlock => Some(2),
+            Self::BlinkingUnderline => Some(3),
+            Self::SteadyUnderline => Some(4),
+            Self::BlinkingBar => Some(5),
+            Self::SteadyBar => Some(6),
+            Self::InitialResources => Some(7),
+        }
+    }
+
+    pub(crate) fn decscusr(value: u16) -> Option<Self> {
+        Some(match value {
+            0 | 1 => Self::BlinkingBlock,
+            2 => Self::SteadyBlock,
+            3 => Self::BlinkingUnderline,
+            4 => Self::SteadyUnderline,
+            5 => Self::BlinkingBar,
+            6 => Self::SteadyBar,
+            7 => Self::InitialResources,
+            _ => return None,
+        })
+    }
+}
+
 /// The encoding to use for the enabled [`MouseProtocolMode`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum MouseProtocolEncoding {
@@ -62,6 +112,7 @@ pub struct Screen {
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
+    cursor_shape: CursorShape,
 }
 
 impl Screen {
@@ -81,6 +132,7 @@ impl Screen {
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
+            cursor_shape: CursorShape::default(),
         }
     }
 
@@ -565,6 +617,9 @@ impl Screen {
 
     fn write_cursor_state_formatted(&self, contents: &mut Vec<u8>) {
         crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
+        if let Some(shape) = self.cursor_shape.param() {
+            contents.extend_from_slice(format!("\x1b[{shape} q").as_bytes());
+        }
         self.grid()
             .write_cursor_position_formatted(contents, None, None);
 
@@ -632,6 +687,12 @@ impl Screen {
     #[must_use]
     pub fn application_cursor(&self) -> bool {
         self.mode(MODE_APPLICATION_CURSOR)
+    }
+
+    /// Returns the cursor shape requested by the application.
+    #[must_use]
+    pub fn cursor_shape(&self) -> CursorShape {
+        self.cursor_shape
     }
 
     /// Returns whether the terminal should be in hide cursor mode.
@@ -1137,6 +1198,12 @@ impl Screen {
     // ESC c
     pub(crate) fn ris(&mut self) {
         *self = Self::new(self.grid.size(), self.grid.scrollback_len());
+    }
+
+    pub(crate) fn decscusr(&mut self, shape: u16) {
+        if let Some(shape) = CursorShape::decscusr(shape) {
+            self.cursor_shape = shape;
+        }
     }
 
     // csi codes
