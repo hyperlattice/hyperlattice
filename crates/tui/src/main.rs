@@ -1769,7 +1769,7 @@ fn list_commands(paths: &Paths, json: bool, include_hidden: bool) -> Result<()> 
     for spec in registry
         .specs()
         .iter()
-        .filter(|spec| include_hidden || spec.listed)
+        .filter(|spec| include_hidden || spec.palette_listed())
     {
         let bindings: Vec<_> = keymap
             .bindings()
@@ -1792,7 +1792,7 @@ fn list_commands(paths: &Paths, json: bool, include_hidden: bool) -> Result<()> 
                 &serde_json::json!({
                     "id": spec.id,
                     "title": spec.title,
-                    "hidden": !spec.listed,
+                    "hidden": !spec.palette_listed(),
                     "bindings": bindings,
                 }),
             )?;

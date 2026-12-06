@@ -46,6 +46,19 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
+    pub fn palette_listed(&self) -> bool {
+        const UNLISTED: [&str; 7] = [
+            "palette.open",
+            "session.select",
+            "project.select",
+            "accounts.open",
+            "composer.account",
+            "session.name",
+            "accounts.signIn",
+        ];
+        self.listed && !UNLISTED.contains(&self.id.as_str())
+    }
+
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -115,6 +128,13 @@ mod tests {
             .map(|spec| spec.id.as_str())
             .collect();
         assert_eq!(ids.len(), registry.specs().len());
+    }
+
+    #[test]
+    fn palette_visibility_excludes_direct_actions() {
+        let registry = Registry::builtin();
+        assert!(!registry.get("palette.open").unwrap().palette_listed());
+        assert!(registry.get("app.quit").unwrap().palette_listed());
     }
 
     #[test]

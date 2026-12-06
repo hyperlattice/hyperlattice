@@ -104,16 +104,6 @@ pub fn captures_input(state: &State) -> bool {
     state.open
 }
 
-const UNLISTED: [&str; 7] = [
-    "palette.open",
-    "session.select",
-    "project.select",
-    "accounts.open",
-    "composer.account",
-    "session.name",
-    "accounts.signIn",
-];
-
 #[derive(Clone, Debug)]
 struct Entry {
     label: String,
@@ -231,7 +221,7 @@ fn matches(state: &State, registry: &Registry, model: &Model) -> MatchList {
         let commands = registry
             .specs()
             .iter()
-            .filter(|spec| spec.listed && !UNLISTED.contains(&spec.id.as_str()))
+            .filter(|spec| spec.palette_listed())
             .map(|spec| Entry {
                 label: spec.title.clone(),
                 detail: Arc::clone(&empty_detail),
