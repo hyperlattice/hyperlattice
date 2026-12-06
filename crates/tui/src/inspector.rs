@@ -543,6 +543,16 @@ fn format_tokens(count: u64) -> String {
     }
 }
 
+fn format_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn meter(pct: f32, width: usize) -> String {
     let clamped = pct.clamp(0.0, 100.0);
     let filled = ((clamped / 100.0) * width as f32).round() as usize;
@@ -636,10 +646,11 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
             if let Some(transcript) = model.active_transcript() {
                 out.push((
                     format!(
-                        "  Checkpoints       {} user turns · {} items · {} diffs",
+                        "  Checkpoints       {} user turns · {} items · {} diffs · ~{} transcript",
                         transcript.checkpoints().len(),
                         transcript.items.len(),
-                        transcript.diffs().len()
+                        transcript.diffs().len(),
+                        format_bytes(transcript.estimated_memory_bytes())
                     ),
                     Role::TextMuted,
                 ));

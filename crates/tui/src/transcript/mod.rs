@@ -145,6 +145,15 @@ impl CompressedText {
         };
     }
 
+    pub fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Inline(text) => text.capacity(),
+            Self::Compressed {
+                data, text_cache, ..
+            } => data.capacity() + text_cache.get().map_or(0, |text| text.capacity()),
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Inline(text) => text.len(),
@@ -1110,6 +1119,84 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             }
         }
         (title, cwd, events)
+    }
+
+    pub fn estimated_memory_bytes(&self) -> usize {
+        fn string(text: &String) -> usize {
+            text.capacity()
+        }
+        fn diff_size(diff: &StoredFileDiff) -> usize {
+            diff.path.as_os_str().len()
+                + diff
+                    .old_text
+                    .as_ref()
+                    .map_or(0, CompressedText::memory_bytes)
+                + diff.new_text.memory_bytes()
+        }
+        fn tool_content(content: &StoredToolContent) -> usize {
+            match content {
+                StoredToolContent::Text(text) => text.memory_bytes(),
+                StoredToolContent::Diff(diff) => diff_size(diff),
+                StoredToolContent::Terminal(terminal) => {
+                    string(&terminal.command) + terminal.output.memory_bytes()
+                }
+            }
+        }
+        fn review(review: &StoredReviewResult) -> usize {
+            review.overall_correctness.memory_bytes()
+                + review.overall_explanation.memory_bytes()
+                + review
+                    .findings
+                    .iter()
+                    .map(|finding| {
+                        finding.title.memory_bytes()
+                            + finding.body.memory_bytes()
+                            + finding.path.as_os_str().len()
+                    })
+                    .sum::<usize>()
+        }
+        let dynamic = self
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::User(text) | Item::StatusNote(text) => string(text),
+                Item::Assistant(text) | Item::Thought(text) => text.memory_bytes(),
+                Item::Tool(call) => {
+                    string(&call.title) + call.content.iter().map(tool_content).sum::<usize>()
+                }
+                Item::Diff(diff) => diff_size(diff),
+                Item::Plan(items) => items.iter().map(|item| string(&item.content)).sum(),
+                Item::PlanProposal(proposal) => {
+                    string(&proposal.proposal.title)
+                        + string(&proposal.proposal.summary)
+                        + proposal
+                            .proposal
+                            .steps
+                            .iter()
+                            .map(|item| string(&item.content))
+                            .sum::<usize>()
+                }
+                Item::Permission(prompt) => string(&prompt.title),
+                Item::Question(prompt) => {
+                    string(&prompt.title)
+                        + prompt
+                            .questions
+                            .iter()
+                            .map(|question| string(&question.question))
+                            .sum::<usize>()
+                }
+                Item::Subagent(info) => {
+                    string(&info.title) + string(&info.kind) + info.summary.memory_bytes()
+                }
+                Item::Review(result) => review(result),
+                Item::Compacted { summary, .. } => summary.memory_bytes(),
+                Item::Shell {
+                    command, output, ..
+                } => string(command) + output.memory_bytes(),
+                Item::Error(_) | Item::TurnEnd(_) => 0,
+            })
+            .sum::<usize>();
+        std::mem::size_of::<Self>() + self.items.capacity() * std::mem::size_of::<Item>() + dynamic
     }
 
     pub fn diffs(&self) -> Vec<&StoredFileDiff> {
