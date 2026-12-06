@@ -835,6 +835,7 @@ async fn run_cli(args: Args) -> Result<()> {
             use std::io::Write;
             let state_text = |state: &McpState| match state {
                 McpState::Connected => "connected".into(),
+                McpState::Unverified => "unverified".into(),
                 McpState::Disconnected => "disconnected".into(),
                 McpState::NeedsAuth => "needs-auth".into(),
                 McpState::Error(error) => format!("error:{error}"),

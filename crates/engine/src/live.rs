@@ -2727,7 +2727,7 @@ fn read_mcp_servers(
             servers.push(McpServerStatus {
                 name: name.clone(),
                 transport,
-                state: McpState::Connected,
+                state: McpState::Unverified,
                 tools: Vec::new(),
             });
         }
@@ -2763,7 +2763,7 @@ fn read_mcp_servers(
                     servers.push(McpServerStatus {
                         name: name.clone(),
                         transport: transport.into(),
-                        state: McpState::Connected,
+                        state: McpState::Unverified,
                         tools: Vec::new(),
                     });
                 }
@@ -4473,6 +4473,7 @@ command = "isolated-command"
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "isolated");
         assert_eq!(servers[0].transport, "stdio");
+        assert_eq!(servers[0].state, McpState::Unverified);
     }
 
     #[test]
