@@ -1532,11 +1532,11 @@ async fn hand_off(
 }
 
 fn attention_alert_bytes() -> &'static [u8] {
-    // Keep the terminal bell for every terminal, then emit the two common
-    // terminal-native desktop notification forms. Unsupported terminals ignore
-    // these OSC payloads silently, while supported terminals surface attention
-    // even when Hyperlattice is behind another workspace or window.
-    b"\x07\x1b]9;Hyperlattice needs attention\x07\x1b]777;notify;Hyperlattice;Attention needed\x07"
+    // Keep the terminal bell for every terminal, then emit the common OSC 9
+    // desktop notification form. Emitting multiple notification formats can
+    // produce duplicate desktop alerts in terminals that recognize more than
+    // one of them, so this intentionally uses the broadest single form.
+    b"\x07\x1b]9;Hyperlattice needs attention\x07"
 }
 
 fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<EngineEvent> {
@@ -3171,6 +3171,6 @@ mod attention_alert_tests {
         let bytes = super::attention_alert_bytes();
         assert!(bytes.starts_with(b"\x07"));
         assert!(bytes.windows(4).any(|window| window == b"\x1b]9;"));
-        assert!(bytes.windows(5).any(|window| window == b"\x1b]777"));
+        assert!(!bytes.windows(5).any(|window| window == b"\x1b]777"));
     }
 }
