@@ -1443,6 +1443,61 @@ fn resize_split(
     Ok(())
 }
 
+fn directional_pane(layout: &Layout, focused: &PaneId, area: Rect, target: &str) -> Option<PaneId> {
+    let rects = layout_rects(layout, area);
+    let (_, current) = rects.iter().find(|(pane, _)| pane == focused)?.clone();
+    let cx = i32::from(current.x);
+    let cy = i32::from(current.y);
+    let cx_end = cx + i32::from(current.cols);
+    let cy_end = cy + i32::from(current.rows);
+    let center_x = cx + i32::from(current.cols) / 2;
+    let center_y = cy + i32::from(current.rows) / 2;
+    let mut best: Option<(PaneId, (i32, i32, i32))> = None;
+    for (pane, rect) in rects {
+        if pane == *focused {
+            continue;
+        }
+        let x = i32::from(rect.x);
+        let y = i32::from(rect.y);
+        let x_end = x + i32::from(rect.cols);
+        let y_end = y + i32::from(rect.rows);
+        let (distance, overlap, alignment) = match target {
+            "left" if x_end <= cx => (
+                cx - x_end,
+                (cy_end.min(y_end) - cy.max(y)).max(0),
+                ((y + i32::from(rect.rows) / 2) - center_y).abs(),
+            ),
+            "right" if x >= cx_end => (
+                x - cx_end,
+                (cy_end.min(y_end) - cy.max(y)).max(0),
+                ((y + i32::from(rect.rows) / 2) - center_y).abs(),
+            ),
+            "up" if y_end <= cy => (
+                cy - y_end,
+                (cx_end.min(x_end) - cx.max(x)).max(0),
+                ((x + i32::from(rect.cols) / 2) - center_x).abs(),
+            ),
+            "down" if y >= cy_end => (
+                y - cy_end,
+                (cx_end.min(x_end) - cx.max(x)).max(0),
+                ((x + i32::from(rect.cols) / 2) - center_x).abs(),
+            ),
+            _ => continue,
+        };
+        if overlap == 0 {
+            continue;
+        }
+        let score = (distance, -overlap, alignment);
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_score)| score < *best_score)
+        {
+            best = Some((pane, score));
+        }
+    }
+    best.map(|(pane, _)| pane)
+}
+
 fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str) -> Result<()> {
     let session_id = resolve_session(state, session_target.as_deref())?;
     let mut inner = state.inner.write().unwrap();
@@ -1450,6 +1505,22 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         .sessions
         .get_mut(&session_id)
         .ok_or_else(|| eyre!("session not found"))?;
+    if matches!(target, "left" | "right" | "up" | "down") {
+        let window = &mut session.windows[session.active_window];
+        let area = Rect {
+            x: 0,
+            y: 0,
+            cols: session.cols,
+            rows: session.rows,
+        };
+        if let Some(pane) = directional_pane(&window.layout, &window.focused, area, target)
+            && window.focused != pane
+        {
+            window.focus_pane(&pane);
+            session.revision += 1;
+        }
+        return Ok(());
+    }
     if target == "last-pane" {
         let window = &mut session.windows[session.active_window];
         let Some(previous) = window.previous_focused.clone() else {

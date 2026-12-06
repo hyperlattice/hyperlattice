@@ -165,8 +165,12 @@ async fn handle_prefix(
                 })
                 .await?;
         }
-        KeyCode::Char('n') | KeyCode::Right => focus(client, session, "next").await?,
-        KeyCode::Char('p') | KeyCode::Left => focus(client, session, "prev").await?,
+        KeyCode::Char('n') => focus(client, session, "next").await?,
+        KeyCode::Char('p') => focus(client, session, "prev").await?,
+        KeyCode::Right => focus(client, session, "right").await?,
+        KeyCode::Left => focus(client, session, "left").await?,
+        KeyCode::Up => focus(client, session, "up").await?,
+        KeyCode::Down => focus(client, session, "down").await?,
         KeyCode::Char(';') => focus(client, session, "last-pane").await?,
         KeyCode::Char('z') => {
             client
