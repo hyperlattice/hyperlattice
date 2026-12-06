@@ -22,6 +22,8 @@ pub enum Clip {
 pub struct ClipboardEntry {
     pub id: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingested_at: Option<DateTime<Utc>>,
     pub text: String,
 }
 
@@ -49,9 +51,11 @@ pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, St
     if entries.last().is_some_and(|entry| entry.text == text) {
         return Ok(None);
     }
+    let now = Utc::now();
     let entry = ClipboardEntry {
         id: uuid::Uuid::new_v4().to_string(),
-        created_at: Utc::now(),
+        created_at: now,
+        ingested_at: Some(now),
         text: text.to_owned(),
     };
     entries.push(entry.clone());
@@ -145,12 +149,11 @@ pub fn export_history_writer_since(
         let Ok(entry) = serde_json::from_str::<ClipboardEntry>(&line) else {
             continue;
         };
-        if since.is_some_and(|since| entry.created_at <= since) {
+        let synced_at = entry.ingested_at.unwrap_or(entry.created_at);
+        if since.is_some_and(|since| synced_at <= since) {
             continue;
         }
-        newest = Some(newest.map_or(entry.created_at, |newest: DateTime<Utc>| {
-            newest.max(entry.created_at)
-        }));
+        newest = Some(newest.map_or(synced_at, |newest: DateTime<Utc>| newest.max(synced_at)));
         writer
             .write_all(line.as_bytes())
             .map_err(|error| error.to_string())?;
@@ -269,9 +272,27 @@ pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, 
     export_history_since(data, output, force, None)
 }
 
+fn for_each_imported_entry(
+    reader: impl BufRead,
+    mut visit: impl FnMut(ClipboardEntry),
+) -> Result<usize, String> {
+    let mut imported = 0usize;
+    for line in reader.lines() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<ClipboardEntry>(&line) {
+            imported += 1;
+            visit(entry);
+        }
+    }
+    Ok(imported)
+}
+
 fn merge_imported_entries(
     data: &Path,
-    imported: impl IntoIterator<Item = ClipboardEntry>,
+    reader: impl BufRead,
     replace: bool,
 ) -> Result<(usize, usize, Option<DateTime<Utc>>), String> {
     let existing = load_history(&history_path(data));
@@ -280,21 +301,22 @@ fn merge_imported_entries(
         by_id.insert(entry.id.clone(), entry);
     }
     let before = by_id.len();
-    let mut total_before = 0usize;
     let mut newest_imported = None;
-    for entry in imported {
-        total_before += 1;
+    let ingested_at = Utc::now();
+    let total_before = for_each_imported_entry(reader, |mut entry| {
+        let source_synced_at = entry.ingested_at.unwrap_or(entry.created_at);
         newest_imported = Some(
-            newest_imported.map_or(entry.created_at, |newest: DateTime<Utc>| {
-                newest.max(entry.created_at)
+            newest_imported.map_or(source_synced_at, |newest: DateTime<Utc>| {
+                newest.max(source_synced_at)
             }),
         );
+        entry.ingested_at = Some(ingested_at);
         if replace {
             by_id.insert(entry.id.clone(), entry);
         } else {
             by_id.entry(entry.id.clone()).or_insert(entry);
         }
-    }
+    })?;
     let mut entries: Vec<_> = by_id.into_values().collect();
     entries.sort_by_key(|entry| entry.created_at);
     let mut total_bytes: usize = entries.iter().map(|entry| entry.text.len()).sum();
@@ -311,25 +333,16 @@ fn merge_imported_entries(
     Ok((added, total_before.saturating_sub(added), newest_imported))
 }
 
-fn parse_import_lines(reader: impl BufRead) -> impl Iterator<Item = ClipboardEntry> {
-    reader
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
-}
-
 pub fn import_counts_reader(data: &Path, reader: impl BufRead) -> Result<(usize, usize), String> {
     let existing = load_history(&history_path(data));
     let existing_ids: std::collections::BTreeSet<_> =
         existing.iter().map(|entry| entry.id.as_str()).collect();
-    let mut imported = 0usize;
     let mut added = 0usize;
-    for entry in parse_import_lines(reader) {
-        imported += 1;
+    let imported = for_each_imported_entry(reader, |entry| {
         if !existing_ids.contains(entry.id.as_str()) {
             added += 1;
         }
-    }
+    })?;
     Ok((added, imported.saturating_sub(added)))
 }
 
@@ -346,8 +359,7 @@ pub fn import_history_reader(
     reader: impl BufRead,
     replace: bool,
 ) -> Result<(usize, usize), String> {
-    merge_imported_entries(data, parse_import_lines(reader), replace)
-        .map(|(added, skipped, _)| (added, skipped))
+    merge_imported_entries(data, reader, replace).map(|(added, skipped, _)| (added, skipped))
 }
 
 pub fn import_history_reader_with_watermark(
@@ -355,7 +367,7 @@ pub fn import_history_reader_with_watermark(
     reader: impl BufRead,
     replace: bool,
 ) -> Result<(usize, usize, Option<DateTime<Utc>>), String> {
-    merge_imported_entries(data, parse_import_lines(reader), replace)
+    merge_imported_entries(data, reader, replace)
 }
 
 pub fn import_history(data: &Path, input: &Path, replace: bool) -> Result<(usize, usize), String> {
@@ -599,17 +611,19 @@ pub fn send_history_ssh(
     )?;
     command.stdin(Stdio::piped());
     let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let sent = {
+    let write_result = {
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "could not open ssh input".to_owned())?;
-        export_history_writer_since(data, &mut stdin, since)?
+        export_history_writer_since(data, &mut stdin, since)
     };
     let output = child
         .wait_with_output()
         .map_err(|error| error.to_string())?;
     if output.status.success() {
+        let sent =
+            write_result.map_err(|error| format!("could not stream clipboard history: {error}"))?;
         Ok(sent)
     } else {
         Err(format!(
@@ -661,6 +675,7 @@ pub fn receive_history_ssh(
         &remote_hyperlattice_command(&export),
     )?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut spool = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let mut stdout = child
         .stdout
@@ -675,14 +690,19 @@ pub fn receive_history_ssh(
         let result = stderr_pipe.read_to_end(&mut stderr).map(|_| stderr);
         (result, stderr_pipe)
     });
-    let mut spool = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
     let copy_result = std::io::copy(&mut stdout, &mut spool);
+    if let Err(error) = copy_result {
+        drop(stdout);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_reader.join();
+        return Err(format!("could not spool clipboard export: {error}"));
+    }
     let status = child.wait().map_err(|error| error.to_string())?;
     let (stderr_result, _) = stderr_reader
         .join()
         .map_err(|_| "could not read ssh error output".to_owned())?;
     let stderr = stderr_result.map_err(|error| error.to_string())?;
-    copy_result.map_err(|error| error.to_string())?;
     if !status.success() {
         return Err(format!(
             "remote clipboard export failed: {}",
@@ -770,16 +790,19 @@ mod tests {
             ClipboardEntry {
                 id: "old".into(),
                 created_at: now - chrono::Duration::days(8),
+                ingested_at: None,
                 text: "old".into(),
             },
             ClipboardEntry {
                 id: "middle".into(),
                 created_at: now - chrono::Duration::days(2),
+                ingested_at: None,
                 text: "middle".into(),
             },
             ClipboardEntry {
                 id: "new".into(),
                 created_at: now,
+                ingested_at: None,
                 text: "new".into(),
             },
         ];
@@ -802,11 +825,13 @@ mod tests {
             ClipboardEntry {
                 id: "old".into(),
                 created_at: now - chrono::Duration::days(8),
+                ingested_at: None,
                 text: "old".into(),
             },
             ClipboardEntry {
                 id: "new".into(),
                 created_at: now,
+                ingested_at: None,
                 text: "new".into(),
             },
         ];
@@ -816,6 +841,61 @@ mod tests {
             1
         );
         assert_eq!(load_history(&history_path(data)).len(), 1);
+    }
+
+    #[test]
+    fn incremental_export_uses_import_ingestion_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let imported =
+            "{\"id\":\"old-copy\",\"created_at\":\"2020-01-01T00:00:00Z\",\"text\":\"copied\"}\n";
+        let (added, _, watermark) =
+            import_history_reader_with_watermark(data, imported.as_bytes(), true).unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(
+            watermark,
+            Some(
+                DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+        let cutoff = DateTime::parse_from_rfc3339("2020-01-01T00:00:01Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut exported = Vec::new();
+        let (count, _) = export_history_writer_since(data, &mut exported, Some(cutoff)).unwrap();
+        assert_eq!(count, 1);
+        let entry: serde_json::Value = serde_json::from_slice(&exported).unwrap();
+        assert_eq!(entry["id"], "old-copy");
+        assert!(entry["ingested_at"].is_string());
+        let entries = load_history(&history_path(data));
+        assert_eq!(
+            entries[0].created_at.to_rfc3339(),
+            "2020-01-01T00:00:00+00:00"
+        );
+        assert!(entries[0].ingested_at.unwrap() > cutoff);
+    }
+
+    #[test]
+    fn import_watermark_preserves_the_source_ingestion_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let imported = concat!(
+            "{\"id\":\"remote-copy\",\"created_at\":\"2020-01-01T00:00:00Z\",",
+            "\"ingested_at\":\"2026-01-02T03:04:05Z\",\"text\":\"copied\"}\n"
+        );
+        let (_, _, watermark) =
+            import_history_reader_with_watermark(dir.path(), imported.as_bytes(), true).unwrap();
+        assert_eq!(
+            watermark,
+            Some(
+                DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+        let entries = load_history(&history_path(dir.path()));
+        assert!(entries[0].ingested_at.unwrap().to_rfc3339() != "2026-01-02T03:04:05+00:00");
     }
 
     #[test]

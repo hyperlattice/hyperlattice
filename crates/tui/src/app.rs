@@ -4194,11 +4194,13 @@ mod tests {
             ClipboardEntry {
                 id: "old".into(),
                 created_at: Utc::now(),
+                ingested_at: None,
                 text: "older clipboard text".into(),
             },
             ClipboardEntry {
                 id: "new".into(),
                 created_at: Utc::now(),
+                ingested_at: None,
                 text: "newest clipboard text".into(),
             },
         ];
