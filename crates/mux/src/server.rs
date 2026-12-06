@@ -601,8 +601,12 @@ async fn handle_request(
         } => wait_target(state, target, session, timeout_ms)
             .await
             .map(Response::Wait),
-        Request::SubscribeEvents { session, all } => {
-            subscribe_events(state, session, all, outgoing);
+        Request::SubscribeEvents {
+            session,
+            all,
+            kinds,
+        } => {
+            subscribe_events(state, session, all, kinds, outgoing);
             Ok(Response::EventsSubscribed)
         }
     }
@@ -1755,10 +1759,22 @@ fn target_state(
     None
 }
 
+fn event_kind_matches(patterns: &[String], kind: &str) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|pattern| {
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                kind.starts_with(prefix)
+            } else {
+                pattern == kind
+            }
+        })
+}
+
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
     all: bool,
+    kinds: Vec<String>,
     outgoing: mpsc::Sender<Frame>,
 ) {
     let session_filter = session.and_then(|target| resolve_session(&state, Some(&target)).ok());
@@ -1768,6 +1784,9 @@ fn subscribe_events(
             match events.recv().await {
                 Ok(event) => {
                     if !all && event.kind.starts_with("client_") {
+                        continue;
+                    }
+                    if !event_kind_matches(&kinds, &event.kind) {
                         continue;
                     }
                     if session_filter

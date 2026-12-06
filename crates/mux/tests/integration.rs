@@ -205,3 +205,92 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn event_subscriptions_filter_event_kinds() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("event-filter".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+            kinds: vec!["pane_exit*".into()],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::ClosePanes {
+            targets: vec![split.pane_ids[0].to_string()],
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let exiting = SpawnRequest {
+        argv: vec!["/bin/bash".into(), "-lc".into(), "exit 19".into()],
+        label: Some("filtered-exit".into()),
+        ..shell_spawn()
+    };
+    let Response::CreatedPane(exiting_created) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Below),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: exiting,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "missing filtered exit event");
+        let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+        else {
+            continue;
+        };
+        assert_ne!(event.kind, "pane_closed");
+        if event.kind == "pane_exited" && event.pane.as_ref() == exiting_created.pane_ids.first() {
+            assert_eq!(
+                event
+                    .data
+                    .get("exit_status")
+                    .and_then(|value| value.as_i64()),
+                Some(19)
+            );
+            break;
+        }
+    }
+}
