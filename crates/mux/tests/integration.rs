@@ -1,5 +1,5 @@
 use hl_mux::client::MuxClient;
-use hl_mux::server::run_server;
+use hl_mux::server::{read_server_file, run_server};
 use hl_mux::wire::{Request, Response, SpawnRequest};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -241,5 +241,53 @@ async fn event_journal_returns_recent_matching_events() {
         events
             .iter()
             .all(|event| event.session.as_ref() == Some(&created.session_id))
+    );
+}
+
+#[tokio::test]
+async fn server_token_rotation_persists_and_rejects_the_old_token() {
+    let (temp, client) = server_client().await;
+    let root = temp.path();
+    let before = read_server_file(root).unwrap();
+    let Response::ServerToken(new_token) =
+        client.request(Request::ServerRotateToken).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_ne!(new_token, before.token);
+    let after = read_server_file(root).unwrap();
+    assert_eq!(after.token, new_token);
+    assert_eq!(after.endpoint, before.endpoint);
+
+    client.request(Request::Ping).await.unwrap();
+    let old_connect = tokio::time::timeout(
+        Duration::from_secs(2),
+        MuxClient::connect(&before.endpoint, &before.token),
+    )
+    .await;
+    assert!(
+        old_connect.is_err() || old_connect.unwrap().is_err(),
+        "old token still connected"
+    );
+    let reconnected = MuxClient::connect(&after.endpoint, &after.token)
+        .await
+        .unwrap();
+    reconnected.request(Request::Ping).await.unwrap();
+
+    let Response::Events(events) = reconnected
+        .request(Request::EventJournal {
+            session: None,
+            all: false,
+            limit: 10,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "server_token_rotated")
     );
 }

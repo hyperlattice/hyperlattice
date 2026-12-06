@@ -58,6 +58,7 @@ pub async fn run_server(root: PathBuf, scrollback: usize) -> Result<()> {
     };
     write_server_file(&root, &file)?;
     let state = Arc::new(ServerState::new(
+        root.clone(),
         endpoint,
         file.token.clone(),
         scrollback,
@@ -94,16 +95,27 @@ fn tracingless_eprintln(args: std::fmt::Arguments<'_>) {
     let _ = std::io::stderr().write_fmt(args);
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true).mode(0o600);
+        let mut file = options.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
 fn write_server_file(root: &Path, file: &ServerFile) -> Result<()> {
     let path = server_file(root);
     let tmp = root.join("server.json.tmp");
     let bytes = serde_json::to_vec_pretty(file)?;
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
+    write_private_file(&tmp, &bytes)?;
     std::fs::rename(tmp, path)?;
     Ok(())
 }
@@ -317,14 +329,16 @@ pub struct ServerState {
     events: broadcast::Sender<Event>,
     event_journal: Mutex<VecDeque<Event>>,
     shutdown: Arc<Notify>,
+    root: PathBuf,
     endpoint: String,
-    token: String,
+    token: RwLock<String>,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
 }
 
 impl ServerState {
     fn new(
+        root: PathBuf,
         endpoint: String,
         token: String,
         scrollback: usize,
@@ -340,8 +354,9 @@ impl ServerState {
             events,
             event_journal: Mutex::new(VecDeque::new()),
             shutdown: Arc::new(Notify::new()),
+            root,
             endpoint,
-            token,
+            token: RwLock::new(token),
             scrollback,
             started,
         }
@@ -393,7 +408,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         bail!("first frame was not hello");
     }
     let hello: wire::Hello = hello_frame.parse_json()?;
-    if hello.token != state.token {
+    if hello.token != *state.token.read().unwrap() {
         bail!("bad mux server token");
     }
     if hello.protocol != crate::model::PROTOCOL_VERSION {
@@ -491,6 +506,26 @@ async fn handle_request(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::ServerRotateToken => {
+            let token = Uuid::new_v4().to_string();
+            let file = ServerFile {
+                pid: std::process::id(),
+                endpoint: state.endpoint.clone(),
+                token: token.clone(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                started: state.started,
+            };
+            write_server_file(&state.root, &file)?;
+            *state.token.write().unwrap() = token.clone();
+            state.event_for(
+                "server_token_rotated",
+                None,
+                None,
+                None,
+                serde_json::Value::Null,
+            );
+            Ok(Response::ServerToken(token))
+        }
         Request::ServerStop => {
             let shutdown = &state.shutdown;
             shutdown.notify_waiters();

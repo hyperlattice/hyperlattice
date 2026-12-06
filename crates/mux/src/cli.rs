@@ -318,6 +318,10 @@ pub enum ServerCommand {
         #[arg(long)]
         json: bool,
     },
+    RotateToken {
+        #[arg(long)]
+        json: bool,
+    },
     Stop,
 }
 
@@ -373,7 +377,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
     let autostart = !matches!(
         command,
         MuxCommand::Server {
-            command: ServerCommand::Status { .. } | ServerCommand::Stop
+            command: ServerCommand::Status { .. }
+                | ServerCommand::RotateToken { .. }
+                | ServerCommand::Stop
         }
     );
     let client = Arc::new(MuxClient::connect_root(&root, autostart).await?);
@@ -964,6 +970,20 @@ async fn server_command(
 ) -> Result<()> {
     match command {
         ServerCommand::Run { .. } | ServerCommand::Start => unreachable!(),
+        ServerCommand::RotateToken { json } => {
+            let Response::ServerToken(token) = client.request(Request::ServerRotateToken).await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"token": token}))?
+                );
+            } else {
+                println!("{token}");
+            }
+        }
         ServerCommand::Status { json } => {
             let file = read_server_file(root);
             let status = client.request(Request::ServerStatus).await;
