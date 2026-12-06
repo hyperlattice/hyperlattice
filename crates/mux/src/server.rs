@@ -363,6 +363,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec!["session_cycling".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -406,6 +407,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     wire::write_frame(&mut writer, &ok).await?;
 
     let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
+    let attached_render = Arc::new(Mutex::new(None::<tokio::task::AbortHandle>));
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = outgoing_rx.recv().await {
             if wire::write_frame(&mut writer, &frame).await.is_err() {
@@ -420,14 +422,17 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let envelope: RequestEnvelope = frame.parse_json()?;
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
+                let attached_render = Arc::clone(&attached_render);
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
-                    {
-                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                        Err(error) => {
-                            ResponseEnvelope::error(envelope.request_id, error.to_string())
-                        }
-                    };
+                    let response =
+                        match handle_request(state, envelope.op, outgoing.clone(), attached_render)
+                            .await
+                        {
+                            Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
+                            Err(error) => {
+                                ResponseEnvelope::error(envelope.request_id, error.to_string())
+                            }
+                        };
                     if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
                         let _ = outgoing.send(frame).await;
                     }
@@ -448,6 +453,9 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
             wire::FRAME_DETACH => break,
             _ => {}
         }
+    }
+    if let Some(render) = attached_render.lock().unwrap().take() {
+        render.abort();
     }
     drop(outgoing);
     writer_task.abort();
@@ -476,6 +484,7 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    attached_render: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -574,11 +583,18 @@ async fn handle_request(
             cols,
         } => {
             let accepted = attach(&state, &session, rows, cols)?;
-            tokio::spawn(render_attached(
+            let render = tokio::spawn(render_attached(
                 Arc::clone(&state),
                 accepted.session.clone(),
                 outgoing,
             ));
+            if let Some(previous) = attached_render
+                .lock()
+                .unwrap()
+                .replace(render.abort_handle())
+            {
+                previous.abort();
+            }
             Ok(Response::Attach(accepted))
         }
         Request::AttachResize {

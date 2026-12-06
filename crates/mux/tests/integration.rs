@@ -205,3 +205,87 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn reattaching_replaces_the_previous_snapshot_stream() {
+    let (temp, client) = server_client().await;
+    let mut sessions = Vec::new();
+    for label in ["one", "two"] {
+        let Response::CreatedSession(created) = client
+            .request(Request::NewSession {
+                label: Some(label.into()),
+                window_label: None,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        sessions.push(created);
+    }
+    let first_pane = sessions[0].pane_ids[0].to_string();
+    let attach_client = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let mut snapshots = attach_client.snapshots();
+    attach_client
+        .request(Request::Attach {
+            session: sessions[0].session_id.to_string(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        snapshots.changed().await.unwrap();
+        let payload = snapshots.borrow_and_update().clone().unwrap();
+        let snapshot = hl_mux::render::decode_snapshot(&payload).unwrap();
+        if snapshot.session_label == "one" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "first snapshot missing");
+    }
+    attach_client
+        .request(Request::Attach {
+            session: sessions[1].session_id.to_string(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        snapshots.changed().await.unwrap();
+        let payload = snapshots.borrow_and_update().clone().unwrap();
+        let snapshot = hl_mux::render::decode_snapshot(&payload).unwrap();
+        if snapshot.session_label == "two" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "second snapshot missing");
+    }
+
+    client
+        .request(Request::Input {
+            pane: first_pane,
+            session: Some(sessions[0].session_id.to_string()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo stale-snapshot\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if let Ok(Ok(())) =
+            tokio::time::timeout(Duration::from_millis(50), snapshots.changed()).await
+        {
+            let payload = snapshots.borrow_and_update().clone().unwrap();
+            let snapshot = hl_mux::render::decode_snapshot(&payload).unwrap();
+            assert_ne!(
+                snapshot.session_label, "one",
+                "detached render task published a stale snapshot"
+            );
+        }
+    }
+}

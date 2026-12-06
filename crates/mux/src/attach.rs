@@ -39,6 +39,20 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     {
         bail!("mux attach needs an interactive terminal");
     }
+    let can_cycle_sessions = client
+        .request(Request::ServerStatus)
+        .await
+        .ok()
+        .and_then(|response| match response {
+            Response::ServerStatus(status) => Some(status),
+            _ => None,
+        })
+        .is_some_and(|status| {
+            status
+                .capabilities
+                .iter()
+                .any(|capability| capability == "session_cycling")
+        });
     let (cols, rows) = terminal::size()?;
     let workspace_rows = rows.saturating_sub(1).max(1);
     let response = client
@@ -48,9 +62,10 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
             cols,
         })
         .await?;
-    let Response::Attach(_) = response else {
+    let Response::Attach(accepted) = response else {
         bail!("unexpected mux attach response");
     };
+    let mut session = accepted.session.to_string();
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
@@ -84,8 +99,20 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     Some(Ok(Event::Key(key))) => {
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest).await? {
+                            let before = session.clone();
+                            if handle_prefix(
+                                &client,
+                                &mut session,
+                                key,
+                                &latest,
+                                can_cycle_sessions,
+                            )
+                            .await?
+                            {
                                 break;
+                            }
+                            if session != before {
+                                latest = None;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
                             prefix = true;
@@ -136,9 +163,10 @@ fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
 
 async fn handle_prefix(
     client: &Arc<MuxClient>,
-    session: &str,
+    session: &mut String,
     key: KeyEvent,
     latest: &Option<Snapshot>,
+    can_cycle_sessions: bool,
 ) -> Result<bool> {
     match key.code {
         KeyCode::Char('d') => return Ok(true),
@@ -167,6 +195,11 @@ async fn handle_prefix(
         }
         KeyCode::Char('n') | KeyCode::Right => focus(client, session, "next").await?,
         KeyCode::Char('p') | KeyCode::Left => focus(client, session, "prev").await?,
+        KeyCode::Char('s') => {
+            if can_cycle_sessions {
+                cycle_session(client, session).await?;
+            }
+        }
         KeyCode::Char('z') => {
             client
                 .request(Request::Zoom {
@@ -192,6 +225,34 @@ async fn handle_prefix(
         _ => {}
     }
     Ok(false)
+}
+
+async fn cycle_session(client: &Arc<MuxClient>, session: &mut String) -> Result<()> {
+    let Response::Sessions(mut sessions) = client.request(Request::ListSessions).await? else {
+        bail!("unexpected mux response");
+    };
+    if sessions.len() < 2 {
+        return Ok(());
+    }
+    sessions.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.as_str().cmp(b.id.as_str())));
+    let current = sessions.iter().position(|info| {
+        info.id.as_str() == session || info.label.as_deref() == Some(session.as_str())
+    });
+    let index = current.map_or(0, |index| (index + 1) % sessions.len());
+    let target = sessions[index].id.to_string();
+    let (cols, rows) = terminal::size()?;
+    let Response::Attach(accepted) = client
+        .request(Request::Attach {
+            session: target,
+            rows: rows.saturating_sub(1).max(1),
+            cols,
+        })
+        .await?
+    else {
+        bail!("unexpected mux attach response");
+    };
+    *session = accepted.session.to_string();
+    Ok(())
 }
 
 async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<()> {
@@ -225,9 +286,10 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
     write_move(&mut out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
     let status = format!(
-        " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
+        " {} / {}  |  Ctrl-B d detach  c window  s session  n/p pane  z zoom  x close ",
         snapshot.session_label, snapshot.window_label
     );
+    let status: String = status.chars().take(usize::from(snapshot.cols)).collect();
     out.write_all(status.as_bytes())?;
     out.write_all(b"\x1b[m")?;
     if let Some(pane) = snapshot
