@@ -116,6 +116,10 @@ pub enum Request {
         session: Option<String>,
         label: Option<String>,
     },
+    RenameSession {
+        target: String,
+        label: Option<String>,
+    },
     Input {
         pane: String,
         session: Option<String>,
