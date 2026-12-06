@@ -79,6 +79,27 @@ fn compress_text_bytes(bytes: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec(bytes, 1)
 }
 
+fn decompress_text_bytes(bytes: &[u8], uncompressed_len: usize) -> Option<Vec<u8>> {
+    use miniz_oxide::inflate::TINFLStatus;
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+
+    let mut decompressed = vec![0; uncompressed_len];
+    let mut decompressor = Box::<DecompressorOxide>::default();
+    let (status, _, written) = decompress(
+        &mut decompressor,
+        bytes,
+        &mut decompressed,
+        0,
+        inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    if status == TINFLStatus::Done && written == uncompressed_len {
+        return Some(decompressed);
+    }
+
+    miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, uncompressed_len.saturating_add(1))
+        .ok()
+}
+
 #[derive(Clone, Debug)]
 pub enum CompressedText {
     Inline(String),
@@ -119,13 +140,9 @@ impl CompressedText {
                 data,
                 uncompressed_len,
             } => {
-                let text = miniz_oxide::inflate::decompress_to_vec_with_limit(
-                    data,
-                    uncompressed_len.saturating_add(1),
-                )
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default();
+                let text = decompress_text_bytes(data, *uncompressed_len)
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default();
                 Cow::Owned(text)
             }
         }
