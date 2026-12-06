@@ -78,6 +78,14 @@ pub enum MuxCommand {
         #[arg(long, short)]
         window: Option<String>,
     },
+    #[command(about = "Print a pane process's current working directory")]
+    Cwd {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Print a pane's screen and scrollback")]
     Capture {
         #[arg(long, short)]
@@ -466,6 +474,26 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
                 input(&client, block.clone(), session.clone(), &bytes).await?;
+            }
+        }
+        MuxCommand::Cwd {
+            target,
+            session,
+            json,
+        } => {
+            let Response::PaneCwd(cwd) = client
+                .request(Request::PaneCwd {
+                    pane: target,
+                    session,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&cwd)?);
+            } else {
+                println!("{}", cwd.cwd);
             }
         }
         MuxCommand::Capture {

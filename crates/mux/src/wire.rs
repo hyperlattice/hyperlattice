@@ -98,6 +98,10 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    PaneCwd {
+        pane: Option<String>,
+        session: Option<String>,
+    },
     ClosePanes {
         targets: Vec<String>,
         session: Option<String>,
@@ -207,6 +211,14 @@ pub struct CaptureResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneCwdResult {
+    pub pane: PaneId,
+    pub cwd: String,
+    pub pid: Option<u32>,
+    pub live: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     pub pid: u32,
@@ -243,6 +255,7 @@ pub enum Response {
     Windows(Vec<WindowInfo>),
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
+    PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Attach(AttachAccept),
     Wait(WaitResult),

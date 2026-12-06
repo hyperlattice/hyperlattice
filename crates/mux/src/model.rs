@@ -444,6 +444,7 @@ pub struct PaneInfo {
     pub rows: u16,
     pub cols: u16,
     pub output_bytes: u64,
+    pub pid: Option<u32>,
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub title: Option<String>,

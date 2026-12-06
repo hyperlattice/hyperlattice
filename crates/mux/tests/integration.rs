@@ -168,6 +168,58 @@ async fn session_split_input_capture_resize_and_close() {
 }
 
 #[tokio::test]
+async fn pane_cwd_tracks_shell_directory_changes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("cwd".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"cd /tmp\n",
+            ),
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::PaneCwd(cwd) = client
+            .request(Request::PaneCwd {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if cwd.live && cwd.cwd == "/tmp" {
+            assert_eq!(cwd.pid.is_some(), cfg!(target_os = "linux"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane cwd did not become /tmp: {cwd:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {

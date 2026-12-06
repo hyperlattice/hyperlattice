@@ -6,8 +6,8 @@ use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
 };
 use crate::wire::{
-    self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
-    ResponseEnvelope, ServerStatus, WaitResult,
+    self, AttachAccept, CreatedPane, CreatedSession, Frame, PaneCwdResult, Request,
+    RequestEnvelope, Response, ResponseEnvelope, ServerStatus, WaitResult,
 };
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
@@ -227,6 +227,7 @@ struct PaneHandle {
     session: SessionId,
     label: RwLock<Option<String>>,
     cwd: Option<String>,
+    pid: Option<u32>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
@@ -247,6 +248,7 @@ impl PaneHandle {
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
+            pid: self.pid,
             cwd: self.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
@@ -516,6 +518,9 @@ async fn handle_request(
         Request::InspectPane { target, session } => {
             inspect_pane(&state, &target, session).map(Response::Pane)
         }
+        Request::PaneCwd { pane, session } => {
+            pane_cwd(&state, pane, session).map(Response::PaneCwd)
+        }
         Request::ClosePanes { targets, session } => {
             close_panes(&state, &targets, session)?;
             Ok(Response::Done)
@@ -644,6 +649,7 @@ fn spawn_process(
         .spawn_command(command)
         .map_err(|err| eyre!(err.to_string()))?;
     drop(pty.slave);
+    let pid = child.process_id();
     let killer = child.clone_killer();
     let (input, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -662,6 +668,7 @@ fn spawn_process(
         session: session.clone(),
         label: RwLock::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
+        pid,
         argv: spawn.argv.clone(),
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
@@ -1244,6 +1251,49 @@ fn inspect_pane(
         })
         .map(|window| window.id.clone());
     Ok(pane.info(window))
+}
+
+fn process_cwd(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .map(|path| path.display().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn pane_cwd(
+    state: &Arc<ServerState>,
+    target: Option<String>,
+    session: Option<String>,
+) -> Result<PaneCwdResult> {
+    let pane = resolve_pane(state, target.as_deref(), session.as_deref())?;
+    let running = matches!(pane.core.lock().unwrap().status, PaneStatus::Running);
+    if running
+        && let Some(pid) = pane.pid
+        && let Some(cwd) = process_cwd(pid)
+    {
+        return Ok(PaneCwdResult {
+            pane: pane.id.clone(),
+            cwd,
+            pid: Some(pid),
+            live: true,
+        });
+    }
+    if let Some(cwd) = pane.cwd.clone() {
+        return Ok(PaneCwdResult {
+            pane: pane.id.clone(),
+            cwd,
+            pid: pane.pid,
+            live: false,
+        });
+    }
+    bail!("pane working directory is unavailable")
 }
 
 fn close_panes(
