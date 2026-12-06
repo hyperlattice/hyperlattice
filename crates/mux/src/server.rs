@@ -253,13 +253,13 @@ impl PaneHandle {
         }
     }
 
-    fn write_input(&self, bytes: &[u8]) -> Result<()> {
+    fn write_input(&self, bytes: Vec<u8>) -> Result<()> {
         let input = self.input.lock().unwrap().clone();
         let Some(input) = input else {
             bail!("pane {} is closed", self.id);
         };
         input
-            .send(bytes.to_vec())
+            .send(bytes)
             .map_err(|_| eyre!("pane {} input is closed", self.id))
     }
 
@@ -441,7 +441,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                         inner.panes.get(&pane_id).cloned()
                     };
                     if let Some(handle) = handle {
-                        let _ = handle.write_input(bytes);
+                        let _ = handle.write_input(bytes.to_vec());
                     }
                 }
             }
@@ -531,7 +531,7 @@ async fn handle_request(
         } => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            pane.write_input(&bytes)?;
+            pane.write_input(bytes)?;
             Ok(Response::Done)
         }
         Request::PasteInput {
@@ -551,7 +551,7 @@ async fn handle_request(
                 wrapped.extend_from_slice(b"\x1b[201~");
                 bytes = wrapped;
             }
-            pane.write_input(&bytes)?;
+            pane.write_input(bytes)?;
             Ok(Response::Done)
         }
         Request::Capture {
