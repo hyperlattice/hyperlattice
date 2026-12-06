@@ -560,6 +560,10 @@ async fn handle_request(
             resize_split(&state, &pane, session, ratio)?;
             Ok(Response::Done)
         }
+        Request::BalanceLayout { target, session } => {
+            balance_layout(&state, target, session)?;
+            Ok(Response::Done)
+        }
         Request::Focus { session, target } => {
             focus(&state, session, &target)?;
             Ok(Response::Done)
@@ -1371,6 +1375,53 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         Some(pane_id),
         serde_json::Value::Null,
     );
+}
+
+fn balance_layout_tree(layout: &mut Layout) -> usize {
+    match layout {
+        Layout::Pane(_) => 1,
+        Layout::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            let first_panes = balance_layout_tree(first);
+            let second_panes = balance_layout_tree(second);
+            let total = first_panes + second_panes;
+            *ratio = ((first_panes * 100) / total).clamp(1, 99) as u8;
+            total
+        }
+    }
+}
+
+fn balance_layout(
+    state: &Arc<ServerState>,
+    target: Option<String>,
+    session_target: Option<String>,
+) -> Result<()> {
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    let window_id = {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let index = resolve_window_in(session, target.as_deref())?;
+        let window = &mut session.windows[index];
+        balance_layout_tree(&mut window.layout);
+        session.revision += 1;
+        window.id.clone()
+    };
+    resize_window_panes(state, &session_id, &window_id);
+    state.event_for(
+        "window_layout_changed",
+        Some(&session_id),
+        Some(&window_id),
+        None,
+        serde_json::Value::Null,
+    );
+    Ok(())
 }
 
 fn capture(

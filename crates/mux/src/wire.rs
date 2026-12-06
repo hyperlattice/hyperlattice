@@ -130,6 +130,10 @@ pub enum Request {
         session: Option<String>,
         ratio: u8,
     },
+    BalanceLayout {
+        target: Option<String>,
+        session: Option<String>,
+    },
     Focus {
         session: Option<String>,
         target: String,

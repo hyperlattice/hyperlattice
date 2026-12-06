@@ -205,3 +205,55 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn balancing_a_window_equalizes_chained_splits() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    for _ in 0..2 {
+        client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: None,
+                anchor: None,
+                direction: Some(hl_mux::model::SplitDirection::Right),
+                ratio: 50,
+                new_window: false,
+                focus: true,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::BalanceLayout {
+            target: None,
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let Response::Panes(panes) = client
+        .request(Request::ListPanes {
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(panes.len(), 3);
+    let widths: Vec<_> = panes.iter().map(|pane| pane.cols).collect();
+    let spread = widths.iter().max().unwrap() - widths.iter().min().unwrap();
+    assert!(spread <= 2, "unbalanced widths: {widths:?}");
+}

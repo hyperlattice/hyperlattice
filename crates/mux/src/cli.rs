@@ -274,6 +274,12 @@ pub enum WindowCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Balance pane sizes in a window")]
+    Balance {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -833,6 +839,11 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
         WindowCommand::Close { target, session } => {
             client
                 .request(Request::CloseWindow { target, session })
+                .await?;
+        }
+        WindowCommand::Balance { target, session } => {
+            client
+                .request(Request::BalanceLayout { target, session })
                 .await?;
         }
     }
