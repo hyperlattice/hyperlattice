@@ -27,7 +27,12 @@ impl ExportFormat {
     }
 
     pub fn from_path(path: &Path) -> Self {
-        match path
+        let uncompressed = if path.extension().is_some_and(|extension| extension == "gz") {
+            path.with_extension("")
+        } else {
+            path.to_path_buf()
+        };
+        match uncompressed
             .extension()
             .and_then(|extension| extension.to_str())
             .map(str::to_ascii_lowercase)
@@ -37,6 +42,20 @@ impl ExportFormat {
             Some("jsonl" | "ndjson") => Self::Jsonl,
             _ => Self::Markdown,
         }
+    }
+}
+
+pub fn filename_compressed(
+    title: &str,
+    session: SessionId,
+    format: ExportFormat,
+    compressed: bool,
+) -> String {
+    let name = filename(title, session, format);
+    if compressed {
+        format!("{name}.gz")
+    } else {
+        name
     }
 }
 
