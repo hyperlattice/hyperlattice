@@ -919,33 +919,27 @@ impl Screen {
         }
 
         if width == 0 {
-            if pos.col > 0 {
-                let mut prev_cell = self
+            let nowrap_margin = !self.autowrap() && pos.col == size.cols - 1;
+            if pos.col > 0 || nowrap_margin {
+                let mut col = if nowrap_margin { pos.col } else { pos.col - 1 };
+                let wide_continuation = self
+                    .grid()
+                    .drawing_cell(crate::grid::Pos {
+                        row: pos.row,
+                        col,
+                    })
+                    .unwrap()
+                    .is_wide_continuation();
+                if wide_continuation {
+                    col = col.saturating_sub(1);
+                }
+                let prev_cell = self
                     .grid_mut()
                     .drawing_cell_mut(crate::grid::Pos {
                         row: pos.row,
-                        col: pos.col - 1,
+                        col,
                     })
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a
-                    // valid row value. pos.col - 1 is valid because we just
-                    // checked for pos.col > 0.
                     .unwrap();
-                if prev_cell.is_wide_continuation() {
-                    prev_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(crate::grid::Pos {
-                            row: pos.row,
-                            col: pos.col - 2,
-                        })
-                        // pos.row is valid, since it comes directly from
-                        // self.grid().pos() which we assume to always have a
-                        // valid row value. we know pos.col - 2 is valid
-                        // because the cell at pos.col - 1 is a wide
-                        // continuation character, which means there must be
-                        // the first half of the wide character before it.
-                        .unwrap();
-                }
                 prev_cell.append(c);
             } else if pos.row > 0 {
                 let prev_row = self
