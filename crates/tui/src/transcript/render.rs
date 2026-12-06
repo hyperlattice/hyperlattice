@@ -99,7 +99,7 @@ fn line_cost(line: &Line<'static>) -> usize {
         + 32
 }
 
-fn rows_cost(rows: &[Row]) -> usize {
+pub(super) fn rows_cost(rows: &[Row]) -> usize {
     rows.iter()
         .map(|row| line_cost(&row.line) + row.copy.as_ref().map_or(0, |copy| copy.len()) + 48)
         .sum()
@@ -113,7 +113,7 @@ fn strings_cost(rows: &[String]) -> usize {
     rows.iter().map(|row| row.len() + 24).sum()
 }
 
-fn theme_cost(theme: &Theme) -> usize {
+pub(super) fn theme_cost(theme: &Theme) -> usize {
     std::mem::size_of::<Theme>()
         + theme.name.len()
         + Role::ALL.len() * std::mem::size_of::<ratatui::style::Color>()
@@ -2373,6 +2373,38 @@ mod tests {
             )),
             rows(&markdown_item_rows(&State::default(), text, &theme, 80))
         );
+    }
+
+    #[test]
+    fn markdown_cache_counts_rendered_row_memory() {
+        let state = State::default();
+        let transcript = Transcript::default();
+        let theme = Theme::dark();
+        let text = (0..100)
+            .map(|index| format!("line {index} with **bold** text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        markdown_rows(&state, &transcript, 0, &text, &theme, 80, false);
+
+        assert!(state.markdown_cache.borrow().bytes > text.len());
+    }
+
+    #[test]
+    fn markdown_cache_retains_one_oversized_hot_entry() {
+        let mut cache = crate::transcript::MarkdownCache::default();
+        cache.insert(
+            (0, 0),
+            crate::transcript::MarkdownEntry {
+                theme: Theme::dark(),
+                width: 80,
+                source: Arc::from("x".repeat(5 * 1024 * 1024)),
+                rows: Arc::new(Vec::new()),
+                stable_len: 0,
+                stable_rows: 0,
+            },
+        );
+
+        assert_eq!(cache.entries.len(), 1);
     }
 
     #[test]

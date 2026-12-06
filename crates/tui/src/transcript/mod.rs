@@ -1072,11 +1072,21 @@ pub(super) struct MarkdownEntry {
     stable_rows: usize,
 }
 
+#[derive(Clone, Debug)]
+struct MarkdownCacheEntry {
+    entry: MarkdownEntry,
+    cost: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct MarkdownCache {
-    entries: HashMap<(u64, usize), MarkdownEntry>,
+    entries: HashMap<(u64, usize), MarkdownCacheEntry>,
     order: VecDeque<(u64, usize)>,
     bytes: usize,
+}
+
+fn markdown_entry_cost(entry: &MarkdownEntry) -> usize {
+    entry.source.len() + render::rows_cost(&entry.rows) + render::theme_cost(&entry.theme) + 32
 }
 
 impl MarkdownCache {
@@ -1087,8 +1097,8 @@ impl MarkdownCache {
         let entry = self
             .entries
             .get(&key)
-            .filter(|entry| entry.theme == *theme && entry.width == width)
-            .cloned()?;
+            .filter(|entry| entry.entry.theme == *theme && entry.entry.width == width)
+            .map(|entry| entry.entry.clone())?;
         self.touch(key);
         Some(entry)
     }
@@ -1097,7 +1107,7 @@ impl MarkdownCache {
         if !self
             .entries
             .get(&key)
-            .is_some_and(|entry| entry.theme == *theme && entry.width == width)
+            .is_some_and(|entry| entry.entry.theme == *theme && entry.entry.width == width)
         {
             return None;
         }
@@ -1105,21 +1115,24 @@ impl MarkdownCache {
             self.order.remove(position);
         }
         let entry = self.entries.remove(&key)?;
-        self.bytes = self.bytes.saturating_sub(entry.source.len());
-        Some(entry)
+        self.bytes = self.bytes.saturating_sub(entry.cost);
+        Some(entry.entry)
     }
 
     fn insert(&mut self, key: (u64, usize), entry: MarkdownEntry) {
         if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.source.len());
+            self.bytes = self.bytes.saturating_sub(old.cost);
         }
-        self.bytes += entry.source.len();
-        self.entries.insert(key, entry);
+        let cost = markdown_entry_cost(&entry);
+        self.bytes += cost;
+        self.entries.insert(key, MarkdownCacheEntry { entry, cost });
         self.touch(key);
-        while self.entries.len() > Self::LIMIT || self.bytes > Self::BYTE_LIMIT {
+        while self.entries.len() > Self::LIMIT
+            || (self.bytes > Self::BYTE_LIMIT && self.entries.len() > 1)
+        {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(entry) = self.entries.remove(&oldest) {
-                    self.bytes = self.bytes.saturating_sub(entry.source.len());
+                    self.bytes = self.bytes.saturating_sub(entry.cost);
                 }
             } else {
                 self.entries.clear();
