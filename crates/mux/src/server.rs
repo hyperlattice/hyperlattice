@@ -371,7 +371,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["move_pane".into()],
+            capabilities: vec!["move_pane".into(), "transfer_window".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -512,6 +512,12 @@ async fn handle_request(
             session,
             target_session,
         } => move_pane_to_session(&state, &pane, session, &target_session).map(Response::MovedPane),
+        Request::TransferWindow {
+            window,
+            session,
+            target_session,
+        } => transfer_window_to_session(&state, &window, session, &target_session)
+            .map(Response::TransferredWindow),
         Request::CreatePane {
             session,
             window,
@@ -1321,6 +1327,110 @@ fn move_pane_to_session(
         session_id: destination_id,
         window_id,
         pane_id,
+        revision,
+    })
+}
+
+fn transfer_window_to_session(
+    state: &Arc<ServerState>,
+    window_target: &str,
+    session_target: Option<String>,
+    target_session: &str,
+) -> Result<wire::TransferredWindow> {
+    let source_id = resolve_session(state, session_target.as_deref())?;
+    let destination_id = resolve_session(state, Some(target_session))?;
+    if source_id == destination_id {
+        bail!("window is already in the target session");
+    }
+    let window_id = {
+        let inner = state.inner.read().unwrap();
+        let source = inner
+            .sessions
+            .get(&source_id)
+            .ok_or_else(|| eyre!("source session not found"))?;
+        let index = resolve_window_in(source, Some(window_target))?;
+        source.windows[index].id.clone()
+    };
+
+    let (pane_ids, revision, source_destroyed) = {
+        let mut inner = state.inner.write().unwrap();
+        if !inner.sessions.contains_key(&destination_id) {
+            bail!("target session not found");
+        }
+        let (index, pane_ids) = {
+            let source = inner
+                .sessions
+                .get(&source_id)
+                .ok_or_else(|| eyre!("source session not found"))?;
+            let Some(index) = source
+                .windows
+                .iter()
+                .position(|window| window.id == window_id)
+            else {
+                bail!("window is not in the source session");
+            };
+            (index, source.windows[index].layout.pane_ids())
+        };
+        if pane_ids.iter().any(|pane| !inner.panes.contains_key(pane)) {
+            bail!("window contains a closed pane");
+        }
+        let source_destroyed;
+        let window = {
+            let source = inner
+                .sessions
+                .get_mut(&source_id)
+                .ok_or_else(|| eyre!("source session not found"))?;
+            let window = source.windows.remove(index);
+            if source.active_window >= source.windows.len() {
+                source.active_window = source.windows.len().saturating_sub(1);
+            }
+            source.revision += 1;
+            source_destroyed = source.windows.is_empty();
+            window
+        };
+        if source_destroyed {
+            inner.sessions.remove(&source_id);
+        }
+
+        let revision = {
+            let destination = inner
+                .sessions
+                .get_mut(&destination_id)
+                .ok_or_else(|| eyre!("target session not found"))?;
+            destination.windows.push(window);
+            destination.active_window = destination.windows.len() - 1;
+            destination.revision += 1;
+            destination.revision
+        };
+        for pane in &pane_ids {
+            let handle = inner.panes.get(pane).unwrap();
+            handle.set_session(destination_id.clone());
+            handle.dirty.fetch_add(1, Ordering::Relaxed);
+        }
+        (pane_ids, revision, source_destroyed)
+    };
+
+    resize_window_panes(state, &destination_id, &window_id);
+    if source_destroyed {
+        state.event_for(
+            "session_destroyed",
+            Some(&source_id),
+            None,
+            None,
+            serde_json::Value::Null,
+        );
+    }
+    state.event_for(
+        "window_transferred",
+        Some(&destination_id),
+        Some(&window_id),
+        None,
+        serde_json::json!({"from": source_id, "panes": pane_ids.len()}),
+    );
+    Ok(wire::TransferredWindow {
+        session_id: destination_id,
+        window_id,
+        pane_ids,
         revision,
     })
 }

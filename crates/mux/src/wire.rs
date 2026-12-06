@@ -84,6 +84,11 @@ pub enum Request {
         session: Option<String>,
         target_session: String,
     },
+    TransferWindow {
+        window: String,
+        session: Option<String>,
+        target_session: String,
+    },
     CreatePane {
         session: Option<String>,
         window: Option<String>,
@@ -214,6 +219,14 @@ pub struct MovedPane {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransferredWindow {
+    pub session_id: SessionId,
+    pub window_id: WindowId,
+    pub pane_ids: Vec<PaneId>,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
@@ -257,6 +270,7 @@ pub enum Response {
     Session(SessionInspection),
     CreatedPane(CreatedPane),
     MovedPane(MovedPane),
+    TransferredWindow(TransferredWindow),
     Windows(Vec<WindowInfo>),
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),

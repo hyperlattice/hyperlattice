@@ -487,3 +487,161 @@ async fn moving_the_last_pane_ends_the_attach_snapshot_stream() {
         assert!(Instant::now() < deadline, "snapshot stream did not end");
     }
 }
+
+#[tokio::test]
+async fn transferring_a_window_moves_its_whole_live_layout() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(source) = client
+        .request(Request::NewSession {
+            label: Some("window-source".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::CreatedSession(destination) = client
+        .request(Request::NewSession {
+            label: Some("window-destination".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let source_session = source.session_id.to_string();
+    let first = source.pane_ids[0].to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(source_session.clone()),
+            window: Some("1".into()),
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: false,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = split.pane_ids[0].to_string();
+    client
+        .request(Request::CreatePane {
+            session: Some(source_session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::Input {
+            pane: first.clone(),
+            session: Some(source_session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo window-transfer-marker\n",
+            ),
+        })
+        .await
+        .unwrap();
+
+    let Response::TransferredWindow(transferred) = client
+        .request(Request::TransferWindow {
+            window: "1".into(),
+            session: Some(source_session.clone()),
+            target_session: destination.session_id.to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(transferred.session_id, destination.session_id);
+    assert_eq!(transferred.pane_ids.len(), 2);
+
+    let Response::Session(source_inspection) = client
+        .request(Request::InspectSession {
+            target: source_session,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(source_inspection.windows.len(), 1);
+    assert!(
+        !source_inspection
+            .panes
+            .iter()
+            .any(|pane| pane.id.to_string() == first || pane.id.to_string() == second)
+    );
+
+    let Response::Session(destination_inspection) = client
+        .request(Request::InspectSession {
+            target: destination.session_id.to_string(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(destination_inspection.windows.len(), 2);
+    let moved_window = destination_inspection
+        .windows
+        .iter()
+        .find(|window| window.id == transferred.window_id)
+        .unwrap();
+    assert!(moved_window.active);
+    assert_eq!(moved_window.panes.len(), 2);
+    for pane in destination_inspection
+        .panes
+        .iter()
+        .filter(|pane| moved_window.panes.contains(&pane.id))
+    {
+        assert_eq!(pane.session, destination.session_id);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(first.clone()),
+                session: Some(destination.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("window-transfer-marker") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "marker missing after transfer: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
