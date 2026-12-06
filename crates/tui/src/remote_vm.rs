@@ -359,24 +359,32 @@ pub fn delete(config: &Path, name: &str, purge: bool) -> Result<bool> {
     remote::remove(config, name)
 }
 
-pub fn start(name: &str) -> Result<()> {
-    validate_name(name)?;
-    multipass_status(&["start", name], "start VM")
+fn lifecycle_names(names: &[String], action: &str) -> Result<()> {
+    if names.is_empty() {
+        bail!("pass at least one VM name");
+    }
+    for name in names {
+        validate_name(name)?;
+    }
+    let mut args = vec![action];
+    args.extend(names.iter().map(String::as_str));
+    multipass_status(&args, &format!("{action} VMs"))
 }
 
-pub fn stop(name: &str) -> Result<()> {
-    validate_name(name)?;
-    multipass_status(&["stop", name], "stop VM")
+pub fn start(names: &[String]) -> Result<()> {
+    lifecycle_names(names, "start")
 }
 
-pub fn restart(name: &str) -> Result<()> {
-    validate_name(name)?;
-    multipass_status(&["restart", name], "restart VM")
+pub fn stop(names: &[String]) -> Result<()> {
+    lifecycle_names(names, "stop")
 }
 
-pub fn suspend(name: &str) -> Result<()> {
-    validate_name(name)?;
-    multipass_status(&["suspend", name], "suspend VM")
+pub fn restart(names: &[String]) -> Result<()> {
+    lifecycle_names(names, "restart")
+}
+
+pub fn suspend(names: &[String]) -> Result<()> {
+    lifecycle_names(names, "suspend")
 }
 
 pub fn wait(config: &Path, name: &str, timeout_seconds: u64, cloud_init: bool) -> Result<VmInfo> {
@@ -989,6 +997,12 @@ forward_agent = true
         assert!(resolve_forward_agent(true, Some(true)).unwrap());
         assert!(resolve_forward_agent(false, Some(true)).is_err());
         assert!(!resolve_forward_agent(false, Some(false)).unwrap());
+    }
+
+    #[test]
+    fn lifecycle_validation_rejects_empty_and_invalid_names() {
+        assert!(lifecycle_names(&[], "start").is_err());
+        assert!(lifecycle_names(&["bad name".into()], "start").is_err());
     }
 
     #[test]

@@ -531,17 +531,17 @@ enum RemoteVmCommand {
         #[arg(long, help = "Permanently purge the deleted VM")]
         purge: bool,
     },
-    #[command(about = "Start a Multipass VM")]
-    Start { name: String },
-    #[command(about = "Stop a Multipass VM")]
-    Stop { name: String },
-    #[command(about = "Restart a Multipass VM")]
-    Restart { name: String },
-    #[command(about = "Suspend a Multipass VM without stopping its workload")]
-    Suspend { name: String },
-    #[command(about = "Wait for a Multipass VM to become reachable over SSH")]
+    #[command(about = "Start one or more Multipass VMs")]
+    Start { names: Vec<String> },
+    #[command(about = "Stop one or more Multipass VMs")]
+    Stop { names: Vec<String> },
+    #[command(about = "Restart one or more Multipass VMs")]
+    Restart { names: Vec<String> },
+    #[command(about = "Suspend one or more Multipass VMs without stopping their workloads")]
+    Suspend { names: Vec<String> },
+    #[command(about = "Wait for Multipass VMs to become reachable over SSH")]
     Wait {
-        name: String,
+        names: Vec<String>,
         #[arg(long, default_value_t = 90, help = "Seconds to wait for SSH readiness")]
         timeout: u64,
         #[arg(long, help = "Only wait for SSH, not first-boot cloud-init completion")]
@@ -775,36 +775,45 @@ async fn run_cli(args: Args) -> Result<()> {
                                 println!("Deleted VM {name}.");
                             }
                         }
-                        RemoteVmCommand::Start { name } => {
-                            remote_vm::start(&name)?;
-                            println!("Started VM {name}.");
+                        RemoteVmCommand::Start { names } => {
+                            remote_vm::start(&names)?;
+                            println!("Started VMs {}.", names.join(", "));
                         }
-                        RemoteVmCommand::Stop { name } => {
-                            remote_vm::stop(&name)?;
-                            println!("Stopped VM {name}.");
+                        RemoteVmCommand::Stop { names } => {
+                            remote_vm::stop(&names)?;
+                            println!("Stopped VMs {}.", names.join(", "));
                         }
-                        RemoteVmCommand::Restart { name } => {
-                            remote_vm::restart(&name)?;
-                            println!("Restarted VM {name}.");
+                        RemoteVmCommand::Restart { names } => {
+                            remote_vm::restart(&names)?;
+                            println!("Restarted VMs {}.", names.join(", "));
                         }
-                        RemoteVmCommand::Suspend { name } => {
-                            remote_vm::suspend(&name)?;
-                            println!("Suspended VM {name}.");
+                        RemoteVmCommand::Suspend { names } => {
+                            remote_vm::suspend(&names)?;
+                            println!("Suspended VMs {}.", names.join(", "));
                         }
                         RemoteVmCommand::Wait {
-                            name,
+                            names,
                             timeout,
                             skip_cloud_init,
                             json,
                         } => {
-                            let info =
-                                remote_vm::wait(&paths.config, &name, timeout, !skip_cloud_init)?;
-                            if json {
-                                println!("{}", serde_json::to_string(&info)?);
-                            } else {
-                                println!("name\t{}", info.name);
-                                println!("state\t{}", info.state);
-                                println!("ipv4\t{}", info.ipv4.join(","));
+                            for (index, name) in names.iter().enumerate() {
+                                let info = remote_vm::wait(
+                                    &paths.config,
+                                    name,
+                                    timeout,
+                                    !skip_cloud_init,
+                                )?;
+                                if json {
+                                    println!("{}", serde_json::to_string(&info)?);
+                                } else {
+                                    if index > 0 {
+                                        println!();
+                                    }
+                                    println!("name\t{}", info.name);
+                                    println!("state\t{}", info.state);
+                                    println!("ipv4\t{}", info.ipv4.join(","));
+                                }
                             }
                         }
                         RemoteVmCommand::Mount {
