@@ -306,6 +306,11 @@ enum RemoteCommand {
         delete: bool,
         #[arg(long, help = "Additional rsync exclude pattern")]
         exclude: Vec<String>,
+        #[arg(
+            long = "exclude-from",
+            help = "Read additional rsync exclude patterns from this file"
+        )]
+        exclude_file: Vec<PathBuf>,
         #[arg(long, help = "Show what rsync would transfer without writing files")]
         dry_run: bool,
         #[arg(long, help = "Sync the remote workspace back into the local folder")]
@@ -453,6 +458,8 @@ enum RemoteCommand {
             help = "Run detached and print a remote job id"
         )]
         background: bool,
+        #[arg(long, requires = "background", help = "Use a stable remote job id")]
+        job_name: Option<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -482,15 +489,56 @@ enum RemoteCommand {
         tail: Option<u64>,
         #[arg(long, help = "Keep streaming appended log output")]
         follow: bool,
+        #[arg(
+            long,
+            help = "Stop reading the log after this many seconds with exit status 124"
+        )]
+        timeout: Option<u64>,
     },
     #[command(about = "Check whether a detached remote job is running")]
-    JobStatus { name: String, job: String },
+    JobStatus {
+        name: String,
+        job: String,
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+    },
     #[command(about = "Wait for a detached remote job and return its exit status")]
-    JobWait { name: String, job: String },
+    JobWait {
+        name: String,
+        job: String,
+        #[arg(
+            long,
+            help = "Stop waiting after this many seconds with exit status 124"
+        )]
+        timeout: Option<u64>,
+    },
+    #[command(about = "Download a detached remote job's metadata and output artifacts")]
+    JobDownload {
+        name: String,
+        job: String,
+        output: PathBuf,
+        #[arg(long, help = "Reuse a non-empty output folder")]
+        force: bool,
+        #[arg(
+            long,
+            help = "Stop downloading after this many seconds with exit status 124"
+        )]
+        timeout: Option<u64>,
+    },
     #[command(about = "Start another copy of a detached remote job")]
-    JobRerun { name: String, job: String },
+    JobRerun {
+        name: String,
+        job: String,
+        #[arg(long, help = "Use a stable id for the rerun job")]
+        job_name: Option<String>,
+    },
     #[command(about = "Stop a detached remote job")]
-    JobStop { name: String, job: String },
+    JobStop {
+        name: String,
+        job: String,
+        #[arg(long, help = "Send SIGKILL instead of requesting graceful termination")]
+        force: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -654,6 +702,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     local,
                     delete,
                     exclude,
+                    exclude_file,
                     dry_run,
                     download,
                     bwlimit,
@@ -667,6 +716,12 @@ async fn run_cli(args: Args) -> Result<()> {
                         .any(|path| path.as_os_str().is_empty() || !path.is_file())
                     {
                         bail!("--files-from paths must be existing files");
+                    }
+                    if exclude_file
+                        .iter()
+                        .any(|path| path.as_os_str().is_empty() || !path.is_file())
+                    {
+                        bail!("--exclude-from paths must be existing files");
                     }
                     if bwlimit == Some(0) {
                         bail!("--bwlimit must be at least 1 KiB/s");
@@ -684,6 +739,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         partial,
                         stats,
                         &files_from,
+                        &exclude_file,
                     )?;
                     std::process::exit(code);
                 }
@@ -822,6 +878,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             env: &load_remote_env(&env_file, env)?,
                             timeout_seconds: timeout,
                             background: false,
+                            job_name: None,
                         },
                         &prompt,
                         &exec_args,
@@ -865,6 +922,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                 env: &env,
                                 timeout_seconds: timeout,
                                 background: false,
+                                job_name: None,
                             },
                             &command,
                         )
@@ -928,6 +986,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     env_file,
                     timeout,
                     background,
+                    job_name,
                     command,
                 } => {
                     if timeout == Some(0) {
@@ -945,6 +1004,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             env: &load_remote_env(&env_file, env)?,
                             timeout_seconds: timeout,
                             background,
+                            job_name: job_name.as_deref(),
                         },
                         &command,
                     )?;
@@ -1052,36 +1112,80 @@ async fn run_cli(args: Args) -> Result<()> {
                     job,
                     tail,
                     follow,
+                    timeout,
                 } => {
                     if tail.is_some_and(|lines| lines == 0 || lines > 1_000_000) {
                         bail!("--tail must be between 1 and 1000000 lines");
                     }
+                    if timeout.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
+                        bail!("--timeout must be between 1 and 86400 seconds");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::job_log_options(&item, &job, tail, follow)?;
+                    let code = remote::job_log_options(&item, &job, tail, follow, timeout)?;
                     std::process::exit(code);
                 }
-                RemoteCommand::JobStatus { name, job } => {
+                RemoteCommand::JobStatus { name, job, json } => {
                     let item = remote::get(&paths.config, &name)?;
                     let (code, status) = remote::job_status(&item, &job)?;
-                    print!("{status}");
+                    if json {
+                        let trimmed = status.trim_end();
+                        let (state, exit_status) = trimmed
+                            .split_once('\t')
+                            .map(|(state, exit)| {
+                                (state, serde_json::Value::String(exit.to_owned()))
+                            })
+                            .unwrap_or((trimmed, serde_json::Value::Null));
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "workspace": name,
+                                "job": job,
+                                "state": state,
+                                "exit_status": exit_status,
+                            }))?
+                        );
+                    } else {
+                        print!("{status}");
+                    }
                     std::process::exit(code);
                 }
-                RemoteCommand::JobWait { name, job } => {
+                RemoteCommand::JobWait { name, job, timeout } => {
+                    if timeout.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
+                        bail!("--timeout must be between 1 and 86400 seconds");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::job_wait(&item, &job)?;
+                    let code = remote::job_wait(&item, &job, timeout)?;
                     std::process::exit(code);
                 }
-                RemoteCommand::JobRerun { name, job } => {
+                RemoteCommand::JobDownload {
+                    name,
+                    job,
+                    output,
+                    force,
+                    timeout,
+                } => {
+                    if timeout.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
+                        bail!("--timeout must be between 1 and 86400 seconds");
+                    }
                     let item = remote::get(&paths.config, &name)?;
-                    let (code, new_job) = remote::job_rerun(&item, &job)?;
+                    let code = remote::job_download(&item, &job, &output, force, timeout)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::JobRerun {
+                    name,
+                    job,
+                    job_name,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let (code, new_job) = remote::job_rerun(&item, &job, job_name.as_deref())?;
                     if code == 0 {
                         println!("Started remote job {new_job} from {job}");
                     }
                     std::process::exit(code);
                 }
-                RemoteCommand::JobStop { name, job } => {
+                RemoteCommand::JobStop { name, job, force } => {
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::job_stop(&item, &job)?;
+                    let code = remote::job_stop(&item, &job, force)?;
                     std::process::exit(code);
                 }
             }
