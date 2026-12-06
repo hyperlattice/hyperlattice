@@ -1444,8 +1444,20 @@ async fn webhooks_emit_authenticated_custom_events() {
         "{unauthorized_stream}"
     );
     let mut event_stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let invalid_filter = webhook_request(
+        "GET",
+        "/events/stream?kind=",
+        &address,
+        Some(&file.token),
+        &serde_json::Value::Null,
+    )
+    .await;
+    assert!(
+        invalid_filter.starts_with("HTTP/1.1 400"),
+        "{invalid_filter}"
+    );
     let request = format!(
-        "GET /events/stream HTTP/1.1\r\nhost: {address}\r\nAuthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        "GET /events/stream?kind=custom.stream_test HTTP/1.1\r\nhost: {address}\r\nAuthorization: Bearer {}\r\nconnection: close\r\n\r\n",
         file.token
     );
     event_stream.write_all(request.as_bytes()).await.unwrap();
@@ -1462,6 +1474,14 @@ async fn webhooks_emit_authenticated_custom_events() {
         assert!(read > 0, "event stream closed before headers");
         streamed.extend_from_slice(&chunk[..read]);
     }
+    webhook_request(
+        "POST",
+        "/events",
+        &address,
+        Some(&file.token),
+        &serde_json::json!({"kind": "custom.ignored_stream", "data": {"streamed": false}}),
+    )
+    .await;
     webhook_request(
         "POST",
         "/events",
@@ -1485,4 +1505,5 @@ async fn webhooks_emit_authenticated_custom_events() {
     let streamed = String::from_utf8_lossy(&streamed);
     assert!(streamed.contains("event: custom.stream_test"), "{streamed}");
     assert!(streamed.contains("\"streamed\":true"), "{streamed}");
+    assert!(!streamed.contains("custom.ignored_stream"), "{streamed}");
 }

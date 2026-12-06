@@ -817,6 +817,7 @@ dependencies = [
  "clap",
  "crossterm",
  "eyre",
+ "form_urlencoded",
  "futures-util",
  "portable-pty",
  "rustix",
