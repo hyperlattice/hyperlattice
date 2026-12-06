@@ -35,6 +35,38 @@ pub struct Row {
 
 static EMPTY_CELL: crate::Cell = crate::Cell::empty();
 
+fn plain_logical_len(bytes: &[u8], dirty: bool, fresh_len: u16) -> usize {
+    if dirty {
+        usize::from(fresh_len).min(bytes.len())
+    } else {
+        bytes.len()
+    }
+}
+
+fn plain_logical_eq(
+    left: &[u8],
+    left_dirty: bool,
+    left_fresh_len: u16,
+    right: &[u8],
+    right_dirty: bool,
+    right_fresh_len: u16,
+) -> bool {
+    let left_len = plain_logical_len(left, left_dirty, left_fresh_len);
+    let right_len = plain_logical_len(right, right_dirty, right_fresh_len);
+    if left_dirty == right_dirty && left_len == right_len {
+        return left[..left_len] == right[..right_len];
+    }
+    let compare_len = left_len.max(right_len);
+    for index in 0..compare_len {
+        let left_byte = if index < left_len { left[index] } else { 0 };
+        let right_byte = if index < right_len { right[index] } else { 0 };
+        if left_byte != right_byte {
+            return false;
+        }
+    }
+    true
+}
+
 fn plain_cell(byte: u8) -> &'static crate::Cell {
     static CELLS: std::sync::OnceLock<Vec<crate::Cell>> = std::sync::OnceLock::new();
     let cells = CELLS.get_or_init(|| {
@@ -106,7 +138,12 @@ enum CellIter<'a> {
         fresh_len: usize,
         index: usize,
     },
-    Plain(std::slice::Iter<'a, u8>),
+    Plain {
+        iter: std::slice::Iter<'a, u8>,
+        dirty: bool,
+        fresh_len: usize,
+        index: usize,
+    },
     Styled {
         iter: std::slice::Iter<'a, u8>,
         cells: &'static [crate::Cell; 128],
@@ -137,7 +174,21 @@ impl<'a> Iterator for CellIter<'a> {
                 *index += 1;
                 if virtual_empty { Some(&EMPTY_CELL) } else { Some(cell) }
             }
-            Self::Plain(iter) => iter.next().map(|byte| plain_cell(*byte)),
+            Self::Plain {
+                iter,
+                dirty,
+                fresh_len,
+                index,
+            } => {
+                let byte = iter.next()?;
+                let virtual_empty = *dirty && *index >= *fresh_len;
+                *index += 1;
+                if virtual_empty {
+                    Some(plain_cell(0))
+                } else {
+                    Some(plain_cell(*byte))
+                }
+            }
             Self::Styled {
                 iter,
                 cells,
@@ -226,8 +277,13 @@ impl Row {
             let mut cells = vec![crate::Cell::empty(); usize::from(cols)];
             match &self.storage {
                 RowStorage::Plain(bytes) => {
-                    for (cell, byte) in cells.iter_mut().zip(bytes) {
-                        if *byte != 0 {
+                    let fresh_len = if self.dirty {
+                        usize::from(self.fresh_len)
+                    } else {
+                        bytes.len()
+                    };
+                    for (index, (cell, byte)) in cells.iter_mut().zip(bytes).enumerate() {
+                        if index < fresh_len && *byte != 0 {
                             cell.set_ascii(*byte, crate::attrs::Attrs::default());
                         }
                     }
@@ -282,7 +338,7 @@ impl Row {
 
     pub(crate) fn repeated_plain_archive(&self) -> Option<Self> {
         let repeated = match &self.storage {
-            RowStorage::Plain(bytes) if !bytes.is_empty() && bytes[0] != 0 => {
+            RowStorage::Plain(bytes) if !self.dirty && !bytes.is_empty() && bytes[0] != 0 => {
                 (bytes.len() == 1 || bytes[1..] == bytes[..bytes.len() - 1])
                     .then_some(bytes[0])
             }
@@ -321,7 +377,14 @@ impl Row {
             return false;
         }
         match (&self.storage, &other.storage) {
-            (RowStorage::Plain(left), RowStorage::Plain(right)) => left == right,
+            (RowStorage::Plain(left), RowStorage::Plain(right)) => plain_logical_eq(
+                left,
+                self.dirty,
+                self.fresh_len,
+                right,
+                other.dirty,
+                other.fresh_len,
+            ),
             (
                 RowStorage::StyledPlain {
                     bytes: left_bytes,
@@ -363,8 +426,9 @@ impl Row {
                 return;
             }
             match &mut self.storage {
-                RowStorage::Plain(bytes) => {
-                    bytes.fill(0);
+                RowStorage::Plain(_) => {
+                    self.dirty = true;
+                    self.fresh_len = 0;
                     self.wrapped = false;
                     return;
                 }
@@ -399,8 +463,12 @@ impl Row {
             return;
         }
         if let RowStorage::Plain(bytes) = &self.storage {
-            if bytes.iter().all(|byte| *byte == 0) {
-                self.storage = RowStorage::Fresh(self.cols());
+            let fresh_len = plain_logical_len(bytes, self.dirty, self.fresh_len);
+            if bytes[..fresh_len].iter().all(|byte| *byte == 0) {
+                let cols = self.cols();
+                self.storage = RowStorage::Fresh(cols);
+                self.dirty = false;
+                self.fresh_len = cols;
             }
             return;
         }
@@ -467,7 +535,12 @@ impl Row {
                 fresh_len: usize::from(self.fresh_len),
                 index: 0,
             },
-            RowStorage::Plain(bytes) => CellIter::Plain(bytes.iter()),
+            RowStorage::Plain(bytes) => CellIter::Plain {
+                iter: bytes.iter(),
+                dirty: self.dirty,
+                fresh_len: usize::from(self.fresh_len),
+                index: 0,
+            },
             RowStorage::StyledPlain { bytes, cells } => CellIter::Styled {
                 iter: bytes.iter(),
                 cells,
@@ -485,9 +558,12 @@ impl Row {
     pub fn get(&self, col: u16) -> Option<&crate::Cell> {
         match &self.storage {
             RowStorage::Fresh(cols) => return (col < *cols).then_some(&EMPTY_CELL),
-            RowStorage::Plain(bytes) => bytes
-                .get(usize::from(col))
-                .map(|byte| plain_cell(*byte)),
+            RowStorage::Plain(bytes) => {
+                if self.dirty && col >= self.fresh_len {
+                    return (usize::from(col) < bytes.len()).then_some(plain_cell(0));
+                }
+                bytes.get(usize::from(col)).map(|byte| plain_cell(*byte))
+            }
             RowStorage::StyledPlain { bytes, cells } => {
                 if self.dirty && col >= self.fresh_len {
                     return (col < self.cols()).then_some(&EMPTY_CELL);
@@ -635,7 +711,17 @@ impl Row {
             if let RowStorage::Plain(row) = &mut self.storage {
                 let start = usize::from(col);
                 let available = bytes.len().min(row.len() - start);
+                if self.dirty && start > usize::from(self.fresh_len) {
+                    row[usize::from(self.fresh_len)..start].fill(0);
+                    self.fresh_len = col;
+                }
                 row[start..start + available].copy_from_slice(&bytes[..available]);
+                if self.dirty && available > 0 {
+                    self.fresh_len = self.fresh_len.max((start + available) as u16);
+                    if self.fresh_len == self.cols() {
+                        self.dirty = false;
+                    }
+                }
                 return available;
             }
         }
@@ -741,6 +827,9 @@ impl Row {
             self.fresh_len = len;
             self.wrapped = false;
             return;
+        }
+        if matches!(self.storage, RowStorage::Plain(_)) && self.dirty {
+            self.materialize();
         }
         if let RowStorage::Plain(bytes) = &mut self.storage {
             if cell.compressible_ascii() == Some(0) {
