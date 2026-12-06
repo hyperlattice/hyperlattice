@@ -105,19 +105,49 @@ fn write_history(path: &Path, entries: &[ClipboardEntry]) -> Result<(), String> 
     Ok(())
 }
 
+fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String> {
+    let path = history_path(data);
+    if entries.is_empty() {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+    } else {
+        write_history(&path, entries)?;
+    }
+    Ok(())
+}
+
+pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>, String> {
+    let mut entries = load_history(&history_path(data));
+    if index == 0 || index > entries.len() {
+        return Ok(None);
+    }
+    let entry = entries.remove(entries.len() - index);
+    replace_history(data, &entries)?;
+    Ok(Some(entry))
+}
+
+pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntry>, String> {
+    let needle = search.to_lowercase();
+    let mut entries = load_history(&history_path(data));
+    let Some(index) = entries
+        .iter()
+        .rposition(|entry| entry.text.to_lowercase().contains(&needle))
+    else {
+        return Ok(None);
+    };
+    let entry = entries.remove(index);
+    replace_history(data, &entries)?;
+    Ok(Some(entry))
+}
+
 pub fn clear_history(data: &Path, keep: usize) -> Result<usize, String> {
     let path = history_path(data);
     let mut entries = load_history(&path);
     let keep = keep.min(entries.len());
     let removed = entries.len() - keep;
     entries.drain(..removed);
-    if entries.is_empty() {
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|error| error.to_string())?;
-        }
-    } else {
-        write_history(&path, &entries)?;
-    }
+    replace_history(data, &entries)?;
     Ok(removed)
 }
 

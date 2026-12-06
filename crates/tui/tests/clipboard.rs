@@ -209,3 +209,40 @@ fn clipboard_copy_can_skip_history_or_system_clipboard() {
     assert!(!stdout.contains("system only"), "{stdout}");
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
 }
+
+#[test]
+fn clipboard_remove_deletes_entries_by_index_or_search() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in ["plain note", "release checklist", "second release note"] {
+        assert_eq!(
+            clipboard(dir.path(), &["copy", text], None).status.code(),
+            Some(0)
+        );
+    }
+
+    let output = clipboard(dir.path(), &["remove", "--search", "RELEASE CHECK"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let output = clipboard(dir.path(), &["paste", "--search", "release check"], None);
+    assert_eq!(output.status.code(), Some(1));
+
+    let output = clipboard(dir.path(), &["remove", "--index", "2"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let output = clipboard(dir.path(), &["list", "--json"], None);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("second release note"), "{stdout}");
+
+    let output = clipboard(dir.path(), &["remove", "--index", "1"], None);
+    assert_eq!(output.status.code(), Some(0));
+    let output = clipboard(dir.path(), &["list"], None);
+    assert!(output.stdout.is_empty());
+
+    for args in [
+        vec!["remove"],
+        vec!["remove", "--index", "0"],
+        vec!["remove", "--search", "missing"],
+    ] {
+        let output = clipboard(dir.path(), &args, None);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+    }
+}

@@ -300,6 +300,17 @@ enum ClipboardCommand {
         #[arg(long, help = "Maximum number of entries to print")]
         limit: Option<usize>,
     },
+    #[command(about = "Remove one entry from shared clipboard history")]
+    Remove {
+        #[arg(
+            long,
+            conflicts_with = "search",
+            help = "1-based entry number, newest first"
+        )]
+        index: Option<usize>,
+        #[arg(long, help = "Remove the newest entry containing this text")]
+        search: Option<String>,
+    },
     #[command(about = "Clear shared clipboard history")]
     Clear {
         #[arg(long, default_value_t = 0, help = "Keep this many newest entries")]
@@ -2123,6 +2134,27 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 }
             }
             out.flush()?;
+        }
+        ClipboardCommand::Remove { index, search } => {
+            if index.is_none() && search.is_none() {
+                bail!("clipboard remove needs --index or --search");
+            }
+            if index == Some(0) {
+                bail!("--index must be at least 1");
+            }
+            if search.as_deref().is_some_and(str::is_empty) {
+                bail!("--search cannot be empty");
+            }
+            let removed = if let Some(search) = search {
+                clipboard::remove_matching(&data, &search)
+            } else {
+                clipboard::remove_index(&data, index.unwrap())
+            }
+            .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+            let Some(entry) = removed else {
+                bail!("no clipboard history entry matches");
+            };
+            println!("Removed clipboard entry {}", entry.id);
         }
         ClipboardCommand::Clear { keep } => {
             let count = clipboard::clear_history(&data, keep)
