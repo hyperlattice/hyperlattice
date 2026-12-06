@@ -117,6 +117,10 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    PaneCwd {
+        pane: Option<String>,
+        session: Option<String>,
+    },
     ClosePanes {
         targets: Vec<String>,
         session: Option<String>,
@@ -271,6 +275,13 @@ pub struct AutomationInfo {
     pub last_exit_status: Option<i32>,
     pub last_error: Option<String>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneCwdResult {
+    pub pane: PaneId,
+    pub cwd: String,
+    pub pid: Option<u32>,
+    pub live: bool,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
@@ -318,6 +329,7 @@ pub enum Response {
     Windows(Vec<WindowInfo>),
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
+    PaneCwd(PaneCwdResult),
     Capture(CaptureResult),
     Clipboard(ClipboardContents),
     Attach(AttachAccept),
