@@ -197,7 +197,7 @@ For Devin Alt, the CLI method moves your Devin Main login aside while `devin aut
 
 You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt` from your shell. That command prints the sign-in link. Run `hyperlattice usage` to print every account's quota windows without opening the UI; add `--json` for newline-delimited JSON, `--account <name>` to filter by account or provider, or `--spend` to include tokens used in the last 5 hours and 7 days.
 
-List imported projects and their session counts with `hyperlattice projects`; add `--json` for newline-delimited JSON with project id, name, root, total, active, and archived session counts.
+List imported projects and their session counts with `hyperlattice projects`; add `--json` for newline-delimited JSON with project id, name, root, total, active, and archived session counts. Use `hyperlattice stats` for a compact cross-account activity summary with recent-session counts, provider totals, and project totals; add `--json` or filter with `--account` and `--project`.
 
 List the model and reasoning-effort choices each account exposes with `hyperlattice models`. Plain output is tab-separated account/provider/model/label/model-efforts; use `--json` for newline-delimited JSON and `--account <slug-or-provider>` to filter it. Each JSON model carries the effort choices known for that model. The separate account-level `efforts` array is the cached list most recently reported for the account's selected model; it can be empty until the agent reports capabilities and is not valid for every model.
 
