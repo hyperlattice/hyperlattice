@@ -50,8 +50,29 @@ pub enum MouseProtocolEncoding {
     // Urxvt,
 }
 
+
+/// A borrowed retained scrollback row.
+pub struct ScrollbackRow<'a> {
+    row: &'a crate::row::Row,
+}
+
+impl<'a> ScrollbackRow<'a> {
+    /// Returns the row's cells.
+    pub fn cells(&self) -> impl Iterator<Item = &'a crate::Cell> + '_ {
+        self.row.cells()
+    }
+
+    /// Returns whether the row soft-wraps into the next row.
+    #[must_use]
+    pub fn wrapped(&self) -> bool {
+        self.row.wrapped()
+    }
+}
+
+
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
+
 pub struct Screen {
     grid: crate::grid::Grid,
     alternate_grid: crate::grid::Grid,
@@ -598,6 +619,14 @@ impl Screen {
         self.grid()
             .scrollback_row(row)
             .map(crate::row::Row::cells)
+    }
+
+
+    /// Iterates retained scrollback rows oldest first without re-scanning compressed runs.
+    pub fn scrollback_row_views(&self) -> impl Iterator<Item = ScrollbackRow<'_>> + '_ {
+        self.grid()
+            .scrollback_row_iter()
+            .map(|row| ScrollbackRow { row })
     }
 
     /// Returns whether a retained scrollback row soft-wraps to the next row.

@@ -422,12 +422,10 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
 pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
     let (rows, cols) = screen.size();
     let mut rendered = Vec::new();
-    for row in 0..screen.scrollback_rows() {
+    for row in screen.scrollback_row_views() {
         let mut bytes = Vec::new();
-        if let Some(cells) = screen.scrollback_row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
-        }
-        rendered.push((bytes, screen.scrollback_row_wrapped(row)));
+        render_vt_row(&mut bytes, row.cells(), cols);
+        rendered.push((bytes, row.wrapped()));
     }
     for row in 0..rows {
         let mut bytes = Vec::new();
@@ -457,11 +455,9 @@ pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
     let (rows, cols) = screen.size();
     let mut body = String::new();
-    for row in 0..screen.scrollback_rows() {
-        if let Some(cells) = screen.scrollback_row_cells(row) {
-            render_html_row(&mut body, cells, cols);
-        }
-        if !(unwrap && screen.scrollback_row_wrapped(row)) {
+    for row in screen.scrollback_row_views() {
+        render_html_row(&mut body, row.cells(), cols);
+        if !(unwrap && row.wrapped()) {
             body.push('\n');
         }
     }

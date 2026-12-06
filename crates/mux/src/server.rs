@@ -363,6 +363,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec!["pane_scrollback".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -667,7 +668,7 @@ fn spawn_process(
             parser: vt100::Parser::new_with_callbacks(
                 rows,
                 cols,
-                state.scrollback,
+                spawn.scrollback.unwrap_or(state.scrollback),
                 PaneCallbacks::default(),
             ),
             status: PaneStatus::Running,

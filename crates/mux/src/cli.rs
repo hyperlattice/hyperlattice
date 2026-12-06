@@ -188,6 +188,8 @@ pub struct SpawnArgs {
         help = "Label the pane"
     )]
     pub pane_label: Option<String>,
+    #[arg(long, help = "Override this pane's scrollback row limit")]
+    pub scrollback: Option<usize>,
     #[arg(long, help = "Start COMMAND directly instead of through a shell", num_args = 0..=1, require_equals = true, default_missing_value = "none")]
     pub shell_none: Option<String>,
 }
@@ -208,6 +210,7 @@ impl SpawnArgs {
             interactive: self.interactive,
             env: self.env.clone(),
             label: self.pane_label.clone(),
+            scrollback: self.scrollback,
         }
     }
 }
@@ -354,6 +357,19 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         }
     );
     let client = Arc::new(MuxClient::connect_root(&root, autostart).await?);
+    let custom_scrollback = match &command {
+        MuxCommand::New { spawn, .. } => spawn.scrollback.is_some(),
+        MuxCommand::Run { pane, .. } | MuxCommand::Split { pane, .. } => {
+            pane.spawn.scrollback.is_some()
+        }
+        MuxCommand::Window {
+            command: WindowCommand::New { spawn, .. },
+        } => spawn.scrollback.is_some(),
+        _ => false,
+    };
+    if custom_scrollback {
+        require_capability(&client, "pane_scrollback").await?;
+    }
     match command {
         MuxCommand::New {
             label,
@@ -901,6 +917,27 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 .request(Request::ClosePanes { targets, session })
                 .await?;
         }
+    }
+    Ok(())
+}
+
+async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result<()> {
+    let supported = client
+        .request(Request::ServerStatus)
+        .await
+        .ok()
+        .and_then(|response| match response {
+            Response::ServerStatus(status) => Some(status),
+            _ => None,
+        })
+        .is_some_and(|status| {
+            status
+                .capabilities
+                .iter()
+                .any(|available| available == capability)
+        });
+    if !supported {
+        bail!("mux server does not support {capability}; restart the mux server");
     }
     Ok(())
 }
