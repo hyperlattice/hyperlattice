@@ -1834,8 +1834,6 @@ pub async fn render_attached(
                         consecutive_changes = 0;
                     }
                     last_change_at = Some(std::time::Instant::now());
-                } else {
-                    consecutive_changes = 0;
                 }
                 last_seen = Some(version);
                 // Keep isolated echoes immediate, but coalesce sustained output
