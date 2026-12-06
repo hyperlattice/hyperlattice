@@ -1806,33 +1806,60 @@ pub async fn render_attached(
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
 ) {
-    let frame_interval = std::time::Duration::from_millis(16);
+    let interactive_frame_interval = std::time::Duration::from_millis(16);
+    let burst_frame_interval = std::time::Duration::from_millis(32);
+    let mut frame_interval = interactive_frame_interval;
     let mut dirty_events = state.dirty_events.subscribe();
     let mut last = None;
+    let mut last_seen = None;
+    let mut consecutive_changes = 0_u8;
+    let mut last_change_at = None;
     let mut last_frame_at = std::time::Instant::now()
-        .checked_sub(frame_interval)
+        .checked_sub(interactive_frame_interval)
         .unwrap_or_else(std::time::Instant::now);
     loop {
         if outgoing.is_closed() {
             break;
         }
-        if snapshot_version(&state, &session_id).is_none_or(|version| last != Some(version)) {
-            let snapshot = build_snapshot(&state, &session_id);
-            match snapshot {
-                Some((version, snapshot)) => {
-                    if last != Some(version) {
-                        let frame = Frame {
-                            kind: wire::FRAME_SNAPSHOT,
-                            payload: encode_snapshot(&snapshot),
-                        };
-                        if outgoing.try_send(frame).is_ok() {
-                            last = Some(version);
-                        }
-                        last_frame_at = std::time::Instant::now();
+        if let Some(version) = snapshot_version(&state, &session_id) {
+            if last != Some(version) {
+                let changed = last_seen != Some(version);
+                let delta = last_seen.map_or(0, |seen: u64| version.wrapping_sub(seen));
+                if changed {
+                    if last_change_at.is_some_and(|at: std::time::Instant| {
+                        at.elapsed() < std::time::Duration::from_millis(64)
+                    }) {
+                        consecutive_changes = consecutive_changes.saturating_add(1);
+                    } else {
+                        consecutive_changes = 0;
                     }
+                    last_change_at = Some(std::time::Instant::now());
                 }
-                None => break,
+                last_seen = Some(version);
+                // Keep isolated echoes immediate, but coalesce sustained output
+                // floods to roughly 30 fps instead of formatting every 16 ms.
+                let output_burst = consecutive_changes >= 3 || delta > 3;
+                frame_interval = if output_burst {
+                    burst_frame_interval
+                } else {
+                    interactive_frame_interval
+                };
+                if last_frame_at.elapsed() >= frame_interval {
+                    let Some((version, snapshot)) = build_snapshot(&state, &session_id) else {
+                        break;
+                    };
+                    let frame = Frame {
+                        kind: wire::FRAME_SNAPSHOT,
+                        payload: encode_snapshot(&snapshot),
+                    };
+                    if outgoing.try_send(frame).is_ok() {
+                        last = Some(version);
+                    }
+                    last_frame_at = std::time::Instant::now();
+                }
             }
+        } else {
+            break;
         }
 
         let frame_deadline = last_frame_at + frame_interval;

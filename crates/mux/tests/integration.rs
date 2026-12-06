@@ -250,3 +250,58 @@ async fn attach_wakes_for_pane_output() {
         "snapshot did not contain pane output"
     );
 }
+
+#[tokio::test]
+async fn output_bursts_are_coalesced_to_thirty_fps() {
+    let (_temp, client) = server_client().await;
+    let spawn = SpawnRequest {
+        argv: vec![
+            "python3".into(),
+            "-c".into(),
+            "import sys,time\nwhile True:\n sys.stdout.write('x');sys.stdout.flush();time.sleep(.002)".into(),
+        ],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::Attach {
+            session: created.session_id.to_string(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap();
+    let mut snapshots = client.snapshots();
+    let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = std::sync::Arc::clone(&frames);
+    let counter = tokio::spawn(async move {
+        while snapshots.changed().await.is_ok() {
+            counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    frames.store(0, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let count = frames.load(std::sync::atomic::Ordering::Relaxed);
+    counter.abort();
+    assert!(
+        count <= 32,
+        "continuous output produced {count} frames in 700ms without burst coalescing"
+    );
+}
