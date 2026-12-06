@@ -136,8 +136,15 @@ impl Profiles {
         Ok(())
     }
 
-    fn disk_records(&self) -> Vec<AccountRecord> {
-        Self::load(self.data.clone(), self.adopt).accounts
+    fn disk_records(&self) -> std::io::Result<Vec<AccountRecord>> {
+        match std::fs::read_to_string(self.data.join(HOMES_FILE)) {
+            Ok(text) => {
+                toml::from_str::<StoredAccounts>(&text).map_err(std::io::Error::other)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(Self::load(self.data.clone(), self.adopt).accounts)
     }
 
     pub fn accounts(&self) -> &[AccountRecord] {
@@ -188,9 +195,11 @@ impl Profiles {
         let base_slug = slug_for(provider, &label);
         let mut slug = base_slug.clone();
         let mut suffix = 2usize;
+        let mut records = self.disk_records()?;
         while self
             .accounts
             .iter()
+            .chain(records.iter())
             .any(|entry| entry.slug.eq_ignore_ascii_case(&slug))
         {
             slug = format!("{base_slug}-{suffix}");
@@ -205,7 +214,6 @@ impl Profiles {
             home,
         };
         self.accounts.push(record.clone());
-        let mut records = self.disk_records();
         records.push(record.clone());
         self.write_records(&records)?;
         Ok(record)
@@ -220,7 +228,7 @@ impl Profiles {
             return Ok(None);
         };
         let removed = self.accounts.remove(index);
-        let mut records = self.disk_records();
+        let mut records = self.disk_records()?;
         records.retain(|entry| entry.id != id);
         self.write_records(&records)?;
         Ok(Some(removed))
@@ -229,7 +237,7 @@ impl Profiles {
     pub fn set_home(&mut self, id: AccountId, home: PathBuf) -> std::io::Result<()> {
         if let Some(entry) = self.accounts.iter_mut().find(|entry| entry.id == id) {
             entry.home = Some(home.clone());
-            let mut records = self.disk_records();
+            let mut records = self.disk_records()?;
             if let Some(stored) = records.iter_mut().find(|entry| entry.id == id) {
                 stored.home = Some(home);
                 self.write_records(&records)?;
@@ -668,6 +676,18 @@ mod tests {
                 .iter()
                 .any(|record| record.label == "Keep")
         );
+    }
+
+    #[test]
+    fn stale_profile_instances_avoid_duplicate_slugs_and_bad_registries_stop_edits() {
+        let data = tempfile::tempdir().unwrap();
+        let mut stale = Profiles::load(data.path().to_owned(), false);
+        let mut current = Profiles::load(data.path().to_owned(), false);
+        current.add(ProviderId::Codex, "Work".into(), None).unwrap();
+        let added = stale.add(ProviderId::Codex, "Work".into(), None).unwrap();
+        assert_eq!(added.slug, "codex-work-2");
+        std::fs::write(data.path().join(HOMES_FILE), "account = [").unwrap();
+        assert!(stale.add(ProviderId::Codex, "Other".into(), None).is_err());
     }
 
     #[test]
