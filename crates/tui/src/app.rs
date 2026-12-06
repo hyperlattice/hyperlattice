@@ -280,6 +280,13 @@ struct PendingGlobalSearch {
     query: String,
 }
 
+#[derive(Clone, Debug)]
+struct PendingRecallLoad {
+    session: SessionId,
+    query: String,
+    snippet: Option<String>,
+}
+
 pub struct AppState {
     pub model: Model,
     pub theme: Theme,
@@ -320,6 +327,10 @@ pub struct AppState {
     auto_verify: Vec<PathBuf>,
     resume_picker_cache: RefCell<Option<ResumePickerCache>>,
     pending_global_search: Option<PendingGlobalSearch>,
+    pending_recall_search: Option<PendingGlobalSearch>,
+    pending_recall_load: Option<PendingRecallLoad>,
+    recall_hits: HashMap<SessionId, HistorySearchHit>,
+    recall_query: Option<String>,
     last_global_search: Option<String>,
 }
 
@@ -402,6 +413,10 @@ impl AppState {
             auto_verify: options.prefs.auto_verify,
             resume_picker_cache: RefCell::new(None),
             pending_global_search: None,
+            pending_recall_search: None,
+            pending_recall_load: None,
+            recall_hits: HashMap::new(),
+            recall_query: None,
             last_global_search: None,
         };
         state.relayout();
@@ -671,6 +686,10 @@ pub fn commands() -> Vec<CommandSpec> {
         ("session.inbox", "Session: inbox of chats needing attention"),
         ("session.resume", "Session: resume"),
         ("session.search", "Session: search all chats"),
+        (
+            "session.recall",
+            "Session: recall context from another chat",
+        ),
         ("session.prev", "Session: previous"),
         ("session.select", "Session: switch"),
         ("session.rename", "Session: rename"),
@@ -1611,6 +1630,36 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
         state.pending_global_search = None;
         follow_ups.extend(open_global_search(state, query, hits));
     }
+    if let EngineEvent::HistorySearch { query, hits } = &event
+        && state
+            .pending_recall_search
+            .as_ref()
+            .is_some_and(|pending| pending.query == *query)
+    {
+        state.pending_recall_search = None;
+        follow_ups.extend(open_recall_results(state, query, hits));
+    }
+    if let EngineEvent::History { session, events } = &event
+        && state
+            .pending_recall_load
+            .as_ref()
+            .is_some_and(|pending| pending.session == *session)
+    {
+        let pending = state.pending_recall_load.take().expect("pending recall");
+        follow_ups.extend(finish_recall(state, pending, events));
+    }
+    if let EngineEvent::HistoryError { session, error } = &event
+        && state
+            .pending_recall_load
+            .as_ref()
+            .is_some_and(|pending| pending.session == *session)
+    {
+        state.pending_recall_load = None;
+        follow_ups.push(notice(
+            NoticeLevel::Warning,
+            format!("Could not recall that chat: {error}"),
+        ));
+    }
     state.model.apply(event);
     if let Some(session) = auto_verify_session
         && let Some(meta) = state.model.session(session)
@@ -2144,6 +2193,205 @@ fn open_global_search(state: &AppState, query: &str, hits: &[HistorySearchHit]) 
         },
         purpose: Purpose::GlobalSearchResult,
     })]
+}
+
+fn start_recall_search(state: &mut AppState, query: &str) -> Vec<Action> {
+    state.pending_recall_search = Some(PendingGlobalSearch {
+        query: query.to_owned(),
+    });
+    vec![
+        notice(NoticeLevel::Info, "Searching chats for context…"),
+        Action::Effect(Effect::Engine(EngineCommand::SearchHistory {
+            query: query.to_owned(),
+            limit: 200,
+        })),
+    ]
+}
+
+fn open_recall_results(
+    state: &mut AppState,
+    query: &str,
+    hits: &[HistorySearchHit],
+) -> Vec<Action> {
+    let items = global_search_hit_items(state, hits);
+    if items.is_empty() {
+        return vec![notice(
+            NoticeLevel::Info,
+            format!("No chats match {query:?}."),
+        )];
+    }
+    state.recall_query = Some(query.to_owned());
+    state.recall_hits = hits.iter().map(|hit| (hit.session, hit.clone())).collect();
+    vec![Action::OpenPicker(picker::Spec {
+        title: format!("Recall context from chats matching {query:?}"),
+        kind: picker::Kind::Search {
+            items: items.into_iter().collect(),
+            initial: String::new(),
+        },
+        purpose: Purpose::RecallResult,
+    })]
+}
+
+fn start_recall_load(state: &mut AppState, session: SessionId) -> Vec<Action> {
+    let Some(hit) = state.recall_hits.get(&session).cloned() else {
+        return Vec::new();
+    };
+    let Some(query) = state.recall_query.clone() else {
+        return Vec::new();
+    };
+    if state.model.active.is_none() {
+        return vec![notice(
+            NoticeLevel::Warning,
+            "Open a chat before recalling context.".to_owned(),
+        )];
+    }
+    state.pending_recall_load = Some(PendingRecallLoad {
+        session,
+        query: query.clone(),
+        snippet: hit.snippet.clone(),
+    });
+    vec![
+        notice(
+            NoticeLevel::Info,
+            format!("Recalling context from {}…", hit.title),
+        ),
+        Action::Effect(Effect::Engine(EngineCommand::LoadHistoryPrefilter {
+            session,
+            query,
+        })),
+    ]
+}
+
+fn clip_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn push_recall_block(
+    blocks: &mut Vec<(&'static str, String)>,
+    label: &'static str,
+    text: impl Into<String>,
+) {
+    let text = text.into();
+    let text = text.trim();
+    if !text.is_empty() {
+        blocks.push((label, text.to_owned()));
+    }
+}
+
+fn recall_source_text(events: &[AgentEvent], fallback: Option<&str>) -> String {
+    let mut blocks: Vec<(&'static str, String)> = Vec::new();
+    let mut assistant = String::new();
+    macro_rules! flush_assistant {
+        () => {
+            if !assistant.trim().is_empty() {
+                push_recall_block(&mut blocks, "Assistant", assistant.clone());
+                assistant.clear();
+            }
+        };
+    }
+    for event in events {
+        match event {
+            AgentEvent::UserMessage(text) => {
+                flush_assistant!();
+                push_recall_block(&mut blocks, "User", text.clone());
+            }
+            AgentEvent::TextDelta(delta) => assistant.push_str(delta),
+            AgentEvent::Compacted { summary, .. } => {
+                flush_assistant!();
+                push_recall_block(&mut blocks, "Earlier context summary", summary.clone());
+            }
+            AgentEvent::ShellOutput {
+                command,
+                output,
+                exit_code,
+                ..
+            } => {
+                flush_assistant!();
+                let output = clip_bytes(output.trim(), 900);
+                push_recall_block(
+                    &mut blocks,
+                    "Shell",
+                    format!("$ {command}\n{output}\nexit: {exit_code:?}"),
+                );
+            }
+            AgentEvent::TurnEnded(_) => flush_assistant!(),
+            _ => {}
+        }
+    }
+    flush_assistant!();
+    if blocks.is_empty()
+        && let Some(fallback) = fallback
+    {
+        push_recall_block(&mut blocks, "Matching excerpt", fallback.to_owned());
+    }
+    blocks
+        .into_iter()
+        .map(|(label, text)| format!("{label}:\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn excerpt_around(text: &str, query: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let needle = query.to_lowercase();
+    let position = text.to_lowercase().find(&needle).unwrap_or(0);
+    let mut start = position.saturating_sub(max / 3);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + max).min(text.len());
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut excerpt = text[start..end].to_owned();
+    if start > 0 {
+        excerpt.insert_str(0, "…\n");
+    }
+    if end < text.len() {
+        excerpt.push_str("\n…");
+    }
+    excerpt
+}
+
+fn finish_recall(
+    state: &AppState,
+    pending: PendingRecallLoad,
+    events: &[AgentEvent],
+) -> Vec<Action> {
+    let title = state
+        .model
+        .session(pending.session)
+        .map(|session| session.title.as_str())
+        .unwrap_or("the selected chat");
+    let source = recall_source_text(events, pending.snippet.as_deref());
+    if source.trim().is_empty() {
+        return vec![notice(
+            NoticeLevel::Warning,
+            format!("No reusable context was found in {title}."),
+        )];
+    }
+    let excerpt = excerpt_around(&source, &pending.query, 6_000);
+    let text = format!(
+        "Reference context recalled from chat {title:?}, matching {:?}:\n---\n{excerpt}\n---\nUse this context only when it is relevant to the next request.\n\n",
+        pending.query
+    );
+    vec![
+        Action::InsertComposerText(text),
+        Action::Focus(Focus::Composer),
+        notice(
+            NoticeLevel::Success,
+            format!("Recalled context from {title}."),
+        ),
+    ]
 }
 
 fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
@@ -2829,6 +3077,16 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
                 purpose: Purpose::GlobalSearch,
             })]),
         },
+        "session.recall" => match command.arg.as_deref().map(str::trim) {
+            Some(query) if !query.is_empty() => Some(start_recall_search(state, query)),
+            _ => Some(vec![Action::OpenPicker(picker::Spec {
+                title: "Recall context matching".into(),
+                kind: picker::Kind::Input {
+                    initial: String::new(),
+                },
+                purpose: Purpose::Recall,
+            })]),
+        },
         "session.resume" => Some(vec![Action::OpenPicker(picker::Spec {
             title: "Resume a session".into(),
             kind: picker::Kind::Search {
@@ -3493,6 +3751,12 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
         Purpose::GlobalSearch if !value.trim().is_empty() => {
             start_global_search(state, value.trim())
         }
+        Purpose::Recall if !value.trim().is_empty() => start_recall_search(state, value.trim()),
+        Purpose::RecallResult => value
+            .parse::<SessionId>()
+            .ok()
+            .map(|session| start_recall_load(state, session))
+            .unwrap_or_default(),
         Purpose::GlobalSearchResult | Purpose::ResumeSession => {
             vec![Action::Command(Command::with_arg("session.select", value))]
         }
@@ -3709,6 +3973,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             engine(EngineCommand::RemoveAccount { account })
         }
         Purpose::GlobalSearch
+        | Purpose::Recall
         | Purpose::RenameSession(_)
         | Purpose::DeleteSession(_)
         | Purpose::AddProject
@@ -5210,6 +5475,118 @@ mod tests {
 
         press(&mut state, "enter");
         assert_eq!(state.model.active, Some(target));
+    }
+
+    #[test]
+    fn recall_loads_matching_chat_context_into_the_current_draft() {
+        let mut state = booted(120, 30);
+        let original = state.model.active.expect("active session");
+        let target = state.model.sessions().nth(1).expect("target session").id;
+
+        type_text(&mut state, "/recall missing token");
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::SearchHistory { query, limit: 200 })
+                    if query == "missing token"
+            )),
+            "{effects:?}"
+        );
+
+        let hit = history_hit(&state, target, "the missing token fix");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::HistorySearch {
+                query: "missing token".into(),
+                hits: vec![hit],
+            }),
+        );
+        let screen = render(&state);
+        assert!(
+            screen.contains("Recall context from chats matching"),
+            "{screen}"
+        );
+
+        let effects = press(&mut state, "enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Engine(EngineCommand::LoadHistoryPrefilter { session, query })
+                    if *session == target && query == "missing token"
+            )),
+            "{effects:?}"
+        );
+        assert_eq!(state.model.active, Some(original));
+
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::History {
+                session: target,
+                events: vec![
+                    AgentEvent::UserMessage("Why did refresh fail?".into()),
+                    AgentEvent::TextDelta("The missing token came from a stale profile.".into()),
+                    AgentEvent::TurnEnded(StopReason::EndTurn),
+                ],
+            }),
+        );
+        let draft = composer::draft_text(&state.composer).expect("recalled draft");
+        assert!(
+            draft.contains("Reference context recalled from chat"),
+            "{draft}"
+        );
+        assert!(draft.contains("Why did refresh fail?"), "{draft}");
+        assert!(draft.contains("stale profile"), "{draft}");
+        assert_eq!(state.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn recall_reports_empty_results_and_history_errors() {
+        let mut state = booted(120, 30);
+        type_text(&mut state, "/recall zxqneedle");
+        press(&mut state, "enter");
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::HistorySearch {
+                query: "zxqneedle".into(),
+                hits: Vec::new(),
+            }),
+        );
+        assert!(render(&state).contains("No chats match"));
+
+        let target = state.model.sessions().nth(1).expect("target session").id;
+        state.recall_query = Some("token".into());
+        state
+            .recall_hits
+            .insert(target, history_hit(&state, target, "token excerpt"));
+        let effects = start_recall_load(&mut state, target);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Action::Effect(Effect::Engine(EngineCommand::LoadHistoryPrefilter { .. }))
+            )),
+            "{effects:?}"
+        );
+        update(
+            &mut state,
+            Action::Engine(EngineEvent::HistoryError {
+                session: target,
+                error: "corrupt transcript".into(),
+            }),
+        );
+        assert!(render(&state).contains("Could not recall that chat"));
+    }
+
+    #[test]
+    fn recall_excerpts_stay_bounded_around_the_query() {
+        let prefix = "prefix ".repeat(2_000);
+        let suffix = "suffix ".repeat(2_000);
+        let text = format!("{prefix}needle answer{suffix}");
+        let excerpt = excerpt_around(&text, "needle answer", 2_000);
+        assert!(excerpt.len() <= 2_100, "{}", excerpt.len());
+        assert!(excerpt.contains("needle answer"), "{excerpt}");
+        assert!(excerpt.starts_with('…'), "{excerpt}");
+        assert!(excerpt.ends_with('…'), "{excerpt}");
     }
 
     #[test]

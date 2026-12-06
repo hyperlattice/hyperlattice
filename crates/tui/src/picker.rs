@@ -72,6 +72,8 @@ pub enum Purpose {
     ResumeSession,
     GlobalSearch,
     GlobalSearchResult,
+    Recall,
+    RecallResult,
     UnarchiveSession,
     ComparePrompt,
     Compare,
