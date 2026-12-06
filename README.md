@@ -180,6 +180,14 @@ hyperlattice import-settings settings.json
 
 The export contains keybindings, preferences, themes and cached agent options; it never includes account profiles or credentials. Existing files are not replaced unless you pass `--force`.
 
+## Session clones
+
+A chat can be cloned with its transcript when an experiment or handoff needs a separate branch of the conversation. Pass a session id or `@last`; the command prints the new session id.
+
+```sh
+hyperlattice clone @last
+```
+
 ## Connect usage accounts
 
 Hyperlattice has five built-in slots: Codex Main, Codex Alt, Devin Main, Devin Alt and Claude Main. The sidebar lists only the slots that are signed in. If the sidebar is hidden, press `Ctrl+B`. The Main slots use your existing CLI logins. If `~/.codex-alt` holds a Codex login, Codex Alt uses it automatically. An explicit `--data-dir`, `--home`, `HYPERLATTICE_DATA_DIR` or `HYPERLATTICE_HOME` starts with separate profiles.
