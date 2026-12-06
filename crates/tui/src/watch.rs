@@ -108,6 +108,13 @@ impl FsWatcher {
             }
         })?;
         watcher.watch(&root, mode)?;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
         if let Some(target) = &target_file {
             watcher.watch(target, RecursiveMode::NonRecursive)?;
         }
