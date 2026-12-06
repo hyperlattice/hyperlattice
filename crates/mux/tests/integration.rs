@@ -285,3 +285,48 @@ async fn server_automation_runs_for_matching_events() {
     };
     assert!(automations.is_empty());
 }
+
+#[tokio::test]
+async fn automations_survive_server_restart() {
+    let (temp, client) = server_client().await;
+    let root = temp.path().to_path_buf();
+    client
+        .request(Request::AutomationAdd {
+            name: "persistent".into(),
+            event: "pane_exited".into(),
+            session: None,
+            once: false,
+            command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+        })
+        .await
+        .unwrap();
+    assert!(root.join("automations.json").is_file());
+    client.request(Request::ServerStop).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while root.join("server.json").exists() {
+        assert!(Instant::now() < deadline, "server did not stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tokio::spawn(run_server(root.clone(), 100));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let restarted = loop {
+        if let Ok(client) = MuxClient::connect_root(&root, false).await {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "server did not restart");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let Response::Automations(automations) =
+        restarted.request(Request::AutomationList).await.unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        automations
+            .iter()
+            .any(|automation| automation.name == "persistent"
+                && automation.event == "pane_exited"
+                && automation.command.ends_with(&[":".into()]))
+    );
+}
