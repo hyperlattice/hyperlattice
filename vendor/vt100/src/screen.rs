@@ -197,7 +197,7 @@ impl Screen {
     /// rows, using each archived row's original width rather than the terminal's
     /// current width.
     pub fn scrollback_rows_full_detailed(&self) -> impl Iterator<Item = (String, bool)> + '_ {
-        self.grid().scrollback_row_iter().map(|row| {
+        self.grid.scrollback_row_iter().map(|row| {
             let mut contents = String::new();
             row.write_contents(&mut contents, 0, row.cols(), false);
             (contents, row.wrapped())

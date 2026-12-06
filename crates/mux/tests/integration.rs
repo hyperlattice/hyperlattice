@@ -233,6 +233,19 @@ async fn search_uses_original_width_of_narrowed_scrollback() {
     }
 }
 
+#[test]
+fn full_scrollback_rows_use_primary_grid_in_alternate_screen() {
+    let mut parser = vt100::Parser::new(1, 10, 10);
+    parser.process(b"marker\n");
+    parser.process(b"\x1b[?1049h");
+    assert!(parser.screen().alternate_screen());
+    let rows = parser
+        .screen()
+        .scrollback_rows_full_detailed()
+        .collect::<Vec<_>>();
+    assert!(rows.iter().any(|(row, _)| row.contains("marker")));
+}
+
 #[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
