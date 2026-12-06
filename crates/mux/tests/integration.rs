@@ -205,3 +205,94 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn respawn_restarts_a_pane_in_place_with_a_fresh_screen() {
+    let (temp, client) = server_client().await;
+    let counter = temp.path().join("count");
+    let script = format!(
+        "n=$(cat '{}' 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > '{}'; echo respawn-run-$n; sleep 30",
+        counter.display(),
+        counter.display()
+    );
+    let spawn = SpawnRequest {
+        argv: vec!["/bin/bash".into(), "-lc".into(), script],
+        cwd: None,
+        keep_open: true,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: Some("respawn".into()),
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("respawn-test".into()),
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&counter).ok().as_deref() != Some("1\n") {
+        assert!(Instant::now() < deadline, "first process did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client
+        .request(Request::RespawnPane {
+            target: pane.clone(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&counter).ok().as_deref() != Some("2\n") {
+        assert!(Instant::now() < deadline, "pane did not respawn");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("respawn-run-2") {
+            assert!(!text.contains("respawn-run-1"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing respawn output: {text}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane,
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(info.status, hl_mux::model::PaneStatus::Running);
+}

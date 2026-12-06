@@ -102,6 +102,10 @@ pub enum Request {
         targets: Vec<String>,
         session: Option<String>,
     },
+    RespawnPane {
+        target: String,
+        session: Option<String>,
+    },
     CloseWindow {
         target: String,
         session: Option<String>,

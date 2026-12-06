@@ -222,12 +222,33 @@ struct PaneCore {
     title: Option<String>,
 }
 
+impl PaneCore {
+    fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
+        Self {
+            parser: vt100::Parser::new_with_callbacks(
+                rows,
+                cols,
+                scrollback,
+                PaneCallbacks::default(),
+            ),
+            status: PaneStatus::Running,
+            rows,
+            cols,
+            output_bytes: 0,
+            title: None,
+        }
+    }
+}
+
 struct PaneHandle {
     id: PaneId,
     session: SessionId,
     label: RwLock<Option<String>>,
     cwd: Option<String>,
     argv: Vec<String>,
+    spawn: crate::wire::SpawnRequest,
+    generation: Arc<AtomicU64>,
+    lifecycle: Mutex<()>,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -290,12 +311,17 @@ impl PaneHandle {
         Ok(())
     }
 
-    fn close(&self) {
-        if let Some(killer) = self.killer.lock().unwrap().as_mut() {
+    fn stop_process(&self) {
+        if let Some(mut killer) = self.killer.lock().unwrap().take() {
             let _ = killer.kill();
         }
         self.input.lock().unwrap().take();
         self.master.lock().unwrap().take();
+        self.dirty.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn close(&self) {
+        self.stop_process();
         let mut core = self.core.lock().unwrap();
         if matches!(core.status, PaneStatus::Running) {
             core.status = PaneStatus::Closed;
@@ -520,6 +546,10 @@ async fn handle_request(
             close_panes(&state, &targets, session)?;
             Ok(Response::Done)
         }
+        Request::RespawnPane { target, session } => {
+            respawn_pane(&state, &target, session)?;
+            Ok(Response::Done)
+        }
         Request::CloseWindow { target, session } => {
             close_window(&state, &target, session)?;
             Ok(Response::Done)
@@ -616,6 +646,33 @@ fn spawn_process(
     cols: u16,
 ) -> Result<Arc<PaneHandle>> {
     let id = PaneId::new();
+    let handle = Arc::new(PaneHandle {
+        id: id.clone(),
+        session: session.clone(),
+        label: RwLock::new(spawn.label.clone()),
+        cwd: spawn.cwd.clone(),
+        argv: spawn.argv.clone(),
+        spawn: spawn.clone(),
+        generation: Arc::new(AtomicU64::new(1)),
+        lifecycle: Mutex::new(()),
+        core: Arc::new(Mutex::new(PaneCore::new(rows, cols, state.scrollback))),
+        input: Mutex::new(None),
+        master: Mutex::new(None),
+        killer: Mutex::new(None),
+        dirty: Arc::new(AtomicU64::new(1)),
+    });
+    start_process_in_pane(state, &handle, spawn, rows, cols, 1)?;
+    Ok(handle)
+}
+
+fn start_process_in_pane(
+    state: &Arc<ServerState>,
+    handle: &Arc<PaneHandle>,
+    spawn: &crate::wire::SpawnRequest,
+    rows: u16,
+    cols: u16,
+    generation: u64,
+) -> Result<()> {
     let pty = native_pty_system()
         .openpty(PtySize {
             rows,
@@ -634,8 +691,8 @@ fn spawn_process(
         .map_err(|err| eyre!(err.to_string()))?;
     let mut command = build_command(&spawn.command_spec())?;
     command.env("TERM", "xterm-256color");
-    command.env("HL_MUX_SESSION", session.as_str());
-    command.env("HL_MUX_PANE", id.as_str());
+    command.env("HL_MUX_SESSION", handle.session.as_str());
+    command.env("HL_MUX_PANE", handle.id.as_str());
     if let Some(cwd) = &spawn.cwd {
         command.cwd(cwd);
     }
@@ -657,46 +714,40 @@ fn spawn_process(
             }
         }
     });
-    let handle = Arc::new(PaneHandle {
-        id: id.clone(),
-        session: session.clone(),
-        label: RwLock::new(spawn.label.clone()),
-        cwd: spawn.cwd.clone(),
-        argv: spawn.argv.clone(),
-        core: Arc::new(Mutex::new(PaneCore {
-            parser: vt100::Parser::new_with_callbacks(
-                rows,
-                cols,
-                state.scrollback,
-                PaneCallbacks::default(),
-            ),
-            status: PaneStatus::Running,
-            rows,
-            cols,
-            output_bytes: 0,
-            title: None,
-        })),
-        input: Mutex::new(Some(input.clone())),
-        master: Mutex::new(Some(pty.master)),
-        killer: Mutex::new(Some(killer)),
-        dirty: Arc::new(AtomicU64::new(1)),
-    });
+    {
+        let mut core = handle.core.lock().unwrap();
+        *core = PaneCore::new(rows, cols, state.scrollback);
+    }
+    *handle.input.lock().unwrap() = Some(input.clone());
+    *handle.master.lock().unwrap() = Some(pty.master);
+    *handle.killer.lock().unwrap() = Some(killer);
+
     let read_core = Arc::clone(&handle.core);
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
-    let pane_for_read = id.clone();
-    let session_for_read = session.clone();
+    let read_generation = Arc::clone(&handle.generation);
+    let pane_for_read = handle.id.clone();
+    let session_for_read = handle.session.clone();
     let state_for_read = Arc::clone(state);
     std::thread::spawn(move || {
         let dirty = read_dirty;
         let mut bytes = vec![0_u8; 4 * 1024];
         loop {
+            if read_generation.load(Ordering::Relaxed) != generation {
+                break;
+            }
             let count = match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
+            if read_generation.load(Ordering::Relaxed) != generation {
+                break;
+            }
             let (replies, title, resize) = {
                 let mut core = read_core.lock().unwrap();
+                if read_generation.load(Ordering::Relaxed) != generation {
+                    break;
+                }
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
                 let callbacks = core.parser.callbacks_mut();
@@ -731,32 +782,41 @@ fn spawn_process(
     });
     let exit_core = Arc::clone(&handle.core);
     let exit_dirty = Arc::clone(&handle.dirty);
-    let exit_pane = id.clone();
-    let exit_session = session.clone();
+    let exit_generation = Arc::clone(&handle.generation);
+    let exit_handle = Arc::clone(handle);
+    let exit_pane = handle.id.clone();
+    let exit_session = handle.session.clone();
     let exit_state = Arc::clone(state);
     let keep_open = spawn.keep_open;
     std::thread::spawn(move || {
         let status = child.wait();
-        let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
-        {
-            let mut core = exit_core.lock().unwrap();
-            if matches!(core.status, PaneStatus::Running) {
-                core.status = PaneStatus::Exited(code);
+        let should_close = {
+            let _lifecycle = exit_handle.lifecycle.lock().unwrap();
+            if exit_generation.load(Ordering::Relaxed) != generation {
+                return;
             }
-        }
-        exit_dirty.fetch_add(1, Ordering::Relaxed);
-        exit_state.event_for(
-            "pane_exited",
-            Some(&exit_session),
-            None,
-            Some(&exit_pane),
-            serde_json::json!({"exit_status": code}),
-        );
-        if !keep_open {
-            close_pane_by_id(&exit_state, &exit_pane, false);
+            let code = status.map(|status| status.exit_code() as i32).unwrap_or(1);
+            {
+                let mut core = exit_core.lock().unwrap();
+                if matches!(core.status, PaneStatus::Running) {
+                    core.status = PaneStatus::Exited(code);
+                }
+            }
+            exit_dirty.fetch_add(1, Ordering::Relaxed);
+            exit_state.event_for(
+                "pane_exited",
+                Some(&exit_session),
+                None,
+                Some(&exit_pane),
+                serde_json::json!({"exit_status": code}),
+            );
+            !keep_open
+        };
+        if should_close {
+            close_pane_by_id_generation(&exit_state, &exit_pane, false, Some(generation));
         }
     });
-    Ok(handle)
+    Ok(())
 }
 
 fn shell_quote(value: &str) -> String {
@@ -1263,6 +1323,60 @@ fn close_panes(
     Ok(())
 }
 
+fn respawn_pane(
+    state: &Arc<ServerState>,
+    target: &str,
+    session_target: Option<String>,
+) -> Result<()> {
+    let pane = resolve_pane(state, Some(target), session_target.as_deref())?;
+    let (rows, cols) = {
+        let core = pane.core.lock().unwrap();
+        (core.rows, core.cols)
+    };
+    let spawn = pane.spawn.clone();
+    let _lifecycle = pane.lifecycle.lock().unwrap();
+    let pane_placed = {
+        let inner = state.inner.read().unwrap();
+        inner.sessions.get(&pane.session).is_some_and(|session| {
+            session
+                .windows
+                .iter()
+                .any(|window| window.layout.contains(&pane.id))
+        })
+    };
+    if !pane_placed {
+        bail!("pane is no longer placed in a window");
+    }
+    let generation = pane.generation.fetch_add(1, Ordering::Relaxed) + 1;
+    pane.stop_process();
+    if let Err(err) = start_process_in_pane(state, &pane, &spawn, rows, cols, generation) {
+        let mut core = pane.core.lock().unwrap();
+        core.status = PaneStatus::Closed;
+        return Err(err);
+    }
+    let window_id = {
+        let inner = state.inner.read().unwrap();
+        inner
+            .sessions
+            .get(&pane.session)
+            .and_then(|session| {
+                session
+                    .windows
+                    .iter()
+                    .find(|window| window.layout.contains(&pane.id))
+            })
+            .map(|window| window.id.clone())
+    };
+    state.event_for(
+        "pane_respawned",
+        Some(&pane.session),
+        window_id.as_ref(),
+        Some(&pane.id),
+        serde_json::Value::Null,
+    );
+    Ok(())
+}
+
 fn close_window(
     state: &Arc<ServerState>,
     target: &str,
@@ -1285,11 +1399,25 @@ fn close_window(
 }
 
 fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) {
+    close_pane_by_id_generation(state, pane_id, explicit, None);
+}
+
+fn close_pane_by_id_generation(
+    state: &Arc<ServerState>,
+    pane_id: &PaneId,
+    explicit: bool,
+    generation: Option<u64>,
+) {
     let handle = {
         let inner = state.inner.read().unwrap();
         inner.panes.get(pane_id).cloned()
     };
     let Some(handle) = handle else { return };
+    let _lifecycle = handle.lifecycle.lock().unwrap();
+    if generation.is_some_and(|generation| handle.generation.load(Ordering::Relaxed) != generation)
+    {
+        return;
+    }
     let (session_id, window_id) = {
         let mut inner = state.inner.write().unwrap();
         let session_id = handle.session.clone();

@@ -297,6 +297,12 @@ pub enum PaneCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Restart a pane's original command in place")]
+    Respawn {
+        target: String,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -899,6 +905,11 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
         PaneCommand::Close { targets, session } => {
             client
                 .request(Request::ClosePanes { targets, session })
+                .await?;
+        }
+        PaneCommand::Respawn { target, session } => {
+            client
+                .request(Request::RespawnPane { target, session })
                 .await?;
         }
     }
