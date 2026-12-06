@@ -207,8 +207,8 @@ impl vt100::Callbacks for PaneCallbacks {
             let (rows, cols) = screen.size();
             match params {
                 [[11]] => self.replies.extend_from_slice(b"\x1b[1t"),
-                [[13] | [13, 2]] => self.replies.extend_from_slice(b"\x1b[3;0;0t"),
-                [[14] | [14, 2]] => self.replies.extend_from_slice(
+                [[13]] | [[13], [2]] => self.replies.extend_from_slice(b"\x1b[3;0;0t"),
+                [[14]] | [[14], [2]] => self.replies.extend_from_slice(
                     format!(
                         "\x1b[4;{};{}t",
                         u32::from(rows) * u32::from(CELL_HEIGHT),
@@ -1938,10 +1938,11 @@ mod window_geometry_tests {
     #[test]
     fn window_geometry_queries_receive_replies() {
         let mut parser = vt100::Parser::new_with_callbacks(2, 4, 0, PaneCallbacks::default());
-        parser.process(b"\x1b[11t\x1b[13t\x1b[14t\x1b[15t\x1b[16t");
+        parser.process(b"\x1b[11t\x1b[13t\x1b[13;2t\x1b[14t\x1b[14;2t\x1b[15t\x1b[16t");
         assert_eq!(
             parser.callbacks().replies,
-            b"\x1b[1t\x1b[3;0;0t\x1b[4;32;32t\x1b[5;32;32t\x1b[6;16;8t".to_vec()
+            b"\x1b[1t\x1b[3;0;0t\x1b[3;0;0t\x1b[4;32;32t\x1b[4;32;32t\x1b[5;32;32t\x1b[6;16;8t"
+                .to_vec()
         );
     }
 }
