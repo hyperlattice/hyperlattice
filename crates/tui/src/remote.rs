@@ -23,6 +23,8 @@ pub struct Remote {
     pub jump: Option<String>,
     pub keepalive: Option<u16>,
     pub control_persist: Option<u16>,
+    #[serde(default)]
+    pub forward_agent: bool,
 }
 
 impl Remote {
@@ -81,6 +83,121 @@ pub fn add(config: &Path, name: &str, remote: Remote, force: bool) -> Result<()>
     }
     config_file.remotes.insert(name.to_owned(), remote);
     save(config, &config_file)
+}
+
+fn ssh_config_quote(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EffectiveDestination {
+    host: String,
+    user: Option<String>,
+    port: Option<u16>,
+}
+
+fn effective_destination(remote: &Remote) -> Result<EffectiveDestination> {
+    let mut command = Command::new(SSH);
+    command.arg("-G");
+    if let Some(port) = remote.port {
+        command.arg("-p").arg(port.to_string());
+    }
+    command.arg(remote.destination());
+    let output = command
+        .output()
+        .context("could not inspect the effective SSH destination")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "could not inspect SSH destination {}: {}",
+            remote.destination(),
+            stderr.trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value = |key: &str| {
+        stdout.lines().find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name.eq_ignore_ascii_case(key) && !value.trim().is_empty())
+                .then(|| value.trim().to_owned())
+        })
+    };
+    let host = value("hostname").ok_or_else(|| {
+        eyre::eyre!(
+            "ssh -G did not report a hostname for {}",
+            remote.destination()
+        )
+    })?;
+    let user = value("user");
+    let port = value("port")
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .with_context(|| format!("ssh -G reported invalid port {value}"))
+        })
+        .transpose()?;
+    Ok(EffectiveDestination { host, user, port })
+}
+
+pub fn ssh_config(config: &RemoteConfig, names: &[String]) -> Result<String> {
+    let selected: Vec<(&String, &Remote)> = if names.is_empty() {
+        config.remotes.iter().collect()
+    } else {
+        names
+            .iter()
+            .map(|name| {
+                config
+                    .remotes
+                    .get_key_value(name)
+                    .ok_or_else(|| eyre::eyre!("no remote named {name}"))
+            })
+            .collect::<Result<_>>()?
+    };
+    let mut output = String::new();
+    for (name, remote) in selected {
+        output.push_str(&format!("Host {}\n", ssh_config_quote(name)));
+        let destination = effective_destination(remote)?;
+        output.push_str(&format!(
+            "  HostName {}\n",
+            ssh_config_quote(&destination.host)
+        ));
+        if let Some(user) = &destination.user {
+            output.push_str(&format!("  User {}\n", ssh_config_quote(user)));
+        }
+        if let Some(port) = destination.port {
+            output.push_str(&format!("  Port {port}\n"));
+        }
+        if let Some(identity) = &remote.identity {
+            output.push_str(&format!(
+                "  IdentityFile {}\n",
+                ssh_config_quote(&identity.display().to_string())
+            ));
+        }
+        if let Some(jump) = &remote.jump {
+            output.push_str(&format!("  ProxyJump {}\n", ssh_config_quote(jump)));
+        }
+        if remote.forward_agent {
+            output.push_str("  ForwardAgent yes\n");
+        }
+        if let Some(keepalive) = remote.keepalive {
+            output.push_str(&format!("  ServerAliveInterval {keepalive}\n"));
+        }
+        if remote.control_persist.is_some() {
+            output.push_str("  ControlMaster auto\n");
+            output.push_str(&format!(
+                "  ControlPersist {}\n",
+                remote.control_persist.unwrap_or_default()
+            ));
+            let kind = if remote.forward_agent { "agent-" } else { "" };
+            output.push_str(&format!(
+                "  ControlPath ~/.ssh/hyperlattice-{kind}{name}-%C
+"
+            ));
+        }
+        output.push('\n');
+    }
+    Ok(output)
 }
 
 pub fn remove(config: &Path, name: &str) -> Result<bool> {
@@ -144,13 +261,18 @@ fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
     if let Some(jump) = &remote.jump {
         command.arg("-J").arg(jump);
     }
+    if remote.forward_agent {
+        command.arg("-A");
+    }
     command.arg("-o").arg("BatchMode=yes");
     if let Some(keepalive) = remote.keepalive {
         command
             .arg("-o")
             .arg(format!("ServerAliveInterval={keepalive}"));
     }
-    if let Some(persist) = remote.control_persist {
+    if let Some(persist) = remote.control_persist
+        && !remote.forward_agent
+    {
         ensure_control_dir();
         command.arg("-o").arg("ControlMaster=auto");
         command.arg("-o").arg(format!("ControlPersist={persist}"));
@@ -170,6 +292,9 @@ fn ssh_shell_string(remote: &Remote) -> String {
         ensure_control_dir();
     }
     let mut parts = vec![SSH.to_owned(), "-o".into(), "BatchMode=yes".into()];
+    if remote.forward_agent {
+        parts.push("-A".into());
+    }
     if let Some(port) = remote.port {
         parts.push("-p".into());
         parts.push(port.to_string());
@@ -186,7 +311,9 @@ fn ssh_shell_string(remote: &Remote) -> String {
         parts.push("-o".into());
         parts.push(format!("ServerAliveInterval={keepalive}"));
     }
-    if let Some(persist) = remote.control_persist {
+    if let Some(persist) = remote.control_persist
+        && !remote.forward_agent
+    {
         parts.push("-o".into());
         parts.push("ControlMaster=auto".into());
         parts.push("-o".into());
@@ -826,6 +953,7 @@ mod tests {
             jump: Some("bastion.example".into()),
             keepalive: Some(30),
             control_persist: Some(60),
+            forward_agent: false,
         };
         add(dir.path(), "builder", remote.clone(), false).unwrap();
         assert_eq!(get(dir.path(), "builder").unwrap(), remote);
@@ -847,6 +975,7 @@ mod tests {
             jump: Some("user@bastion.example".into()),
             keepalive: Some(30),
             control_persist: Some(60),
+            forward_agent: false,
         };
         let shell = ssh_shell_string(&remote);
         assert!(shell.contains("'-J'"));
@@ -854,6 +983,37 @@ mod tests {
         assert!(shell.contains("'ServerAliveInterval=30'"));
         assert!(shell.contains("'ControlMaster=auto'"));
         assert!(shell.contains("'ControlPersist=60'"));
+        assert!(shell.contains("ControlPath="));
+    }
+
+    #[test]
+    fn remotes_without_agent_forwarding_default_to_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(dir.path()),
+            "[remotes.builder]\nhost = 'builder.example'\npath = 'workspace'\n",
+        )
+        .unwrap();
+        assert!(!get(dir.path(), "builder").unwrap().forward_agent);
+    }
+
+    #[test]
+    fn ssh_commands_can_forward_agents() {
+        let remote = Remote {
+            host: "internal.example".into(),
+            user: None,
+            port: None,
+            path: "workspace".into(),
+            identity: None,
+            jump: None,
+            keepalive: None,
+            control_persist: None,
+            forward_agent: true,
+        };
+        let shell = ssh_shell_string(&remote);
+        assert!(shell.contains("'-A'"));
+        assert!(!shell.contains("ControlMaster"));
+        assert!(!shell.contains("ControlPath"));
     }
 
     #[test]
@@ -870,5 +1030,68 @@ mod tests {
         );
         assert!(env_assignment("BAD-NAME=x").is_err());
         assert!(env_assignment("MISSING").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ssh_config_tests {
+    use super::*;
+
+    #[test]
+    fn ssh_config_exports_selected_remotes() {
+        let mut config = RemoteConfig::default();
+        config.remotes.insert(
+            "builder".into(),
+            Remote {
+                host: "example.com".into(),
+                user: Some("ubuntu".into()),
+                port: Some(2222),
+                path: "workspace".into(),
+                identity: Some(PathBuf::from("/tmp/key with space")),
+                jump: Some("bastion".into()),
+                keepalive: Some(30),
+                control_persist: Some(300),
+                forward_agent: true,
+            },
+        );
+        let text = ssh_config(&config, &["builder".into()]).unwrap();
+        assert!(text.contains("Host \"builder\"\n"));
+        assert!(text.contains("  HostName \"example.com\"\n"));
+        assert!(text.contains("  User \"ubuntu\"\n"));
+        assert!(text.contains("  Port 2222\n"));
+        assert!(text.contains("  IdentityFile \"/tmp/key with space\"\n"));
+        assert!(text.contains("  ProxyJump \"bastion\"\n"));
+        assert!(text.contains("  ForwardAgent yes\n"));
+        assert!(text.contains("  ControlPath ~/.ssh/hyperlattice-agent-builder-%C\n"));
+        assert!(ssh_config(&config, &["missing".into()]).is_err());
+    }
+
+    #[test]
+    fn ssh_config_exports_embedded_destination_forms() {
+        let mut config = RemoteConfig::default();
+        config.remotes.insert(
+            "at".into(),
+            Remote {
+                host: "ubuntu@example.com".into(),
+                user: None,
+                port: None,
+                path: "workspace".into(),
+                identity: None,
+                jump: None,
+                keepalive: None,
+                control_persist: None,
+                forward_agent: false,
+            },
+        );
+        let text = ssh_config(&config, &["at".into()]).unwrap();
+        assert!(text.contains("  HostName \"example.com\"\n"), "{text}");
+        assert!(text.contains("  User \"ubuntu\"\n"), "{text}");
+    }
+
+    #[test]
+    fn ssh_config_always_quotes_values() {
+        assert_eq!(ssh_config_quote("plain"), "\"plain\"");
+        assert_eq!(ssh_config_quote("#comment"), "\"#comment\"");
+        assert_eq!(ssh_config_quote("key's"), "\"key's\"");
     }
 }
