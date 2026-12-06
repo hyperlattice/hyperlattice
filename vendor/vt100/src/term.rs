@@ -120,6 +120,7 @@ pub struct Attrs {
     italic: Option<bool>,
     underline: Option<bool>,
     inverse: Option<bool>,
+    overline: Option<bool>,
 }
 
 impl Attrs {
@@ -152,6 +153,11 @@ impl Attrs {
         self.inverse = Some(inverse);
         self
     }
+
+    pub fn overline(mut self, overline: bool) -> Self {
+        self.overline = Some(overline);
+        self
+    }
 }
 
 impl BufWrite for Attrs {
@@ -164,6 +170,7 @@ impl BufWrite for Attrs {
             && self.italic.is_none()
             && self.underline.is_none()
             && self.inverse.is_none()
+            && self.overline.is_none()
         {
             return;
         }
@@ -263,6 +270,14 @@ impl BufWrite for Attrs {
                 write_param!(7);
             } else {
                 write_param!(27);
+            }
+        }
+
+        if let Some(overline) = self.overline {
+            if overline {
+                write_param!(53);
+            } else {
+                write_param!(55);
             }
         }
 

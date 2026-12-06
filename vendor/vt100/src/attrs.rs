@@ -20,6 +20,7 @@ const TEXT_MODE_DIM: u8 = 0b0000_0010;
 const TEXT_MODE_ITALIC: u8 = 0b0000_0100;
 const TEXT_MODE_UNDERLINE: u8 = 0b0000_1000;
 const TEXT_MODE_INVERSE: u8 = 0b0001_0000;
+const TEXT_MODE_OVERLINE: u8 = 0b0010_0000;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Attrs {
@@ -99,6 +100,18 @@ impl Attrs {
         }
     }
 
+    pub fn overline(&self) -> bool {
+        self.mode & TEXT_MODE_OVERLINE != 0
+    }
+
+    pub fn set_overline(&mut self, overline: bool) {
+        if overline {
+            self.mode |= TEXT_MODE_OVERLINE;
+        } else {
+            self.mode &= !TEXT_MODE_OVERLINE;
+        }
+    }
+
     pub fn write_escape_code_diff(&self, contents: &mut Vec<u8>, other: &Self) {
         if self != other && self == &Self::default() {
             crate::term::ClearAttrs.write_buf(contents);
@@ -141,6 +154,11 @@ impl Attrs {
             attrs
         } else {
             attrs.inverse(self.inverse())
+        };
+        let attrs = if self.overline() == other.overline() {
+            attrs
+        } else {
+            attrs.overline(self.overline())
         };
 
         attrs.write_buf(contents);

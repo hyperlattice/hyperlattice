@@ -1409,6 +1409,8 @@ impl Screen {
                 [23] => self.attrs.set_italic(false),
                 [24] => self.attrs.set_underline(false),
                 [27] => self.attrs.set_inverse(false),
+                [53] => self.attrs.set_overline(true),
+                [55] => self.attrs.set_overline(false),
                 [n] if (30..=37).contains(n) => {
                     self.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 30);
                 }

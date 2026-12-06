@@ -188,6 +188,7 @@ struct HtmlCellStyle {
     italic: bool,
     underline: bool,
     inverse: bool,
+    overline: bool,
 }
 
 impl HtmlCellStyle {
@@ -200,6 +201,7 @@ impl HtmlCellStyle {
             italic: cell.italic(),
             underline: cell.underline(),
             inverse: cell.inverse(),
+            overline: cell.overline(),
         }
     }
 
@@ -228,8 +230,11 @@ impl HtmlCellStyle {
         if self.italic {
             css.push_str("font-style:italic;");
         }
-        if self.underline {
-            css.push_str("text-decoration:underline;");
+        match (self.underline, self.overline) {
+            (true, true) => css.push_str("text-decoration:underline overline;"),
+            (true, false) => css.push_str("text-decoration:underline;"),
+            (false, true) => css.push_str("text-decoration:overline;"),
+            (false, false) => {}
         }
         if self.inverse {
             css.push_str("filter:invert(1);");

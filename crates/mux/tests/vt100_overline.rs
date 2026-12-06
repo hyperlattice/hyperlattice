@@ -1,0 +1,15 @@
+#[test]
+fn overline_attributes_are_tracked() {
+    let mut parser = vt100::Parser::new(1, 10, 0);
+    parser.process(b"\x1b[53mx\x1b[55my");
+    assert!(parser.screen().cell(0, 0).unwrap().overline());
+    assert!(!parser.screen().cell(0, 1).unwrap().overline());
+}
+
+#[test]
+fn overline_attributes_are_rendered_in_vt_captures() {
+    let mut parser = vt100::Parser::new(1, 10, 0);
+    parser.process(b"\x1b[53mx");
+    let contents = parser.screen().contents_formatted();
+    assert!(contents.windows(5).any(|window| window == b"\x1b[53m"));
+}

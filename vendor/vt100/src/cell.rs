@@ -254,4 +254,11 @@ impl Cell {
     pub fn inverse(&self) -> bool {
         self.attrs.inverse()
     }
+
+    /// Returns whether the cell should be rendered with the overline text
+    /// attribute.
+    #[must_use]
+    pub fn overline(&self) -> bool {
+        self.attrs.overline()
+    }
 }
