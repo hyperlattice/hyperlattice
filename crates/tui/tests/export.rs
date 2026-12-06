@@ -358,3 +358,36 @@ fn exports_and_search_include_early_turns_from_long_live_transcripts() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
 }
+
+#[test]
+fn export_all_skip_existing_reuses_present_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let session = "00000000-0000-0000-0000-000000000c01";
+    let output = export_all(dir.path(), &output_dir, &[session, "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let row: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    let path = Path::new(row["path"].as_str().unwrap());
+    std::fs::write(path, "already backed up").unwrap();
+
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &[session, "--json", "--skip-existing"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "already backed up");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let row: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(row["bytes"], "already backed up".len() as u64);
+
+    let output = export_all(dir.path(), &output_dir, &[session, "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_ne!(std::fs::read_to_string(path).unwrap(), "already backed up");
+}

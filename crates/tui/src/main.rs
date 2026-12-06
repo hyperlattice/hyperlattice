@@ -218,6 +218,11 @@ enum CliCommand {
         since: Option<String>,
         #[arg(long, help = "Maximum number of sessions to export")]
         limit: Option<usize>,
+        #[arg(
+            long,
+            help = "Reuse an existing export file without checking whether the session changed"
+        )]
+        skip_existing: bool,
     },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
@@ -959,6 +964,7 @@ async fn run_cli(args: Args) -> Result<()> {
             jobs,
             since,
             limit,
+            skip_existing,
         }) => {
             if !(1..=32).contains(&jobs) {
                 bail!("--jobs must be between 1 and 32");
@@ -1103,6 +1109,11 @@ async fn run_cli(args: Args) -> Result<()> {
                 .map(|meta| {
                     let key = export_cache_key(meta, format.name());
                     let path = output_dir.join(export::filename(&meta.title, meta.id, format));
+                    if skip_existing && path.is_file() {
+                        let result = std::fs::metadata(&path)
+                            .map(|metadata| (path.clone(), metadata.len() as usize));
+                        return (meta.clone(), Some(result));
+                    }
                     let Some(result) = copy_export_cache(&paths.data, &key, &path) else {
                         return (meta.clone(), None);
                     };
