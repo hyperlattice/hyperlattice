@@ -128,7 +128,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
         c: char,
     ) {
         self.flush_printable();
-        let unhandled = |screen: &mut crate::screen::Screen| {
+        let mut unhandled = |screen: &mut crate::screen::Screen| {
             self.callbacks.unhandled_csi(
                 screen,
                 intermediates.first().copied(),
@@ -138,6 +138,13 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             );
         };
         match intermediates.first() {
+            Some(b'!') => {
+                if c == 'p' {
+                    self.screen.decstr();
+                } else {
+                    unhandled(&mut self.screen);
+                }
+            }
             None => match c {
                 '@' => self.screen.ich(canonicalize_params_1(params, 1)),
                 'A' => self.screen.cuu(canonicalize_params_1(params, 1)),

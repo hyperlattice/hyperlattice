@@ -1478,6 +1478,18 @@ impl Screen {
         }
     }
 
+    // CSI ! p
+    pub(crate) fn decstr(&mut self) {
+        self.attrs = crate::attrs::Attrs::default();
+        self.saved_attrs = crate::attrs::Attrs::default();
+        self.clear_mode(MODE_APPLICATION_CURSOR);
+        self.clear_mode(MODE_APPLICATION_KEYPAD);
+        self.clear_mode(MODE_HIDE_CURSOR);
+        self.grid_mut().reset_scroll_region();
+        self.grid_mut().reset_origin_mode();
+        self.grid_mut().reset_saved_cursor();
+    }
+
     // CSI r
     pub(crate) fn decstbm(&mut self, (top, bottom): (u16, u16)) {
         self.grid_mut().set_scroll_region(top - 1, bottom - 1);

@@ -750,6 +750,20 @@ impl Grid {
         self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
     }
 
+    pub fn reset_scroll_region(&mut self) {
+        self.scroll_top = 0;
+        self.scroll_bottom = self.size.rows - 1;
+    }
+
+    pub fn reset_origin_mode(&mut self) {
+        self.origin_mode = false;
+    }
+
+    pub fn reset_saved_cursor(&mut self) {
+        self.saved_pos = Pos::default();
+        self.saved_origin_mode = false;
+    }
+
     pub fn set_origin_mode(&mut self, mode: bool) {
         self.origin_mode = mode;
         self.set_pos(Pos { row: 0, col: 0 });
