@@ -379,7 +379,8 @@ fn encode_mouse(mouse: MouseEvent, pane: &crate::render::SnapshotPane) -> Option
 }
 
 struct ScrollbackView {
-    lines: Vec<String>,
+    text: String,
+    lines: Vec<std::ops::Range<usize>>,
     offset: usize,
     query: Option<String>,
     draft: String,
@@ -387,21 +388,36 @@ struct ScrollbackView {
 }
 
 impl ScrollbackView {
-    fn new(text: &str) -> Self {
-        let mut lines: Vec<String> = text
-            .split('\n')
-            .map(|line| line.trim_end_matches('\r').to_owned())
-            .collect();
-        if lines.last().is_some_and(|line| line.is_empty()) {
-            lines.pop();
+    fn new(text: String) -> Self {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        let trim_end = |mut end: usize, start: usize| {
+            while end > start && text.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
+            end
+        };
+        for (index, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                lines.push(start..trim_end(index, start));
+                start = index + 1;
+            }
+        }
+        if start < text.len() {
+            lines.push(start..trim_end(text.len(), start));
         }
         Self {
+            text,
             lines,
             offset: 0,
             query: None,
             draft: String::new(),
             editing_search: false,
         }
+    }
+
+    fn line(&self, index: usize) -> Option<&str> {
+        self.lines.get(index).map(|range| &self.text[range.clone()])
     }
 
     fn max_offset(&self, rows: u16) -> usize {
@@ -439,7 +455,7 @@ impl ScrollbackView {
             return;
         }
         let query = self.draft.clone();
-        if let Some(line) = find_backward(&self.lines, &query, self.end()) {
+        if let Some(line) = find_backward(self, &query, self.end()) {
             self.scroll_to_line(line, rows);
         }
         self.query = Some(query);
@@ -451,9 +467,9 @@ impl ScrollbackView {
             return;
         };
         let line = if backwards {
-            find_backward(&self.lines, &query, self.start(rows))
+            find_backward(self, &query, self.start(rows))
         } else {
-            find_forward(&self.lines, &query, self.start(rows))
+            find_forward(self, &query, self.start(rows))
         };
         if let Some(line) = line {
             self.scroll_to_line(line, rows);
@@ -491,33 +507,38 @@ fn line_matches(line: &str, query: &str) -> bool {
     }
 }
 
-fn find_backward(lines: &[String], query: &str, before: usize) -> Option<usize> {
+fn find_backward(view: &ScrollbackView, query: &str, before: usize) -> Option<usize> {
     let query = query.to_lowercase();
     let query = query.as_str();
-    let before = before.min(lines.len());
-    lines[..before]
-        .iter()
-        .rposition(|line| line_matches(line, query))
+    let before = before.min(view.lines.len());
+    (0..before)
+        .rev()
+        .find(|&index| {
+            view.line(index)
+                .is_some_and(|line| line_matches(line, query))
+        })
         .or_else(|| {
-            lines[before..]
-                .iter()
-                .rposition(|line| line_matches(line, query))
-                .map(|index| before + index)
+            (before..view.lines.len()).rev().find(|&index| {
+                view.line(index)
+                    .is_some_and(|line| line_matches(line, query))
+            })
         })
 }
 
-fn find_forward(lines: &[String], query: &str, start: usize) -> Option<usize> {
+fn find_forward(view: &ScrollbackView, query: &str, start: usize) -> Option<usize> {
     let query = query.to_lowercase();
     let query = query.as_str();
-    let start = start.min(lines.len().saturating_sub(1));
-    lines[start + 1..]
-        .iter()
-        .position(|line| line_matches(line, query))
-        .map(|index| start + 1 + index)
+    let start = start.min(view.lines.len().saturating_sub(1));
+    (start + 1..view.lines.len())
+        .find(|&index| {
+            view.line(index)
+                .is_some_and(|line| line_matches(line, query))
+        })
         .or_else(|| {
-            lines[..=start]
-                .iter()
-                .position(|line| line_matches(line, query))
+            (0..=start).find(|&index| {
+                view.line(index)
+                    .is_some_and(|line| line_matches(line, query))
+            })
         })
 }
 
@@ -581,8 +602,11 @@ async fn open_scrollback(
         bail!("unexpected mux response");
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut view = ScrollbackView::new(&text);
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    let mut view = ScrollbackView::new(text);
     view.clamp(rows);
     Ok(Some(view))
 }
@@ -597,7 +621,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
         out.write_all(b"\x1b[K")?;
         let index = start + usize::from(row);
         if index < end
-            && let Some(line) = view.lines.get(index)
+            && let Some(line) = view.line(index)
         {
             out.write_all(line.as_bytes())?;
         }
@@ -1079,7 +1103,7 @@ mod tests {
 
     #[test]
     fn scrollback_offsets_are_bounded_by_visible_rows() {
-        let mut view = ScrollbackView::new("one\ntwo\nthree\nfour\n");
+        let mut view = ScrollbackView::new("one\ntwo\nthree\nfour\n".into());
         assert_eq!(view.lines.len(), 4);
         view.scroll_up(99, 3);
         assert_eq!(view.offset, 1);
@@ -1089,16 +1113,16 @@ mod tests {
 
     #[test]
     fn scrollback_search_wraps_and_scrolls_to_matches() {
-        let mut view = ScrollbackView::new("alpha\nbeta\ngamma\nAlpha\ndelta\n");
-        assert_eq!(find_backward(&view.lines, "alpha", view.end()), Some(3));
+        let mut view = ScrollbackView::new("alpha\nbeta\ngamma\nAlpha\ndelta\n".into());
+        assert_eq!(find_backward(&view, "alpha", view.end()), Some(3));
         view.scroll_to_line(3, 2);
         assert!(view.offset <= 1);
-        assert_eq!(find_forward(&view.lines, "alpha", view.start(2)), Some(0));
+        assert_eq!(find_forward(&view, "alpha", view.start(2)), Some(0));
     }
 
     #[test]
     fn scrollback_search_editing_accepts_text_and_finishes() {
-        let mut view = ScrollbackView::new("one\ntwo\nthree\n");
+        let mut view = ScrollbackView::new("one\ntwo\nthree\n".into());
         assert!(handle_scrollback_key(
             &mut view,
             KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
@@ -1123,7 +1147,7 @@ mod tests {
 
     #[test]
     fn scrollback_keys_page_and_jump() {
-        let mut view = ScrollbackView::new("1\n2\n3\n4\n5\n6\n7\n8");
+        let mut view = ScrollbackView::new("1\n2\n3\n4\n5\n6\n7\n8".into());
         assert!(handle_scrollback_key(
             &mut view,
             KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
