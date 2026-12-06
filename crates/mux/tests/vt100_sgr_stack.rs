@@ -35,3 +35,12 @@ fn sgr_attribute_stack_entries_beyond_ten_are_discarded() {
     parser.process(b"\x1b[0m\x1b[#q\x1b[#qx");
     assert!(parser.screen().cell(0, 0).unwrap().bold());
 }
+
+#[test]
+fn selective_bold_pops_preserve_unselected_faint_state() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b[1#{\x1b[2m\x1b[#}x");
+    let cell = parser.screen().cell(0, 0).unwrap();
+    assert!(!cell.bold());
+    assert!(cell.dim());
+}

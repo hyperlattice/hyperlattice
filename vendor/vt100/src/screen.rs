@@ -7,13 +7,15 @@ const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 
-const SGR_STACK_INTENSITY: u32 = 1 << 0;
-const SGR_STACK_ITALIC: u32 = 1 << 1;
-const SGR_STACK_UNDERLINE: u32 = 1 << 2;
-const SGR_STACK_INVERSE: u32 = 1 << 3;
-const SGR_STACK_FOREGROUND: u32 = 1 << 4;
-const SGR_STACK_BACKGROUND: u32 = 1 << 5;
-const SGR_STACK_ALL: u32 = SGR_STACK_INTENSITY
+const SGR_STACK_BOLD: u32 = 1 << 0;
+const SGR_STACK_FAINT: u32 = 1 << 1;
+const SGR_STACK_ITALIC: u32 = 1 << 2;
+const SGR_STACK_UNDERLINE: u32 = 1 << 3;
+const SGR_STACK_INVERSE: u32 = 1 << 4;
+const SGR_STACK_FOREGROUND: u32 = 1 << 5;
+const SGR_STACK_BACKGROUND: u32 = 1 << 6;
+const SGR_STACK_ALL: u32 = SGR_STACK_BOLD
+    | SGR_STACK_FAINT
     | SGR_STACK_ITALIC
     | SGR_STACK_UNDERLINE
     | SGR_STACK_INVERSE
@@ -1169,7 +1171,8 @@ impl Screen {
             for param in params.iter() {
                 for value in param {
                     selected |= match value {
-                        1 | 2 => SGR_STACK_INTENSITY,
+                        1 => SGR_STACK_BOLD,
+                        2 => SGR_STACK_FAINT,
                         3 => SGR_STACK_ITALIC,
                         4 => SGR_STACK_UNDERLINE,
                         7 => SGR_STACK_INVERSE,
@@ -1203,12 +1206,18 @@ impl Screen {
         let Some(saved) = self.sgr_stack.pop() else {
             return;
         };
-        if saved.selected & SGR_STACK_INTENSITY != 0 {
-            self.attrs.set_normal_intensity();
+        if saved.selected & SGR_STACK_BOLD != 0 {
             if saved.attrs.bold() {
                 self.attrs.set_bold();
-            } else if saved.attrs.dim() {
+            } else if self.attrs.bold() {
+                self.attrs.set_normal_intensity();
+            }
+        }
+        if saved.selected & SGR_STACK_FAINT != 0 {
+            if saved.attrs.dim() {
                 self.attrs.set_dim();
+            } else if self.attrs.dim() {
+                self.attrs.set_normal_intensity();
             }
         }
         if saved.selected & SGR_STACK_ITALIC != 0 {
