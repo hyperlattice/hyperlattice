@@ -804,6 +804,13 @@ async fn run_cli(args: Args) -> Result<()> {
                                 .unwrap_or_default();
                             let mut packages = spec.packages;
                             packages.extend(package);
+                            if agent.is_some() {
+                                for required in ["curl", "npm"] {
+                                    if !packages.iter().any(|item| item == required) {
+                                        packages.push(required.into());
+                                    }
+                                }
+                            }
                             let mut networks = spec.networks;
                             networks.extend(network);
                             let id = uuid::Uuid::new_v4().simple().to_string();

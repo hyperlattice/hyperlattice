@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 const SSH: &str = "ssh";
 const RSYNC: &str = "rsync";
+const INSTALL_SCRIPT: &str = include_str!("../../../scripts/install.sh");
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RemoteConfig {
@@ -613,27 +614,32 @@ pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
     let mut lines = uname.lines();
     let system = lines.next().unwrap_or_default().trim();
     let arch = lines.next().unwrap_or_default().trim();
-    if !compatible_platform(system, arch) {
-        bail!(
-            "remote platform {system}/{arch} does not match this executable ({}/{})",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
-    }
     let install_dir = remote_path("~/.local/bin");
     let target = format!("{}/hyperlattice", install_dir);
-    let mut mkdir = ssh_command(remote);
-    mkdir.arg(format!("mkdir -p {install_dir}"));
-    let code = run_status(&mut mkdir, "ssh")?;
-    if code != 0 {
-        return Ok(code);
-    }
-    let mut copy = rsync_command(remote);
-    copy.arg(&executable)
-        .arg(format!("{}:.local/bin/hyperlattice", remote.destination()));
-    let code = run_status(&mut copy, "rsync")?;
-    if code != 0 {
-        return Ok(code);
+    if compatible_platform(system, arch) {
+        let mut mkdir = ssh_command(remote);
+        mkdir.arg(format!("mkdir -p {install_dir}"));
+        let code = run_status(&mut mkdir, "ssh")?;
+        if code != 0 {
+            return Ok(code);
+        }
+        let mut copy = rsync_command(remote);
+        copy.arg(&executable)
+            .arg(format!("{}:.local/bin/hyperlattice", remote.destination()));
+        let code = run_status(&mut copy, "rsync")?;
+        if code != 0 {
+            return Ok(code);
+        }
+    } else {
+        eprintln!(
+            "remote platform {system}/{arch} differs from this executable; installing a matching release"
+        );
+        let mut install = ssh_command(remote);
+        install.arg("HYPERLATTICE_NO_PATH=1 sh -s");
+        let code = run_script_status_with_timeout(&mut install, "ssh", None, INSTALL_SCRIPT)?;
+        if code != 0 {
+            return Ok(code);
+        }
     }
     let mut chmod = ssh_command(remote);
     chmod.arg(format!(
@@ -654,6 +660,13 @@ pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
         return run_status(&mut setup, "ssh");
     }
     Ok(code)
+}
+
+pub fn install_agents(remote: &Remote) -> Result<i32> {
+    let binary = remote_path("~/.local/bin/hyperlattice");
+    let mut command = ssh_command(remote);
+    command.arg(format!("{binary} setup --install --check --json"));
+    run_status(&mut command, "ssh")
 }
 
 pub fn snapshot(remote: &Remote, output: &Path, force: bool, excludes: &[String]) -> Result<i32> {
