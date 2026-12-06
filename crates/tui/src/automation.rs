@@ -23,6 +23,7 @@ pub struct Automation {
     pub name: Option<String>,
     pub every: Option<String>,
     pub parallel_limit: Option<usize>,
+    pub output_tail_bytes: Option<usize>,
     #[serde(default)]
     pub defaults: StepDefaults,
     #[serde(rename = "step")]
@@ -274,6 +275,12 @@ pub fn validate(automation: &Automation) -> Result<()> {
         .is_some_and(|limit| !(1..=32).contains(&limit))
     {
         bail!("parallel_limit must be between 1 and 32");
+    }
+    if automation
+        .output_tail_bytes
+        .is_some_and(|bytes| !(1..=65_536).contains(&bytes))
+    {
+        bail!("output_tail_bytes must be between 1 and 65536");
     }
     if let Some(permission) = &automation.defaults.permission {
         validate_permission(permission)?;
@@ -596,11 +603,11 @@ fn automation_name(automation: &Automation, path: &Path) -> String {
     })
 }
 
-fn tail(text: &str) -> String {
-    if text.len() <= OUTPUT_TAIL_BYTES {
+fn tail(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
         return text.to_owned();
     }
-    let mut start = text.len() - OUTPUT_TAIL_BYTES;
+    let mut start = text.len() - bytes;
     while !text.is_char_boundary(start) {
         start += 1;
     }
@@ -766,7 +773,10 @@ async fn wait_child(
     }
 }
 
-fn tail_reader<R>(mut reader: R) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
+fn tail_reader<R>(
+    mut reader: R,
+    tail_bytes: usize,
+) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -779,8 +789,8 @@ where
                 return Ok(tail);
             }
             tail.extend_from_slice(&buffer[..count]);
-            if tail.len() > OUTPUT_TAIL_BYTES {
-                tail.drain(..tail.len() - OUTPUT_TAIL_BYTES);
+            if tail.len() > tail_bytes {
+                tail.drain(..tail.len() - tail_bytes);
             }
         }
     })
@@ -802,6 +812,7 @@ async fn command_output(
     timeout_seconds: Option<u64>,
     bounded: bool,
     artifact_files: Option<(&Path, &Path)>,
+    output_tail_bytes: usize,
 ) -> Result<std::process::Output> {
     #[cfg(unix)]
     command.process_group(0);
@@ -818,8 +829,8 @@ async fn command_output(
         guard.disarm();
         return Ok(std::process::Output {
             status,
-            stdout: file_tail(stdout_path, OUTPUT_TAIL_BYTES)?,
-            stderr: file_tail(stderr_path, OUTPUT_TAIL_BYTES)?,
+            stdout: file_tail(stdout_path, output_tail_bytes)?,
+            stderr: file_tail(stderr_path, output_tail_bytes)?,
         });
     }
     command.stdout(std::process::Stdio::piped());
@@ -834,12 +845,12 @@ async fn command_output(
         .take()
         .ok_or_else(|| eyre!("could not capture step stderr"))?;
     let stdout = if bounded {
-        tail_reader(stdout_pipe)
+        tail_reader(stdout_pipe, output_tail_bytes)
     } else {
         full_reader(stdout_pipe)
     };
     let stderr = if bounded {
-        tail_reader(stderr_pipe)
+        tail_reader(stderr_pipe, output_tail_bytes)
     } else {
         full_reader(stderr_pipe)
     };
@@ -863,6 +874,7 @@ struct StepExecution<'a> {
     env: &'a [(String, String)],
     variables: &'a [(String, String)],
     artifact_dir: Option<&'a Path>,
+    output_tail_bytes: usize,
 }
 
 async fn execute_step_once(
@@ -878,6 +890,7 @@ async fn execute_step_once(
         env,
         variables,
         artifact_dir,
+        output_tail_bytes,
     } = context;
     let started = Instant::now();
     let kind = step_kind(step);
@@ -974,6 +987,7 @@ async fn execute_step_once(
             stream_artifact_files
                 .as_ref()
                 .map(|(stdout, stderr)| (stdout.as_path(), stderr.as_path())),
+            output_tail_bytes,
         )
         .await?;
         Ok::<_, eyre::Report>((output, step.command.is_none()))
@@ -1027,7 +1041,7 @@ async fn execute_step_once(
             }
             let mut error = agent_error.or_else(|| {
                 (!output.status.success()).then(|| {
-                    let detail = tail(stderr.trim());
+                    let detail = tail(stderr.trim(), output_tail_bytes);
                     if detail.is_empty() {
                         format!("command exited with {}", output.status)
                     } else {
@@ -1053,8 +1067,8 @@ async fn execute_step_once(
                 exit_code: output.status.code(),
                 duration_ms: started.elapsed().as_millis(),
                 attempts: 1,
-                stdout_tail: tail(stdout.trim()),
-                stderr_tail: tail(stderr.trim()),
+                stdout_tail: tail(stdout.trim(), output_tail_bytes),
+                stderr_tail: tail(stderr.trim(), output_tail_bytes),
                 response,
                 session,
                 error,
@@ -1306,6 +1320,7 @@ pub async fn run_file_with_variables(
             uuid::Uuid::new_v4()
         ))
     });
+    let output_tail_bytes = automation.output_tail_bytes.unwrap_or(OUTPUT_TAIL_BYTES);
     let mut results = Vec::new();
     if let Some(resume_report) = resume_report {
         let bytes = std::fs::read(resume_report)
@@ -1400,6 +1415,7 @@ pub async fn run_file_with_variables(
                             env,
                             variables: &runtime_variables,
                             artifact_dir: artifact_dir.as_deref(),
+                            output_tail_bytes,
                         },
                         &rendered,
                         index,
@@ -1477,6 +1493,7 @@ pub async fn run_file_with_variables(
                                 env,
                                 variables: runtime_variables,
                                 artifact_dir,
+                                output_tail_bytes,
                             },
                             rendered,
                             group_start + offset,
