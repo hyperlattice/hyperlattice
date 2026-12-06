@@ -216,6 +216,8 @@ pub struct ServerStatus {
     pub version: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub scrollback: Option<usize>,
     pub pid: u32,
     pub endpoint: String,
     pub sessions: usize,

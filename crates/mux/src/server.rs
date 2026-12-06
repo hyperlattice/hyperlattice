@@ -569,6 +569,7 @@ impl ServerState {
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
             capabilities: vec!["pane_scrollback".into(), "runtime_scrollback".into()],
+            scrollback: Some(self.scrollback.load(Ordering::Relaxed)),
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
