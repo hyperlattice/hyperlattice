@@ -287,6 +287,24 @@ pub fn remove_matching(data: &Path, search: &str) -> Result<Option<ClipboardEntr
     Ok(Some(entry))
 }
 
+pub fn clear_history_would_remove(data: &Path, keep: usize) -> usize {
+    let entries = load_history(&history_path(data));
+    entries.len().saturating_sub(keep.min(entries.len()))
+}
+
+pub fn clear_history_before_would_remove(data: &Path, cutoff: DateTime<Utc>, keep: usize) -> usize {
+    let entries = load_history(&history_path(data));
+    let mut retained: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.created_at >= cutoff)
+        .collect();
+    let keep = keep.min(retained.len());
+    if retained.len() > keep {
+        retained.drain(..retained.len() - keep);
+    }
+    entries.len() - retained.len()
+}
+
 pub fn clear_history(data: &Path, keep: usize) -> Result<usize, String> {
     let path = history_path(data);
     let mut entries = load_history(&path);
@@ -303,11 +321,20 @@ pub struct WatchReport {
     pub skipped: u64,
 }
 
-pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
+fn clipboard_text_excluded_lowercase(text: &str, exclusions: &[String]) -> bool {
+    if exclusions.is_empty() {
+        return false;
+    }
     let text = text.to_lowercase();
-    exclusions
+    exclusions.iter().any(|exclusion| text.contains(exclusion))
+}
+
+pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
+    let exclusions: Vec<_> = exclusions
         .iter()
-        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect();
+    clipboard_text_excluded_lowercase(text, &exclusions)
 }
 
 pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
@@ -341,18 +368,15 @@ pub fn clear_history_before(
     cutoff: DateTime<Utc>,
     keep: usize,
 ) -> Result<usize, String> {
-    let entries = load_history(&history_path(data));
-    let mut retained: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.created_at >= cutoff)
-        .cloned()
-        .collect();
-    let keep = keep.min(retained.len());
-    if retained.len() > keep {
-        retained.drain(..retained.len() - keep);
+    let mut entries = load_history(&history_path(data));
+    let before = entries.len();
+    entries.retain(|entry| entry.created_at >= cutoff);
+    let keep = keep.min(entries.len());
+    if entries.len() > keep {
+        entries.drain(..entries.len() - keep);
     }
-    let removed = entries.len() - retained.len();
-    replace_history(data, &retained)?;
+    let removed = before - entries.len();
+    replace_history(data, &entries)?;
     Ok(removed)
 }
 
@@ -364,12 +388,16 @@ pub fn watch_system_text(
     mut recorded: impl FnMut(&ClipboardEntry),
 ) -> Result<WatchReport, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    let exclusions: Vec<_> = exclusions
+        .iter()
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect();
     let mut report = WatchReport::default();
     let mut last_excluded: Option<String> = None;
     loop {
         match clipboard.get_text() {
             Ok(text) => {
-                if clipboard_text_excluded(&text, exclusions) {
+                if clipboard_text_excluded_lowercase(&text, &exclusions) {
                     if last_excluded.as_deref() != Some(text.as_str()) {
                         report.skipped += 1;
                     }

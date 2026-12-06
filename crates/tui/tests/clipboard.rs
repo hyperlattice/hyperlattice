@@ -594,3 +594,19 @@ fn streaming_export_skips_malformed_lines() {
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     assert!(stdout.contains("valid-entry"), "{stdout}");
 }
+
+#[test]
+fn clear_dry_run_previews_without_deleting_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    clipboard(dir.path(), &["copy", "one"], None);
+    clipboard(dir.path(), &["copy", "two"], None);
+    let output = clipboard(dir.path(), &["clear", "--keep", "1", "--dry-run"], None);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Would clear 1")
+    );
+    let list = clipboard(dir.path(), &["list"], None);
+    assert_eq!(String::from_utf8(list.stdout).unwrap().lines().count(), 2);
+}
