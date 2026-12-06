@@ -120,6 +120,57 @@ fn replace_history(data: &Path, entries: &[ClipboardEntry]) -> Result<(), String
     Ok(())
 }
 
+pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, String> {
+    let entries = load_history(&history_path(data));
+    let file = if force {
+        std::fs::File::create(output)
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)
+    }
+    .map_err(|error| format!("could not create {}: {error}", output.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    for entry in &entries {
+        serde_json::to_writer(&mut writer, entry).map_err(|error| error.to_string())?;
+        writer.write_all(b"\n").map_err(|error| error.to_string())?;
+    }
+    writer.flush().map_err(|error| error.to_string())?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    Ok(entries.len())
+}
+
+pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), String> {
+    if !input.is_file() {
+        return Err(format!("{} is not a clipboard export", input.display()));
+    }
+    let imported = load_history(input);
+    let existing = load_history(&history_path(data));
+    let mut by_id = std::collections::BTreeMap::new();
+    for entry in existing {
+        by_id.insert(entry.id.clone(), entry);
+    }
+    let before = by_id.len();
+    for entry in imported {
+        by_id.entry(entry.id.clone()).or_insert(entry);
+    }
+    let mut entries: Vec<_> = by_id.into_values().collect();
+    entries.sort_by_key(|entry| entry.created_at);
+    while entries.len() > HISTORY_LIMIT
+        || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
+    {
+        entries.remove(0);
+    }
+    let added = entries.len().saturating_sub(before);
+    let total_before = load_history(input).len();
+    replace_history(data, &entries)?;
+    Ok((added, total_before.saturating_sub(added)))
+}
+
 pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>, String> {
     let mut entries = load_history(&history_path(data));
     if index == 0 || index > entries.len() {

@@ -311,6 +311,14 @@ enum ClipboardCommand {
         #[arg(long, help = "Remove the newest entry containing this text")]
         search: Option<String>,
     },
+    #[command(about = "Export shared clipboard history as newline-delimited JSON")]
+    Export {
+        output: PathBuf,
+        #[arg(long, help = "Replace an existing export file")]
+        force: bool,
+    },
+    #[command(about = "Merge entries from a clipboard history export")]
+    Import { input: PathBuf },
     #[command(about = "Clear shared clipboard history")]
     Clear {
         #[arg(long, help = "Keep this many newest entries")]
@@ -2193,6 +2201,19 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 bail!("no clipboard history entry matches");
             };
             println!("Removed clipboard entry {}", entry.id);
+        }
+        ClipboardCommand::Export { output, force } => {
+            let count = clipboard::export_history(&data, &output, force)
+                .map_err(|error| eyre!("could not export clipboard history: {error}"))?;
+            println!(
+                "Exported {count} clipboard history entries to {}",
+                output.display()
+            );
+        }
+        ClipboardCommand::Import { input } => {
+            let (added, skipped) = clipboard::import_history(&data, &input)
+                .map_err(|error| eyre!("could not import clipboard history: {error}"))?;
+            println!("Imported {added} clipboard history entries; skipped {skipped} duplicates.");
         }
         ClipboardCommand::Clear { keep, older_than } => {
             let count = if let Some(age) = older_than {
