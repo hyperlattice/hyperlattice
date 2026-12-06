@@ -483,9 +483,17 @@ enum RemoteVmCommand {
         forward_agent: bool,
         #[arg(long, help = "Install an apt package through cloud-init")]
         package: Vec<String>,
-        #[arg(long, help = "Add a Multipass network specification")]
+        #[arg(
+            long,
+            conflicts_with = "reuse",
+            help = "Add a Multipass network specification"
+        )]
         network: Vec<String>,
-        #[arg(long, help = "Attach the VM to the host network bridge")]
+        #[arg(
+            long,
+            conflicts_with = "reuse",
+            help = "Attach the VM to the host network bridge"
+        )]
         bridged: bool,
     },
     #[command(about = "Clone a stopped registered VM into a new cloud workspace")]

@@ -61,6 +61,9 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
     if options.workspace_path.trim().is_empty() {
         bail!("--path cannot be empty");
     }
+    if options.reuse && (!options.networks.is_empty() || options.bridged) {
+        bail!("--network and --bridged cannot be used when adopting an existing VM");
+    }
     for (flag, value) in [("--memory", &options.memory), ("--disk", &options.disk)] {
         if value
             .as_deref()
@@ -145,6 +148,7 @@ pub fn create_fleet(
     count: u8,
 ) -> Result<Vec<(String, VmInfo)>> {
     let names = fleet_names(&options.name, count)?;
+    validate_fleet_networks(options, count)?;
     let remotes = remote::load(config)?.remotes;
     if !options.force {
         for name in &names {
@@ -161,6 +165,27 @@ pub fn create_fleet(
         created.push((name, info));
     }
     Ok(created)
+}
+
+fn validate_fleet_networks(options: &CreateOptions, count: u8) -> Result<()> {
+    if count > 1
+        && options
+            .networks
+            .iter()
+            .any(|network| has_explicit_mac(network))
+    {
+        bail!(
+            "explicit MAC addresses cannot be reused across a VM fleet; omit mac= or create one VM"
+        );
+    }
+    Ok(())
+}
+
+fn has_explicit_mac(network: &str) -> bool {
+    network.split(',').any(|part| {
+        part.split_once('=')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("mac"))
+    })
 }
 
 fn fleet_names(base: &str, count: u8) -> Result<Vec<String>> {
@@ -635,6 +660,27 @@ mod tests {
         assert_eq!(args[network + 1], "name=br0,mode=manual");
         assert!(args.iter().any(|arg| arg == "--bridged"));
         assert_eq!(args.last(), Some(&"lts".to_owned()));
+    }
+
+    #[test]
+    fn fleets_reject_duplicate_fixed_mac_addresses() {
+        let mut options = create_options();
+        options.networks = vec!["name=br0,mac=02:00:00:00:00:42".into()];
+        let error = create_fleet(Path::new("/tmp"), &options, 2).unwrap_err();
+        assert!(error.to_string().contains("explicit MAC"));
+        assert!(validate_fleet_networks(&options, 1).is_ok());
+    }
+
+    #[test]
+    fn reuse_rejects_unapplied_network_configuration() {
+        let mut options = create_options();
+        options.reuse = true;
+        options.networks = vec!["name=br0".into()];
+        let error = create(Path::new("/tmp"), &options).unwrap_err();
+        assert!(error.to_string().contains("adopting an existing VM"));
+        options.networks.clear();
+        options.bridged = true;
+        assert!(create(Path::new("/tmp"), &options).is_err());
     }
 
     #[test]
