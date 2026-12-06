@@ -508,6 +508,11 @@ enum RemoteVmCommand {
     Start { name: String },
     #[command(about = "Stop a Multipass VM")]
     Stop { name: String },
+    #[command(about = "List Multipass VMs and cloud workspace registration")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Show Multipass VM state and addresses")]
     Status {
         name: String,
@@ -681,6 +686,24 @@ async fn run_cli(args: Args) -> Result<()> {
                         RemoteVmCommand::Stop { name } => {
                             remote_vm::stop(&name)?;
                             println!("Stopped VM {name}.");
+                        }
+                        RemoteVmCommand::List { json } => {
+                            let entries = remote_vm::list(&paths.config)?;
+                            if json {
+                                for entry in entries {
+                                    println!("{}", serde_json::to_string(&entry)?);
+                                }
+                            } else {
+                                for entry in entries {
+                                    println!(
+                                        "{}\t{}\t{}\t{}",
+                                        entry.name,
+                                        entry.state,
+                                        entry.ipv4.join(","),
+                                        entry.workspace.as_deref().unwrap_or("-")
+                                    );
+                                }
+                            }
                         }
                         RemoteVmCommand::Status { name, json } => {
                             let info = remote_vm::status(&name)?;

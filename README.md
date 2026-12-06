@@ -146,6 +146,7 @@ The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates 
 hyperlattice remote vm create builder --cpus 4 --memory 4G --disk 20G
 hyperlattice remote vm create worker --count 3 --cpus 2 --memory 2G
 hyperlattice remote vm status builder
+hyperlattice remote vm list
 hyperlattice remote vm stop builder
 hyperlattice remote vm snapshot builder --snapshot clean-build
 hyperlattice remote vm clone builder builder-copy
@@ -166,7 +167,7 @@ hyperlattice remote doctor builder --json
 hyperlattice remote list --json
 ```
 
-`remote vm create` provisions an Ubuntu VM through Multipass, generates a dedicated SSH key under the Hyperlattice config directory when `--identity` is not supplied, authorizes that key with cloud-init, waits for SSH readiness, and registers the VM as a cloud workspace in one step. `--image`, `--cpus`, `--memory`, `--disk`, and `--timeout` control the machine; `--reuse` adopts and starts an existing Multipass VM, while `--force` replaces only the saved workspace registration. `--count <n>` provisions a fleet sequentially, naming multi-VM fleets `<name>-1` through `<name>-n` so they can be targeted together by fleet commands. `remote vm start`, `stop`, `status`, and `delete` manage the VM lifecycle. Deletion also removes the workspace registration after Multipass accepts the delete operation, and `--purge` permanently purges deleted VMs. Multipass and `ssh-keygen` must be installed locally.
+`remote vm create` provisions an Ubuntu VM through Multipass, generates a dedicated SSH key under the Hyperlattice config directory when `--identity` is not supplied, authorizes that key with cloud-init, waits for SSH readiness, and registers the VM as a cloud workspace in one step. `--image`, `--cpus`, `--memory`, `--disk`, and `--timeout` control the machine; `--reuse` adopts and starts an existing Multipass VM, while `--force` replaces only the saved workspace registration. `--count <n>` provisions a fleet sequentially, naming multi-VM fleets `<name>-1` through `<name>-n` so they can be targeted together by fleet commands. `remote vm start`, `stop`, `status`, and `delete` manage the VM lifecycle, while `remote vm list` shows all Multipass instances with their workspace registration. Deletion also removes the workspace registration after Multipass accepts the delete operation, and `--purge` permanently purges deleted VMs. Multipass and `ssh-keygen` must be installed locally.
 
 `remote vm clone <source> <name>` copies a stopped registered VM, starts the copy, waits for SSH, and registers it with the source workspace's user, key, path, and connection options, making golden-image workers inexpensive to duplicate. `remote vm snapshot` records a stopped VM with optional Multipass snapshot names and comments; `remote vm restore` requires `--destructive` because restoration discards the VM's current state.
 

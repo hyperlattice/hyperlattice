@@ -17,6 +17,16 @@ pub struct VmInfo {
     pub ipv4: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VmListEntry {
+    pub name: String,
+    pub state: String,
+    pub ipv4: Vec<String>,
+    pub release: String,
+    pub registered: bool,
+    pub workspace: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CreateOptions {
     pub name: String,
@@ -253,6 +263,20 @@ pub fn stop(name: &str) -> Result<()> {
     multipass_status(&["stop", name], "stop VM")
 }
 
+pub fn list(config: &Path) -> Result<Vec<VmListEntry>> {
+    let stdout = multipass_output(&["list", "--format", "json"], "list VMs")?;
+    let text = String::from_utf8(stdout).context("Multipass returned non-UTF-8 output")?;
+    let mut entries = parse_list(&text)?;
+    let remotes = remote::load(config)?.remotes;
+    for entry in &mut entries {
+        if let Some(remote) = remotes.get(&entry.name) {
+            entry.registered = true;
+            entry.workspace = Some(remote.path.clone());
+        }
+    }
+    Ok(entries)
+}
+
 pub fn status(name: &str) -> Result<VmInfo> {
     validate_name(name)?;
     info(name)
@@ -404,6 +428,48 @@ fn cloud_init_user_data(public_key: &str) -> String {
     )
 }
 
+fn parse_list(output: &str) -> Result<Vec<VmListEntry>> {
+    let json: serde_json::Value =
+        serde_json::from_str(output).context("could not parse Multipass JSON output")?;
+    let items = json
+        .get("list")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| eyre::eyre!("Multipass output did not include a VM list"))?;
+    let mut entries = Vec::new();
+    for item in items {
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| eyre::eyre!("Multipass list entry did not include a name"))?;
+        entries.push(VmListEntry {
+            name: name.to_owned(),
+            state: item
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Unknown")
+                .to_owned(),
+            ipv4: item
+                .get("ipv4")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|address| !address.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            release: item
+                .get("release")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            registered: false,
+            workspace: None,
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
 fn parse_info(name: &str, output: &str) -> Result<VmInfo> {
     let json: serde_json::Value =
         serde_json::from_str(output).context("could not parse Multipass JSON output")?;
@@ -497,6 +563,18 @@ mod tests {
         let cloud_init = cloud_init_user_data("ssh-ed25519 AAA\\\" test key");
         assert!(cloud_init.starts_with("#cloud-config\n"));
         assert!(cloud_init.contains("ssh-ed25519 AAA\\\\\\\" test key"));
+    }
+
+    #[test]
+    fn parses_multipass_lists() {
+        let output = r##"{"list":[{"ipv4":["10.0.0.2"],"name":"builder","release":"24.04 LTS","state":"Running"},{"ipv4":[],"name":"worker","release":"24.04 LTS","state":"Stopped"}]}"##;
+        let entries = parse_list(output).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "builder");
+        assert_eq!(entries[0].ipv4, vec!["10.0.0.2"]);
+        assert_eq!(entries[0].release, "24.04 LTS");
+        assert!(!entries[0].registered);
+        assert_eq!(entries[1].name, "worker");
     }
 
     #[test]
