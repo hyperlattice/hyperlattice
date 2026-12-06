@@ -147,6 +147,7 @@ async fn handle_prefix(
                 .request(Request::CreatePane {
                     session: Some(session.to_owned()),
                     window: None,
+                    window_label: None,
                     anchor: None,
                     direction: None,
                     ratio: 50,

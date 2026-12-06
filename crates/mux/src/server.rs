@@ -501,6 +501,7 @@ async fn handle_request(
         Request::CreatePane {
             session,
             window,
+            window_label,
             anchor,
             direction,
             ratio,
@@ -508,7 +509,16 @@ async fn handle_request(
             focus,
             spawn,
         } => create_pane(
-            &state, session, window, anchor, direction, ratio, new_window, focus, spawn,
+            &state,
+            session,
+            window,
+            window_label,
+            anchor,
+            direction,
+            ratio,
+            new_window,
+            focus,
+            spawn,
         )
         .map(Response::CreatedPane),
         Request::ListWindows { session } => list_windows(&state, session).map(Response::Windows),
@@ -1091,6 +1101,7 @@ fn create_pane(
     state: &Arc<ServerState>,
     session_target: Option<String>,
     window_target: Option<String>,
+    window_label: Option<String>,
     anchor_target: Option<String>,
     direction: Option<SplitDirection>,
     ratio: u8,
@@ -1114,7 +1125,7 @@ fn create_pane(
             let window_id = WindowId::new();
             session.windows.push(Window {
                 id: window_id.clone(),
-                label: spawn.label.clone(),
+                label: window_label.or_else(|| spawn.label.clone()),
                 layout: Layout::Pane(pane_id.clone()),
                 focused: pane_id.clone(),
                 zoomed: None,

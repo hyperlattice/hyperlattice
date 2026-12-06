@@ -50,6 +50,7 @@ async fn session_split_input_capture_resize_and_close() {
         .request(Request::CreatePane {
             session: Some(session.clone()),
             window: None,
+            window_label: None,
             anchor: None,
             direction: Some(hl_mux::model::SplitDirection::Right),
             ratio: 50,

@@ -8,6 +8,7 @@ use crate::wire::{Request, Response, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
+use serde::Deserialize;
 use serde_json::json;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,14 @@ pub enum MuxCommand {
         window: Option<String>,
         #[command(flatten)]
         spawn: SpawnArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Create a multiplexor session from a TOML layout profile")]
+    Profile {
+        path: PathBuf,
+        #[arg(long, help = "Override the profile session label")]
+        label: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -383,6 +392,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 println!("{}", created.session_id);
             }
         }
+        MuxCommand::Profile { path, label, json } => {
+            apply_profile(&client, &path, label, json).await?;
+        }
         MuxCommand::Ls { json, quiet, short } => {
             let Response::Sessions(mut sessions) = client.request(Request::ListSessions).await?
             else {
@@ -612,6 +624,7 @@ async fn run_or_split(
         .request(Request::CreatePane {
             session: pane.session,
             window: pane.window,
+            window_label: None,
             anchor: pane.block,
             direction: split,
             ratio: pane.ratio,
@@ -649,6 +662,171 @@ async fn run_or_split(
             bail!("unexpected mux response");
         };
         std::process::exit(result.exit_status.unwrap_or(1));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MuxProfile {
+    label: Option<String>,
+    window: Vec<ProfileWindow>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProfileWindow {
+    label: Option<String>,
+    pane: Vec<ProfilePane>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProfilePane {
+    command: Vec<String>,
+    cwd: Option<PathBuf>,
+    keep_open: bool,
+    shell: Option<String>,
+    shell_none: bool,
+    interactive: bool,
+    env: Vec<String>,
+    label: Option<String>,
+    direction: Option<String>,
+    ratio: Option<u8>,
+    focus: Option<bool>,
+}
+
+impl ProfilePane {
+    fn spawn(&self) -> SpawnRequest {
+        SpawnRequest {
+            argv: self.command.clone(),
+            cwd: self.cwd.as_ref().map(|path| path.display().to_string()),
+            keep_open: self.keep_open,
+            shell: self.shell.clone().filter(|shell| shell != "none"),
+            shell_none: self.shell_none || self.shell.as_deref() == Some("none"),
+            interactive: self.interactive,
+            env: self.env.clone(),
+            label: self.label.clone(),
+        }
+    }
+}
+
+fn profile_direction(value: Option<&str>) -> Result<SplitDirection> {
+    match value.unwrap_or("right") {
+        "right" => Ok(SplitDirection::Right),
+        "left" => Ok(SplitDirection::Left),
+        "above" => Ok(SplitDirection::Above),
+        "below" => Ok(SplitDirection::Below),
+        value => bail!("unknown profile split direction {value}"),
+    }
+}
+
+fn validate_profile(profile: &MuxProfile) -> Result<()> {
+    if profile.window.is_empty() {
+        bail!("profile must contain at least one [[window]]");
+    }
+    for window in &profile.window {
+        if window.pane.is_empty() {
+            bail!("each profile window must contain at least one [[window.pane]]");
+        }
+        for pane in &window.pane {
+            if let Some(ratio) = pane.ratio
+                && !(1..=99).contains(&ratio)
+            {
+                bail!("profile pane ratios must be between 1 and 99");
+            }
+            if let Some(direction) = pane.direction.as_deref() {
+                profile_direction(Some(direction))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn apply_profile(
+    client: &Arc<MuxClient>,
+    path: &Path,
+    label: Option<String>,
+    json_output: bool,
+) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| eyre!("could not read profile {}: {error}", path.display()))?;
+    let profile: MuxProfile = toml::from_str(&text)
+        .map_err(|error| eyre!("could not parse profile {}: {error}", path.display()))?;
+    validate_profile(&profile)?;
+    let first_window = &profile.window[0];
+    let first_pane = &first_window.pane[0];
+    let response = client
+        .request(Request::NewSession {
+            label: label.or(profile.label),
+            window_label: first_window.label.clone(),
+            spawn: first_pane.spawn(),
+        })
+        .await?;
+    let Response::CreatedSession(created) = response else {
+        bail!("unexpected mux response");
+    };
+    let session = created.session_id.to_string();
+    let mut current_window = created.window_id.to_string();
+    let mut anchor = created.pane_ids[0].to_string();
+    let mut current_pane_ids = created.pane_ids.clone();
+    let mut windows = vec![json!({
+        "window_id": created.window_id,
+        "pane_ids": created.pane_ids,
+    })];
+
+    for (window_index, window) in profile.window.iter().enumerate() {
+        for (pane_index, pane) in window.pane.iter().enumerate() {
+            if window_index == 0 && pane_index == 0 {
+                continue;
+            }
+            let new_window = pane_index == 0;
+            let response = client
+                .request(Request::CreatePane {
+                    session: Some(session.clone()),
+                    window: (!new_window).then(|| current_window.clone()),
+                    window_label: new_window.then(|| window.label.clone()).flatten(),
+                    anchor: (!new_window).then(|| anchor.clone()),
+                    direction: (!new_window)
+                        .then(|| profile_direction(pane.direction.as_deref()))
+                        .transpose()?,
+                    ratio: pane.ratio.unwrap_or(50),
+                    new_window,
+                    focus: pane.focus.unwrap_or(new_window),
+                    spawn: pane.spawn(),
+                })
+                .await?;
+            let Response::CreatedPane(created) = response else {
+                bail!("unexpected mux response");
+            };
+            if new_window {
+                current_window = created.window_id.to_string();
+                current_pane_ids.clear();
+                if window_index != 0 {
+                    windows.push(json!({
+                        "window_id": created.window_id,
+                        "pane_ids": [],
+                    }));
+                }
+            }
+            anchor = created.pane_ids[0].to_string();
+            current_pane_ids.push(created.pane_ids[0].clone());
+            if let Some(last) = windows.last_mut() {
+                last["pane_ids"] = json!(current_pane_ids);
+            }
+        }
+    }
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "session_id": created.session_id,
+                "windows": windows,
+            }))?
+        );
+    } else {
+        println!("{session}");
     }
     Ok(())
 }
@@ -752,6 +930,7 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
                 .request(Request::CreatePane {
                     session,
                     window: None,
+                    window_label: None,
                     anchor: None,
                     direction: None,
                     ratio: 50,
@@ -962,4 +1141,89 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn profiles_validate_layouts() {
+        let profile: MuxProfile = toml::from_str(
+            r##"
+label = "dev"
+[[window]]
+label = "main"
+[[window.pane]]
+command = ["bash"]
+[[window.pane]]
+direction = "below"
+ratio = 30
+command = ["htop"]
+"##,
+        )
+        .unwrap();
+        validate_profile(&profile).unwrap();
+        assert_eq!(profile.window[0].pane[1].spawn().argv, vec!["htop"]);
+        let invalid: MuxProfile = toml::from_str("[[window]]\nlabel='x'\n").unwrap();
+        assert!(validate_profile(&invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn profiles_create_multiwindow_layouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mux");
+        tokio::spawn(run_server(root.clone(), 20));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let Ok(client) = MuxClient::connect_root(&root, false).await {
+                break Arc::new(client);
+            }
+            assert!(Instant::now() < deadline, "server did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let profile = temp.path().join("profile.toml");
+        std::fs::write(
+            &profile,
+            r##"
+label = "profiled"
+[[window]]
+label = "main"
+[[window.pane]]
+command = []
+[[window.pane]]
+direction = "right"
+command = []
+[[window]]
+label = "logs"
+[[window.pane]]
+command = []
+"##,
+        )
+        .unwrap();
+        apply_profile(&client, &profile, None, true).await.unwrap();
+        let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let session = sessions
+            .iter()
+            .find(|session| session.label.as_deref() == Some("profiled"))
+            .unwrap();
+        let Response::Windows(windows) = client
+            .request(Request::ListWindows {
+                session: Some(session.id.to_string()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label.as_deref(), Some("main"));
+        assert_eq!(windows[0].panes.len(), 2);
+        assert_eq!(windows[1].label.as_deref(), Some("logs"));
+        assert_eq!(windows[1].panes.len(), 1);
+    }
 }

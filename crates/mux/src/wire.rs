@@ -81,6 +81,8 @@ pub enum Request {
     CreatePane {
         session: Option<String>,
         window: Option<String>,
+        #[serde(default)]
+        window_label: Option<String>,
         anchor: Option<String>,
         direction: Option<SplitDirection>,
         ratio: u8,
