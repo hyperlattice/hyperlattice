@@ -1229,6 +1229,14 @@ fn create_pane(
     })
 }
 
+fn environment_names_match(left: &str, right: &str, windows: bool) -> bool {
+    if windows {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
 fn validate_environment_name(name: &str) -> Result<()> {
     if name.is_empty() || name.contains(['=', '\0']) {
         bail!("environment variable names must be nonempty and cannot contain '=' or NUL");
@@ -1250,10 +1258,16 @@ fn set_environment(
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| eyre!("session not found"))?;
+        let existing = session
+            .environment
+            .keys()
+            .find(|existing| environment_names_match(existing, name, cfg!(windows)))
+            .cloned();
+        if let Some(existing) = existing {
+            session.environment.remove(&existing);
+        }
         if let Some(value) = &value {
             session.environment.insert(name.into(), value.clone());
-        } else {
-            session.environment.remove(name);
         }
     }
     state.event_for(
@@ -2006,4 +2020,15 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::environment_names_match;
+
+    #[test]
+    fn windows_environment_names_ignore_ascii_case() {
+        assert!(environment_names_match("Path", "PATH", true));
+        assert!(!environment_names_match("Path", "PATH", false));
+    }
 }
