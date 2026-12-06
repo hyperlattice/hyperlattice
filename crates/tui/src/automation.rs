@@ -699,7 +699,16 @@ fn skipped_step(step: &Step) -> StepResult {
     }
 }
 
-fn save_report(data: &Path, report: &RunReport) -> Result<PathBuf> {
+fn save_report(data: &Path, report: &RunReport, output: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = output {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(report)?)?;
+        return Ok(path.to_owned());
+    }
     let dir = data.join("automation-runs");
     std::fs::create_dir_all(&dir)?;
     let slug: String = report
@@ -723,7 +732,7 @@ fn save_report(data: &Path, report: &RunReport) -> Result<PathBuf> {
 }
 
 pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
-    run_file_with_variables(runner, path, json, &[], &[], StepRange::default()).await
+    run_file_with_variables(runner, path, json, &[], &[], StepRange::default(), None).await
 }
 
 pub fn plan_file(path: &Path, variables: &[(String, String)]) -> Result<(Automation, String)> {
@@ -739,6 +748,7 @@ pub async fn run_file_with_variables(
     variables: &[(String, String)],
     env: &[(String, String)],
     step_range: StepRange<'_>,
+    report_output: Option<&Path>,
 ) -> Result<i32> {
     let started = Instant::now();
     let (automation, name) = plan_file(path, variables)?;
@@ -815,7 +825,7 @@ pub async fn run_file_with_variables(
         duration_ms: started.elapsed().as_millis(),
         steps: results,
     };
-    let report_path = save_report(&runner.data, &report)?;
+    let report_path = save_report(&runner.data, &report, report_output)?;
     if json {
         json_event(&serde_json::json!({
             "type": "automation_finished",

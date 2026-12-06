@@ -534,6 +534,42 @@ when = "failure"
 }
 
 #[test]
+fn run_can_write_the_report_to_a_requested_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("report.toml");
+    let report_path = dir.path().join("artifacts/latest.json");
+    std::fs::write(
+        &spec,
+        r##"
+name = "report"
+[[step]]
+name = "pass"
+command = "true"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--json",
+            "--report",
+            report_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(report["automation"], "report");
+    assert_eq!(report["success"], true);
+    let events = json_lines(&run);
+    assert_eq!(
+        events.last().unwrap()["report"].as_str().unwrap(),
+        report_path.to_str().unwrap()
+    );
+}
+
+#[test]
 fn serve_once_runs_scheduled_automations_and_exits() {
     let dir = tempfile::tempdir().unwrap();
     let installed = dir.path().join("config/automations");
