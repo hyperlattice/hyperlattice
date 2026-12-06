@@ -633,6 +633,18 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
 }
 
 async fn environment_command(client: &Arc<MuxClient>, command: EnvironmentCommand) -> Result<()> {
+    let Response::ServerStatus(status) = client.request(Request::ServerStatus).await? else {
+        bail!("unexpected mux response");
+    };
+    if !status
+        .capabilities
+        .iter()
+        .any(|capability| capability == "session_environment")
+    {
+        bail!(
+            "mux server is too old for session environment commands; restart it when no sessions are needed"
+        );
+    }
     match command {
         EnvironmentCommand::Set {
             name,
