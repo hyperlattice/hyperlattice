@@ -554,6 +554,11 @@ pub fn capture_json(screen: &vt100::Screen, trim: bool, unwrap: bool) -> serde_j
         })
         .collect();
     let (cursor_row, cursor_col) = screen.cursor_position();
+    let cursor_col = if cols == 0 {
+        cursor_col
+    } else {
+        cursor_col.min(cols - 1)
+    };
     serde_json::json!({
         "rows": rows,
         "size": {"rows": screen_rows, "cols": cols},
@@ -599,6 +604,14 @@ mod tests {
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+    }
+
+    #[test]
+    fn json_cursor_stays_inside_the_screen_at_the_right_margin() {
+        let mut parser = vt100::Parser::new(1, 3, 10);
+        parser.process(b"abc");
+        let json = capture_json(parser.screen(), false, false);
+        assert_eq!(json["cursor"]["col"], 2, "{json}");
     }
 
     #[test]
