@@ -725,6 +725,9 @@ async fn run_cli(args: Args) -> Result<()> {
                             rows.push((index, account));
                         }
                         accounts::AccountInspection::SignedOut => {}
+                        accounts::AccountInspection::Unavailable(
+                            "Codex CLI not found" | "Claude CLI not found" | "Devin CLI not found",
+                        ) => {}
                         accounts::AccountInspection::Unavailable(_) => rows.push((index, account)),
                     }
                 }
