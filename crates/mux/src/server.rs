@@ -516,6 +516,14 @@ async fn handle_request(
         Request::InspectPane { target, session } => {
             inspect_pane(&state, &target, session).map(Response::Pane)
         }
+        Request::SwapPanes {
+            source,
+            target,
+            session,
+        } => {
+            swap_panes(&state, &source, &target, session)?;
+            Ok(Response::Done)
+        }
         Request::ClosePanes { targets, session } => {
             close_panes(&state, &targets, session)?;
             Ok(Response::Done)
@@ -1244,6 +1252,72 @@ fn inspect_pane(
         })
         .map(|window| window.id.clone());
     Ok(pane.info(window))
+}
+
+fn swap_panes(
+    state: &Arc<ServerState>,
+    source_target: &str,
+    target_target: &str,
+    session_target: Option<String>,
+) -> Result<()> {
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    let source = resolve_pane(state, Some(source_target), Some(session_id.as_str()))?;
+    let target = resolve_pane(state, Some(target_target), Some(session_id.as_str()))?;
+    if source.id == target.id {
+        bail!("cannot swap a pane with itself");
+    }
+    let mut inner = state.inner.write().unwrap();
+    let session = inner
+        .sessions
+        .get_mut(&session_id)
+        .ok_or_else(|| eyre!("session not found"))?;
+    let source_window = session
+        .windows
+        .iter()
+        .position(|window| window.layout.contains(&source.id));
+    let target_window = session
+        .windows
+        .iter()
+        .position(|window| window.layout.contains(&target.id));
+    let (Some(source_window), Some(target_window)) = (source_window, target_window) else {
+        bail!("both panes must belong to the selected session");
+    };
+    if source_window == target_window {
+        session.windows[source_window]
+            .layout
+            .swap(&source.id, &target.id);
+    } else {
+        session.windows[source_window]
+            .layout
+            .replace(&source.id, &target.id);
+        session.windows[target_window]
+            .layout
+            .replace(&target.id, &source.id);
+    }
+    for window in &mut session.windows {
+        if !window.layout.contains(&window.focused)
+            && let Some(focused) = window.layout.first_pane()
+        {
+            window.focused = focused;
+        }
+        if window
+            .zoomed
+            .as_ref()
+            .is_some_and(|zoomed| !window.layout.contains(zoomed))
+        {
+            window.zoomed = None;
+        }
+    }
+    session.revision += 1;
+    drop(inner);
+    state.event_for(
+        "panes_swapped",
+        Some(&session_id),
+        None,
+        Some(&source.id),
+        serde_json::json!({"target": target.id.as_str()}),
+    );
+    Ok(())
 }
 
 fn close_panes(

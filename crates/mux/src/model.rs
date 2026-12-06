@@ -191,6 +191,54 @@ impl Layout {
         }
     }
 
+    pub fn replace(&mut self, target: &PaneId, replacement: &PaneId) -> bool {
+        match self {
+            Self::Pane(id) => {
+                if id == target {
+                    *id = replacement.clone();
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.replace(target, replacement) || second.replace(target, replacement)
+            }
+        }
+    }
+
+    pub fn swap(&mut self, first_target: &PaneId, second_target: &PaneId) -> bool {
+        if first_target == second_target
+            || !self.contains(first_target)
+            || !self.contains(second_target)
+        {
+            return false;
+        }
+        self.swap_present(first_target, second_target);
+        true
+    }
+
+    fn swap_present(&mut self, first_target: &PaneId, second_target: &PaneId) -> bool {
+        match self {
+            Self::Pane(id) => {
+                if id == first_target {
+                    *id = second_target.clone();
+                    true
+                } else if id == second_target {
+                    *id = first_target.clone();
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Split { first, second, .. } => {
+                let first_changed = first.swap_present(first_target, second_target);
+                let second_changed = second.swap_present(first_target, second_target);
+                first_changed || second_changed
+            }
+        }
+    }
+
     pub fn remove(&mut self, target: &PaneId) -> bool {
         if matches!(self, Self::Pane(id) if id == target) {
             return true;
@@ -552,5 +600,19 @@ mod tests {
         assert_eq!(rects.len(), 2);
         assert_eq!(rects[0].1.cols + rects[1].1.cols, 80);
         assert_eq!(rects[1].1.x, rects[0].1.cols + 1);
+    }
+    #[test]
+    fn swap_exchanges_pane_positions_once() {
+        let a = PaneId::new();
+        let b = PaneId::new();
+        let c = PaneId::new();
+        let mut layout = Layout::Pane(a.clone());
+        assert!(layout.split(&a, b.clone(), SplitDirection::Right, 50));
+        assert!(layout.split(&b, c.clone(), SplitDirection::Below, 40));
+        assert!(layout.swap(&a, &c));
+        let panes = layout.pane_ids();
+        assert_eq!(panes[0], c);
+        assert_eq!(panes[2], a);
+        assert!(!layout.swap(&a, &PaneId::new()));
     }
 }

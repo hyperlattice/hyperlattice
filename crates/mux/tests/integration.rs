@@ -205,3 +205,77 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn swap_exchanges_pane_positions() {
+    let (_temp, client) = server_client().await;
+    let spawn = || SpawnRequest {
+        argv: vec!["/bin/sh".into()],
+        cwd: None,
+        keep_open: false,
+        shell: None,
+        shell_none: true,
+        interactive: false,
+        env: Vec::new(),
+        label: None,
+    };
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("swap".into()),
+            window_label: None,
+            spawn: spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first = created.pane_ids[0].to_string();
+    let Response::CreatedPane(second_created) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: true,
+            spawn: spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let second = second_created.pane_ids[0].to_string();
+    client
+        .request(Request::SwapPanes {
+            source: first.clone(),
+            target: second.clone(),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let Response::Windows(windows) = client
+        .request(Request::ListWindows {
+            session: Some(session),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane_rows = windows
+        .iter()
+        .map(|window| {
+            window
+                .panes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pane_rows[0], vec![second]);
+    assert_eq!(pane_rows[1], vec![first]);
+}

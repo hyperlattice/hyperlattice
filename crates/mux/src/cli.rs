@@ -292,6 +292,12 @@ pub enum PaneCommand {
         #[arg(long)]
         json: bool,
     },
+    Swap {
+        source: String,
+        target: String,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
     Close {
         targets: Vec<String>,
         #[arg(long, short)]
@@ -895,6 +901,19 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
                 println!("command: {}", pane.command.join(" "));
             }
+        }
+        PaneCommand::Swap {
+            source,
+            target,
+            session,
+        } => {
+            client
+                .request(Request::SwapPanes {
+                    source,
+                    target,
+                    session,
+                })
+                .await?;
         }
         PaneCommand::Close { targets, session } => {
             client

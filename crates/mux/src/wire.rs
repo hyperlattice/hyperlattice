@@ -98,6 +98,11 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    SwapPanes {
+        source: String,
+        target: String,
+        session: Option<String>,
+    },
     ClosePanes {
         targets: Vec<String>,
         session: Option<String>,
