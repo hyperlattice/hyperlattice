@@ -176,6 +176,57 @@ fn sessions_filters_by_recency_and_limit() {
         .collect();
     assert_eq!(rows.len(), 1, "{stdout}");
     assert_eq!(rows[0]["title"], "Workspace");
+
+    let output = sessions(dir.path(), &["--json", "--since", "2h", "--before", "30m"]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "refactor-db");
+
+    let output = sessions(dir.path(), &["--json", "--project", "api"]);
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let cutoff = rows
+        .iter()
+        .find(|row| row["title"] == "refactor-db")
+        .unwrap()["updated_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let output = sessions(dir.path(), &["--json", "--before", &cutoff]);
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter().all(|row| row["title"] != "refactor-db"),
+        "{rows:?}"
+    );
+    let output = sessions(dir.path(), &["--json", "--since", &cutoff]);
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter().any(|row| row["title"] == "refactor-db"),
+        "{rows:?}"
+    );
+    let output = sessions(dir.path(), &["--since", "30m", "--before", "2h"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("--since must not be after --before")
+    );
 }
 
 #[test]
@@ -260,4 +311,100 @@ fn session_tags_filter_and_appear_in_session_json() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("tags must be at most 24"), "{stderr}");
+}
+
+#[test]
+fn session_pins_filter_and_appear_in_session_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json", "--limit", "1"]);
+    let first: serde_json::Value =
+        serde_json::from_slice(output.stdout.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    let session = first["session"].as_str().unwrap();
+    assert_eq!(first["pinned"], false);
+
+    let output = command(dir.path(), &["pin", session]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = command(dir.path(), &["pin", session]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("already pinned")
+    );
+
+    let output = sessions(dir.path(), &["--json", "--pinned"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(session), "{stdout}");
+    assert!(stdout.contains("\"pinned\":true"), "{stdout}");
+
+    let output = command(dir.path(), &["unpin", session]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = sessions(dir.path(), &["--json", "--pinned"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+
+    let output = command(dir.path(), &["unpin", session]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("not pinned")
+    );
+}
+
+#[test]
+fn session_notes_filter_and_appear_in_session_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json", "--limit", "1"]);
+    let first: serde_json::Value =
+        serde_json::from_slice(output.stdout.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    let session = first["session"].as_str().unwrap();
+    assert!(first["note"].is_null());
+
+    let output = command(
+        dir.path(),
+        &["note", session, "investigate flaky Retry backoff"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let output = sessions(dir.path(), &["--json", "--note", "retry backoff"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(session), "{stdout}");
+    assert!(
+        stdout.contains("investigate flaky Retry backoff"),
+        "{stdout}"
+    );
+
+    let output = sessions(dir.path(), &["--json", "--note", "missing"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+
+    let output = command(dir.path(), &["unnote", session]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = sessions(dir.path(), &["--json", "--note", "retry"]);
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn sessions_can_print_only_ids_for_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--ids", "--limit", "2"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = stdout.lines().collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert!(rows.iter().all(|row| uuid::Uuid::parse_str(row).is_ok()));
+}
+
+#[test]
+fn sessions_can_list_only_archived_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--archived-only", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    let conflict = sessions(dir.path(), &["--archived-only", "--archived"]);
+    assert_eq!(conflict.status.code(), Some(2));
 }

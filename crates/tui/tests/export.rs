@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn export_all(dir: &Path, output_dir: &Path, args: &[&str]) -> Output {
+fn command(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .arg("--engine")
         .arg("fake")
@@ -9,11 +9,15 @@ fn export_all(dir: &Path, output_dir: &Path, args: &[&str]) -> Output {
         .arg(dir.join("config"))
         .arg("--data-dir")
         .arg(dir.join("data"))
-        .arg("export-all")
-        .arg(output_dir)
         .args(args)
         .output()
         .unwrap()
+}
+
+fn export_all(dir: &Path, output_dir: &Path, args: &[&str]) -> Output {
+    let mut all = vec!["export-all", output_dir.to_str().unwrap()];
+    all.extend_from_slice(args);
+    command(dir, &all)
 }
 
 fn live(dir: &Path, args: &[&str]) -> Output {
@@ -142,6 +146,51 @@ fn export_all_writes_every_session_as_json_lines() {
 }
 
 #[test]
+fn export_all_can_write_an_audit_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("backup");
+    let manifest = dir.path().join("backup-manifest/export.json");
+    let session = "00000000-0000-0000-0000-000000000c02";
+    for args in [
+        vec!["tag", session, "Release Candidate"],
+        vec!["note", session, "important migration"],
+        vec!["pin", session],
+    ] {
+        let output = command(dir.path(), &args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &[session, "--json", "--manifest", manifest.to_str().unwrap()],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["format"], "markdown");
+    let row = &document["sessions"][0];
+    assert_eq!(row["session"], session);
+    assert_eq!(row["title"], "refactor-db");
+    assert_eq!(row["tags"][0], "release-candidate");
+    assert_eq!(row["pinned"], true);
+    assert_eq!(row["note"], "important migration");
+    assert_eq!(row["export"]["format"], "markdown");
+    assert!(row["export"]["bytes"].as_u64().unwrap() > 0);
+    assert!(Path::new(row["export"]["path"].as_str().unwrap()).exists());
+}
+
+#[test]
 fn export_all_can_be_limited_to_explicit_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().join("backup");
@@ -226,6 +275,55 @@ fn export_all_filters_by_recency_and_limit() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("invalid --since"), "{value}: {stderr}");
     }
+}
+
+#[test]
+fn export_all_filters_by_tags_and_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let tagged = "00000000-0000-0000-0000-000000000c02";
+    let pinned = "00000000-0000-0000-0000-000000000c06";
+    assert_eq!(
+        command(dir.path(), &["tag", tagged, "release"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(command(dir.path(), &["pin", pinned]).status.code(), Some(0));
+
+    let tagged_dir = dir.path().join("tagged");
+    let output = export_all(dir.path(), &tagged_dir, &["--json", "--tag", " #Release "]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(tagged), "{stdout}");
+    assert_eq!(std::fs::read_dir(&tagged_dir).unwrap().count(), 1);
+
+    let pinned_dir = dir.path().join("pinned");
+    let output = export_all(dir.path(), &pinned_dir, &["--json", "--pinned"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(pinned), "{stdout}");
+    assert_eq!(std::fs::read_dir(&pinned_dir).unwrap().count(), 1);
+
+    let empty_dir = dir.path().join("empty");
+    let output = export_all(
+        dir.path(),
+        &empty_dir,
+        &["--json", "--tag", "release", "--pinned"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    assert_eq!(std::fs::read_dir(&empty_dir).unwrap().count(), 0);
+
+    let output = export_all(
+        dir.path(),
+        &dir.path().join("bad"),
+        &["--tag", "abcdefghijklmnopqrstuvwxy"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("tags must be at most 24"), "{stderr}");
 }
 
 #[test]
@@ -357,4 +455,57 @@ fn exports_and_search_include_early_turns_from_long_live_transcripts() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
+
+#[test]
+fn export_can_write_gzip_compressed_transcripts() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let session = "00000000-0000-0000-0000-000000000c02";
+    let output_path = dir.path().join("transcript.md.gz");
+    let output = export(
+        dir.path(),
+        &[session, output_path.to_str().unwrap(), "--compress"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let compressed = std::fs::read(&output_path).unwrap();
+    assert_eq!(&compressed[..2], b"\x1f\x8b");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(text.contains("split the db module"), "{text}");
+}
+
+#[test]
+fn export_all_compresses_files_and_reports_actual_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("compressed-backups");
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &["--json", "--compress", "--limit", "1"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let row: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(row["compressed"], true);
+    let path = row["path"].as_str().unwrap();
+    assert!(path.ends_with(".md.gz"), "{path}");
+    let bytes = std::fs::metadata(path).unwrap().len();
+    assert_eq!(row["bytes"].as_u64().unwrap(), bytes);
+}
+
+#[test]
+fn export_all_filters_bounded_time_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("window-backups");
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &["--json", "--since", "2h", "--before", "30m"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("refactor-db"), "{stdout}");
 }
