@@ -1524,8 +1524,9 @@ fn write_recording_event(
 ) -> std::io::Result<()> {
     let elapsed = started.elapsed().as_secs_f64();
     let text = String::from_utf8_lossy(bytes);
-    let encoded = serde_json::to_string(&text).map_err(std::io::Error::other)?;
-    writeln!(writer, "[{:.6},\"o\",{}]", elapsed, encoded)
+    write!(writer, "[{:.6},\"o\",", elapsed)?;
+    serde_json::to_writer(&mut *writer, &text).map_err(std::io::Error::other)?;
+    writeln!(writer, "]")
 }
 
 fn write_recording_batch(
