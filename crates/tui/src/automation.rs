@@ -197,6 +197,92 @@ pub fn parse_interval(value: &str) -> Result<Duration> {
     Ok(duration)
 }
 
+pub fn parse_variable(value: &str) -> Result<(String, String)> {
+    let Some((name, text)) = value.split_once('=') else {
+        bail!("automation variables use name=value");
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("invalid automation variable name {name}");
+    }
+    Ok((name.to_owned(), text.to_owned()))
+}
+
+fn render_text(text: &str, variables: &[(String, String)]) -> Result<String> {
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    while let Some(relative) = text[copied..].find("{{") {
+        let start = copied + relative;
+        output.push_str(&text[copied..start]);
+        let content_start = start + 2;
+        let Some(end) = text[content_start..]
+            .find("}}")
+            .map(|end| content_start + end)
+        else {
+            output.push_str(&text[start..]);
+            copied = text.len();
+            break;
+        };
+        let name = text[content_start..end].trim();
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if valid {
+            let Some((_, value)) = variables.iter().find(|(key, _)| key == name) else {
+                bail!("missing automation variable {name}");
+            };
+            output.push_str(value);
+        } else {
+            output.push_str(&text[start..end + 2]);
+        }
+        copied = end + 2;
+    }
+    output.push_str(&text[copied..]);
+    Ok(output)
+}
+
+fn render_optional(value: &mut Option<String>, variables: &[(String, String)]) -> Result<()> {
+    if let Some(text) = value {
+        *text = render_text(text, variables)?;
+    }
+    Ok(())
+}
+
+fn render_path(value: &mut Option<PathBuf>, variables: &[(String, String)]) -> Result<()> {
+    if let Some(path) = value {
+        let rendered = render_text(&path.to_string_lossy(), variables)?;
+        *path = PathBuf::from(rendered);
+    }
+    Ok(())
+}
+
+pub fn render_variables(
+    automation: &Automation,
+    variables: &[(String, String)],
+) -> Result<Automation> {
+    let mut automation = automation.clone();
+    render_path(&mut automation.defaults.cwd, variables)?;
+    render_optional(&mut automation.defaults.account, variables)?;
+    render_optional(&mut automation.defaults.model, variables)?;
+    render_optional(&mut automation.defaults.effort, variables)?;
+    render_optional(&mut automation.defaults.permission, variables)?;
+    for step in &mut automation.steps {
+        render_optional(&mut step.command, variables)?;
+        render_optional(&mut step.prompt, variables)?;
+        render_path(&mut step.cwd, variables)?;
+        render_optional(&mut step.account, variables)?;
+        render_optional(&mut step.model, variables)?;
+        render_optional(&mut step.effort, variables)?;
+        render_optional(&mut step.permission, variables)?;
+    }
+    validate(&automation)?;
+    Ok(automation)
+}
+
 fn automation_name(automation: &Automation, path: &Path) -> String {
     automation.name.clone().unwrap_or_else(|| {
         path.file_stem()
@@ -476,8 +562,17 @@ fn save_report(data: &Path, report: &RunReport) -> Result<PathBuf> {
 }
 
 pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
+    run_file_with_variables(runner, path, json, &[]).await
+}
+
+pub async fn run_file_with_variables(
+    runner: &Runner,
+    path: &Path,
+    json: bool,
+    variables: &[(String, String)],
+) -> Result<i32> {
     let started = Instant::now();
-    let automation = load(path)?;
+    let automation = render_variables(&load(path)?, variables)?;
     let name = automation_name(&automation, path);
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     if json {

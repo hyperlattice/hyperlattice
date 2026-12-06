@@ -274,6 +274,8 @@ enum AutomationCommand {
         automation: String,
         #[arg(long, help = "Print newline-delimited JSON events")]
         json: bool,
+        #[arg(long = "var", help = "Set an automation variable as name=value")]
+        var: Vec<String>,
     },
     #[command(about = "Validate an automation file or installed automation name")]
     Validate { automation: String },
@@ -375,9 +377,16 @@ async fn run_cli(args: Args) -> Result<()> {
                 AutomationCommand::Run {
                     automation: name,
                     json,
+                    var,
                 } => {
                     let path = automation::automation_path(&paths.config, &name)?;
-                    let code = automation::run_file(&runner, &path, json).await?;
+                    let variables = var
+                        .iter()
+                        .map(|value| automation::parse_variable(value))
+                        .collect::<Result<Vec<_>>>()?;
+                    let code =
+                        automation::run_file_with_variables(&runner, &path, json, &variables)
+                            .await?;
                     std::process::exit(code);
                 }
                 AutomationCommand::Validate { automation: name } => {
