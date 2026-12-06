@@ -336,6 +336,76 @@ pub fn tunnel(remote: &Remote, local: &[String], reverse: &[String]) -> Result<i
     run_status(&mut command, "ssh")
 }
 
+fn ssh_output(remote: &Remote, script: &str) -> Result<(i32, String)> {
+    let mut command = ssh_command(remote);
+    command.arg(script);
+    let output = command.output().with_context(|| "could not start ssh")?;
+    Ok((
+        output.status.code().unwrap_or(1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    ))
+}
+
+fn uname_arch(value: &str) -> &str {
+    match value {
+        "arm64" => "aarch64",
+        other => other,
+    }
+}
+
+fn compatible_platform(system: &str, arch: &str) -> bool {
+    let system = match system {
+        "Linux" => "linux",
+        "Darwin" => "macos",
+        other => other,
+    };
+    system == std::env::consts::OS && uname_arch(arch) == std::env::consts::ARCH
+}
+
+pub fn bootstrap(remote: &Remote) -> Result<i32> {
+    if !local_tool(RSYNC, "--version") {
+        bail!("bootstrap needs rsync installed locally");
+    }
+    let executable = std::env::current_exe()?.canonicalize()?;
+    if !executable.is_file() {
+        bail!("the current Hyperlattice executable is not available");
+    }
+    let (code, uname) = ssh_output(remote, "uname -s && uname -m")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let mut lines = uname.lines();
+    let system = lines.next().unwrap_or_default().trim();
+    let arch = lines.next().unwrap_or_default().trim();
+    if !compatible_platform(system, arch) {
+        bail!(
+            "remote platform {system}/{arch} does not match this executable ({}/{})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    }
+    let install_dir = remote_path("~/.local/bin");
+    let target = format!("{}/hyperlattice", install_dir);
+    let mut mkdir = ssh_command(remote);
+    mkdir.arg(format!("mkdir -p {install_dir}"));
+    let code = run_status(&mut mkdir, "ssh")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let mut copy = rsync_command(remote);
+    copy.arg(&executable)
+        .arg(format!("{}:{target}", remote.destination()));
+    let code = run_status(&mut copy, "rsync")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let mut chmod = ssh_command(remote);
+    chmod.arg(format!(
+        "chmod 755 {target} && {target} --version >/dev/null"
+    ));
+    run_status(&mut chmod, "ssh")
+}
+
 pub fn shell(remote: &Remote) -> Result<i32> {
     let mut command = ssh_command_with_options(remote, &["-t"]);
     command.arg(format!(

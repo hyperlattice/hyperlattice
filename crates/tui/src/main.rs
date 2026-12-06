@@ -327,6 +327,8 @@ enum RemoteCommand {
         #[arg(long, help = "Reverse forwarding rule such as 8080:localhost:3000")]
         remote: Vec<String>,
     },
+    #[command(about = "Install this Hyperlattice executable in an SSH workspace")]
+    Bootstrap { name: String },
     #[command(about = "Open an interactive shell in an SSH workspace")]
     Shell { name: String },
     #[command(about = "Check local and remote SSH workspace requirements")]
@@ -520,6 +522,14 @@ async fn run_cli(args: Args) -> Result<()> {
                 } => {
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::tunnel(&item, &local, &reverse)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::Bootstrap { name } => {
+                    let remote = remote::get(&paths.config, &name)?;
+                    let code = remote::bootstrap(&remote)?;
+                    if code == 0 {
+                        println!("Bootstrapped Hyperlattice on {name}.");
+                    }
                     std::process::exit(code);
                 }
                 RemoteCommand::Shell { name } => {

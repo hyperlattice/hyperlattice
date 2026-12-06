@@ -151,12 +151,13 @@ hyperlattice remote run builder --sync --download --env CARGO_TERM_COLOR=always 
 hyperlattice remote push builder ./result.tar.gz artifacts/result.tar.gz
 hyperlattice remote pull builder artifacts/result.tar.gz ./result.tar.gz
 hyperlattice remote tunnel builder --local 3000:localhost:3000
+hyperlattice remote bootstrap builder
 hyperlattice remote shell builder
 hyperlattice remote doctor builder --json
 hyperlattice remote list --json
 ```
 
-Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted.
+`remote bootstrap` copies the current Hyperlattice executable to `~/.local/bin/hyperlattice` when the remote operating system and architecture match, then verifies that it starts. Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace. `remote tunnel` forwards ports through SSH with repeatable `--local` and `--remote` rules and stays connected until interrupted.
 
 ## Controls
 
