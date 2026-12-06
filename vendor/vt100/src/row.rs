@@ -418,9 +418,16 @@ impl Row {
                     }
                 }
                 RowStorage::SegmentedPlain { bytes, spans, .. } => {
+                    let fresh_len = if self.dirty {
+                        usize::from(self.fresh_len)
+                    } else {
+                        bytes.len()
+                    };
                     for (index, (cell, byte)) in cells.iter_mut().zip(bytes).enumerate() {
-                        let span = spans[segment_index(spans, index as u16)];
-                        cell.clone_from(&span.cells[usize::from(*byte)]);
+                        if index < fresh_len {
+                            let span = spans[segment_index(spans, index as u16)];
+                            cell.clone_from(&span.cells[usize::from(*byte)]);
+                        }
                     }
                 }
                 RowStorage::RepeatedPlain(byte, _) => {
@@ -1991,6 +1998,23 @@ mod tests {
         let mut contents = String::new();
         row.write_contents(&mut contents, 0, 5, false);
         assert_eq!(contents, "ok");
+    }
+
+    #[test]
+    fn materializing_segmented_rows_hides_unwritten_tail_cells() {
+        let mut blue_attrs = red_attrs();
+        blue_attrs.fgcolor = crate::Color::Idx(4);
+        let mut row = Row::new(4);
+        row.write_ascii_run(0, b"abcd", crate::attrs::Attrs::default());
+        row.erase_range(0, 4, crate::attrs::Attrs::default());
+        row.write_ascii_run(0, b"r", red_attrs());
+        row.write_ascii_run(1, b"b", blue_attrs);
+        assert!(matches!(row.storage, RowStorage::SegmentedPlain { .. }));
+        assert!(row.dirty);
+
+        row.materialize();
+        assert_eq!(row.get(3).unwrap().fgcolor(), crate::Color::Default);
+        assert!(!row.get(3).unwrap().has_contents());
     }
 
     #[test]
