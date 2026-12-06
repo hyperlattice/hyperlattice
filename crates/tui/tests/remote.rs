@@ -559,6 +559,18 @@ fn snapshot_streams_a_remote_tarball_to_a_local_file() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(std::fs::read_to_string(&output_file).unwrap(), "archive");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&output_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
     let ssh_log = std::fs::read_to_string(&log).unwrap();
     assert!(
         ssh_log.contains("tar -czf - --exclude='target/' -C 'cloud/project' ."),
@@ -589,4 +601,28 @@ fn snapshot_streams_a_remote_tarball_to_a_local_file() {
             .unwrap()
             .contains("pass --force")
     );
+
+    let invalid_output = dir.path().join("invalid.tar.gz");
+    let invalid = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "snapshot",
+            "builder",
+            invalid_output.to_str().unwrap(),
+            "--exclude",
+            " ",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(!invalid_output.exists());
 }

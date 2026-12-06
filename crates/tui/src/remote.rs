@@ -424,44 +424,49 @@ pub fn bootstrap(remote: &Remote) -> Result<i32> {
 }
 
 pub fn snapshot(remote: &Remote, output: &Path, force: bool, excludes: &[String]) -> Result<i32> {
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = if force {
-        std::fs::File::create(output)?
-    } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(output)
-            .with_context(|| {
-                format!(
-                    "could not create {}; pass --force to replace it",
-                    output.display()
-                )
-            })?
-    };
-    let mut tar = String::from("tar -czf -");
     for exclude in excludes {
         if exclude.trim().is_empty() {
             bail!("snapshot exclude patterns cannot be empty");
         }
+    }
+    if !force && output.exists() {
+        bail!(
+            "could not create {}; pass --force to replace it",
+            output.display()
+        );
+    }
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut tar = String::from("tar -czf -");
+    for exclude in excludes {
         tar.push_str(" --exclude=");
         tar.push_str(&shell_quote(exclude));
     }
     tar.push_str(&format!(" -C {} .", remote_path(&remote.path)));
     let mut command = ssh_command(remote);
     command.arg(tar);
-    command.stdout(std::process::Stdio::from(file.try_clone()?));
+    command.stdout(std::process::Stdio::from(file.as_file().try_clone()?));
     let code = run_status(&mut command, "ssh")?;
-    file.sync_all()?;
+    file.as_file().sync_all()?;
     if code != 0 {
-        drop(file);
-        let _ = std::fs::remove_file(output);
+        return Ok(code);
     }
-    Ok(code)
+    let persist = if force {
+        file.persist(output)
+    } else {
+        file.persist_noclobber(output)
+    };
+    persist.map_err(|error| error.error).with_context(|| {
+        format!(
+            "could not create {}; pass --force to replace it",
+            output.display()
+        )
+    })?;
+    Ok(0)
 }
 
 pub fn shell(remote: &Remote) -> Result<i32> {
