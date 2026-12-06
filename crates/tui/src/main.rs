@@ -473,6 +473,10 @@ enum RemoteVmCommand {
         timeout: u64,
         #[arg(long, default_value_t = 1, help = "Number of VMs to create")]
         count: u8,
+        #[arg(long, help = "Install Hyperlattice in each VM after registration")]
+        bootstrap: bool,
+        #[arg(long, help = "Run a local setup script after bootstrapping each VM")]
+        script: Option<PathBuf>,
     },
     #[command(about = "Clone a stopped registered VM into a new cloud workspace")]
     Clone {
@@ -618,6 +622,8 @@ async fn run_cli(args: Args) -> Result<()> {
                             reuse,
                             timeout,
                             count,
+                            bootstrap,
+                            script,
                         } => {
                             let created = remote_vm::create_fleet(
                                 &paths.config,
@@ -629,6 +635,8 @@ async fn run_cli(args: Args) -> Result<()> {
                                     disk,
                                     identity,
                                     workspace_path: path,
+                                    bootstrap,
+                                    bootstrap_script: script,
                                     force,
                                     reuse,
                                     timeout_seconds: timeout,

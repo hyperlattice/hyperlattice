@@ -36,6 +36,8 @@ pub struct CreateOptions {
     pub disk: Option<String>,
     pub identity: Option<PathBuf>,
     pub workspace_path: String,
+    pub bootstrap: bool,
+    pub bootstrap_script: Option<PathBuf>,
     pub force: bool,
     pub reuse: bool,
     pub timeout_seconds: u64,
@@ -125,21 +127,26 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
         .first()
         .cloned()
         .ok_or_else(|| eyre::eyre!("VM {} did not report an IPv4 address", options.name))?;
-    remote::add(
-        config,
-        &options.name,
-        remote::Remote {
-            host,
-            user: Some(VM_USER.to_owned()),
-            port: Some(22),
-            path: options.workspace_path.clone(),
-            identity: Some(identity),
-            jump: None,
-            keepalive: Some(30),
-            control_persist: Some(300),
-        },
-        options.force,
-    )?;
+    let remote = remote::Remote {
+        host,
+        user: Some(VM_USER.to_owned()),
+        port: Some(22),
+        path: options.workspace_path.clone(),
+        identity: Some(identity),
+        jump: None,
+        keepalive: Some(30),
+        control_persist: Some(300),
+    };
+    remote::add(config, &options.name, remote.clone(), options.force)?;
+    if options.bootstrap || options.bootstrap_script.is_some() {
+        let code = remote::bootstrap(&remote, options.bootstrap_script.as_deref())?;
+        if code != 0 {
+            bail!(
+                "bootstrap for VM {} failed with exit status {code}",
+                options.name
+            );
+        }
+    }
     Ok(info)
 }
 
