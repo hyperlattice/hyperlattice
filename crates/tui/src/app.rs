@@ -3235,8 +3235,8 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                     .model
                     .transcripts
                     .get(&session)
-                    .and_then(|t| t.checkpoints().into_iter().nth(turn))
-                    .map(|(_, text)| text.into_owned())
+                    .and_then(|t| t.checkpoint(turn))
+                    .map(|text| text.into_owned())
                     .unwrap_or_default();
                 state.select_created_session = true;
                 return vec![
@@ -3256,7 +3256,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
                 .model
                 .transcripts
                 .get(&session)
-                .map(|transcript| transcript.checkpoints().len())
+                .map(|transcript| transcript.checkpoint_count())
                 .unwrap_or(0);
             engine(EngineCommand::RevertSession {
                 session,

@@ -128,10 +128,11 @@ fn nodes(state: &State, model: &Model) -> Vec<Node> {
                     } else {
                         has_turn = true;
                     }
+                    let text = text.text();
                     (
                         NodeKind::User,
-                        first_line(&text.text(), 56),
-                        text.text().into_owned(),
+                        first_line(&text, 56),
+                        text.into_owned(),
                         false,
                         true,
                     )

@@ -20,6 +20,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -460,10 +461,16 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
         .active_transcript()
         .into_iter()
         .flat_map(|transcript| transcript.user_messages())
-        .map(|text| text.into_owned())
-        .chain(state.saved_prompts.iter().rev().cloned())
-        .filter(|text| seen.insert(text.clone()))
-        .nth(next);
+        .chain(
+            state
+                .saved_prompts
+                .iter()
+                .rev()
+                .map(|text| Cow::Borrowed(text.as_str())),
+        )
+        .filter(|text| seen.insert((*text).clone()))
+        .nth(next)
+        .map(Cow::into_owned);
     if let Some(text) = text {
         let mut recalled = TextArea::default();
         recalled.insert_str(text);
@@ -920,16 +927,21 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                     .active_transcript()
                     .into_iter()
                     .flat_map(|transcript| transcript.user_messages())
-                    .map(|text| text.into_owned())
-                    .chain(state.saved_prompts.iter().rev().cloned())
+                    .chain(
+                        state
+                            .saved_prompts
+                            .iter()
+                            .rev()
+                            .map(|text| Cow::Borrowed(text.as_str())),
+                    )
                     .chain(
                         cx.model
                             .transcripts
                             .values()
-                            .flat_map(|transcript| transcript.user_messages())
-                            .map(|text| text.into_owned()),
+                            .flat_map(|transcript| transcript.user_messages()),
                     )
-                    .filter(|text| unique.insert(text.clone()))
+                    .filter(|text| unique.insert((*text).clone()))
+                    .map(Cow::into_owned)
                     .collect();
                 if seen.is_empty() {
                     return vec![Action::Notify(Notice {

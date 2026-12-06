@@ -647,7 +647,7 @@ fn rows_for(state: &State, tab: Tab, model: &crate::model::Model) -> Vec<(String
                 out.push((
                     format!(
                         "  Checkpoints       {} user turns · {} items · {} diffs · ~{} transcript",
-                        transcript.checkpoints().len(),
+                        transcript.checkpoint_count(),
                         transcript.items.len(),
                         transcript.diffs().len(),
                         format_bytes(transcript.estimated_memory_bytes())

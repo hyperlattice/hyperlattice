@@ -818,6 +818,23 @@ impl Transcript {
         })
     }
 
+    pub fn checkpoint_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| matches!(item, Item::User(_)))
+            .count()
+    }
+
+    pub fn checkpoint(&self, turn: usize) -> Option<Cow<'_, str>> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User(text) => Some(text.text()),
+                _ => None,
+            })
+            .nth(turn)
+    }
+
     pub fn checkpoints(&self) -> Vec<(usize, Cow<'_, str>)> {
         self.items
             .iter()
