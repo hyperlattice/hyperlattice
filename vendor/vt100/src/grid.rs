@@ -93,11 +93,11 @@ impl Grid {
         self.row_clamp_bottom(false);
         self.col_clamp();
 
-        if self.saved_pos.row > self.size.rows - 1 {
-            self.saved_pos.row = self.size.rows - 1;
+        if self.saved_pos.row >= self.size.rows {
+            self.saved_pos.row = self.size.rows.saturating_sub(1);
         }
-        if self.saved_pos.col > self.size.cols - 1 {
-            self.saved_pos.col = self.size.cols - 1;
+        if self.saved_pos.col >= self.size.cols {
+            self.saved_pos.col = self.size.cols.saturating_sub(1);
         }
     }
 
@@ -880,8 +880,8 @@ impl Grid {
     }
 
     fn col_clamp(&mut self) {
-        if self.pos.col > self.size.cols - 1 {
-            self.pos.col = self.size.cols - 1;
+        if self.pos.col >= self.size.cols {
+            self.pos.col = self.size.cols.saturating_sub(1);
         }
     }
 }

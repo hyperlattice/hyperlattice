@@ -1148,6 +1148,9 @@ impl Screen {
 
     // CSI b
     pub(crate) fn rep(&mut self, count: u16, c: char) {
+        if self.grid().size().cols == 0 {
+            return;
+        }
         if c.is_ascii() && c >= ' ' && c != '\x7f' {
             let byte = c as u8;
             let chunk = [byte; 256];

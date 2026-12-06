@@ -37,3 +37,11 @@ fn rep_tracks_long_ascii_fast_path_runs() {
         "a".repeat(302)
     );
 }
+
+#[test]
+fn rep_ignores_zero_width_screens() {
+    let mut parser = vt100::Parser::new(1, 4, 0);
+    parser.process(b"a");
+    parser.screen_mut().set_size(1, 0);
+    parser.process(b"\x1b[2b");
+}

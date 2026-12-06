@@ -711,7 +711,10 @@ fn spawn_process(
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
             }
-            if let Some((rows, cols)) = resize {
+            if let Some((rows, cols)) = resize
+                && rows > 0
+                && cols > 0
+            {
                 let mut core = read_core.lock().unwrap();
                 core.rows = rows;
                 core.cols = cols;
