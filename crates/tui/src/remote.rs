@@ -86,15 +86,58 @@ pub fn add(config: &Path, name: &str, remote: Remote, force: bool) -> Result<()>
 }
 
 fn ssh_config_quote(value: &str) -> String {
-    if value
-        .bytes()
-        .any(|byte| byte.is_ascii_whitespace() || byte == b'"' || byte == b'\\')
-    {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
-        value.to_owned()
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EffectiveDestination {
+    host: String,
+    user: Option<String>,
+    port: Option<u16>,
+}
+
+fn effective_destination(remote: &Remote) -> Result<EffectiveDestination> {
+    let mut command = Command::new(SSH);
+    command.arg("-G");
+    if let Some(port) = remote.port {
+        command.arg("-p").arg(port.to_string());
     }
+    command.arg(remote.destination());
+    let output = command
+        .output()
+        .context("could not inspect the effective SSH destination")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "could not inspect SSH destination {}: {}",
+            remote.destination(),
+            stderr.trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value = |key: &str| {
+        stdout.lines().find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name.eq_ignore_ascii_case(key) && !value.trim().is_empty())
+                .then(|| value.trim().to_owned())
+        })
+    };
+    let host = value("hostname").ok_or_else(|| {
+        eyre::eyre!(
+            "ssh -G did not report a hostname for {}",
+            remote.destination()
+        )
+    })?;
+    let user = value("user");
+    let port = value("port")
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .with_context(|| format!("ssh -G reported invalid port {value}"))
+        })
+        .transpose()?;
+    Ok(EffectiveDestination { host, user, port })
 }
 
 pub fn ssh_config(config: &RemoteConfig, names: &[String]) -> Result<String> {
@@ -114,11 +157,15 @@ pub fn ssh_config(config: &RemoteConfig, names: &[String]) -> Result<String> {
     let mut output = String::new();
     for (name, remote) in selected {
         output.push_str(&format!("Host {}\n", ssh_config_quote(name)));
-        output.push_str(&format!("  HostName {}\n", ssh_config_quote(&remote.host)));
-        if let Some(user) = &remote.user {
+        let destination = effective_destination(remote)?;
+        output.push_str(&format!(
+            "  HostName {}\n",
+            ssh_config_quote(&destination.host)
+        ));
+        if let Some(user) = &destination.user {
             output.push_str(&format!("  User {}\n", ssh_config_quote(user)));
         }
-        if let Some(port) = remote.port {
+        if let Some(port) = destination.port {
             output.push_str(&format!("  Port {port}\n"));
         }
         if let Some(identity) = &remote.identity {
@@ -142,12 +189,11 @@ pub fn ssh_config(config: &RemoteConfig, names: &[String]) -> Result<String> {
                 "  ControlPersist {}\n",
                 remote.control_persist.unwrap_or_default()
             ));
-            let kind = if remote.forward_agent {
-                "hyperlattice-agent-%C"
-            } else {
-                "hyperlattice-%C"
-            };
-            output.push_str(&format!("  ControlPath ~/.ssh/{kind}\n"));
+            let kind = if remote.forward_agent { "agent-" } else { "" };
+            output.push_str(&format!(
+                "  ControlPath ~/.ssh/hyperlattice-{kind}{name}-%C
+"
+            ));
         }
         output.push('\n');
     }
@@ -1009,14 +1055,43 @@ mod ssh_config_tests {
             },
         );
         let text = ssh_config(&config, &["builder".into()]).unwrap();
-        assert!(text.contains("Host builder\n"));
-        assert!(text.contains("  HostName example.com\n"));
-        assert!(text.contains("  User ubuntu\n"));
+        assert!(text.contains("Host \"builder\"\n"));
+        assert!(text.contains("  HostName \"example.com\"\n"));
+        assert!(text.contains("  User \"ubuntu\"\n"));
         assert!(text.contains("  Port 2222\n"));
         assert!(text.contains("  IdentityFile \"/tmp/key with space\"\n"));
-        assert!(text.contains("  ProxyJump bastion\n"));
+        assert!(text.contains("  ProxyJump \"bastion\"\n"));
         assert!(text.contains("  ForwardAgent yes\n"));
-        assert!(text.contains("  ControlPath ~/.ssh/hyperlattice-agent-%C\n"));
+        assert!(text.contains("  ControlPath ~/.ssh/hyperlattice-agent-builder-%C\n"));
         assert!(ssh_config(&config, &["missing".into()]).is_err());
+    }
+
+    #[test]
+    fn ssh_config_exports_embedded_destination_forms() {
+        let mut config = RemoteConfig::default();
+        config.remotes.insert(
+            "at".into(),
+            Remote {
+                host: "ubuntu@example.com".into(),
+                user: None,
+                port: None,
+                path: "workspace".into(),
+                identity: None,
+                jump: None,
+                keepalive: None,
+                control_persist: None,
+                forward_agent: false,
+            },
+        );
+        let text = ssh_config(&config, &["at".into()]).unwrap();
+        assert!(text.contains("  HostName \"example.com\"\n"), "{text}");
+        assert!(text.contains("  User \"ubuntu\"\n"), "{text}");
+    }
+
+    #[test]
+    fn ssh_config_always_quotes_values() {
+        assert_eq!(ssh_config_quote("plain"), "\"plain\"");
+        assert_eq!(ssh_config_quote("#comment"), "\"#comment\"");
+        assert_eq!(ssh_config_quote("key's"), "\"key's\"");
     }
 }
