@@ -109,6 +109,19 @@ pub enum MuxCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Rename a multiplexor session, window, or pane")]
+    Rename {
+        target: String,
+        label: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, value_enum, help = "Resolve target only as this object type")]
+        kind: Option<CliRenameKind>,
+        #[arg(long, help = "Clear the target label")]
+        clear: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Stream multiplexor events")]
     Events {
         #[arg(long, short)]
@@ -233,6 +246,23 @@ pub enum CliCaptureFormat {
     Text,
     Html,
     Vt,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CliRenameKind {
+    Session,
+    Window,
+    Pane,
+}
+
+impl CliRenameKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Window => "window",
+            Self::Pane => "pane",
+        }
+    }
 }
 
 impl From<CliCaptureFormat> for CaptureFormat {
@@ -522,6 +552,32 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 std::process::exit(1);
             }
             std::process::exit((wait.exit_status.unwrap() % 256 + 256) % 256);
+        }
+        MuxCommand::Rename {
+            target,
+            label,
+            session,
+            kind,
+            clear,
+            json,
+        } => {
+            if clear == label.is_some() {
+                bail!("pass exactly one label argument or --clear");
+            }
+            let Response::Renamed(renamed) = client
+                .request(Request::Rename {
+                    target,
+                    session,
+                    kind: kind.map(CliRenameKind::as_str).map(str::to_owned),
+                    label: if clear { None } else { label },
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&renamed)?);
+            }
         }
         MuxCommand::Events { session, all, json } => {
             client
