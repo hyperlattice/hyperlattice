@@ -753,10 +753,16 @@ pub fn job_clean(remote: &Remote, dry_run: bool) -> Result<(i32, String)> {
 }
 
 pub fn job_log(remote: &Remote, job: &str) -> Result<i32> {
-    job_log_options(remote, job, None, false)
+    job_log_options(remote, job, None, false, None)
 }
 
-pub fn job_log_options(remote: &Remote, job: &str, tail: Option<u64>, follow: bool) -> Result<i32> {
+pub fn job_log_options(
+    remote: &Remote,
+    job: &str,
+    tail: Option<u64>,
+    follow: bool,
+    timeout_seconds: Option<u64>,
+) -> Result<i32> {
     validate_job_id(job)?;
     let path = job_remote_path(remote, job, "output.log");
     let script = match (tail, follow) {
@@ -767,7 +773,7 @@ pub fn job_log_options(remote: &Remote, job: &str, tail: Option<u64>, follow: bo
     };
     let mut command = ssh_command(remote);
     command.arg(script);
-    run_status(&mut command, "ssh")
+    run_status_with_timeout(&mut command, "ssh", timeout_seconds)
 }
 
 pub fn job_status(remote: &Remote, job: &str) -> Result<(i32, String)> {
@@ -809,11 +815,48 @@ exit 1"
     run_status(&mut command, "ssh")
 }
 
-pub fn job_rerun(remote: &Remote, job: &str) -> Result<(i32, String)> {
+pub fn job_download(
+    remote: &Remote,
+    job: &str,
+    output: &Path,
+    force: bool,
+    timeout_seconds: Option<u64>,
+) -> Result<i32> {
     validate_job_id(job)?;
-    let new_job = new_job_id();
+    if output.exists() {
+        if !output.is_dir() {
+            bail!("job download output {} is not a folder", output.display());
+        }
+        if !force && std::fs::read_dir(output)?.next().is_some() {
+            bail!(
+                "job download output {} is not empty; pass --force to reuse it",
+                output.display()
+            );
+        }
+    } else {
+        std::fs::create_dir_all(output)?;
+    }
+    let mut local_root = output.as_os_str().to_os_string();
+    local_root.push("/");
+    let job_dir = shell_quote(&format!(".hyperlattice/jobs/{job}/"));
+    let remote_source = format!(
+        "{}:{}/{}",
+        remote.destination(),
+        remote_path(&remote.path),
+        job_dir
+    );
+    let mut command = rsync_command(remote);
+    command.arg(remote_source).arg(local_root);
+    run_status_with_timeout(&mut command, "rsync", timeout_seconds)
+}
+
+pub fn job_rerun(remote: &Remote, job: &str, job_name: Option<&str>) -> Result<(i32, String)> {
+    validate_job_id(job)?;
+    let new_job = job_name.map(str::to_owned).unwrap_or_else(new_job_id);
+    validate_job_id(&new_job)?;
     let workspace = remote_path(&remote.path);
     let source = shell_quote(&job_relative_path(job, "run.sh"));
+    let jobs_root = shell_quote(".hyperlattice/jobs");
     let job_dir = shell_quote(&format!(".hyperlattice/jobs/{new_job}"));
     let runner = shell_quote(&job_relative_path(&new_job, "run.sh"));
     let source_command = shell_quote(&job_relative_path(job, "command"));
@@ -822,7 +865,7 @@ pub fn job_rerun(remote: &Remote, job: &str) -> Result<(i32, String)> {
     let status = shell_quote(&job_relative_path(&new_job, "status"));
     let pid_file = shell_quote(&job_relative_path(&new_job, "pid"));
     let script = format!(
-        "cd {workspace} || exit 1\ntest -f {source} || {{ echo 'remote job has no reusable command' >&2; exit 1; }}\nmkdir -p {job_dir} || exit 1\nchmod 700 {job_dir} || exit 1\ncp {source} {runner} || exit 1\ncp {source_command} {command_file} 2>/dev/null || true\nchmod 600 {runner} {command_file} 2>/dev/null || true\nrm -f {log} {status} {pid_file}\nif command -v setsid >/dev/null 2>&1; then\n  nohup setsid sh {runner} > {log} 2>&1 < /dev/null &\nelse\n  nohup sh {runner} > {log} 2>&1 < /dev/null &\nfi\npid=$!\nprintf '%s\\n' \"$pid\" > {pid_file}\n"
+        "cd {workspace} || exit 1\ntest -f {source} || {{ echo 'remote job has no reusable command' >&2; exit 1; }}\nmkdir -p {jobs_root} || exit 1\ntest ! -e {job_dir} || {{ echo 'remote job already exists' >&2; exit 1; }}\nmkdir {job_dir} || exit 1\nchmod 700 {job_dir} || exit 1\ncp {source} {runner} || exit 1\ncp {source_command} {command_file} 2>/dev/null || true\nchmod 600 {runner} {command_file} 2>/dev/null || true\nrm -f {log} {status} {pid_file}\nif command -v setsid >/dev/null 2>&1; then\n  nohup setsid sh {runner} > {log} 2>&1 < /dev/null &\nelse\n  nohup sh {runner} > {log} 2>&1 < /dev/null &\nfi\npid=$!\nprintf '%s\\n' \"$pid\" > {pid_file}\n"
     );
     let mut command = ssh_command(remote);
     command.arg(script);
