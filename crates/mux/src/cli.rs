@@ -767,10 +767,15 @@ async fn clipboard_command(client: &Arc<MuxClient>, command: ClipboardCommand) -
                 Some(text) => text.into_bytes(),
                 None => {
                     let mut bytes = Vec::new();
-                    std::io::stdin().read_to_end(&mut bytes)?;
+                    std::io::stdin()
+                        .take((16 * 1024 * 1024 + 1) as u64)
+                        .read_to_end(&mut bytes)?;
                     bytes
                 }
             };
+            if bytes.len() > 16 * 1024 * 1024 {
+                bail!("clipboard input exceeds 16777216 bytes");
+            }
             client
                 .request(Request::ClipboardSet {
                     data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
