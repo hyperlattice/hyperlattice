@@ -410,6 +410,7 @@ struct TextPosition {
 struct Selection {
     anchor: TextPosition,
     head: TextPosition,
+    active: bool,
 }
 
 impl Selection {
@@ -515,9 +516,14 @@ impl ScrollbackView {
         if index >= self.end() {
             return None;
         }
+        let width = self.display_line_width(index);
         Some(TextPosition {
             line: index,
-            col: usize::from(col).min(self.display_line_width(index)),
+            col: if width == 0 {
+                0
+            } else {
+                usize::from(col).min(width - 1)
+            },
         })
     }
 
@@ -525,21 +531,23 @@ impl ScrollbackView {
         self.selection = Some(Selection {
             anchor: position,
             head: position,
+            active: false,
         });
     }
 
     fn extend_selection(&mut self, position: TextPosition) {
         if let Some(selection) = self.selection.as_mut() {
             selection.head = position;
+            selection.active = true;
         }
     }
 
     fn selected_text(&self) -> Option<String> {
         let selection = self.selection?;
-        let (start, end) = selection.bounds();
-        if start == end {
+        if !selection.active {
             return None;
         }
+        let (start, end) = selection.bounds();
         let mut out = String::new();
         for line_index in start.line..=end.line.min(self.lines.len().saturating_sub(1)) {
             let Some(line) = self.line(line_index) else {
@@ -551,7 +559,7 @@ impl ScrollbackView {
                 0
             };
             let to = if line_index == end.line {
-                byte_index_at_display(line, end.col)
+                byte_index_at_display(line, end.col.saturating_add(1))
             } else {
                 line.len()
             };
@@ -855,7 +863,11 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
                 }
                 let width = line.chars().map(display_width).sum::<usize>();
                 let start_col = if index == start.line { start.col } else { 0 };
-                let end_col = if index == end.line { end.col } else { width };
+                let end_col = if index == end.line {
+                    end.col.saturating_add(1)
+                } else {
+                    width
+                };
                 Some((start_col.min(width), end_col.min(width)))
             });
             write_scrollback_line(&mut out, line, cols, selection)?;
@@ -1420,7 +1432,15 @@ mod tests {
         let mut view = ScrollbackView::new("alpha\nbeta\ngamma\n".into());
         view.begin_selection(TextPosition { line: 0, col: 2 });
         view.extend_selection(TextPosition { line: 2, col: 4 });
-        assert_eq!(view.selected_text().as_deref(), Some("pha\nbeta\ngamm"));
+        assert_eq!(view.selected_text().as_deref(), Some("pha\nbeta\ngamma"));
+    }
+
+    #[test]
+    fn scrollback_selection_includes_the_final_cell() {
+        let mut view = ScrollbackView::new("abc\n".into());
+        view.begin_selection(TextPosition { line: 0, col: 0 });
+        view.extend_selection(TextPosition { line: 0, col: 2 });
+        assert_eq!(view.selected_text().as_deref(), Some("abc"));
     }
 
     #[test]
