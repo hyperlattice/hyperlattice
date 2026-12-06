@@ -172,6 +172,7 @@ struct Window {
     label: Option<String>,
     layout: Layout,
     focused: PaneId,
+    previous_focused: Option<PaneId>,
     zoomed: Option<PaneId>,
 }
 
@@ -180,6 +181,16 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+}
+
+impl Window {
+    fn focus_pane(&mut self, pane: &PaneId) {
+        if self.focused == *pane {
+            return;
+        }
+        self.previous_focused = Some(self.focused.clone());
+        self.focused = pane.clone();
+    }
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -835,6 +846,7 @@ fn new_session(
         label: window_label,
         layout: Layout::Pane(pane_id.clone()),
         focused: pane_id.clone(),
+        previous_focused: None,
         zoomed: None,
     };
     let session = Session {
@@ -1117,6 +1129,7 @@ fn create_pane(
                 label: spawn.label.clone(),
                 layout: Layout::Pane(pane_id.clone()),
                 focused: pane_id.clone(),
+                previous_focused: None,
                 zoomed: None,
             });
             if focus {
@@ -1148,7 +1161,7 @@ fn create_pane(
                 bail!("split anchor is not in the selected window");
             }
             if focus {
-                window.focused = pane_id.clone();
+                window.focus_pane(&pane_id);
                 session.active_window = window_index;
             }
             window.id.clone()
@@ -1308,6 +1321,9 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                         if window.focused == *pane_id {
                             window.focused = window.layout.first_pane().unwrap();
                         }
+                        if window.previous_focused.as_ref() == Some(pane_id) {
+                            window.previous_focused = None;
+                        }
                         if window.zoomed.as_ref() == Some(pane_id) {
                             window.zoomed = None;
                         }
@@ -1431,6 +1447,21 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         .sessions
         .get_mut(&session_id)
         .ok_or_else(|| eyre!("session not found"))?;
+    if target == "last-pane" {
+        let window = &mut session.windows[session.active_window];
+        let Some(previous) = window.previous_focused.clone() else {
+            return Ok(());
+        };
+        if !window.layout.contains(&previous) {
+            window.previous_focused = None;
+            return Ok(());
+        }
+        if window.focused != previous {
+            window.focus_pane(&previous);
+            session.revision += 1;
+        }
+        return Ok(());
+    }
     if target == "next" || target == "prev" {
         if session.windows.is_empty() {
             bail!("session has no windows");
@@ -1447,7 +1478,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             } else {
                 (index + panes.len() - 1) % panes.len()
             };
-            window.focused = panes[next].clone();
+            window.focus_pane(&panes[next]);
             session.revision += 1;
         }
         return Ok(());
@@ -1471,7 +1502,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         let panes = window.layout.pane_ids();
         if let Some(pane) = panes.iter().find(|pane| matches_id(pane.as_str(), target)) {
             session.active_window = window_index;
-            session.windows[window_index].focused = pane.clone();
+            session.windows[window_index].focus_pane(pane);
             session.revision += 1;
             return Ok(());
         }
@@ -1483,7 +1514,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
     for (window_index, window) in session.windows.iter().enumerate() {
         if window.layout.contains(&pane.id) {
             session.active_window = window_index;
-            session.windows[window_index].focused = pane.id.clone();
+            session.windows[window_index].focus_pane(&pane.id);
             session.revision += 1;
             return Ok(());
         }

@@ -167,6 +167,7 @@ async fn handle_prefix(
         }
         KeyCode::Char('n') | KeyCode::Right => focus(client, session, "next").await?,
         KeyCode::Char('p') | KeyCode::Left => focus(client, session, "prev").await?,
+        KeyCode::Char(';') => focus(client, session, "last-pane").await?,
         KeyCode::Char('z') => {
             client
                 .request(Request::Zoom {
