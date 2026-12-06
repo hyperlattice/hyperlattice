@@ -1346,6 +1346,25 @@ impl Screen {
         self.grid_mut().row_dec_scroll(1);
     }
 
+    // ESC # 8
+    pub(crate) fn decaln(&mut self) {
+        self.attrs = crate::attrs::Attrs::default();
+        let size = self.grid.size();
+        self.grid_mut().set_origin_mode(false);
+        self.grid_mut().set_scroll_region(0, size.rows - 1);
+        let attrs = self.attrs;
+        for row_index in 0..size.rows {
+            if let Some(row) = self.grid_mut().drawing_row_mut(row_index) {
+                row.clear(attrs);
+                for col in 0..size.cols {
+                    if let Some(cell) = row.get_mut(col) {
+                        cell.set_ascii(b'E', attrs);
+                    }
+                }
+            }
+        }
+    }
+
     // ESC c
     pub(crate) fn ris(&mut self) {
         *self = Self::new(self.grid.size(), self.grid.scrollback_len());

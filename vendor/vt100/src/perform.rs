@@ -93,12 +93,16 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
         self.flush_printable();
         if let Some(i) = intermediates.first() {
-            self.callbacks.unhandled_escape(
-                &mut self.screen,
-                Some(*i),
-                intermediates.get(1).copied(),
-                b,
-            );
+            if *i == b'#' && intermediates.len() == 1 && b == b'8' {
+                self.screen.decaln();
+            } else {
+                self.callbacks.unhandled_escape(
+                    &mut self.screen,
+                    Some(*i),
+                    intermediates.get(1).copied(),
+                    b,
+                );
+            }
         } else {
             match b {
                 b'7' => self.screen.decsc(),
