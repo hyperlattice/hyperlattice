@@ -488,6 +488,8 @@ enum RemoteVmCommand {
         timeout: Option<u64>,
         #[arg(long, help = "Number of VMs to create")]
         count: Option<u8>,
+        #[arg(long, help = "Maximum number of VMs to provision at once")]
+        jobs: Option<u8>,
         #[arg(long, help = "Install Hyperlattice in each VM after registration")]
         bootstrap: bool,
         #[arg(long, help = "Run a local setup script after bootstrapping each VM")]
@@ -696,6 +698,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             reuse,
                             timeout,
                             count,
+                            jobs,
                             bootstrap,
                             script,
                             forward_agent,
@@ -736,12 +739,14 @@ async fn run_cli(args: Args) -> Result<()> {
                                 timeout_seconds: timeout.or(spec.timeout_seconds).unwrap_or(90),
                             };
                             let count = count.or(spec.count).unwrap_or(1);
+                            let jobs = jobs.or(spec.jobs).unwrap_or(4);
                             if dry_run {
                                 let plan = remote_vm::plan_fleet(&paths.config, &options, count)?;
                                 println!("{}", serde_json::to_string_pretty(&plan)?);
                                 return Ok(());
                             }
-                            let created = remote_vm::create_fleet(&paths.config, &options, count)?;
+                            let created =
+                                remote_vm::create_fleet(&paths.config, &options, count, jobs)?;
                             for (vm_name, info) in created {
                                 println!(
                                     "Created VM {vm_name} at {}; added remote workspace {vm_name}.",

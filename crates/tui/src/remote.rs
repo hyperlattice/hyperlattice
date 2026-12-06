@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 const SSH: &str = "ssh";
 const RSYNC: &str = "rsync";
@@ -34,6 +35,11 @@ impl Remote {
             None => self.host.clone(),
         }
     }
+}
+
+fn write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 pub fn config_path(config: &Path) -> PathBuf {
@@ -77,6 +83,7 @@ pub fn add(config: &Path, name: &str, remote: Remote, force: bool) -> Result<()>
     if remote.path.trim().is_empty() {
         bail!("remote path cannot be empty");
     }
+    let _guard = write_lock().lock().unwrap();
     let mut config_file = load(config)?;
     if config_file.remotes.contains_key(name) && !force {
         bail!("remote {name} already exists; pass --force to replace it");
@@ -86,6 +93,7 @@ pub fn add(config: &Path, name: &str, remote: Remote, force: bool) -> Result<()>
 }
 
 pub fn remove(config: &Path, name: &str) -> Result<bool> {
+    let _guard = write_lock().lock().unwrap();
     let mut config_file = load(config)?;
     let removed = config_file.remotes.remove(name).is_some();
     if removed {
@@ -880,6 +888,39 @@ mod tests {
         )
         .unwrap();
         assert!(!get(dir.path(), "builder").unwrap().forward_agent);
+    }
+
+    #[test]
+    fn concurrent_additions_preserve_all_remotes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for index in 0..8 {
+                let config = dir.path().to_owned();
+                handles.push(scope.spawn(move || {
+                    add(
+                        &config,
+                        &format!("builder-{index}"),
+                        Remote {
+                            host: format!("builder-{index}.example"),
+                            user: None,
+                            port: None,
+                            path: "workspace".into(),
+                            identity: None,
+                            jump: None,
+                            keepalive: None,
+                            control_persist: None,
+                            forward_agent: false,
+                        },
+                        false,
+                    )
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(load(dir.path()).unwrap().remotes.len(), 8);
     }
 
     #[test]

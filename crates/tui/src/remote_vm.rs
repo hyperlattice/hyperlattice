@@ -1,5 +1,6 @@
 use crate::remote;
 use eyre::{Context as _, Result, bail};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,6 +45,7 @@ pub struct VmSpec {
     pub bridged: Option<bool>,
     pub timeout_seconds: Option<u64>,
     pub count: Option<u8>,
+    pub jobs: Option<u8>,
 }
 
 pub const EXAMPLE_SPEC: &str = r##"# Hyperlattice cloud VM fleet spec
@@ -54,6 +56,7 @@ disk = "10G"
 workspace_path = "hyperlattice-workspace"
 count = 1
 timeout_seconds = 90
+# jobs = 4
 bootstrap = true
 # identity = "keys/builder"
 # bootstrap_script = "setup.sh"
@@ -263,12 +266,42 @@ pub fn create_fleet(
     config: &Path,
     options: &CreateOptions,
     count: u8,
+    jobs: u8,
 ) -> Result<Vec<(String, VmInfo)>> {
+    if jobs == 0 {
+        bail!("--jobs must be at least 1");
+    }
+    let plan = plan_fleet(config, options, count)?;
+    let jobs = usize::from(jobs).min(plan.len());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .context("could not create VM provisioning worker pool")?;
+    let results: Vec<Result<(String, VmInfo)>> = pool.install(|| {
+        plan.par_iter()
+            .map(|item| {
+                let name = item.name.clone();
+                create(config, item).map(|info| (name, info))
+            })
+            .collect()
+    });
     let mut created = Vec::new();
-    for item in plan_fleet(config, options, count)? {
-        let name = item.name.clone();
-        let info = create(config, &item)?;
-        created.push((name, info));
+    let mut errors = Vec::new();
+    for result in results {
+        match result {
+            Ok(item) => created.push(item),
+            Err(error) => errors.push(error),
+        }
+    }
+    if errors.len() == 1 {
+        return Err(errors.remove(0));
+    }
+    if !errors.is_empty() {
+        let first = errors.remove(0);
+        bail!(
+            "{} fleet VMs failed to provision; first error: {first}",
+            errors.len() + 1
+        );
     }
     Ok(created)
 }
@@ -969,6 +1002,12 @@ mod tests {
     }
 
     #[test]
+    fn fleet_jobs_must_be_positive() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(create_fleet(dir.path(), &create_options(), 1, 0).is_err());
+    }
+
+    #[test]
     fn vm_specs_parse_and_resolve_relative_paths() {
         let dir = tempfile::tempdir().unwrap();
         let spec_path = dir.path().join("builder.toml");
@@ -985,6 +1024,7 @@ bootstrap_script = "setup.sh"
 packages = ["git", "ripgrep"]
 networks = ["name=br0"]
 count = 3
+jobs = 2
 timeout_seconds = 120
 forward_agent = true
 "##,
@@ -996,6 +1036,7 @@ forward_agent = true
         assert_eq!(spec.bootstrap_script, Some(dir.path().join("setup.sh")));
         assert_eq!(spec.packages, vec!["git", "ripgrep"]);
         assert_eq!(spec.count, Some(3));
+        assert_eq!(spec.jobs, Some(2));
         assert_eq!(spec.forward_agent, Some(true));
         std::fs::write(dir.path().join("bad.toml"), "unknown = true").unwrap();
         assert!(load_spec(&dir.path().join("bad.toml")).is_err());
