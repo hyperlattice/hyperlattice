@@ -800,9 +800,10 @@ impl Row {
                 let fresh_len = self.fresh_len;
                 let cols = self.cols();
                 let old_storage = std::mem::replace(&mut self.storage, RowStorage::Fresh(cols));
-                let RowStorage::StyledPlain { bytes, cells } = old_storage else {
+                let RowStorage::StyledPlain { mut bytes, cells } = old_storage else {
                     unreachable!()
                 };
+                bytes[usize::from(fresh_len)..].fill(0);
                 if fresh_len == 0 {
                     self.storage = RowStorage::Plain(bytes.into_vec());
                 } else {

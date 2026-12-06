@@ -40,6 +40,26 @@ fn same_style_jump_write_does_not_fill_the_gap() {
 }
 
 #[test]
+fn clearing_styled_rows_does_not_resurrect_stale_bytes() {
+    let mut parser = vt100::Parser::new(4, 12, 20);
+    parser.process(b"\x1b[32mabcdefgh");
+    parser.process(b"\x1b[2K\x1b[1;1H\x1b[32mab");
+    parser.process(b"\x1b[mcd");
+
+    assert_eq!(cell(&parser, 0, 0).contents(), "a");
+    assert_eq!(cell(&parser, 0, 1).contents(), "b");
+    assert_eq!(cell(&parser, 0, 2).contents(), "c");
+    assert_eq!(cell(&parser, 0, 3).contents(), "d");
+    for col in 4..8 {
+        let cell = cell(&parser, 0, col);
+        assert!(
+            !cell.has_contents(),
+            "column {col} resurrected stale output"
+        );
+    }
+}
+
+#[test]
 fn styled_rows_survive_scrolling_and_scrollback_queries() {
     let mut parser = vt100::Parser::new(3, 8, 20);
     parser.process(b"\x1b[32mone\r\ntwo\r\nthree\r\nfour");
