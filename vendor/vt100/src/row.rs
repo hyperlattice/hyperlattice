@@ -1022,6 +1022,10 @@ impl Row {
         self.wrapped = false;
     }
 
+    pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
+        self.erase_range(i, i.saturating_add(1), attrs);
+    }
+
     pub fn erase_range(&mut self, start: u16, end: u16, attrs: crate::attrs::Attrs) {
         let end = end.min(self.cols());
         if start >= end {
@@ -1174,6 +1178,27 @@ impl Row {
                 let attrs = styled_attrs(cells);
                 attrs.write_escape_code_diff(contents, &crate::attrs::Attrs::default());
                 for byte in &bytes[..end] {
+                    contents.push(if *byte == 0 { b' ' } else { *byte });
+                }
+            }
+            RowStorage::SpannedPlain {
+                bytes,
+                cells,
+                start,
+                end: span_end,
+            } => {
+                let end = bytes.len().min(width);
+                let mut attrs = crate::attrs::Attrs::default();
+                for (index, byte) in bytes[..end].iter().enumerate() {
+                    let cell_attrs = if index >= usize::from(*start) && index < usize::from(*span_end) {
+                        styled_attrs(cells)
+                    } else {
+                        crate::attrs::Attrs::default()
+                    };
+                    if cell_attrs != attrs {
+                        cell_attrs.write_escape_code_diff(contents, &attrs);
+                        attrs = cell_attrs;
+                    }
                     contents.push(if *byte == 0 { b' ' } else { *byte });
                 }
             }

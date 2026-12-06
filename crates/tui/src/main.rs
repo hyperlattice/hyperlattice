@@ -401,12 +401,6 @@ fn is_broken_pipe(error: &eyre::Report) -> bool {
     })
 }
 
-fn terminal_safe(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { '\u{fffd}' } else { ch })
-        .collect()
-}
-
 async fn run_cli(args: Args) -> Result<()> {
     let adopt_defaults = args.data_dir.is_none()
         && args.home.is_none()
