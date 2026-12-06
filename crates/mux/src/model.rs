@@ -466,6 +466,8 @@ pub enum CaptureFormat {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
+    #[serde(default)]
+    pub sequence: u64,
     pub at: chrono::DateTime<chrono::Utc>,
     pub kind: String,
     pub session: Option<SessionId>,
@@ -477,6 +479,7 @@ pub struct Event {
 impl Event {
     pub fn new(kind: impl Into<String>) -> Self {
         Self {
+            sequence: 0,
             at: chrono::Utc::now(),
             kind: kind.into(),
             session: None,

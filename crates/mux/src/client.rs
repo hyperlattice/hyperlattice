@@ -142,9 +142,16 @@ impl MuxClient {
         session: Option<String>,
         all: bool,
         replay: bool,
+        since: Option<u64>,
     ) -> Result<broadcast::Receiver<Event>> {
         let receiver = self.events();
-        let request = if replay {
+        let request = if let Some(since) = since {
+            crate::wire::Request::SubscribeEventsSince {
+                session,
+                all,
+                since,
+            }
+        } else if replay {
             crate::wire::Request::SubscribeEventsReplay { session, all }
         } else {
             crate::wire::Request::SubscribeEvents { session, all }

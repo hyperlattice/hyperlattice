@@ -310,10 +310,22 @@ struct Inner {
     tombstones: HashMap<String, (String, Option<i32>)>,
 }
 
+struct EventHistory {
+    next_sequence: u64,
+    events: VecDeque<Arc<Event>>,
+}
+
+#[derive(Clone, Copy)]
+enum EventReplay {
+    Disabled,
+    All,
+    Since(u64),
+}
+
 pub struct ServerState {
     inner: RwLock<Inner>,
     events: broadcast::Sender<Arc<Event>>,
-    recent_events: Mutex<VecDeque<Arc<Event>>>,
+    recent_events: Mutex<EventHistory>,
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
@@ -336,7 +348,10 @@ impl ServerState {
                 tombstones: HashMap::new(),
             }),
             events,
-            recent_events: Mutex::new(VecDeque::new()),
+            recent_events: Mutex::new(EventHistory {
+                next_sequence: 1,
+                events: VecDeque::new(),
+            }),
             shutdown: Arc::new(Notify::new()),
             endpoint,
             token,
@@ -360,11 +375,13 @@ impl ServerState {
         event.data = data;
         {
             let mut recent = self.recent_events.lock().unwrap();
-            if recent.len() == 256 {
-                recent.pop_front();
+            event.sequence = recent.next_sequence;
+            recent.next_sequence += 1;
+            if recent.events.len() == 256 {
+                recent.events.pop_front();
             }
             let event = Arc::new(event);
-            recent.push_back(Arc::clone(&event));
+            recent.events.push_back(Arc::clone(&event));
             let _ = self.events.send(event);
         }
     }
@@ -612,11 +629,19 @@ async fn handle_request(
             .await
             .map(Response::Wait),
         Request::SubscribeEvents { session, all } => {
-            subscribe_events(state, session, all, false, outgoing)?;
+            subscribe_events(state, session, all, EventReplay::Disabled, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
         Request::SubscribeEventsReplay { session, all } => {
-            subscribe_events(state, session, all, true, outgoing)?;
+            subscribe_events(state, session, all, EventReplay::All, outgoing)?;
+            Ok(Response::EventsSubscribed)
+        }
+        Request::SubscribeEventsSince {
+            session,
+            all,
+            since,
+        } => {
+            subscribe_events(state, session, all, EventReplay::Since(since), outgoing)?;
             Ok(Response::EventsSubscribed)
         }
     }
@@ -1769,6 +1794,19 @@ fn target_state(
     None
 }
 
+fn exact_session_id(target: &str) -> Option<SessionId> {
+    let suffix = target.strip_prefix("session:")?;
+    uuid::Uuid::parse_str(suffix).ok()?;
+    target.parse().ok()
+}
+
+fn resolve_event_session(state: &Arc<ServerState>, target: &str) -> Result<SessionId> {
+    match resolve_session(state, Some(target)) {
+        Ok(session) => Ok(session),
+        Err(error) => exact_session_id(target).ok_or(error),
+    }
+}
+
 fn event_matches_subscription(
     event: &Event,
     session_filter: Option<&SessionId>,
@@ -1782,22 +1820,41 @@ fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
     all: bool,
-    replay: bool,
+    replay: EventReplay,
     outgoing: mpsc::Sender<Frame>,
 ) -> Result<()> {
     let session_filter = session
-        .map(|target| resolve_session(&state, Some(&target)))
+        .map(|target| {
+            if matches!(replay, EventReplay::Disabled) {
+                resolve_session(&state, Some(&target))
+            } else {
+                resolve_event_session(&state, &target)
+            }
+        })
         .transpose()?;
     let (mut events, replayed) = {
         let recent = state.recent_events.lock().unwrap();
         let events = state.events.subscribe();
-        let replayed = replay.then(|| {
-            recent
-                .iter()
-                .filter(|event| event_matches_subscription(event, session_filter.as_ref(), all))
-                .cloned()
-                .collect::<Vec<_>>()
-        });
+        let replayed = match replay {
+            EventReplay::Disabled => None,
+            EventReplay::All | EventReplay::Since(_) => {
+                let since = match replay {
+                    EventReplay::Since(since) => since,
+                    _ => 0,
+                };
+                Some(
+                    recent
+                        .events
+                        .iter()
+                        .filter(|event| event.sequence > since)
+                        .filter(|event| {
+                            event_matches_subscription(event, session_filter.as_ref(), all)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            }
+        };
         (events, replayed)
     };
     tokio::spawn(async move {
