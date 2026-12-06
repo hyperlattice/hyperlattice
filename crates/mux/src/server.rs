@@ -1542,13 +1542,35 @@ fn move_pane_to_session(
     })
 }
 
+fn resolve_window_transfer_source(
+    state: &Arc<ServerState>,
+    window_target: &str,
+    session_target: Option<&str>,
+) -> Result<SessionId> {
+    if session_target.is_some() {
+        return resolve_session(state, session_target);
+    }
+    let inner = state.inner.read().unwrap();
+    let matches: Vec<_> = inner
+        .sessions
+        .values()
+        .filter(|session| resolve_window_in(session, Some(window_target)).is_ok())
+        .collect();
+    match matches.len() {
+        0 => Err(eyre!("window not found: {window_target}")),
+        1 => Ok(matches[0].id.clone()),
+        _ => Err(eyre!("window target is ambiguous: {window_target}")),
+    }
+}
+
 fn transfer_window_to_session(
     state: &Arc<ServerState>,
     window_target: &str,
     session_target: Option<String>,
     target_session: &str,
 ) -> Result<wire::TransferredWindow> {
-    let source_id = resolve_session(state, session_target.as_deref())?;
+    let source_id =
+        resolve_window_transfer_source(state, window_target, session_target.as_deref())?;
     let destination_id = resolve_session(state, Some(target_session))?;
     if source_id == destination_id {
         bail!("window is already in the target session");

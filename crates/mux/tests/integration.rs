@@ -614,6 +614,7 @@ async fn transferring_a_window_moves_its_whole_live_layout() {
     else {
         panic!("unexpected response");
     };
+    let transferred_window_id = before_transfer.windows[0].id.to_string();
     let focused_window_id = before_transfer.windows[1].id.to_string();
     client
         .request(Request::Input {
@@ -629,8 +630,8 @@ async fn transferring_a_window_moves_its_whole_live_layout() {
 
     let Response::TransferredWindow(transferred) = client
         .request(Request::TransferWindow {
-            window: "1".into(),
-            session: Some(source_session.clone()),
+            window: transferred_window_id,
+            session: None,
             target_session: destination.session_id.to_string(),
         })
         .await
