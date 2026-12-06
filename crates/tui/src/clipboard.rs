@@ -144,32 +144,17 @@ pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, 
     Ok(entries.len())
 }
 
-pub fn import_counts(data: &Path, input: &Path) -> Result<(usize, usize), String> {
-    if !input.is_file() {
-        return Err(format!("{} is not a clipboard export", input.display()));
-    }
-    let imported = load_history(input);
-    let existing = load_history(&history_path(data));
+fn plan_import(
+    existing: Vec<ClipboardEntry>,
+    imported: Vec<ClipboardEntry>,
+) -> (Vec<ClipboardEntry>, usize, usize) {
+    let imported_count = imported.len();
     let existing_ids: std::collections::BTreeSet<_> =
-        existing.iter().map(|entry| entry.id.as_str()).collect();
-    let added = imported
-        .iter()
-        .filter(|entry| !existing_ids.contains(entry.id.as_str()))
-        .count();
-    Ok((added, imported.len().saturating_sub(added)))
-}
-
-pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), String> {
-    if !input.is_file() {
-        return Err(format!("{} is not a clipboard export", input.display()));
-    }
-    let imported = load_history(input);
-    let existing = load_history(&history_path(data));
+        existing.iter().map(|entry| entry.id.clone()).collect();
     let mut by_id = std::collections::BTreeMap::new();
     for entry in existing {
         by_id.insert(entry.id.clone(), entry);
     }
-    let before = by_id.len();
     for entry in imported {
         by_id.entry(entry.id.clone()).or_insert(entry);
     }
@@ -180,10 +165,34 @@ pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), Strin
     {
         entries.remove(0);
     }
-    let added = entries.len().saturating_sub(before);
-    let total_before = load_history(input).len();
+    let added = entries
+        .iter()
+        .filter(|entry| !existing_ids.contains(&entry.id))
+        .count();
+    (entries, added, imported_count.saturating_sub(added))
+}
+
+fn load_import_plan(
+    data: &Path,
+    input: &Path,
+) -> Result<(Vec<ClipboardEntry>, usize, usize), String> {
+    if !input.is_file() {
+        return Err(format!("{} is not a clipboard export", input.display()));
+    }
+    let imported = load_history(input);
+    let existing = load_history(&history_path(data));
+    Ok(plan_import(existing, imported))
+}
+
+pub fn import_counts(data: &Path, input: &Path) -> Result<(usize, usize), String> {
+    let (_, added, skipped) = load_import_plan(data, input)?;
+    Ok((added, skipped))
+}
+
+pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), String> {
+    let (entries, added, skipped) = load_import_plan(data, input)?;
     replace_history(data, &entries)?;
-    Ok((added, total_before.saturating_sub(added)))
+    Ok((added, skipped))
 }
 
 pub fn remove_index(data: &Path, index: usize) -> Result<Option<ClipboardEntry>, String> {
@@ -524,6 +533,37 @@ mod tests {
             1
         );
         assert_eq!(load_history(&history_path(data)).len(), 1);
+    }
+
+    #[test]
+    fn import_preview_counts_only_entries_retained_after_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let input = dir.path().join("export.jsonl");
+        let now = Utc::now();
+        let existing: Vec<_> = (0..HISTORY_LIMIT)
+            .map(|index| ClipboardEntry {
+                id: format!("existing-{index}"),
+                created_at: now + chrono::Duration::seconds(index as i64),
+                text: format!("existing {index}"),
+            })
+            .collect();
+        write_history(&history_path(&data), &existing).unwrap();
+        write_history(
+            &input,
+            &[ClipboardEntry {
+                id: "older-import".into(),
+                created_at: now - chrono::Duration::seconds(1),
+                text: "older import".into(),
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(import_counts(&data, &input).unwrap(), (0, 1));
+        assert_eq!(import_history(&data, &input).unwrap(), (0, 1));
+        let entries = load_history(&history_path(&data));
+        assert_eq!(entries.len(), HISTORY_LIMIT);
+        assert!(entries.iter().all(|entry| entry.id != "older-import"));
     }
 
     #[test]
