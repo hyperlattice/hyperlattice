@@ -185,6 +185,17 @@ pub enum Request {
         selection: Option<String>,
     },
     ClearClipboard,
+    AutomationAdd {
+        name: String,
+        event: String,
+        session: Option<String>,
+        once: bool,
+        command: Vec<String>,
+    },
+    AutomationList,
+    AutomationRemove {
+        targets: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -242,6 +253,18 @@ pub struct ClipboardContents {
     pub byte_len: usize,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomationInfo {
+    pub id: String,
+    pub name: String,
+    pub event: String,
+    pub session: Option<String>,
+    pub once: bool,
+    pub command: Vec<String>,
+    pub runs: u64,
+    pub last_exit_status: Option<i32>,
+    pub last_error: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
@@ -287,6 +310,8 @@ pub enum Response {
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,
+    Automation(AutomationInfo),
+    Automations(Vec<AutomationInfo>),
     Done,
 }
 

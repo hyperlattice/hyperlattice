@@ -150,6 +150,8 @@ Sessions are independent groups of windows. Windows contain one or more terminal
 
 The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates a window, `Ctrl-B n`/`Ctrl-B p` or Right/Left switch pane focus, digits select windows, `Ctrl-B z` zooms the focused pane, and `Ctrl-B x` closes it. `Ctrl-\` also detaches. Terminal resizing is sent to the server and the pane layout is resized to fit. The server starts automatically when needed; `hyperlattice mux server status`, `run`, and `stop` manage it explicitly, and `mux ping` measures server round-trip latency. Use `--scrollback` on `server run` to choose the retained scrollback rows per pane.
 
+Server-side automations react to mux events even when no client is attached. For example, `hyperlattice mux automation add build-finished --event pane_exited -- /bin/sh -c 'echo pane exited >> build.log'` runs on the server with `HL_MUX_EVENT_KIND`, `HL_MUX_EVENT_JSON`, `HL_MUX_SESSION`, `HL_MUX_WINDOW`, and `HL_MUX_PANE` in its environment. Use `--session` to restrict a rule, `--once` for a single match, `automation ls --json` for run counts and errors, and `automation remove` to delete rules. Rules are stored in the mux data directory with owner-only permissions and reload when the mux server restarts.
+
 Mux servers can run on a cloud VM, build box, or home server. Start one with an explicit interface and port, print its connection details, then use those details from another machine:
 
 ```sh

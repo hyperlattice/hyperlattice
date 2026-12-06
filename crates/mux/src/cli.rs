@@ -160,6 +160,11 @@ pub enum MuxCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Manage server-side event automations")]
+    Automation {
+        #[command(subcommand)]
+        command: AutomationCommand,
+    },
     #[command(about = "Focus a pane or window")]
     Focus {
         target: String,
@@ -295,6 +300,33 @@ impl From<CliCaptureFormat> for CaptureFormat {
             CliCaptureFormat::Vt => Self::Vt,
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AutomationCommand {
+    #[command(about = "Run a command whenever a matching multiplexor event occurs")]
+    Add {
+        name: String,
+        #[arg(long, short)]
+        event: String,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, help = "Remove the automation after its first match")]
+        once: bool,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
+    },
+    #[command(visible_alias = "list", about = "List server-side automations")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Remove automations by id or name")]
+    Remove { targets: Vec<String> },
 }
 
 #[derive(Debug, Subcommand)]
@@ -693,6 +725,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 let _ = std::io::stdout().flush();
             }
         }
+        MuxCommand::Automation { command } => automation_command(&client, command).await?,
         MuxCommand::Focus { target, session } => {
             client.request(Request::Focus { session, target }).await?;
         }
@@ -952,6 +985,73 @@ fn parse_duration_ms(value: &str) -> Result<u64> {
         (value, 1_000)
     };
     Ok(number.parse::<u64>()? * scale)
+}
+
+async fn automation_command(client: &Arc<MuxClient>, command: AutomationCommand) -> Result<()> {
+    match command {
+        AutomationCommand::Add {
+            name,
+            event,
+            session,
+            once,
+            mut command,
+        } => {
+            if command.first().is_some_and(|arg| arg == "--") {
+                command.remove(0);
+            }
+            if command.is_empty() {
+                bail!("pass a command after the automation options");
+            }
+            let Response::Automation(automation) = client
+                .request(Request::AutomationAdd {
+                    name,
+                    event,
+                    session,
+                    once,
+                    command,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            println!("{}", automation.id);
+        }
+        AutomationCommand::Ls { json } => {
+            let Response::Automations(mut automations) =
+                client.request(Request::AutomationList).await?
+            else {
+                bail!("unexpected mux response");
+            };
+            automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&automations)?);
+            } else {
+                println!("NAME\tID\tEVENT\tRUNS\tLAST\tCOMMAND");
+                for automation in automations {
+                    let last = automation
+                        .last_error
+                        .map(|error| format!("error: {error}"))
+                        .or_else(|| automation.last_exit_status.map(|status| status.to_string()))
+                        .unwrap_or_else(|| "-".into());
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        automation.name,
+                        automation.id,
+                        automation.event,
+                        automation.runs,
+                        last,
+                        automation.command.join(" ")
+                    );
+                }
+            }
+        }
+        AutomationCommand::Remove { targets } => {
+            client
+                .request(Request::AutomationRemove { targets })
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Result<()> {

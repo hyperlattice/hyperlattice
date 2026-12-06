@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -81,6 +81,7 @@ pub async fn run_server_with_listen(
     };
     write_server_file(&root, &file)?;
     let state = Arc::new(ServerState::new(
+        root.clone(),
         endpoint,
         file.token.clone(),
         scrollback,
@@ -90,6 +91,7 @@ pub async fn run_server_with_listen(
     let accept_state = Arc::clone(&state);
     tokio::spawn(async move {
         shutdown.notified().await;
+        accept_state.persist_automations();
         let _ = std::fs::remove_file(server_file(&root));
         drop(accept_state);
     });
@@ -604,6 +606,16 @@ impl PaneHandle {
     }
 }
 
+const MAX_AUTOMATION_PROCESSES: usize = 16;
+
+struct AutomationInflightGuard(Arc<AtomicUsize>);
+
+impl Drop for AutomationInflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
@@ -611,7 +623,10 @@ struct Inner {
 }
 
 pub struct ServerState {
+    root: PathBuf,
     inner: RwLock<Inner>,
+    automations: Arc<RwLock<HashMap<String, crate::wire::AutomationInfo>>>,
+    automation_inflight: Arc<AtomicUsize>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     endpoint: String,
@@ -621,20 +636,47 @@ pub struct ServerState {
     clipboard: SharedClipboard,
 }
 
+fn automations_file(root: &Path) -> PathBuf {
+    root.join("automations.json")
+}
+
+fn load_automations(root: &Path) -> HashMap<String, crate::wire::AutomationInfo> {
+    let Ok(bytes) = std::fs::read(automations_file(root)) else {
+        return HashMap::new();
+    };
+    match serde_json::from_slice::<Vec<crate::wire::AutomationInfo>>(&bytes) {
+        Ok(automations) => automations
+            .into_iter()
+            .map(|automation| (automation.id.clone(), automation))
+            .collect(),
+        Err(error) => {
+            tracingless_eprintln(format_args!(
+                "ignoring invalid mux automations file: {error}\n"
+            ));
+            HashMap::new()
+        }
+    }
+}
+
 impl ServerState {
     fn new(
+        root: PathBuf,
         endpoint: String,
         token: String,
         scrollback: usize,
         started: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let (events, _) = broadcast::channel(1024);
+        let automations = load_automations(&root);
         Self {
+            root,
             inner: RwLock::new(Inner {
                 sessions: HashMap::new(),
                 panes: HashMap::new(),
                 tombstones: HashMap::new(),
             }),
+            automations: Arc::new(RwLock::new(automations)),
+            automation_inflight: Arc::new(AtomicUsize::new(0)),
             events,
             shutdown: Arc::new(Notify::new()),
             endpoint,
@@ -658,7 +700,108 @@ impl ServerState {
         event.window = window.cloned();
         event.pane = pane.cloned();
         event.data = data;
-        let _ = self.events.send(event);
+        let _ = self.events.send(event.clone());
+        self.run_automations(&event);
+    }
+
+    fn persist_automations(&self) {
+        let mut automations: Vec<_> = self.automations.read().unwrap().values().cloned().collect();
+        automations.sort_by(|left, right| left.id.cmp(&right.id));
+        let path = automations_file(&self.root);
+        let tmp = self.root.join("automations.json.tmp");
+        let Ok(bytes) = serde_json::to_vec_pretty(&automations) else {
+            return;
+        };
+        if std::fs::write(&tmp, bytes).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(tmp, path);
+    }
+
+    fn automation_session_matches(&self, filter: &str, session: Option<&SessionId>) -> bool {
+        session.is_some_and(|session| matches_id(session.as_str(), filter))
+    }
+
+    fn run_automations(&self, event: &Event) {
+        let matches: Vec<crate::wire::AutomationInfo> = self
+            .automations
+            .read()
+            .unwrap()
+            .values()
+            .filter(|automation| {
+                (automation.event == "*" || automation.event == event.kind)
+                    && automation.session.as_ref().is_none_or(|filter| {
+                        self.automation_session_matches(filter, event.session.as_ref())
+                    })
+            })
+            .cloned()
+            .collect();
+        for mut automation in matches {
+            let inflight = Arc::clone(&self.automation_inflight);
+            if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
+                inflight.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            let mut removed_once = false;
+            {
+                let mut stored_automations = self.automations.write().unwrap();
+                if automation.once {
+                    stored_automations.remove(&automation.id);
+                    removed_once = true;
+                } else if let Some(stored) = stored_automations.get_mut(&automation.id) {
+                    stored.runs += 1;
+                    automation.runs = stored.runs;
+                }
+            }
+            if removed_once {
+                self.persist_automations();
+            }
+            let guard = AutomationInflightGuard(inflight);
+            let automation_id = automation.id.clone();
+            let automations = Arc::clone(&self.automations);
+            let event_json = serde_json::to_string(event).unwrap_or_default();
+            let event_kind = event.kind.clone();
+            let event_session = event.session.as_ref().map(ToString::to_string);
+            let event_window = event.window.as_ref().map(ToString::to_string);
+            let event_pane = event.pane.as_ref().map(ToString::to_string);
+            std::thread::spawn(move || {
+                let _guard = guard;
+                let Some((program, args)) = automation.command.split_first() else {
+                    return;
+                };
+                let mut command = std::process::Command::new(program);
+                command.args(args);
+                command.env("HL_MUX_EVENT_JSON", event_json);
+                command.env("HL_MUX_EVENT_KIND", event_kind);
+                command.env("HL_MUX_AUTOMATION_ID", &automation_id);
+                if let Some(session) = event_session {
+                    command.env("HL_MUX_SESSION", session);
+                }
+                if let Some(window) = event_window {
+                    command.env("HL_MUX_WINDOW", window);
+                }
+                if let Some(pane) = event_pane {
+                    command.env("HL_MUX_PANE", pane);
+                }
+                let result = command.spawn().and_then(|mut child| child.wait());
+                if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
+                    match result {
+                        Ok(status) => {
+                            stored.last_exit_status = status.code();
+                            stored.last_error = None;
+                        }
+                        Err(error) => {
+                            stored.last_error = Some(error.to_string());
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn status(&self) -> ServerStatus {
@@ -912,6 +1055,84 @@ async fn handle_request(
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
+        }
+        Request::AutomationAdd {
+            name,
+            event,
+            session,
+            once,
+            command,
+        } => {
+            if name.trim().is_empty() {
+                bail!("automation name cannot be empty");
+            }
+            if event.trim().is_empty() {
+                bail!("automation event cannot be empty");
+            }
+            if command.is_empty() {
+                bail!("automation command cannot be empty");
+            }
+            let session = session
+                .map(|target| {
+                    resolve_session(&state, Some(&target)).map(|session| session.to_string())
+                })
+                .transpose()?;
+            let info = crate::wire::AutomationInfo {
+                id: format!("automation:{}", Uuid::new_v4()),
+                name,
+                event,
+                session,
+                once,
+                command,
+                runs: 0,
+                last_exit_status: None,
+                last_error: None,
+            };
+            state
+                .automations
+                .write()
+                .unwrap()
+                .insert(info.id.clone(), info.clone());
+            state.persist_automations();
+            Ok(Response::Automation(info))
+        }
+        Request::AutomationList => {
+            let mut automations: Vec<_> = state
+                .automations
+                .read()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            Ok(Response::Automations(automations))
+        }
+        Request::AutomationRemove { targets } => {
+            if targets.is_empty() {
+                bail!("pass at least one automation id or name");
+            }
+            let mut automations = state.automations.write().unwrap();
+            for target in targets {
+                let matches: Vec<String> = automations
+                    .values()
+                    .filter(|automation| {
+                        automation.id == target
+                            || automation.name == target
+                            || automation.id.ends_with(&target)
+                    })
+                    .map(|automation| automation.id.clone())
+                    .collect();
+                match matches.len() {
+                    0 => bail!("automation not found: {target}"),
+                    1 => {
+                        automations.remove(&matches[0]);
+                    }
+                    _ => bail!("automation target is ambiguous: {target}"),
+                }
+            }
+            drop(automations);
+            state.persist_automations();
+            Ok(Response::Done)
         }
         Request::SetClipboard {
             selection,
