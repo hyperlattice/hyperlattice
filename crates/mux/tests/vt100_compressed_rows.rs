@@ -61,6 +61,31 @@ fn styled_rows_survive_scrolling_and_scrollback_queries() {
 }
 
 #[test]
+fn trimmed_plain_rows_keep_width_and_survive_dedupe_reuse() {
+    let mut parser = vt100::Parser::new(2, 8, 20);
+    parser.process(b"x\r\nx\r\nx\r\nx\r\ny");
+
+    assert_eq!(parser.screen().scrollback_rows(), 3);
+    let first = parser
+        .screen()
+        .scrollback_row_cells(0)
+        .unwrap()
+        .collect::<Vec<_>>();
+    assert_eq!(first.len(), 8);
+    assert_eq!(first[0].contents(), "x");
+    for cell in &first[1..] {
+        assert!(!cell.has_contents());
+    }
+
+    assert_eq!(cell(&parser, 0, 0).contents(), "x");
+    assert_eq!(cell(&parser, 1, 0).contents(), "y");
+    for col in 1..8 {
+        assert!(!cell(&parser, 0, col).has_contents(), "top column {col}");
+        assert!(!cell(&parser, 1, col).has_contents(), "bottom column {col}");
+    }
+}
+
+#[test]
 fn compressed_rows_resize_without_inventing_styled_cells() {
     let mut parser = vt100::Parser::new(3, 8, 20);
     parser.process(b"\x1b[31mabc");
