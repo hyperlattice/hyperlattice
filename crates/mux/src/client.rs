@@ -197,6 +197,7 @@ impl MuxClient {
         let frame = Frame {
             kind: wire::FRAME_INPUT,
             payload: wire::encode_input(pane, bytes),
+            tail: None,
         };
         let mut writer = self.writer.lock().await;
         wire::write_frame_with_compression(&mut *writer, &frame, self.compression).await?;
@@ -207,6 +208,7 @@ impl MuxClient {
         let frame = Frame {
             kind: wire::FRAME_DETACH,
             payload: Bytes::new(),
+            tail: None,
         };
         let mut writer = self.writer.lock().await;
         wire::write_frame_with_compression(&mut *writer, &frame, self.compression).await?;

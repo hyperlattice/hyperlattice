@@ -1868,6 +1868,7 @@ pub async fn render_attached(
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
                     payload: encode_snapshot(&snapshot),
+                    tail: None,
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;

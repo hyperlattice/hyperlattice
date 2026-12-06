@@ -252,14 +252,14 @@ pub fn encode_capture_response(
     let header_len = u32::try_from(header.len()).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "capture header too large")
     })?;
-    let mut payload = Vec::with_capacity(12 + header.len() + capture.bytes.len());
+    let mut payload = Vec::with_capacity(12 + header.len());
     payload.extend_from_slice(&request_id.to_le_bytes());
     payload.extend_from_slice(&header_len.to_le_bytes());
     payload.extend_from_slice(&header);
-    payload.extend_from_slice(&capture.bytes);
     Ok(Frame {
         kind: FRAME_CAPTURE_RESPONSE,
         payload: Bytes::from(payload),
+        tail: Some(capture.bytes.clone()),
     })
 }
 
@@ -332,6 +332,7 @@ pub enum Response {
 pub struct Frame {
     pub kind: u8,
     pub payload: Bytes,
+    pub tail: Option<Bytes>,
 }
 
 impl Frame {
@@ -341,12 +342,27 @@ impl Frame {
         Ok(Self {
             kind,
             payload: Bytes::from(payload),
+            tail: None,
         })
     }
 
     pub fn parse_json<'a, T: Deserialize<'a>>(&'a self) -> std::io::Result<T> {
         serde_json::from_slice(&self.payload)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    }
+
+    fn payload_len(&self) -> usize {
+        self.payload.len() + self.tail.as_ref().map_or(0, bytes::Bytes::len)
+    }
+
+    fn contiguous_payload(&self) -> Bytes {
+        let Some(tail) = &self.tail else {
+            return self.payload.clone();
+        };
+        let mut payload = Vec::with_capacity(self.payload_len());
+        payload.extend_from_slice(&self.payload);
+        payload.extend_from_slice(tail);
+        Bytes::from(payload)
     }
 }
 
@@ -363,28 +379,46 @@ fn compressed_frame_payload(frame: &Frame) -> Vec<u8> {
         create_comp_flags_from_zip_params,
     };
 
-    let mut wrapped = Vec::with_capacity(frame.payload.len() / 8 + 64);
+    let payload_len = frame.payload_len();
+    let mut wrapped = Vec::with_capacity(payload_len / 8 + 64);
     wrapped.push(frame.kind);
-    wrapped.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
+    wrapped.extend_from_slice(&(payload_len as u32).to_le_bytes());
     let flags = create_comp_flags_from_zip_params(1, 0, 0);
     let mut compressor = CompressorOxide::new(flags);
-    let (status, consumed) = compress_to_output(
-        &mut compressor,
-        &frame.payload,
-        TDEFLFlush::Finish,
-        |bytes| {
+    let tail = frame.tail.as_deref().unwrap_or(&[]);
+    let segments = [&frame.payload[..], tail];
+    let mut streamed = true;
+    for (index, segment) in segments.into_iter().enumerate() {
+        let last = index + 1 == 2;
+        let flush = if last {
+            TDEFLFlush::Finish
+        } else {
+            TDEFLFlush::None
+        };
+        let (status, consumed) = compress_to_output(&mut compressor, segment, flush, |bytes| {
             wrapped.extend_from_slice(bytes);
             true
-        },
-    );
-    if status == TDEFLStatus::Done && consumed == frame.payload.len() {
+        });
+        let valid = consumed == segment.len()
+            && if last {
+                status == TDEFLStatus::Done
+            } else {
+                status == TDEFLStatus::Okay
+            };
+        if !valid {
+            streamed = false;
+            break;
+        }
+    }
+    if streamed {
         return wrapped;
     }
 
-    let data = miniz_oxide::deflate::compress_to_vec(&frame.payload, 1);
+    let payload = frame.contiguous_payload();
+    let data = miniz_oxide::deflate::compress_to_vec(&payload, 1);
     let mut wrapped = Vec::with_capacity(data.len() + 5);
     wrapped.push(frame.kind);
-    wrapped.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
+    wrapped.extend_from_slice(&(payload_len as u32).to_le_bytes());
     wrapped.extend_from_slice(&data);
     wrapped
 }
@@ -397,23 +431,24 @@ pub async fn write_frame_with_compression<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let compress = compression
-        && frame.payload.len() >= COMPRESSION_THRESHOLD
-        && frame.kind != FRAME_COMPRESSED;
+    let uncompressed_len = frame.payload_len();
+    let compress =
+        compression && uncompressed_len >= COMPRESSION_THRESHOLD && frame.kind != FRAME_COMPRESSED;
     let compressed_payload = if compress {
         let wrapped = compressed_frame_payload(frame);
-        (wrapped.len() < frame.payload.len()).then_some(wrapped)
+        (wrapped.len() < uncompressed_len).then_some(wrapped)
     } else {
         None
     };
-    let (kind, payload) = match compressed_payload {
-        Some(payload) => (FRAME_COMPRESSED, Bytes::from(payload)),
-        None => (frame.kind, frame.payload.clone()),
+    let (kind, payload, tail) = match compressed_payload {
+        Some(payload) => (FRAME_COMPRESSED, Bytes::from(payload), None),
+        None => (frame.kind, frame.payload.clone(), frame.tail.clone()),
     };
-    let len = u32::try_from(payload.len() + 1)
+    let len = u32::try_from(payload.len() + tail.as_ref().map_or(0, Bytes::len) + 1)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
     let len = len.to_le_bytes();
     let header = [len[0], len[1], len[2], len[3], kind];
+    let payload = bytes::Buf::chain(payload, tail.unwrap_or_default());
     let mut framed = bytes::Buf::chain(&header[..], payload);
     writer.write_all_buf(&mut framed).await?;
     writer.flush().await
@@ -443,6 +478,7 @@ where
         return Ok(Some(Frame {
             kind,
             payload: Bytes::from(payload),
+            tail: None,
         }));
     }
     if payload.len() < 5 {
@@ -474,6 +510,7 @@ where
     Ok(Some(Frame {
         kind: original_kind,
         payload: Bytes::from(decompressed),
+        tail: None,
     }))
 }
 
@@ -515,17 +552,19 @@ mod tests {
         };
         let frame = encode_capture_response(42, &capture).unwrap();
         assert_eq!(frame.kind, FRAME_CAPTURE_RESPONSE);
-        let header_len = u32::from_le_bytes(frame.payload[8..12].try_into().unwrap()) as usize;
+        assert_eq!(
+            frame.tail.as_deref().unwrap().as_ptr(),
+            capture.bytes.as_ptr()
+        );
+        let complete = frame.contiguous_payload();
+        let header_len = u32::from_le_bytes(complete[8..12].try_into().unwrap()) as usize;
         let bytes_offset = 12 + header_len;
-        let (request_id, decoded) = decode_capture_response(frame.payload.clone()).unwrap();
+        let (request_id, decoded) = decode_capture_response(complete.clone()).unwrap();
         assert_eq!(request_id, 42);
         assert_eq!(decoded.pane, capture.pane);
         assert_eq!(decoded.status, capture.status);
         assert_eq!(decoded.bytes, capture.bytes);
-        assert_eq!(
-            decoded.bytes.as_ptr(),
-            frame.payload[bytes_offset..].as_ptr()
-        );
+        assert_eq!(decoded.bytes.as_ptr(), complete[bytes_offset..].as_ptr());
     }
 
     #[test]
@@ -534,11 +573,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn segmented_capture_frames_round_trip_compressed() {
+        let capture = BinaryCaptureResult {
+            pane: PaneId::new(),
+            bytes: Bytes::from(vec![b'x'; 64 * 1024]),
+            status: PaneStatus::Running,
+        };
+        let frame = encode_capture_response(7, &capture).unwrap();
+        let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
+        write_frame_with_compression(&mut writer, &frame, true)
+            .await
+            .unwrap();
+        drop(writer);
+        let decoded = read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(decoded.kind, FRAME_CAPTURE_RESPONSE);
+        let (request_id, decoded_capture) = decode_capture_response(decoded.payload).unwrap();
+        assert_eq!(request_id, 7);
+        assert_eq!(decoded_capture.bytes, capture.bytes);
+    }
+
+    #[tokio::test]
     async fn negotiated_large_frames_round_trip_compressed() {
         let payload = Bytes::from(vec![b'x'; 64 * 1024]);
         let frame = Frame {
             kind: FRAME_SNAPSHOT,
             payload,
+            tail: None,
         };
         let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
         write_frame_with_compression(&mut writer, &frame, true)
@@ -556,6 +616,7 @@ mod tests {
         let frame = Frame {
             kind: FRAME_SNAPSHOT,
             payload,
+            tail: None,
         };
         let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
         write_frame_with_compression(&mut writer, &frame, true)
@@ -573,6 +634,7 @@ mod tests {
         let frame = Frame {
             kind: FRAME_SNAPSHOT,
             payload: payload.clone(),
+            tail: None,
         };
         let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
         write_frame(&mut writer, &frame).await.unwrap();
@@ -638,6 +700,7 @@ mod tests {
         let frame = Frame {
             kind: FRAME_INPUT,
             payload: Bytes::from_static(b"input"),
+            tail: None,
         };
         let mut writer = CountingWriter::default();
         write_frame(&mut writer, &frame).await.unwrap();
