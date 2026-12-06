@@ -1553,7 +1553,7 @@ fn search_panes(
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        panes.sort_by_key(|pane| pane.id.as_str().to_owned());
+        panes.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
         let mut windows = HashMap::new();
         for session in inner.sessions.values() {
             for window in &session.windows {
