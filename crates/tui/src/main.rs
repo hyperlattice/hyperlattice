@@ -298,6 +298,11 @@ enum AutomationCommand {
         report: Option<PathBuf>,
         #[arg(
             long,
+            help = "Capture full stdout and stderr artifacts for every executed step"
+        )]
+        artifacts: bool,
+        #[arg(
+            long,
             help = "Resume from the first failure in a prior run report",
             conflicts_with_all = ["dry_run", "start_at", "until"]
         )]
@@ -450,6 +455,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     start_at,
                     until,
                     report,
+                    artifacts,
                     resume,
                 } => {
                     let path = automation::automation_path(&paths.config, &name)?;
@@ -519,6 +525,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         step_range,
                         report.as_deref(),
                         resume.as_deref(),
+                        artifacts,
                     )
                     .await?;
                     std::process::exit(code);

@@ -1,9 +1,11 @@
 use chrono::Utc;
 use eyre::{Context as _, Result, bail, eyre};
+use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -21,6 +23,7 @@ pub struct Runner {
 pub struct Automation {
     pub name: Option<String>,
     pub every: Option<String>,
+    pub parallel_limit: Option<usize>,
     #[serde(default)]
     pub defaults: StepDefaults,
     #[serde(rename = "step")]
@@ -37,6 +40,7 @@ pub struct StepDefaults {
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
+    pub retry_backoff: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -56,6 +60,9 @@ pub struct Step {
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
+    pub retry_backoff: Option<bool>,
+    #[serde(default)]
+    pub parallel: bool,
     pub env: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -97,6 +104,8 @@ pub struct RunReport {
     pub path: PathBuf,
     pub success: bool,
     pub duration_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<PathBuf>,
     pub steps: Vec<StepResult>,
 }
 
@@ -108,6 +117,34 @@ pub struct StoredReport {
     pub duration_ms: u128,
     pub steps: usize,
     pub failed_steps: usize,
+}
+
+#[derive(Deserialize)]
+struct StoredStepMetadata {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StoredReportMetadata {
+    automation: String,
+    success: bool,
+    duration_ms: u64,
+    steps: Vec<StoredStepMetadata>,
+}
+
+#[derive(Deserialize)]
+struct StoredReportArtifacts {
+    artifacts: Option<PathBuf>,
+}
+
+fn stored_report_metadata(path: &Path) -> Option<StoredReportMetadata> {
+    let file = std::fs::File::open(path).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+fn stored_report_artifacts(path: &Path) -> Option<StoredReportArtifacts> {
+    let file = std::fs::File::open(path).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
 }
 
 pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
@@ -128,27 +165,20 @@ pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     paths.sort_by_key(|path| std::cmp::Reverse(path.file_name().map(|name| name.to_owned())));
     let mut reports = Vec::new();
     for path in paths {
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(report) = stored_report_metadata(&path) else {
             continue;
         };
-        let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        let Some(automation) = report["automation"].as_str() else {
-            continue;
-        };
-        let steps = report["steps"].as_array().map_or(0, Vec::len);
-        let failed_steps = report["steps"].as_array().map_or(0, |steps| {
-            steps
-                .iter()
-                .filter(|step| step["status"].as_str() == Some("failed"))
-                .count()
-        });
+        let steps = report.steps.len();
+        let failed_steps = report
+            .steps
+            .iter()
+            .filter(|step| step.status.as_deref() == Some("failed"))
+            .count();
         reports.push(StoredReport {
             path,
-            automation: automation.to_owned(),
-            success: report["success"].as_bool().unwrap_or_default(),
-            duration_ms: report["duration_ms"].as_u64().unwrap_or_default() as u128,
+            automation: report.automation,
+            success: report.success,
+            duration_ms: u128::from(report.duration_ms),
             steps,
             failed_steps,
         });
@@ -194,6 +224,13 @@ pub fn prune_reports(
         }
         removed += 1;
         if !dry_run {
+            if let Some(report) = stored_report_artifacts(path)
+                && let Some(artifacts) = report.artifacts
+                && artifacts.parent() == Some(data.join("automation-artifacts").as_path())
+                && artifacts.is_dir()
+            {
+                std::fs::remove_dir_all(artifacts)?;
+            }
             std::fs::remove_file(path)?;
         }
     }
@@ -230,6 +267,12 @@ pub fn validate(automation: &Automation) -> Result<()> {
     }
     if let Some(every) = &automation.every {
         parse_interval(every)?;
+    }
+    if automation
+        .parallel_limit
+        .is_some_and(|limit| !(1..=32).contains(&limit))
+    {
+        bail!("parallel_limit must be between 1 and 32");
     }
     if let Some(permission) = &automation.defaults.permission {
         validate_permission(permission)?;
@@ -581,6 +624,7 @@ fn merged<'a>(step: &'a Step, defaults: &'a StepDefaults) -> MergedStep<'a> {
         timeout: step.timeout.or(defaults.timeout),
         retries: step.retries.or(defaults.retries),
         retry_delay: step.retry_delay.or(defaults.retry_delay),
+        retry_backoff: step.retry_backoff.or(defaults.retry_backoff),
     }
 }
 
@@ -593,6 +637,7 @@ struct MergedStep<'a> {
     timeout: Option<u64>,
     retries: Option<u32>,
     retry_delay: Option<u64>,
+    retry_backoff: Option<bool>,
 }
 
 fn step_cwd(step: &Step, merged: &MergedStep, base: &Path) -> Result<PathBuf> {
@@ -634,28 +679,111 @@ fn human_step_finished(result: &StepResult) {
     );
 }
 
-async fn command_output(
-    mut command: Command,
+async fn wait_with_timeout(
+    output: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
     timeout_seconds: Option<u64>,
-) -> Result<std::process::Output> {
-    let output = command.output();
+) -> Result<std::process::ExitStatus> {
     match timeout_seconds {
         Some(seconds) => match tokio::time::timeout(Duration::from_secs(seconds), output).await {
-            Ok(output) => Ok(output?),
+            Ok(status) => Ok(status?),
             Err(_) => bail!("step timed out after {seconds}s"),
         },
         None => Ok(output.await?),
     }
 }
 
+fn tail_reader<R>(mut reader: R) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut tail = Vec::with_capacity(OUTPUT_TAIL_BYTES);
+        let mut buffer = [0u8; 8192];
+        loop {
+            let count = reader.read(&mut buffer).await?;
+            if count == 0 {
+                return Ok(tail);
+            }
+            if count >= OUTPUT_TAIL_BYTES {
+                tail.clear();
+                tail.extend_from_slice(&buffer[count - OUTPUT_TAIL_BYTES..count]);
+                continue;
+            }
+            let overflow = (tail.len() + count).saturating_sub(OUTPUT_TAIL_BYTES);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(&buffer[..count]);
+        }
+    })
+}
+
+async fn command_output(
+    mut command: Command,
+    timeout_seconds: Option<u64>,
+    bounded: bool,
+) -> Result<std::process::Output> {
+    if !bounded {
+        let output = command.output();
+        return match timeout_seconds {
+            Some(seconds) => {
+                match tokio::time::timeout(Duration::from_secs(seconds), output).await {
+                    Ok(output) => Ok(output?),
+                    Err(_) => bail!("step timed out after {seconds}s"),
+                }
+            }
+            None => Ok(output.await?),
+        };
+    }
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = tail_reader(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| eyre!("could not capture step stdout"))?,
+    );
+    let stderr = tail_reader(
+        child
+            .stderr
+            .take()
+            .ok_or_else(|| eyre!("could not capture step stderr"))?,
+    );
+    let status = wait_with_timeout(child.wait(), timeout_seconds).await?;
+    let stdout = stdout.await??;
+    let stderr = stderr.await??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct StepExecution<'a> {
+    runner: &'a Runner,
+    base: &'a Path,
+    defaults: &'a StepDefaults,
+    env: &'a [(String, String)],
+    variables: &'a [(String, String)],
+    artifact_dir: Option<&'a Path>,
+}
+
 async fn execute_step_once(
-    runner: &Runner,
+    context: StepExecution<'_>,
     step: &Step,
-    base: &Path,
-    defaults: &StepDefaults,
-    env: &[(String, String)],
-    variables: &[(String, String)],
+    ordinal: usize,
+    attempt: u32,
 ) -> StepResult {
+    let StepExecution {
+        runner,
+        base,
+        defaults,
+        env,
+        variables,
+        artifact_dir,
+    } = context;
     let started = Instant::now();
     let kind = step_kind(step);
     let merged = merged(step, defaults);
@@ -739,13 +867,29 @@ async fn execute_step_once(
         }
         command.current_dir(&cwd);
         command.kill_on_drop(true);
-        let output = command_output(command, merged.timeout).await?;
+        let output = command_output(
+            command,
+            merged.timeout,
+            step.command.is_some() && artifact_dir.is_none(),
+        )
+        .await?;
         Ok::<_, eyre::Report>((output, step.command.is_none()))
     }
     .await;
 
     match result {
         Ok((output, agent)) => {
+            let artifact_error = artifact_dir.and_then(|dir| {
+                write_step_artifacts(
+                    dir,
+                    ordinal,
+                    attempt,
+                    &step.name,
+                    &output.stdout,
+                    &output.stderr,
+                )
+                .err()
+            });
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let mut response = None;
@@ -774,7 +918,7 @@ async fn execute_step_once(
                     break;
                 }
             }
-            let error = agent_error.or_else(|| {
+            let mut error = agent_error.or_else(|| {
                 (!output.status.success()).then(|| {
                     let detail = tail(stderr.trim());
                     if detail.is_empty() {
@@ -784,6 +928,13 @@ async fn execute_step_once(
                     }
                 })
             });
+            if let Some(artifact_error) = artifact_error {
+                let artifact_error = format!("could not write step artifacts: {artifact_error}");
+                error = Some(match error {
+                    Some(error) => format!("{error}; {artifact_error}"),
+                    None => artifact_error,
+                });
+            }
             StepResult {
                 name: step.name.clone(),
                 kind: kind.to_owned(),
@@ -818,25 +969,29 @@ async fn execute_step_once(
     }
 }
 
-async fn execute_step(
-    runner: &Runner,
-    step: &Step,
-    base: &Path,
-    defaults: &StepDefaults,
-    env: &[(String, String)],
-    variables: &[(String, String)],
-) -> StepResult {
+fn retry_delay_for(base: u64, backoff: bool, attempt: u32) -> u64 {
+    if !backoff {
+        return base;
+    }
+    let shift = attempt.saturating_sub(2).min(20);
+    base.saturating_mul(1u64 << shift).min(300)
+}
+
+async fn execute_step(context: StepExecution<'_>, step: &Step, ordinal: usize) -> StepResult {
+    let defaults = context.defaults;
     let merged = merged(step, defaults);
     let retries = merged.retries.unwrap_or(0).min(10);
     let retry_delay = merged.retry_delay.unwrap_or(0).min(300);
-    let mut result = execute_step_once(runner, step, base, defaults, env, variables).await;
+    let retry_backoff = merged.retry_backoff.unwrap_or(false);
+    let mut result = execute_step_once(context, step, ordinal, 1).await;
     let mut attempts = 1;
     while result.status == StepStatus::Failed && attempts <= retries {
         attempts += 1;
-        if retry_delay > 0 {
-            tokio::time::sleep(Duration::from_secs(retry_delay)).await;
+        let delay = retry_delay_for(retry_delay, retry_backoff, attempts);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        let next = execute_step_once(runner, step, base, defaults, env, variables).await;
+        let next = execute_step_once(context, step, ordinal, attempts).await;
         result.status = next.status;
         result.exit_code = next.exit_code;
         result.duration_ms += next.duration_ms;
@@ -929,6 +1084,34 @@ fn skipped_step(step: &Step) -> StepResult {
     }
 }
 
+fn slug(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn write_step_artifacts(
+    dir: &Path,
+    ordinal: usize,
+    attempt: u32,
+    step: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let prefix = format!("{:03}-{}.attempt{}", ordinal + 1, slug(step), attempt);
+    std::fs::write(dir.join(format!("{prefix}.stdout")), stdout)?;
+    std::fs::write(dir.join(format!("{prefix}.stderr")), stderr)?;
+    Ok(())
+}
+
 fn save_report(data: &Path, report: &RunReport, output: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = output {
         if let Some(parent) = path.parent()
@@ -941,17 +1124,7 @@ fn save_report(data: &Path, report: &RunReport, output: Option<&Path>) -> Result
     }
     let dir = data.join("automation-runs");
     std::fs::create_dir_all(&dir)?;
-    let slug: String = report
-        .automation
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let slug = slug(&report.automation);
     let path = dir.join(format!(
         "{}-{slug}.json",
         Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
@@ -971,6 +1144,7 @@ pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
         StepRange::default(),
         None,
         None,
+        false,
     )
     .await
 }
@@ -991,11 +1165,19 @@ pub async fn run_file_with_variables(
     step_range: StepRange<'_>,
     report_output: Option<&Path>,
     resume_report: Option<&Path>,
+    capture_artifacts: bool,
 ) -> Result<i32> {
     let started = Instant::now();
     let (automation, name) = plan_file(path, variables)?;
     let (mut step_start, step_end) = selected_step_range(&automation.steps, step_range)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let artifact_dir = capture_artifacts.then(|| {
+        runner.data.join("automation-artifacts").join(format!(
+            "{}-{}",
+            Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+            uuid::Uuid::new_v4()
+        ))
+    });
     let mut results = Vec::new();
     if let Some(resume_report) = resume_report {
         let bytes = std::fs::read(resume_report)
@@ -1046,17 +1228,61 @@ pub async fn run_file_with_variables(
         println!("automation\t{name}");
     }
     let mut failed_before = false;
-    for (index, step) in automation.steps.iter().enumerate() {
-        if index < step_start || index >= step_end {
-            continue;
-        }
-        let should_run = match step.when {
-            When::Always => true,
-            When::Success => !failed_before,
-            When::Failure => failed_before,
-        };
-        if !should_run {
-            let result = skipped_step(step);
+    let mut index = step_start;
+    while index < step_end {
+        let step = &automation.steps[index];
+        if !step.parallel {
+            let should_run = match step.when {
+                When::Always => true,
+                When::Success => !failed_before,
+                When::Failure => failed_before,
+            };
+            if !should_run {
+                let result = skipped_step(step);
+                if json {
+                    json_event(&serde_json::json!({
+                        "type": "step_finished",
+                        "step": result,
+                    }))?;
+                } else {
+                    human_step_finished(&result);
+                }
+                results.push(result);
+                index += 1;
+                continue;
+            }
+            if json {
+                json_event(&serde_json::json!({
+                    "type": "step_started",
+                    "name": step.name,
+                    "kind": step_kind(step),
+                }))?;
+            } else {
+                println!("run\t{}", step.name);
+            }
+            let mut runtime_variables = variables.to_vec();
+            runtime_variables.extend(step_output_variables(&results));
+            let result = match render_runtime_step(step, &runtime_variables) {
+                Ok(rendered) => {
+                    execute_step(
+                        StepExecution {
+                            runner,
+                            base,
+                            defaults: &automation.defaults,
+                            env,
+                            variables: &runtime_variables,
+                            artifact_dir: artifact_dir.as_deref(),
+                        },
+                        &rendered,
+                        index,
+                    )
+                    .await
+                }
+                Err(error) => configuration_error_step(step, error),
+            };
+            if result.status == StepStatus::Failed {
+                failed_before = true;
+            }
             if json {
                 json_event(&serde_json::json!({
                     "type": "step_finished",
@@ -1066,45 +1292,93 @@ pub async fn run_file_with_variables(
                 human_step_finished(&result);
             }
             results.push(result);
+            index += 1;
             continue;
         }
-        if json {
-            json_event(&serde_json::json!({
-                "type": "step_started",
-                "name": step.name,
-                "kind": step_kind(step),
-            }))?;
-        } else {
-            println!("run\t{}", step.name);
+
+        let group_start = index;
+        while index < step_end && automation.steps[index].parallel {
+            index += 1;
         }
+        let group = &automation.steps[group_start..index];
         let mut runtime_variables = variables.to_vec();
         runtime_variables.extend(step_output_variables(&results));
-        let result = match render_runtime_step(step, &runtime_variables) {
-            Ok(rendered) => {
-                execute_step(
-                    runner,
-                    &rendered,
-                    base,
-                    &automation.defaults,
-                    env,
-                    &runtime_variables,
-                )
-                .await
+        let mut group_results: Vec<Option<StepResult>> = (0..group.len()).map(|_| None).collect();
+        let mut rendered_steps = Vec::new();
+        for (offset, step) in group.iter().enumerate() {
+            let should_run = match step.when {
+                When::Always => true,
+                When::Success => !failed_before,
+                When::Failure => failed_before,
+            };
+            if !should_run {
+                group_results[offset] = Some(skipped_step(step));
+                continue;
             }
-            Err(error) => configuration_error_step(step, error),
-        };
-        if result.status == StepStatus::Failed {
-            failed_before = true;
+            if json {
+                json_event(&serde_json::json!({
+                    "type": "step_started",
+                    "name": step.name,
+                    "kind": step_kind(step),
+                }))?;
+            } else {
+                println!("run\t{}", step.name);
+            }
+            match render_runtime_step(step, &runtime_variables) {
+                Ok(rendered) => rendered_steps.push((offset, rendered)),
+                Err(error) => {
+                    group_results[offset] = Some(configuration_error_step(step, error));
+                }
+            }
         }
-        if json {
-            json_event(&serde_json::json!({
-                "type": "step_finished",
-                "step": result,
-            }))?;
-        } else {
-            human_step_finished(&result);
+        let defaults = &automation.defaults;
+        let runtime_variables = &runtime_variables;
+        let artifact_dir = artifact_dir.as_deref();
+        let parallel_limit = automation.parallel_limit.unwrap_or(usize::MAX);
+        let tasks: Vec<_> = rendered_steps
+            .iter()
+            .map(|(offset, rendered)| {
+                let offset = *offset;
+                async move {
+                    (
+                        offset,
+                        execute_step(
+                            StepExecution {
+                                runner,
+                                base,
+                                defaults,
+                                env,
+                                variables: runtime_variables,
+                                artifact_dir,
+                            },
+                            rendered,
+                            group_start + offset,
+                        )
+                        .await,
+                    )
+                }
+            })
+            .collect();
+        let tasks = futures_util::stream::iter(tasks).buffer_unordered(parallel_limit);
+        futures_util::pin_mut!(tasks);
+        while let Some((offset, result)) = tasks.next().await {
+            group_results[offset] = Some(result);
         }
-        results.push(result);
+        for result in group_results {
+            let result = result.expect("every parallel step produced a result");
+            if result.status == StepStatus::Failed {
+                failed_before = true;
+            }
+            if json {
+                json_event(&serde_json::json!({
+                    "type": "step_finished",
+                    "step": result,
+                }))?;
+            } else {
+                human_step_finished(&result);
+            }
+            results.push(result);
+        }
     }
     let success = results
         .iter()
@@ -1114,6 +1388,7 @@ pub async fn run_file_with_variables(
         path: path.to_owned(),
         success,
         duration_ms: started.elapsed().as_millis(),
+        artifacts: artifact_dir.clone(),
         steps: results,
     };
     let report_path = save_report(&runner.data, &report, report_output)?;
@@ -1313,5 +1588,29 @@ when = "failure"
         assert_eq!(parse_interval("2h").unwrap(), Duration::from_secs(7200));
         assert!(parse_interval("1s").is_err());
         assert!(parse_interval("forever").is_err());
+    }
+
+    #[test]
+    fn parses_and_calculates_retry_backoff() {
+        let automation: Automation = toml::from_str(
+            r##"
+name = "backoff"
+[defaults]
+retry_backoff = true
+[[step]]
+name = "flaky"
+command = "test -f ready"
+retries = 3
+retry_delay = 5
+"##,
+        )
+        .unwrap();
+        validate(&automation).unwrap();
+        assert_eq!(automation.defaults.retry_backoff, Some(true));
+        assert_eq!(retry_delay_for(5, false, 4), 5);
+        assert_eq!(retry_delay_for(5, true, 2), 5);
+        assert_eq!(retry_delay_for(5, true, 3), 10);
+        assert_eq!(retry_delay_for(5, true, 4), 20);
+        assert_eq!(retry_delay_for(200, true, 3), 300);
     }
 }
