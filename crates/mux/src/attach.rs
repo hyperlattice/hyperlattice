@@ -539,7 +539,7 @@ fn draw(snapshot: &Snapshot, prefix_key: char) -> Result<()> {
         snapshot.window_label,
         prefix_label(prefix_key)
     );
-    out.write_all(status.as_bytes())?;
+    out.write_all(fit_terminal_line(&status, snapshot.cols).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     if let Some(pane) = snapshot
         .panes
