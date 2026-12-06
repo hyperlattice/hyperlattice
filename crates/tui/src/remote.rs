@@ -452,7 +452,7 @@ fn compatible_platform(system: &str, arch: &str) -> bool {
     system == std::env::consts::OS && uname_arch(arch) == std::env::consts::ARCH
 }
 
-pub fn bootstrap(remote: &Remote) -> Result<i32> {
+pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
     if !local_tool(RSYNC, "--version") {
         bail!("bootstrap needs rsync installed locally");
     }
@@ -493,7 +493,21 @@ pub fn bootstrap(remote: &Remote) -> Result<i32> {
     chmod.arg(format!(
         "chmod 755 {target} && {target} --version >/dev/null"
     ));
-    run_status(&mut chmod, "ssh")
+    let code = run_status(&mut chmod, "ssh")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    if let Some(script) = script {
+        if !script.is_file() {
+            bail!("bootstrap script {} does not exist", script.display());
+        }
+        let input = std::fs::File::open(script)?;
+        let mut setup = ssh_command(remote);
+        setup.arg("sh -s");
+        setup.stdin(std::process::Stdio::from(input));
+        return run_status(&mut setup, "ssh");
+    }
+    Ok(code)
 }
 
 pub fn snapshot(remote: &Remote, output: &Path, force: bool, excludes: &[String]) -> Result<i32> {

@@ -378,9 +378,11 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let log = dir.path().join("bootstrap-log");
+    let capture = dir.path().join("setup-capture");
     let ssh_script = format!(
-        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\nesac\n",
-        log.display()
+        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"sh -s\"*) cat > {} ;;\nesac\n",
+        log.display(),
+        capture.display()
     );
     std::fs::write(bin.join("ssh"), ssh_script).unwrap();
     std::fs::write(
@@ -405,6 +407,8 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
         .code(),
         Some(0)
     );
+    let setup = dir.path().join("setup.sh");
+    std::fs::write(&setup, "echo setup-complete\n").unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .current_dir(dir.path())
@@ -416,7 +420,8 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
         .arg(dir.path().join("config"))
         .arg("--data-dir")
         .arg(dir.path().join("data"))
-        .args(["remote", "bootstrap", "builder"])
+        .args(["remote", "bootstrap", "builder", "--script"])
+        .arg(&setup)
         .output()
         .unwrap();
     assert_eq!(
@@ -436,6 +441,11 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     assert!(
         log.contains("chmod 755 $HOME/'.local/bin'/hyperlattice"),
         "{log}"
+    );
+    assert!(log.contains("sh -s"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(capture).unwrap(),
+        "echo setup-complete\n"
     );
 }
 

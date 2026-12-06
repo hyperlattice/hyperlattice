@@ -50,7 +50,7 @@ hyperlattice setup
 
 When no agent CLI is present, the wizard can install them interactively. Use `hyperlattice setup --install` to run the official installers without that prompt.
 
-Use `hyperlattice setup --json` for machine-readable diagnostics in bootstrap scripts.
+Use `hyperlattice setup --json` for machine-readable diagnostics in bootstrap scripts. `bootstrap --script <file>` streams a project setup script into the remote shell after installation.
 
 Use `hyperlattice setup --check` for the same diagnostics without prompts, and add `--strict` when automation should fail unless an agent CLI and signed-in account are ready.
 

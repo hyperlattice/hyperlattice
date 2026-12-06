@@ -343,7 +343,11 @@ enum RemoteCommand {
         remote: Vec<String>,
     },
     #[command(about = "Install this Hyperlattice executable in an SSH workspace")]
-    Bootstrap { name: String },
+    Bootstrap {
+        name: String,
+        #[arg(long, help = "Run a local setup script on the remote after installing")]
+        script: Option<PathBuf>,
+    },
     #[command(about = "Download a compressed snapshot of an SSH workspace")]
     Snapshot {
         name: String,
@@ -615,9 +619,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     let code = remote::tunnel(&item, &local, &reverse)?;
                     std::process::exit(code);
                 }
-                RemoteCommand::Bootstrap { name } => {
+                RemoteCommand::Bootstrap { name, script } => {
                     let remote = remote::get(&paths.config, &name)?;
-                    let code = remote::bootstrap(&remote)?;
+                    let code = remote::bootstrap(&remote, script.as_deref())?;
                     if code == 0 {
                         println!("Bootstrapped Hyperlattice on {name}.");
                     }
