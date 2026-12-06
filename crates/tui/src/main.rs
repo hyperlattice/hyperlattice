@@ -299,6 +299,20 @@ enum RemoteCommand {
         #[arg(long, help = "Delete remote files missing locally")]
         delete: bool,
     },
+    #[command(about = "Copy a local file or folder into an SSH workspace")]
+    Push {
+        name: String,
+        local: PathBuf,
+        #[arg(help = "Destination path relative to the workspace")]
+        remote: String,
+    },
+    #[command(about = "Copy a file or folder out of an SSH workspace")]
+    Pull {
+        name: String,
+        #[arg(help = "Source path relative to the workspace")]
+        remote: String,
+        local: PathBuf,
+    },
     #[command(about = "Open an interactive shell in an SSH workspace")]
     Shell { name: String },
     #[command(about = "Check local and remote SSH workspace requirements")]
@@ -456,6 +470,24 @@ async fn run_cli(args: Args) -> Result<()> {
                 } => {
                     let item = remote::get(&paths.config, &name)?;
                     let code = remote::sync(&item, &local, delete)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::Push {
+                    name,
+                    local,
+                    remote: target,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::push(&item, &local, &target)?;
+                    std::process::exit(code);
+                }
+                RemoteCommand::Pull {
+                    name,
+                    remote: source,
+                    local,
+                } => {
+                    let item = remote::get(&paths.config, &name)?;
+                    let code = remote::pull(&item, &source, &local)?;
                     std::process::exit(code);
                 }
                 RemoteCommand::Shell { name } => {

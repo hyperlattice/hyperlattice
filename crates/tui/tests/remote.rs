@@ -175,3 +175,84 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
         "{access_log}"
     );
 }
+
+#[test]
+fn push_and_pull_transfer_workspace_paths_with_rsync() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("transfer-log");
+    for tool in ["ssh", "rsync"] {
+        std::fs::write(
+            bin.join(tool),
+            format!("#!/bin/sh\necho {tool} \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        remote(
+            dir.path(),
+            &["add", "builder", "example.com", "--path", "cloud/project"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let local = dir.path().join("artifact.txt");
+    std::fs::write(&local, "artifact").unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for args in [
+        vec![
+            "push",
+            "builder",
+            local.to_str().unwrap(),
+            "artifacts/artifact.txt",
+        ],
+        vec![
+            "pull",
+            "builder",
+            "artifacts/artifact.txt",
+            dir.path().join("downloaded.txt").to_str().unwrap(),
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+            .current_dir(dir.path())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), path.to_string_lossy()),
+            )
+            .arg("--config-dir")
+            .arg(dir.path().join("config"))
+            .arg("--data-dir")
+            .arg(dir.path().join("data"))
+            .arg("remote")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let transfer_log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        transfer_log.contains("mkdir -p \"$(dirname 'cloud/project'/'artifacts/artifact.txt')\""),
+        "{transfer_log}"
+    );
+    assert!(
+        transfer_log.contains("example.com:'cloud/project'/'artifacts/artifact.txt'"),
+        "{transfer_log}"
+    );
+    assert!(
+        transfer_log.contains("example.com:'cloud/project'/'artifacts/artifact.txt'"),
+        "{transfer_log}"
+    );
+}

@@ -257,6 +257,52 @@ pub fn doctor(remote: &Remote) -> Result<DoctorReport> {
     })
 }
 
+fn workspace_remote_path(remote: &Remote, path: &str) -> String {
+    if path.starts_with('/') || path == "~" || path.starts_with("~/") {
+        remote_path(path)
+    } else {
+        format!("{}/{}", remote_path(&remote.path), shell_quote(path))
+    }
+}
+
+fn rsync_command(remote: &Remote) -> Command {
+    let mut command = Command::new(RSYNC);
+    command.arg("-az").arg("-e").arg(ssh_shell_string(remote));
+    command
+}
+
+pub fn push(remote: &Remote, local: &Path, target: &str) -> Result<i32> {
+    if !local.exists() {
+        bail!("local path {} does not exist", local.display());
+    }
+    let target = workspace_remote_path(remote, target);
+    let mut mkdir = ssh_command(remote);
+    mkdir.arg(format!("mkdir -p \"$(dirname {target})\""));
+    let code = run_status(&mut mkdir, "ssh")?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let mut command = rsync_command(remote);
+    command
+        .arg(local)
+        .arg(format!("{}:{target}", remote.destination()));
+    run_status(&mut command, "rsync")
+}
+
+pub fn pull(remote: &Remote, source: &str, local: &Path) -> Result<i32> {
+    if let Some(parent) = local.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let source = workspace_remote_path(remote, source);
+    let mut command = rsync_command(remote);
+    command
+        .arg(format!("{}:{source}", remote.destination()))
+        .arg(local);
+    run_status(&mut command, "rsync")
+}
+
 pub fn shell(remote: &Remote) -> Result<i32> {
     let mut command = ssh_command_with_options(remote, &["-t"]);
     command.arg(format!(

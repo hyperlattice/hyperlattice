@@ -146,12 +146,14 @@ The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates 
 hyperlattice remote add builder build.example.com --user ubuntu --path work/project
 hyperlattice remote sync builder --delete
 hyperlattice remote run builder --sync -- cargo test --workspace
+hyperlattice remote push builder ./result.tar.gz artifacts/result.tar.gz
+hyperlattice remote pull builder artifacts/result.tar.gz ./result.tar.gz
 hyperlattice remote shell builder
 hyperlattice remote doctor builder --json
 hyperlattice remote list --json
 ```
 
-Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice.
+Use `remote run` without `--sync` when the workspace is already present. Pass `--` before the command so local shell options are never consumed by Hyperlattice. `remote push` and `remote pull` copy files or folders with `rsync`; relative remote paths resolve inside the workspace.
 
 ## Controls
 
