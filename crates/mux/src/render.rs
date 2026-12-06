@@ -589,6 +589,15 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_rows_preserves_blank_output_separators() {
+        let mut parser = vt100::Parser::new(4, 8, 10);
+        parser.process(b"one\r\n\r\ntwo");
+        parser.screen_mut().set_size(2, 8);
+        let text = capture_text(parser.screen(), false, false);
+        assert!(text.contains("one\n\ntwo"), "{text:?}");
+    }
+
+    #[test]
     fn capture_preserves_scrollback() {
         let mut parser = vt100::Parser::new(3, 8, 10);
         parser.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");

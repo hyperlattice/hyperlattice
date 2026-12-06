@@ -86,7 +86,8 @@ impl Grid {
                 break;
             };
             removed_rows += 1;
-            if self.scrollback_len > 0 && !archived.is_blank() {
+            let followed_by_output = self.rows.iter().any(|row| !row.is_blank());
+            if self.scrollback_len > 0 && (!archived.is_blank() || followed_by_output) {
                 self.push_compressed_scrollback(archived);
             }
         }
