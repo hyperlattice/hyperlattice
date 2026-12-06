@@ -244,6 +244,14 @@ fn title_key(slug: &str, native: &str) -> String {
     format!("{slug}\0{native}")
 }
 
+fn apply_saved_titles(found: &mut [Found], titles: &HashMap<String, String>) {
+    for item in found {
+        if let Some(title) = titles.get(&title_key(&item.account.slug, &item.native_id)) {
+            item.title = title.clone();
+        }
+    }
+}
+
 fn session_title_path(data: &Path, key: &str) -> PathBuf {
     let digest = Sha256::digest(key.as_bytes());
     let name = digest
@@ -646,6 +654,16 @@ impl Live {
     fn title_account_ref(&self, account: AccountId) -> Option<AccountRef> {
         self.account_ref(account)
             .or_else(|| self.removed_accounts.get(&account).cloned())
+    }
+
+    fn has_custom_title(&self, session: SessionId, entry: &Entry) -> bool {
+        self.renamed.contains(&session)
+            || entry.native.as_ref().is_some_and(|native| {
+                self.title_account_ref(entry.account)
+                    .is_some_and(|account| {
+                        self.titles.contains_key(&title_key(&account.slug, native))
+                    })
+            })
     }
 
     fn stores(&self, account: Option<AccountId>) -> Stores {
@@ -1896,10 +1914,15 @@ impl Live {
         if matches!(control, SessionControl::Steer { .. }) {
             self.steered.insert(session);
         }
+        let custom_title = self
+            .sessions
+            .get(&session)
+            .is_some_and(|entry| self.has_custom_title(session, entry));
         let Some(entry) = self.sessions.get_mut(&session) else {
             return;
         };
         if entry.meta.title == DRAFT_TITLE
+            && !custom_title
             && let Some(title) = prompt.and_then(first_line_title)
         {
             entry.meta.title = title;
@@ -2284,10 +2307,12 @@ impl Live {
         let cache = self.data.join("history-scan");
         let mut index = std::mem::take(&mut self.search_index);
         let allowed: HashSet<SessionId> = self.sessions.keys().copied().collect();
+        let titles = self.titles.clone();
         self.tasks.spawn(async move {
             let search_query = query.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let found = history::scan_cached(&stores, &cache);
+                let mut found = history::scan_cached(&stores, &cache);
+                apply_saved_titles(&mut found, &titles);
                 index.refresh(&found);
                 let mut hits = index.search(&search_query, limit.min(500));
                 hits.retain(|hit| allowed.contains(&hit.session));
@@ -3771,6 +3796,74 @@ mod tests {
         assert!(live.sessions.contains_key(&draft));
         assert_eq!(live.sessions[&existing].meta.title, "Existing chat");
         assert!(!live.titles.contains_key(&title_key(&slug, "cli-thread")));
+    }
+
+    #[tokio::test]
+    async fn explicit_default_title_is_not_replaced_by_the_first_prompt() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let account = AccountSlot::CodexMain.id();
+        let session = SessionId::random();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account,
+                    project: ProjectId::random(),
+                    title: DRAFT_TITLE.into(),
+                    cwd: PathBuf::from("/code/api"),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account,
+                native: None,
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        live.renamed.insert(session);
+
+        live.dispatch(
+            session,
+            SessionControl::Prompt {
+                text: "implement the feature".into(),
+                attachments: Vec::new(),
+            },
+        );
+
+        assert_eq!(live.sessions[&session].meta.title, DRAFT_TITLE);
+    }
+
+    #[test]
+    fn saved_titles_are_indexed_for_history_search() {
+        let account = AccountRef {
+            id: AccountSlot::CodexMain.id(),
+            provider: ProviderId::Codex,
+            slug: "codex".into(),
+        };
+        let mut found = vec![Found {
+            account,
+            native_id: "native".into(),
+            title: "provider title".into(),
+            cwd: PathBuf::from("/code/api"),
+            updated_at: Utc::now(),
+            source: Source::Codex(PathBuf::from("/missing-rollout.jsonl")),
+        }];
+        let mut titles = HashMap::new();
+        titles.insert(title_key("codex", "native"), "Release investigation".into());
+
+        apply_saved_titles(&mut found, &titles);
+        let mut index = history::search::SearchIndex::new();
+        index.refresh(&found);
+        let hits = index.search("release", 10);
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Release investigation");
+        assert!(hits[0].title_match);
     }
 
     #[test]
