@@ -2764,29 +2764,38 @@ fn zoom(
     on: Option<bool>,
 ) -> Result<()> {
     let pane = resolve_pane(state, pane_target.as_deref(), session_target.as_deref())?;
-    let mut inner = state.inner.write().unwrap();
-    let session = inner
-        .sessions
-        .get_mut(&pane.session_id())
-        .ok_or_else(|| eyre!("session not found"))?;
-    for window in &mut session.windows {
-        if window.layout.contains(&pane.id) {
-            window.zoomed = match on {
-                Some(true) => Some(pane.id.clone()),
-                Some(false) => None,
-                None => {
-                    if window.zoomed.as_ref() == Some(&pane.id) {
-                        None
-                    } else {
-                        Some(pane.id.clone())
+    let window_id = {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&pane.session_id())
+            .ok_or_else(|| eyre!("session not found"))?;
+        let mut zoomed_window = None;
+        for window in &mut session.windows {
+            if window.layout.contains(&pane.id) {
+                window.zoomed = match on {
+                    Some(true) => Some(pane.id.clone()),
+                    Some(false) => None,
+                    None => {
+                        if window.zoomed.as_ref() == Some(&pane.id) {
+                            None
+                        } else {
+                            Some(pane.id.clone())
+                        }
                     }
-                }
-            };
-            session.revision += 1;
-            return Ok(());
+                };
+                session.revision += 1;
+                zoomed_window = Some(window.id.clone());
+                break;
+            }
         }
-    }
-    bail!("pane is not placed in a window")
+        zoomed_window
+    };
+    let Some(window_id) = window_id else {
+        bail!("pane is not placed in a window");
+    };
+    resize_window_panes(state, &pane.session, &window_id);
+    Ok(())
 }
 
 fn apply_layout(
@@ -2845,7 +2854,16 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
         };
         layout_rects(&window.layout, area)
             .into_iter()
-            .map(|(pane, rect)| (pane, rect.rows.max(1), rect.cols.max(1)))
+            .filter_map(|(pane, mut rect)| {
+                if let Some(zoomed) = &window.zoomed {
+                    if zoomed == &pane {
+                        rect = area;
+                    } else {
+                        return None;
+                    }
+                }
+                Some((pane, rect.rows.max(1), rect.cols.max(1)))
+            })
             .collect::<Vec<_>>()
     };
     for (pane, rows, cols) in sizes {
@@ -2893,7 +2911,14 @@ fn apply_window_size(
         };
         let mut sizes = HashMap::new();
         for window in &session.windows {
-            for (pane, rect) in layout_rects(&window.layout, area) {
+            for (pane, mut rect) in layout_rects(&window.layout, area) {
+                if let Some(zoomed) = &window.zoomed {
+                    if zoomed == &pane {
+                        rect = area;
+                    } else {
+                        continue;
+                    }
+                }
                 sizes.insert(pane, (rect.rows.max(1), rect.cols.max(1)));
             }
         }
