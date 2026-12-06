@@ -646,13 +646,31 @@ async fn handle_request(
     }
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.len() == 1 {
-        haystack.contains(&needle[0])
+fn output_chunk_matches(tail: &[u8], bytes: &[u8], pattern: &[u8]) -> bool {
+    if memchr::memmem::find(bytes, pattern).is_some() {
+        return true;
+    }
+    if tail.is_empty() || bytes.is_empty() || pattern.len() < 2 {
+        return false;
+    }
+    let mut boundary = Vec::with_capacity(tail.len() + pattern.len() - 1);
+    boundary.extend_from_slice(tail);
+    boundary.extend_from_slice(&bytes[..bytes.len().min(pattern.len() - 1)]);
+    memchr::memmem::find(&boundary, pattern).is_some()
+}
+
+fn retain_output_tail(tail: &mut Vec<u8>, bytes: &[u8], keep: usize) {
+    if keep == 0 {
+        tail.clear();
+    } else if bytes.len() >= keep {
+        tail.clear();
+        tail.extend_from_slice(&bytes[bytes.len() - keep..]);
     } else {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+        let needed = keep - bytes.len();
+        if tail.len() > needed {
+            tail.drain(..tail.len() - needed);
+        }
+        tail.extend_from_slice(bytes);
     }
 }
 
@@ -686,13 +704,11 @@ async fn wait_output(
             let Some((_, bytes)) = wire::decode_input_owned(encoded) else {
                 continue;
             };
-            let mut scan = tail.clone();
-            scan.extend_from_slice(&bytes);
-            if contains_subslice(&scan, &wait_pattern) {
+            if output_chunk_matches(&tail, &bytes, &wait_pattern) {
                 return Ok(false);
             }
-            let keep = wait_pattern.len().saturating_sub(1).min(scan.len());
-            tail = scan[scan.len() - keep..].to_vec();
+            let keep = wait_pattern.len().saturating_sub(1);
+            retain_output_tail(&mut tail, &bytes, keep);
         }
     };
     let timed_out = if let Some(timeout_ms) = timeout_ms {
@@ -2010,4 +2026,34 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    fn matches_chunks(pattern: &[u8], chunks: &[&[u8]]) -> bool {
+        let mut tail = Vec::new();
+        for chunk in chunks {
+            if super::output_chunk_matches(&tail, chunk, pattern) {
+                return true;
+            }
+            super::retain_output_tail(&mut tail, chunk, pattern.len() - 1);
+        }
+        false
+    }
+
+    #[test]
+    fn output_matching_crosses_chunk_boundaries() {
+        let pattern = b"mux-wait-output";
+        for split in 0..=pattern.len() {
+            assert!(
+                matches_chunks(pattern, &[&pattern[..split], &pattern[split..]]),
+                "split {split}"
+            );
+        }
+        assert!(matches_chunks(
+            pattern,
+            &[b"mu", b"x-wait", b"-out", b"put"]
+        ));
+        assert!(!matches_chunks(pattern, &[b"mux-wait-outpu", b"x"]));
+    }
 }
