@@ -54,6 +54,7 @@ pub struct Step {
     pub permission: Option<String>,
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
+    pub env: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -236,6 +237,16 @@ pub fn validate(automation: &Automation) -> Result<()> {
         {
             bail!("step {} has an empty session", step.name);
         }
+        if let Some(env) = &step.env {
+            for name in env.keys() {
+                validate_env_name(name).with_context(|| {
+                    format!(
+                        "step {} has an invalid environment variable name",
+                        step.name
+                    )
+                })?;
+            }
+        }
         if let Some(permission) = &step.permission {
             validate_permission(permission)?;
         }
@@ -318,10 +329,7 @@ pub fn merge_env(
     merged.into_values().collect()
 }
 
-pub fn parse_env(value: &str) -> Result<(String, String)> {
-    let Some((name, text)) = value.split_once('=') else {
-        bail!("automation environment variables use NAME=value");
-    };
+fn validate_env_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
     if !chars
         .next()
@@ -330,6 +338,14 @@ pub fn parse_env(value: &str) -> Result<(String, String)> {
     {
         bail!("invalid automation environment variable name {name}");
     }
+    Ok(())
+}
+
+pub fn parse_env(value: &str) -> Result<(String, String)> {
+    let Some((name, text)) = value.split_once('=') else {
+        bail!("automation environment variables use NAME=value");
+    };
+    validate_env_name(name)?;
     Ok((name.to_owned(), text.to_owned()))
 }
 
@@ -441,6 +457,11 @@ pub fn render_variables(
         render_optional(&mut step.model, variables)?;
         render_optional(&mut step.effort, variables)?;
         render_optional(&mut step.permission, variables)?;
+        if let Some(env) = &mut step.env {
+            for value in env.values_mut() {
+                *value = render_text_inner(value, variables, true)?;
+            }
+        }
     }
     validate(&automation)?;
     Ok(automation)
@@ -625,7 +646,7 @@ async fn execute_step_once(
                 if text.trim().is_empty() {
                     bail!("prompt file {} is empty", prompt_path.display());
                 }
-                render_text_inner(&text, variables, true)?
+                render_text(&text, variables)?
             };
             let mut command = Command::new(&runner.executable);
             command
@@ -659,6 +680,17 @@ async fn execute_step_once(
         };
         for (name, value) in env {
             command.env(name, value);
+        }
+        if let Some(step_env) = &step.env {
+            for (name, value) in step_env {
+                validate_env_name(name).with_context(|| {
+                    format!(
+                        "step {} has an invalid environment variable name",
+                        step.name
+                    )
+                })?;
+                command.env(name, value);
+            }
         }
         command.current_dir(&cwd);
         command.kill_on_drop(true);
@@ -812,6 +844,11 @@ fn render_runtime_step(step: &Step, variables: &[(String, String)]) -> Result<St
     render_optional(&mut step.prompt, variables)?;
     render_optional(&mut step.prompt_file, variables)?;
     render_optional(&mut step.session, variables)?;
+    if let Some(env) = &mut step.env {
+        for value in env.values_mut() {
+            *value = render_text(value, variables)?;
+        }
+    }
     Ok(step)
 }
 
@@ -1072,7 +1109,7 @@ pub async fn serve_once(runner: &Runner, json: bool) -> Result<i32> {
     Ok(if failed { 1 } else { 0 })
 }
 
-pub async fn serve(runner: &Runner, json: bool) -> Result<()> {
+pub async fn serve(runner: &Runner, json: bool, max_runs: Option<u64>) -> Result<()> {
     let mut automations = Vec::new();
     for path in list(&runner.config)? {
         let automation = load(&path)?;
@@ -1086,10 +1123,24 @@ pub async fn serve(runner: &Runner, json: bool) -> Result<()> {
     if !json {
         println!("serving\t{} automation(s)", automations.len());
     }
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks: tokio::task::JoinSet<Result<i32>> = tokio::task::JoinSet::new();
     for (path, interval) in automations {
         let runner = runner.clone();
         tasks.spawn(async move {
+            if let Some(max_runs) = max_runs {
+                let mut failed = false;
+                for run in 0..max_runs {
+                    let started = Instant::now();
+                    failed |= run_file(&runner, &path, json).await? != 0;
+                    if run + 1 < max_runs {
+                        let elapsed = started.elapsed();
+                        if elapsed < interval {
+                            tokio::time::sleep(interval - elapsed).await;
+                        }
+                    }
+                }
+                return Ok(if failed { 1 } else { 0 });
+            }
             loop {
                 let started = Instant::now();
                 let _ = run_file(&runner, &path, json).await;
@@ -1100,8 +1151,21 @@ pub async fn serve(runner: &Runner, json: bool) -> Result<()> {
             }
         });
     }
+    if max_runs.is_some() {
+        let count = tasks.len();
+        let mut failed = false;
+        for _ in 0..count {
+            if let Some(result) = tasks.join_next().await {
+                failed |= result?? != 0;
+            }
+        }
+        if failed {
+            bail!("one or more scheduled automation runs failed");
+        }
+        return Ok(());
+    }
     if let Some(result) = tasks.join_next().await {
-        result?;
+        result??;
     }
     std::future::pending::<()>().await;
     Ok(())
@@ -1138,6 +1202,7 @@ when = "failure"
             "[[step]]\nname = \"x\"\ncommand = \"a\"\nprompt = \"b\"\n",
             "[[step]]\nname = \"x\"\ncommand = \"a\"\npermission = \"everything\"\n",
             "[[step]]\nname = \"x\"\ncommand = \"a\"\n[[step]]\nname = \"x\"\ncommand = \"b\"\n",
+            "[[step]]\nname = \"x\"\ncommand = \"a\"\n[step.env]\n\"BAD-NAME\" = \"x\"\n",
         ] {
             let automation: Automation = toml::from_str(text).unwrap();
             assert!(validate(&automation).is_err(), "{text}");

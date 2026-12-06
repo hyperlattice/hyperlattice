@@ -322,6 +322,12 @@ enum AutomationCommand {
         json: bool,
         #[arg(long, help = "Run each scheduled automation once and exit")]
         once: bool,
+        #[arg(
+            long,
+            conflicts_with = "once",
+            help = "Stop after this many runs of each automation"
+        )]
+        max_runs: Option<u64>,
     },
 }
 
@@ -559,12 +565,19 @@ async fn run_cli(args: Args) -> Result<()> {
                     println!("Created {}", path.display());
                     return Ok(());
                 }
-                AutomationCommand::Serve { json, once } => {
+                AutomationCommand::Serve {
+                    json,
+                    once,
+                    max_runs,
+                } => {
                     if once {
                         let code = automation::serve_once(&runner, json).await?;
                         std::process::exit(code);
                     }
-                    return automation::serve(&runner, json).await;
+                    if max_runs == Some(0) {
+                        bail!("--max-runs must be at least 1");
+                    }
+                    return automation::serve(&runner, json, max_runs).await;
                 }
             }
         }
