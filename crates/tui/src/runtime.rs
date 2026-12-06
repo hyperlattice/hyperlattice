@@ -742,8 +742,12 @@ impl ShellFlow {
     }
 }
 
+const SHELL_INPUT_QUEUE_CHUNKS: usize = 64;
+const SHELL_INPUT_CHUNK_BYTES: usize = 16 * 1024;
+
 struct ShellProcess {
-    input: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    input: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    input_queued: Arc<std::sync::atomic::AtomicUsize>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     master: Option<Box<dyn MasterPty + Send>>,
     flow: Arc<ShellFlow>,
@@ -846,9 +850,12 @@ fn open_shell(
         }
         let _ = output.send(Action::Terminal(shell::Msg::Drained(pane)));
     });
-    let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (input, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(SHELL_INPUT_QUEUE_CHUNKS);
+    let input_queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writer_queued = Arc::clone(&input_queued);
     std::thread::spawn(move || {
         for bytes in queued {
+            writer_queued.fetch_sub(1, Ordering::Relaxed);
             if writer
                 .write_all(&bytes)
                 .and_then(|()| writer.flush())
@@ -868,6 +875,7 @@ fn open_shell(
     });
     Ok(ShellProcess {
         input: Some(input),
+        input_queued,
         killer: Some(killer),
         master: Some(pty.master),
         flow,
@@ -903,10 +911,30 @@ fn shell_operation(
             .and_then(|master| master.resize(pty_size(rows, cols)).err())
             .map(|err| format!("Could not resize the shell: {err}")),
         shell::Operation::Write { pane, bytes } => {
+            if bytes.is_empty() {
+                return None;
+            }
+            let chunks = bytes.chunks(SHELL_INPUT_CHUNK_BYTES);
+            let needed = chunks.len();
             if let Some(shell) = shells.get(&pane)
                 && let Some(input) = &shell.input
             {
-                let _ = input.send(bytes);
+                let queued = shell.input_queued.load(Ordering::Relaxed);
+                if needed > SHELL_INPUT_QUEUE_CHUNKS || queued + needed > SHELL_INPUT_QUEUE_CHUNKS {
+                    return Some(format!("Shell {} input queue is full", pane.number()));
+                }
+                let mut accepted = 0;
+                for chunk in chunks {
+                    match input.try_send(chunk.to_vec()) {
+                        Ok(()) => accepted += 1,
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                            shell.input_queued.fetch_add(accepted, Ordering::Relaxed);
+                            return Some(format!("Shell {} input queue is full", pane.number()));
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                    }
+                }
+                shell.input_queued.fetch_add(accepted, Ordering::Relaxed);
             }
             None
         }
@@ -2972,6 +3000,64 @@ mod tests {
         let file = create_prompt_file("secret draft").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    fn test_shell_process() -> (
+        shell::PaneId,
+        HashMap<shell::PaneId, ShellProcess>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let pane = shell::PaneId::from_number(1);
+        let (input, receiver) = std::sync::mpsc::sync_channel(SHELL_INPUT_QUEUE_CHUNKS);
+        let process = ShellProcess {
+            input: Some(input),
+            input_queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            killer: None,
+            master: None,
+            flow: Arc::new(ShellFlow::new()),
+            exited: false,
+            drained: false,
+        };
+        (pane, HashMap::from([(pane, process)]), receiver)
+    }
+
+    #[test]
+    fn shell_input_is_chunked_without_changing_bytes() {
+        let (pane, mut shells, receiver) = test_shell_process();
+        let (actions, _inbox) = mpsc::unbounded_channel();
+        let input = vec![b'x'; 4 * SHELL_INPUT_CHUNK_BYTES + 17];
+        assert_eq!(
+            shell_operation(
+                &mut shells,
+                &actions,
+                shell::Operation::Write {
+                    pane,
+                    bytes: input.clone(),
+                },
+            ),
+            None
+        );
+        let mut written = Vec::new();
+        while let Ok(chunk) = receiver.try_recv() {
+            written.extend(chunk);
+        }
+        assert_eq!(written, input);
+    }
+
+    #[test]
+    fn oversized_shell_input_is_rejected_before_writing() {
+        let (pane, mut shells, receiver) = test_shell_process();
+        let (actions, _inbox) = mpsc::unbounded_channel();
+        let input = vec![b'x'; SHELL_INPUT_QUEUE_CHUNKS * SHELL_INPUT_CHUNK_BYTES + 1];
+        assert_eq!(
+            shell_operation(
+                &mut shells,
+                &actions,
+                shell::Operation::Write { pane, bytes: input }
+            ),
+            Some(format!("Shell {} input queue is full", pane.number()))
+        );
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

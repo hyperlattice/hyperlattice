@@ -27,11 +27,11 @@ const SCROLLBACK_BUDGET: usize = 16_384;
 pub struct PaneId(u64);
 
 impl PaneId {
-    fn number(self) -> u64 {
+    pub(crate) fn number(self) -> u64 {
         self.0
     }
 
-    fn from_number(number: u64) -> Self {
+    pub(crate) fn from_number(number: u64) -> Self {
         Self(number)
     }
 }
@@ -1052,7 +1052,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     text: if sent == 0 {
                         "Open worker terminals first (e.g. /spawn) before broadcasting.".into()
                     } else {
-                        format!("Broadcasted `{cmd}` to {sent} pane(s).")
+                        format!("Broadcasting `{cmd}` to {sent} pane(s).")
                     },
                 }));
                 return actions;
