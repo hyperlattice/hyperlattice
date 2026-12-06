@@ -4,6 +4,7 @@ use crate::model::{
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    tail_lines,
 };
 use crate::wire::{
     self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
@@ -541,7 +542,9 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-        } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+            tail,
+        } => capture(&state, pane, session, window, format, (trim, unwrap, tail))
+            .map(Response::Capture),
         Request::ResizePane {
             pane,
             session,
@@ -1379,16 +1382,19 @@ fn capture(
     session: Option<String>,
     _window: Option<String>,
     format: CaptureFormat,
-    trim: bool,
-    unwrap: bool,
+    options: (bool, bool, Option<usize>),
 ) -> Result<wire::CaptureResult> {
+    let (trim, unwrap, tail) = options;
     let pane = resolve_pane(state, pane.as_deref(), session.as_deref())?;
     let core = pane.core.lock().unwrap();
-    let bytes = match format {
+    let mut bytes = match format {
         CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
         CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
         CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
     };
+    if let Some(lines) = tail {
+        bytes = tail_lines(&bytes, lines);
+    }
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
         bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),

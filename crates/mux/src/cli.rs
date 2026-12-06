@@ -1,6 +1,7 @@
 use crate::attach;
 use crate::client::MuxClient;
 use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
+use crate::render::tail_lines;
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
@@ -494,13 +495,16 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     format: format.into(),
                     trim,
                     unwrap,
+                    tail,
                 })
                 .await?
             else {
                 bail!("unexpected mux response");
             };
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-            let bytes = tail.map_or(bytes.clone(), |lines| tail_lines(&bytes, lines));
+            let bytes = tail.map_or(std::borrow::Cow::Borrowed(&bytes), |lines| {
+                std::borrow::Cow::Owned(tail_lines(&bytes, lines))
+            });
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
         }
@@ -914,25 +918,6 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
         }
     }
     Ok(())
-}
-
-fn tail_lines(bytes: &[u8], count: usize) -> Vec<u8> {
-    if count == 0 || bytes.is_empty() {
-        return Vec::new();
-    }
-    let content_len = bytes.len() - usize::from(bytes.ends_with(b"\n"));
-    let mut start = 0;
-    let mut seen = 0_usize;
-    for index in (0..content_len).rev() {
-        if bytes[index] == b'\n' {
-            seen += 1;
-            if seen == count {
-                start = index + 1;
-                break;
-            }
-        }
-    }
-    bytes[start..].to_vec()
 }
 
 fn status_text(status: &PaneStatus) -> String {

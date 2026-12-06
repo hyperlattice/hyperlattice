@@ -492,6 +492,25 @@ pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
     html
 }
 
+pub(crate) fn tail_lines(bytes: &[u8], count: usize) -> Vec<u8> {
+    if count == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    let content_len = bytes.len() - usize::from(bytes.ends_with(b"\n"));
+    let mut start = 0;
+    let mut seen = 0_usize;
+    for index in (0..content_len).rev() {
+        if bytes[index] == b'\n' {
+            seen += 1;
+            if seen == count {
+                start = index + 1;
+                break;
+            }
+        }
+    }
+    bytes[start..].to_vec()
+}
+
 pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
     screen
         .rows_formatted(0, cols)
