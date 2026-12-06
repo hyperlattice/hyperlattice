@@ -42,6 +42,11 @@ impl Grid {
                 })
                 .take(usize::from(self.size.rows)),
             );
+            if self.scrollback_len == 0 {
+                for row in &mut self.rows {
+                    row.materialize_cells();
+                }
+            }
         }
     }
 
@@ -630,6 +635,7 @@ impl Grid {
         }
         let region_len = bottom - top + 1;
         let count = usize::from(count).min(region_len);
+        let row_cols = self.size.cols;
         if count == 0 {
             return;
         }
@@ -638,20 +644,15 @@ impl Grid {
         let first_removed = bottom + 1 - count;
         if keep_scrollback {
             for index in first_removed..=bottom {
-                let (recycled_cells, fast_archived) = {
+                let fast_archived = {
                     let row = &mut self.rows[index];
-                    let recycled_cells = row.compress();
-                    (recycled_cells, row.repeated_plain_archive())
+                    let _ = row.compress();
+                    row.repeated_plain_archive()
                 };
                 if let Some(archived) = fast_archived {
                     self.push_compressed_scrollback(archived);
                     let row = &mut self.rows[index];
-                    if let Some(cells) = recycled_cells {
-                        row.reuse_cells(cells, self.size.cols);
-                    } else {
-                        row.clear(crate::attrs::Attrs::default());
-                        row.resize(self.size.cols, crate::Cell::new());
-                    }
+                    *row = crate::row::Row::new(row_cols);
                     continue;
                 }
                 let placeholder = self.new_row();
@@ -692,18 +693,9 @@ impl Grid {
                 } else {
                     None
                 };
-                let mut blank = if let Some(reusable) = reused {
-                    reusable
-                } else {
-                    evicted.unwrap_or_else(|| self.new_row())
-                };
-                if let Some(cells) = recycled_cells {
-                    blank.reuse_cells(cells, self.size.cols);
-                } else {
-                    blank.clear(crate::attrs::Attrs::default());
-                    blank.resize(self.size.cols, crate::Cell::new());
-                }
-                self.rows[index] = blank;
+                drop(reused);
+                drop(evicted);
+                self.rows[index] = crate::row::Row::new(row_cols);
             }
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
@@ -713,6 +705,7 @@ impl Grid {
         } else {
             for index in first_removed..=bottom {
                 let row = &mut self.rows[index];
+                row.materialize_cells();
                 row.resize(self.size.cols, crate::Cell::new());
                 row.clear(crate::attrs::Attrs::default());
             }
