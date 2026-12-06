@@ -281,6 +281,39 @@ pub fn parse_interval(value: &str) -> Result<Duration> {
     Ok(duration)
 }
 
+pub fn load_env_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read environment file {}", path.display()))?;
+    let mut env = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let parsed = parse_env(line).map_err(|error| {
+            eyre!(
+                "invalid environment line {} in {}: {error}",
+                index + 1,
+                path.display()
+            )
+        })?;
+        env.push(parsed);
+    }
+    Ok(env)
+}
+
+pub fn merge_env(
+    file_env: &[(String, String)],
+    cli_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut merged = std::collections::BTreeMap::new();
+    for (name, value) in file_env.iter().chain(cli_env) {
+        merged.insert(name.clone(), value.clone());
+    }
+    merged.into_iter().collect()
+}
+
 pub fn parse_env(value: &str) -> Result<(String, String)> {
     let Some((name, text)) = value.split_once('=') else {
         bail!("automation environment variables use NAME=value");

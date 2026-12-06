@@ -280,6 +280,11 @@ enum AutomationCommand {
         dry_run: bool,
         #[arg(long = "env", help = "Set a step environment variable as NAME=value")]
         env: Vec<String>,
+        #[arg(
+            long = "env-file",
+            help = "Read step environment variables from a KEY=VALUE file"
+        )]
+        env_file: Vec<PathBuf>,
         #[arg(long, help = "Start running at a named step")]
         start_at: Option<String>,
         #[arg(long, help = "Stop after a named step")]
@@ -402,6 +407,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     var,
                     dry_run,
                     env,
+                    env_file,
                     start_at,
                     until,
                     report,
@@ -411,10 +417,15 @@ async fn run_cli(args: Args) -> Result<()> {
                         .iter()
                         .map(|value| automation::parse_variable(value))
                         .collect::<Result<Vec<_>>>()?;
-                    let env = env
+                    let cli_env = env
                         .iter()
                         .map(|value| automation::parse_env(value))
                         .collect::<Result<Vec<_>>>()?;
+                    let mut file_env = Vec::new();
+                    for path in &env_file {
+                        file_env.extend(automation::load_env_file(path)?);
+                    }
+                    let env = automation::merge_env(&file_env, &cli_env);
                     let step_range = automation::StepRange {
                         start_at: start_at.as_deref(),
                         until: until.as_deref(),

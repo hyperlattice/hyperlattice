@@ -730,6 +730,64 @@ command = "printf manual > manual-output.txt"
 }
 
 #[test]
+fn run_loads_environment_variables_from_env_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("workflow.env");
+    std::fs::write(
+        &env_file,
+        "# comment\nTOKEN_VALUE=from-file\nexport SECOND_VALUE=exported\n\n",
+    )
+    .unwrap();
+    let spec = dir.path().join("env-file.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "env-file"
+[[step]]
+name = "write"
+command = "printf %s \"$TOKEN_VALUE:$SECOND_VALUE\" > env-output.txt"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--env-file",
+            env_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("env-output.txt")).unwrap(),
+        "from-file:exported"
+    );
+
+    std::fs::write(&env_file, "not an assignment\n").unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--env-file",
+            env_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.status.code(), Some(1));
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("invalid environment line 1")
+    );
+}
+
+#[test]
 fn reports_lists_stored_runs_newest_first() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("quick.toml");
