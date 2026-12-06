@@ -286,7 +286,11 @@ enum AutomationCommand {
         until: Option<String>,
     },
     #[command(about = "Validate an automation file or installed automation name")]
-    Validate { automation: String },
+    Validate {
+        automation: String,
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+    },
     #[command(about = "List installed automations")]
     List {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -442,13 +446,31 @@ async fn run_cli(args: Args) -> Result<()> {
                     .await?;
                     std::process::exit(code);
                 }
-                AutomationCommand::Validate { automation: name } => {
+                AutomationCommand::Validate {
+                    automation: name,
+                    json,
+                } => {
                     let path = automation::automation_path(&paths.config, &name)?;
                     let spec = automation::load(&path)?;
-                    println!(
-                        "valid\t{}",
-                        spec.name.unwrap_or_else(|| path.display().to_string())
-                    );
+                    let name = spec
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| path.display().to_string());
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "type": "automation_validated",
+                                "valid": true,
+                                "name": name,
+                                "path": path,
+                                "steps": spec.steps.len(),
+                                "scheduled": spec.every.is_some(),
+                            }))?
+                        );
+                    } else {
+                        println!("valid\t{name}");
+                    }
                     return Ok(());
                 }
                 AutomationCommand::List { json } => {

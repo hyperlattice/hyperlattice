@@ -44,6 +44,15 @@ fn init_validate_and_list_manage_installed_automations() {
             .contains("valid")
     );
 
+    let validate_json = automation(dir.path(), &["validate", "release", "--json"]);
+    assert_eq!(validate_json.status.code(), Some(0));
+    let row: Value = serde_json::from_slice(&validate_json.stdout).unwrap();
+    assert_eq!(row["type"], "automation_validated");
+    assert_eq!(row["valid"], true);
+    assert_eq!(row["name"], "Example automation");
+    assert_eq!(row["steps"], 2);
+    assert_eq!(row["scheduled"], false);
+
     let list = automation(dir.path(), &["list", "--json"]);
     assert_eq!(list.status.code(), Some(0));
     let rows = json_lines(&list);
