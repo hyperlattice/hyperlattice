@@ -326,3 +326,53 @@ async fn osc7_cwd_is_reported_and_can_be_inherited() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn ambiguous_cwd_inheritance_anchor_is_rejected() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("cwd-ambiguous".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    for _ in 0..2 {
+        let mut spawn = shell_spawn();
+        spawn.label = Some("duplicate".into());
+        client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: None,
+                anchor: None,
+                direction: None,
+                ratio: 50,
+                new_window: true,
+                focus: false,
+                spawn,
+            })
+            .await
+            .unwrap();
+    }
+    let mut spawn = shell_spawn();
+    spawn.inherit_cwd = true;
+    let error = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: Some("duplicate".into()),
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: false,
+            spawn,
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("ambiguous"), "{error}");
+}

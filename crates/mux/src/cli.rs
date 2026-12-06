@@ -844,6 +844,18 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
     Ok(())
 }
 
+fn terminal_safe(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            out.push_str(&format!("\\x{:02x}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<()> {
     match command {
         PaneCommand::Ls { session, json } => {
@@ -897,7 +909,10 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                 println!("size: {}x{}", pane.cols, pane.rows);
                 println!("output-bytes: {}", pane.output_bytes);
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
-                println!("cwd: {}", pane.cwd.unwrap_or_else(|| "-".into()));
+                println!(
+                    "cwd: {}",
+                    terminal_safe(&pane.cwd.unwrap_or_else(|| "-".into()))
+                );
                 println!("command: {}", pane.command.join(" "));
             }
         }

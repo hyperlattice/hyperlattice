@@ -233,7 +233,7 @@ fn osc7_working_directory(uri: &[u8]) -> Option<String> {
         }
     }
     let path = String::from_utf8(decoded).ok()?;
-    if path.bytes().any(|byte| byte < 0x20 || byte == 0x7f) || path.starts_with("//") {
+    if path.contains('\0') || (cfg!(windows) && path.starts_with("//")) {
         return None;
     }
     if cfg!(windows) {
@@ -1178,27 +1178,47 @@ fn creation_cwd(
     session_id: &SessionId,
     window_target: Option<&str>,
     anchor_target: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let inner = state.inner.read().unwrap();
-    let session = inner.sessions.get(session_id)?;
+    let Some(session) = inner.sessions.get(session_id) else {
+        return Ok(None);
+    };
     let anchor = if let Some(target) = anchor_target {
-        inner
+        let exact = inner
             .panes
             .values()
-            .find(|pane| {
-                pane.session == *session_id
-                    && (pane.id.as_str() == target
-                        || pane.label.read().unwrap().as_deref() == Some(target)
-                        || matches_id(pane.id.as_str(), target))
-            })?
-            .id
-            .clone()
+            .find(|pane| pane.session == *session_id && pane.id.as_str() == target);
+        if let Some(pane) = exact {
+            pane.id.clone()
+        } else {
+            let matches: Vec<_> = inner
+                .panes
+                .values()
+                .filter(|pane| {
+                    pane.session == *session_id
+                        && (pane.label.read().unwrap().as_deref() == Some(target)
+                            || matches_id(pane.id.as_str(), target))
+                })
+                .collect();
+            match matches.len() {
+                0 => return Ok(None),
+                1 => matches[0].id.clone(),
+                _ => bail!("cwd inheritance anchor is ambiguous: {target}"),
+            }
+        }
     } else {
-        let window_index = resolve_window_in(session, window_target).ok()?;
-        session.windows.get(window_index)?.focused.clone()
+        let window_index = resolve_window_in(session, window_target)?;
+        session
+            .windows
+            .get(window_index)
+            .ok_or_else(|| eyre!("window not found"))?
+            .focused
+            .clone()
     };
-    let pane = inner.panes.get(&anchor)?;
-    pane.core.lock().unwrap().cwd.clone()
+    let Some(pane) = inner.panes.get(&anchor) else {
+        return Ok(None);
+    };
+    Ok(pane.core.lock().unwrap().cwd.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1224,7 +1244,7 @@ fn create_pane(
             &session_id,
             window_target.as_deref(),
             anchor_target.as_deref(),
-        );
+        )?;
     }
     let pane = spawn_process(state, &session_id, &spawn, DEFAULT_ROWS, DEFAULT_COLS)?;
     let pane_id = pane.id.clone();
@@ -2043,6 +2063,14 @@ mod tests {
         );
         assert_eq!(osc7_working_directory(b"file://%ff/tmp"), None);
         assert_eq!(osc7_working_directory(b"https://localhost/tmp"), None);
+        assert_eq!(
+            osc7_working_directory(b"file://localhost/tmp/tab%09path"),
+            Some("/tmp/tab\tpath".into())
+        );
+        assert_eq!(
+            osc7_working_directory(b"file://localhost//tmp"),
+            Some("//tmp".into())
+        );
     }
 
     #[test]
