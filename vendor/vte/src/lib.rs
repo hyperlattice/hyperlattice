@@ -602,6 +602,32 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     /// the escape character (`\x1b`). This allows more efficient parsing by
     /// using SIMD search with [`memchr`].
     #[inline]
+    /// Enter escape state, immediately consuming the first byte for common
+    /// string/control sequence introductions. These bytes do not trigger
+    /// performer callbacks, so consuming them here preserves parser behavior
+    /// while avoiding an extra state-machine round trip for every sequence.
+    #[inline(always)]
+    fn escape_start_len(&mut self, bytes: &[u8]) -> usize {
+        self.state = State::Escape;
+        self.reset_params();
+
+        if bytes.len() == 1 {
+            return 1;
+        }
+        match bytes[1] {
+            0x50 => self.state = State::DcsEntry,
+            0x58 | 0x5E | 0x5F => self.state = State::SosPmApcString,
+            0x5B => self.state = State::CsiEntry,
+            0x5D => {
+                self.osc_raw.clear();
+                self.osc_num_params = 0;
+                self.state = State::OscString;
+            },
+            _ => return 1,
+        }
+        2
+    }
+
     fn advance_ground<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
         // Find the next escape character.
         let num_bytes = bytes.len();
@@ -609,9 +635,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
         // If the next character is ESC, just process it and short-circuit.
         if plain_chars == 0 {
-            self.state = State::Escape;
-            self.reset_params();
-            return 1;
+            return self.escape_start_len(bytes);
         }
 
         match str::from_utf8(&bytes[..plain_chars]) {
@@ -621,9 +645,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
                 // If there's another character, it must be escape so process it directly.
                 if processed < num_bytes {
-                    self.state = State::Escape;
-                    self.reset_params();
-                    processed += 1;
+                    processed += self.escape_start_len(&bytes[processed..]);
                 }
 
                 processed
@@ -655,9 +677,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                         if plain_chars < num_bytes {
                             // Process bytes cut off by escape.
                             performer.print('�');
-                            self.state = State::Escape;
-                            self.reset_params();
-                            plain_chars + 1
+                            plain_chars + self.escape_start_len(&bytes[plain_chars..])
                         } else {
                             // Process bytes cut off by the buffer end.
                             let extra_bytes = num_bytes - valid_bytes;
