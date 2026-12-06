@@ -273,6 +273,7 @@ async fn large_input_writes_are_chunked_in_order() {
         interactive: false,
         env: Vec::new(),
         label: Some("large-input".into()),
+        scrollback: None,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
@@ -331,6 +332,7 @@ async fn input_larger_than_the_bounded_queue_is_rejected() {
         interactive: false,
         env: Vec::new(),
         label: Some("input-limit".into()),
+        scrollback: None,
     };
     let Response::CreatedSession(created) = client
         .request(Request::NewSession {
