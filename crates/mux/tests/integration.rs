@@ -280,3 +280,67 @@ async fn zoomed_out_panes_have_empty_snapshot_rows() {
         );
     }
 }
+
+#[tokio::test]
+async fn multiple_attached_clients_receive_snapshots() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("shared-snapshot".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first_client = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let second_client = MuxClient::connect_root(_temp.path(), false).await.unwrap();
+    let mut first = first_client.snapshots();
+    let mut second = second_client.snapshots();
+    for attach in [&first_client, &second_client] {
+        attach
+            .request(Request::Attach {
+                session: session.clone(),
+                rows: 24,
+                cols: 80,
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::Input {
+            pane: created.pane_ids[0].to_string(),
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo shared-snapshot-ok\n",
+            ),
+        })
+        .await
+        .unwrap();
+    for receiver in [&mut first, &mut second] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if receiver.changed().await.is_err() {
+                panic!("snapshot stream closed");
+            }
+            let payload = receiver.borrow_and_update().clone().unwrap();
+            let snapshot = hl_mux::render::decode_snapshot(&payload).unwrap();
+            if snapshot
+                .panes
+                .iter()
+                .flat_map(|pane| pane.rows.iter())
+                .any(|row| {
+                    row.windows(b"shared-snapshot-ok".len())
+                        .any(|w| w == b"shared-snapshot-ok")
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "snapshot missing output");
+        }
+    }
+}
