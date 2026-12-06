@@ -999,6 +999,30 @@ fn clipboard_file_entries_round_trip_exact_binary_bytes() {
     assert_eq!(paste.status.code(), Some(0));
     assert_eq!(paste.stdout, bytes);
 
+    let restored = dir.path().join("restored.bin");
+    let output = clipboard(
+        dir.path(),
+        &["paste", "--output", restored.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(std::fs::read(&restored).unwrap(), bytes);
+    std::fs::write(&restored, b"keep").unwrap();
+    let exists = clipboard(
+        dir.path(),
+        &["paste", "--output", restored.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(exists.status.code(), Some(1));
+    assert_eq!(std::fs::read(&restored).unwrap(), b"keep");
+    let forced = clipboard(
+        dir.path(),
+        &["paste", "--output", restored.to_str().unwrap(), "--force"],
+        None,
+    );
+    assert_eq!(forced.status.code(), Some(0));
+    assert_eq!(std::fs::read(&restored).unwrap(), bytes);
+
     let list = clipboard(dir.path(), &["list"], None);
     let list_text = String::from_utf8(list.stdout).unwrap();
     assert!(list_text.contains("payload.bin"), "{list_text}");

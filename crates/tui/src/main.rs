@@ -302,6 +302,13 @@ enum ClipboardCommand {
         search: Option<String>,
         #[arg(long, help = "Also copy the entry to the system clipboard")]
         system: bool,
+        #[arg(
+            long,
+            help = "Write exact entry bytes to this file instead of standard output"
+        )]
+        output: Option<PathBuf>,
+        #[arg(long, requires = "output", help = "Replace an existing output file")]
+        force: bool,
     },
     #[command(about = "List shared clipboard history, newest first")]
     List {
@@ -2161,6 +2168,26 @@ fn sync_clipboard_once(
     Ok((sent, added, skipped))
 }
 
+fn write_clipboard_output(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("clipboard output path cannot be empty");
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| eyre!("could not write {}: {error}", path.display()))?;
+    use std::io::Write as _;
+    file.write_all(bytes)
+        .map_err(|error| eyre!("could not write {}: {error}", path.display()))?;
+    Ok(())
+}
+
 fn clipboard_file_label(path: &Path) -> String {
     let name = path
         .file_name()
@@ -2292,6 +2319,8 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
             index,
             search,
             system,
+            output,
+            force,
         } => {
             if index == Some(0) {
                 bail!("--index must be at least 1");
@@ -2313,11 +2342,16 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                     .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
             }?;
             if let Some(bytes) = clipboard::entry_data_bytes(entry)
-                .map_err(|error| eyre!("could not decode clipboard image: {error}"))?
+                .map_err(|error| eyre!("could not decode clipboard data: {error}"))?
             {
                 use std::io::Write as _;
-                stdout().lock().write_all(&bytes)?;
-                stdout().flush()?;
+                let data_bytes: &[u8] = &bytes;
+                if let Some(path) = &output {
+                    write_clipboard_output(path, data_bytes, force)?;
+                } else {
+                    stdout().lock().write_all(data_bytes)?;
+                    stdout().flush()?;
+                }
                 if system {
                     if entry.mime.as_deref() == Some("image/png") {
                         if let Err(error) = clipboard::copy_image(&bytes) {
@@ -2334,8 +2368,13 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                     }
                 }
             } else {
-                print!("{}", entry.text);
-                stdout().flush()?;
+                use std::io::Write as _;
+                if let Some(path) = &output {
+                    write_clipboard_output(path, entry.text.as_bytes(), force)?;
+                } else {
+                    print!("{}", entry.text);
+                    stdout().flush()?;
+                }
                 if system && let Err(error) = clipboard::copy_text(&entry.text) {
                     eprintln!("warning: system clipboard unavailable: {error}");
                 }
