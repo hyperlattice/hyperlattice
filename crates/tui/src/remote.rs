@@ -257,6 +257,9 @@ fn run_script_status_with_timeout(
     timeout_seconds: Option<u64>,
     script: &str,
 ) -> Result<i32> {
+    if script.len() > 32 * 1024 {
+        bail!("remote environment script exceeds 32 KiB");
+    }
     #[cfg(unix)]
     if timeout_seconds.is_some() {
         use std::os::unix::process::CommandExt as _;
@@ -600,9 +603,6 @@ fn compatible_platform(system: &str, arch: &str) -> bool {
 }
 
 pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
-    if !local_tool(RSYNC, "--version") {
-        bail!("bootstrap needs rsync installed locally");
-    }
     let executable = std::env::current_exe()?.canonicalize()?;
     if !executable.is_file() {
         bail!("the current Hyperlattice executable is not available");
@@ -623,10 +623,11 @@ pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
         if code != 0 {
             return Ok(code);
         }
-        let mut copy = rsync_command(remote);
-        copy.arg(&executable)
-            .arg(format!("{}:.local/bin/hyperlattice", remote.destination()));
-        let code = run_status(&mut copy, "rsync")?;
+        let input = std::fs::File::open(&executable)?;
+        let mut copy = ssh_command_with_options(remote, &["-T"]);
+        copy.arg(format!("cat > {target}"));
+        copy.stdin(std::process::Stdio::from(input));
+        let code = run_status(&mut copy, "ssh")?;
         if code != 0 {
             return Ok(code);
         }
@@ -826,7 +827,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
         .join(" ");
     let remote_command = format!("cd {} && {joined}", remote_path(&remote.path));
     let script = environment_script(remote, options.env, &joined)?;
-    let mut command = ssh_command(remote);
+    let mut command = ssh_command_with_options(remote, &["-T"]);
     let code = if let Some(script) = script {
         command.arg("sh -s");
         run_script_status_with_timeout(&mut command, "ssh", options.timeout_seconds, &script)?
@@ -892,7 +893,7 @@ pub fn agent(
     let joined = parts.join(" ");
     let remote_command = format!("cd {} && {joined}", remote_path(&remote.path));
     let script = environment_script(remote, options.env, &joined)?;
-    let mut command = ssh_command(remote);
+    let mut command = ssh_command_with_options(remote, &["-T"]);
     let code = if let Some(script) = script {
         command.arg("sh -s");
         run_script_status_with_timeout(&mut command, "ssh", options.timeout_seconds, &script)?
