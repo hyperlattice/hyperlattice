@@ -269,6 +269,12 @@ enum ClipboardCommand {
     #[command(about = "Copy text or standard input into shared clipboard history")]
     Copy {
         text: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "text",
+            help = "Copy a PNG image into clipboard history"
+        )]
+        image: Option<PathBuf>,
         #[arg(long, help = "Record history without writing the system clipboard")]
         no_system: bool,
         #[arg(
@@ -2153,9 +2159,34 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
     match command {
         ClipboardCommand::Copy {
             text,
+            image,
             no_system,
             no_history,
         } => {
+            if let Some(path) = image {
+                let bytes = std::fs::read(&path)
+                    .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
+                clipboard::decode_png(&bytes).map_err(|error| {
+                    eyre!("{} is not a supported PNG image: {error}", path.display())
+                })?;
+                let entry = if no_history {
+                    None
+                } else {
+                    clipboard::record_image(&data, &bytes, "image/png")
+                        .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+                };
+                if !no_system && let Err(error) = clipboard::copy_image(&bytes) {
+                    eprintln!("warning: system clipboard unavailable: {error}");
+                }
+                if no_history {
+                    println!("Copied image to the system clipboard without recording history.");
+                } else if entry.is_some() {
+                    println!("Copied image to shared clipboard history.");
+                } else {
+                    println!("Copied image to the system clipboard.");
+                }
+                return Ok(());
+            }
             let text = match text {
                 Some(text) => text,
                 None => {
@@ -2208,10 +2239,21 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                     .get(index - 1)
                     .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
             }?;
-            print!("{}", entry.text);
-            stdout().flush()?;
-            if system && let Err(error) = clipboard::copy_text(&entry.text) {
-                eprintln!("warning: system clipboard unavailable: {error}");
+            if let Some(bytes) = clipboard::entry_image_bytes(entry)
+                .map_err(|error| eyre!("could not decode clipboard image: {error}"))?
+            {
+                use std::io::Write as _;
+                stdout().lock().write_all(&bytes)?;
+                stdout().flush()?;
+                if system && let Err(error) = clipboard::copy_image(&bytes) {
+                    eprintln!("warning: system clipboard unavailable: {error}");
+                }
+            } else {
+                print!("{}", entry.text);
+                stdout().flush()?;
+                if system && let Err(error) = clipboard::copy_text(&entry.text) {
+                    eprintln!("warning: system clipboard unavailable: {error}");
+                }
             }
         }
         ClipboardCommand::List {

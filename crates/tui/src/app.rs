@@ -4196,12 +4196,16 @@ mod tests {
                 created_at: Utc::now(),
                 ingested_at: None,
                 text: "older clipboard text".into(),
+                mime: None,
+                data: None,
             },
             ClipboardEntry {
                 id: "new".into(),
                 created_at: Utc::now(),
                 ingested_at: None,
                 text: "newest clipboard text".into(),
+                mime: None,
+                data: None,
             },
         ];
         update(&mut state, Action::ClipboardHistoryLoaded(entries));

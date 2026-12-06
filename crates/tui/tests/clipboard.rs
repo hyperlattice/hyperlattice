@@ -926,3 +926,53 @@ fn clipboard_sync_exchanges_incremental_history() {
     let invalid = run(&["sync", "example.com", "--watch", "--interval", "0"]);
     assert_eq!(invalid.status.code(), Some(1));
 }
+
+#[test]
+fn clipboard_image_entries_round_trip_as_png_bytes() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("pixel.png");
+    std::fs::write(&image, &png).unwrap();
+    let copy = clipboard(
+        dir.path(),
+        &["copy", "--image", image.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        copy.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+    let paste = clipboard(dir.path(), &["paste"], None);
+    assert_eq!(paste.status.code(), Some(0));
+    assert_eq!(paste.stdout, png);
+
+    let list = clipboard(dir.path(), &["list"], None);
+    let list_text = String::from_utf8(list.stdout).unwrap();
+    assert!(list_text.contains("image/png"), "{list_text}");
+    let export = clipboard(dir.path(), &["export", "-"], None);
+    let row: Value = serde_json::from_slice(&export.stdout).unwrap();
+    assert_eq!(row["mime"], "image/png");
+    assert!(row["data"].as_str().unwrap().len() > 20, "{row}");
+
+    let duplicate = clipboard(
+        dir.path(),
+        &["copy", "--image", image.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(duplicate.status.code(), Some(0));
+    let list = clipboard(dir.path(), &["list", "--json"], None);
+    assert_eq!(String::from_utf8(list.stdout).unwrap().lines().count(), 1);
+
+    std::fs::write(&image, b"not a png").unwrap();
+    let invalid = clipboard(
+        dir.path(),
+        &["copy", "--image", image.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(invalid.status.code(), Some(1));
+}
