@@ -1125,3 +1125,32 @@ fn prune_reports_removes_old_files_and_supports_dry_run() {
     assert!(!reports.join("old-two.json").exists());
     assert!(!reports.join("old-three.json").exists());
 }
+
+#[test]
+fn retry_delay_waits_between_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("retry-delay.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "retry-delay"
+[[step]]
+name = "flaky"
+command = "test -f once || (touch once; exit 1)"
+retries = 1
+retry_delay = 1
+"##,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(0));
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    let events = json_lines(&run);
+    let step = events
+        .iter()
+        .find(|event| event["type"] == "step_finished")
+        .unwrap();
+    assert_eq!(step["step"]["status"], "success");
+    assert_eq!(step["step"]["attempts"], 2);
+}

@@ -36,6 +36,7 @@ pub struct StepDefaults {
     pub permission: Option<String>,
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
+    pub retry_delay: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -54,6 +55,7 @@ pub struct Step {
     pub permission: Option<String>,
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
+    pub retry_delay: Option<u64>,
     pub env: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -232,6 +234,13 @@ pub fn validate(automation: &Automation) -> Result<()> {
     if let Some(permission) = &automation.defaults.permission {
         validate_permission(permission)?;
     }
+    if automation
+        .defaults
+        .retry_delay
+        .is_some_and(|delay| delay > 300)
+    {
+        bail!("default retry_delay must be at most 300 seconds");
+    }
     let mut names = HashSet::new();
     for step in &automation.steps {
         if step.name.trim().is_empty() {
@@ -283,6 +292,9 @@ pub fn validate(automation: &Automation) -> Result<()> {
         }
         if step.retries.is_some_and(|retries| retries > 10) {
             bail!("step {} retries must be at most 10", step.name);
+        }
+        if step.retry_delay.is_some_and(|delay| delay > 300) {
+            bail!("step {} retry_delay must be at most 300 seconds", step.name);
         }
     }
     Ok(())
@@ -568,6 +580,7 @@ fn merged<'a>(step: &'a Step, defaults: &'a StepDefaults) -> MergedStep<'a> {
         permission: step.permission.as_ref().or(defaults.permission.as_ref()),
         timeout: step.timeout.or(defaults.timeout),
         retries: step.retries.or(defaults.retries),
+        retry_delay: step.retry_delay.or(defaults.retry_delay),
     }
 }
 
@@ -579,6 +592,7 @@ struct MergedStep<'a> {
     permission: Option<&'a String>,
     timeout: Option<u64>,
     retries: Option<u32>,
+    retry_delay: Option<u64>,
 }
 
 fn step_cwd(step: &Step, merged: &MergedStep, base: &Path) -> Result<PathBuf> {
@@ -812,11 +826,16 @@ async fn execute_step(
     env: &[(String, String)],
     variables: &[(String, String)],
 ) -> StepResult {
-    let retries = merged(step, defaults).retries.unwrap_or(0).min(10);
+    let merged = merged(step, defaults);
+    let retries = merged.retries.unwrap_or(0).min(10);
+    let retry_delay = merged.retry_delay.unwrap_or(0).min(300);
     let mut result = execute_step_once(runner, step, base, defaults, env, variables).await;
     let mut attempts = 1;
     while result.status == StepStatus::Failed && attempts <= retries {
         attempts += 1;
+        if retry_delay > 0 {
+            tokio::time::sleep(Duration::from_secs(retry_delay)).await;
+        }
         let next = execute_step_once(runner, step, base, defaults, env, variables).await;
         result.status = next.status;
         result.exit_code = next.exit_code;
