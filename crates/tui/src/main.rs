@@ -2,17 +2,18 @@ use chrono::{DateTime, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
 use hl_core::{
-    AccountId, EngineCommand, EngineEvent, LoginMethod, ProviderId, SessionId, SessionMeta,
-    UsageState,
+    AccountId, EngineCommand, EngineEvent, LoginMethod, McpState, ProviderId, SessionId,
+    SessionMeta, UsageState,
 };
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
+use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
-use hyperlattice::{export, runtime};
+use hyperlattice::{export, runtime, watch};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read, Write, stdin, stdout};
@@ -20,6 +21,18 @@ use std::path::{Path, PathBuf};
 use tokio::time::{Duration, Instant, timeout};
 
 const API_KEY_ENV: &str = "HYPERLATTICE_API_KEY";
+
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            if character.is_control() {
+                character.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![character]
+            }
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EngineKind {
@@ -88,6 +101,11 @@ enum CliCommand {
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
     },
+    #[command(about = "Manage shared clipboard history", visible_alias = "clip")]
+    Clipboard {
+        #[command(subcommand)]
+        command: ClipboardCommand,
+    },
     #[command(about = "Export machine-independent settings without credentials")]
     ExportSettings {
         output: Option<PathBuf>,
@@ -116,6 +134,14 @@ enum CliCommand {
         #[arg(long)]
         folder: Option<PathBuf>,
     },
+    #[command(
+        about = "Open an imported session directly in the interactive UI",
+        visible_alias = "resume"
+    )]
+    Open {
+        #[arg(help = "Session id, unique title, or @last for the most recently updated session")]
+        session: String,
+    },
     #[command(about = "List imported agent sessions")]
     Sessions {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -128,6 +154,8 @@ enum CliCommand {
         project: Option<String>,
         #[arg(long, help = "Search transcript contents")]
         search: Option<String>,
+        #[arg(long, help = "Include transcript snippets in search results")]
+        snippets: bool,
         #[arg(
             long,
             default_value_t = 8,
@@ -141,6 +169,15 @@ enum CliCommand {
         since: Option<String>,
         #[arg(long, help = "Maximum number of sessions to print")]
         limit: Option<usize>,
+    },
+    #[command(about = "Summarize session activity across accounts and projects")]
+    Stats {
+        #[arg(long, help = "Print machine-readable JSON")]
+        json: bool,
+        #[arg(long, help = "Only include sessions for an account or provider")]
+        account: Option<String>,
+        #[arg(long, help = "Only include sessions for a project name, id, or folder")]
+        project: Option<String>,
     },
     #[command(about = "Check this machine, install steps, and connect a first account")]
     Setup {
@@ -176,6 +213,13 @@ enum CliCommand {
         account: Option<String>,
         #[arg(long, help = "Include tokens spent in the last 5 hours and 7 days")]
         spend: bool,
+    },
+    #[command(about = "Print MCP server status without the UI")]
+    Mcp {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Only print MCP status for an account or provider")]
+        account: Option<String>,
     },
     #[command(about = "Export an imported session transcript")]
     Export {
@@ -218,11 +262,58 @@ enum CliCommand {
         #[arg(long, help = "Maximum number of sessions to export")]
         limit: Option<usize>,
     },
+    #[command(about = "Run a prompt whenever files change")]
+    Watch {
+        path: PathBuf,
+        prompt: String,
+        #[arg(
+            long,
+            default_value_t = 500,
+            help = "Quiet time before running, in milliseconds"
+        )]
+        debounce_ms: u64,
+        #[arg(long, help = "Exit after the first prompt run")]
+        once: bool,
+        #[arg(
+            long,
+            help = "Include .git, target, node_modules, and other generated directories"
+        )]
+        include_generated: bool,
+        #[arg(
+            long = "ignore",
+            help = "Ignore changes matching this glob, relative to the watched path"
+        )]
+        ignore: Vec<String>,
+        #[arg(long, help = "Continue an existing session for every triggered prompt")]
+        session: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, value_enum, default_value_t = ExecPermission::Auto)]
+        permission: ExecPermission,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long, help = "Print newline-delimited JSON events")]
+        json: bool,
+    },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
         prompt: String,
-        #[arg(long, help = "Continue an existing session instead of creating one")]
-        session: Option<String>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Append,
+            help = "Continue an existing session instead of creating one; repeat to fan out across sessions"
+        )]
+        session: Vec<String>,
+        #[arg(
+            long,
+            default_value_t = 1,
+            help = "Run repeated --session targets concurrently, up to N at a time"
+        )]
+        jobs: usize,
         #[arg(
             long,
             conflicts_with = "session",
@@ -256,6 +347,28 @@ enum CliCommand {
         #[arg(long, help = "Attach a file to the prompt")]
         file: Vec<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClipboardCommand {
+    #[command(about = "Copy text or standard input into shared clipboard history")]
+    Copy { text: Option<String> },
+    #[command(about = "Print an entry from shared clipboard history")]
+    Paste {
+        #[arg(long, default_value_t = 1, help = "1-based entry number, newest first")]
+        index: usize,
+        #[arg(long, help = "Also copy the entry to the system clipboard")]
+        system: bool,
+    },
+    #[command(about = "List shared clipboard history, newest first")]
+    List {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Maximum number of entries to print")]
+        limit: Option<usize>,
+    },
+    #[command(about = "Clear shared clipboard history")]
+    Clear,
 }
 
 fn main() -> Result<()> {
@@ -300,6 +413,10 @@ async fn run_cli(args: Args) -> Result<()> {
         && std::env::var_os("HYPERLATTICE_DATA_DIR").is_none()
         && std::env::var_os("HYPERLATTICE_HOME").is_none();
     let live_engine = matches!(args.engine, EngineKind::Live);
+    let requested_session = match &args.command {
+        Some(CliCommand::Open { session }) => Some(session.clone()),
+        _ => None,
+    };
     match args.command {
         Some(CliCommand::Mux { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
@@ -321,6 +438,10 @@ async fn run_cli(args: Args) -> Result<()> {
                 )?;
             }
             return Ok(());
+        }
+        Some(CliCommand::Clipboard { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return run_clipboard(paths.data, command);
         }
         Some(CliCommand::ExportSettings { output, force }) => {
             let output = output.unwrap_or_else(|| PathBuf::from("hyperlattice-settings.json"));
@@ -360,6 +481,7 @@ async fn run_cli(args: Args) -> Result<()> {
             account,
             project,
             search,
+            snippets,
             jobs,
             since,
             limit,
@@ -431,9 +553,11 @@ async fn run_cli(args: Args) -> Result<()> {
             let project_matches = |project: &hl_core::Project, wanted: &str| {
                 project.id.to_string().eq_ignore_ascii_case(wanted)
                     || project.name.eq_ignore_ascii_case(wanted)
-                    || wanted_project_path
-                        .as_ref()
-                        .is_some_and(|path| project.root == *path)
+                    || wanted_project_path.as_ref().is_some_and(|path| {
+                        std::fs::canonicalize(&project.root)
+                            .unwrap_or_else(|_| project.root.clone())
+                            == *path
+                    })
             };
             if let Some(wanted) = &wanted_project
                 && !snapshot
@@ -481,11 +605,15 @@ async fn run_cli(args: Args) -> Result<()> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
-                .map(str::to_ascii_lowercase);
+                .map(str::to_lowercase);
             if search.is_none() && search_arg_empty {
                 bail!("--search cannot be empty");
             }
+            if snippets && search.is_none() {
+                bail!("--snippets requires --search");
+            }
             let mut match_counts = std::collections::HashMap::new();
+            let mut search_hits = std::collections::HashMap::new();
             if let Some(query) = search {
                 if !(1..=32).contains(&jobs) {
                     bail!("--jobs must be between 1 and 32");
@@ -520,21 +648,54 @@ async fn run_cli(args: Args) -> Result<()> {
                     write_session_search_cache(&paths.data, &cache_key, &match_counts);
                 }
                 sessions.retain(|session| match_counts.contains_key(&session.id));
+                if snippets && !sessions.is_empty() {
+                    let mut pending: std::collections::HashSet<_> =
+                        sessions.iter().map(|session| session.id).collect();
+                    engine.commands.send(EngineCommand::LoadHistoryBatch {
+                        sessions: pending.iter().copied().collect(),
+                        tool_content: true,
+                    })?;
+                    while !pending.is_empty() {
+                        match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                            Ok(Some(EngineEvent::History { session, events })) => {
+                                pending.remove(&session);
+                                let title_match = sessions
+                                    .iter()
+                                    .find(|meta| meta.id == session)
+                                    .is_some_and(|meta| meta.title.to_lowercase().contains(&query));
+                                let snippet = transcript_snippet(&events, &query);
+                                search_hits.insert(session, (title_match, snippet));
+                            }
+                            Ok(Some(EngineEvent::HistoryError { session, error }))
+                                if pending.contains(&session) =>
+                            {
+                                bail!("failed to load history for {session}: {error}");
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => bail!("engine stopped while loading search snippets"),
+                            Err(_) => bail!("loading search snippets timed out"),
+                        }
+                    }
+                }
             }
             if let Some(limit) = limit {
                 sessions.truncate(limit);
             }
             let _ = engine.commands.send(EngineCommand::Shutdown);
+            let accounts: std::collections::HashMap<_, _> = snapshot
+                .accounts
+                .iter()
+                .map(|account| (account.id, account))
+                .collect();
+            let projects: std::collections::HashMap<_, _> = snapshot
+                .projects
+                .iter()
+                .map(|project| (project.id, project))
+                .collect();
             for session in sessions {
-                let account = snapshot
-                    .accounts
-                    .iter()
-                    .find(|account| account.id == session.account);
+                let account = accounts.get(&session.account).copied();
                 if json {
-                    let project = snapshot
-                        .projects
-                        .iter()
-                        .find(|project| project.id == session.project);
+                    let project = projects.get(&session.project).copied();
                     let row = serde_json::json!({
                         "session": session.id,
                         "title": session.title,
@@ -550,17 +711,227 @@ async fn run_cli(args: Args) -> Result<()> {
                         "worktree": session.worktree,
                         "parent": session.parent,
                         "matches": match_counts.get(&session.id),
+                        "title_match": search_hits
+                            .get(&session.id)
+                            .is_some_and(|hit| hit.0),
+                        "snippet": search_hits
+                            .get(&session.id)
+                            .and_then(|hit| hit.1.clone()),
                     });
                     serde_json::to_writer(&mut out, &row)?;
                     out.write_all(b"\n")?;
                 } else {
-                    writeln!(
-                        out,
-                        "{}\t{}\t{}",
-                        session.id,
-                        account.map_or_else(|| "unknown".into(), |account| account.slug()),
-                        session.title
-                    )?;
+                    if snippets {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}\t{}",
+                            session.id,
+                            account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                            session.title,
+                            search_hits
+                                .get(&session.id)
+                                .and_then(|hit| hit.1.as_deref())
+                                .unwrap_or("")
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}",
+                            session.id,
+                            account.map_or_else(|| "unknown".into(), |account| account.slug()),
+                            session.title
+                        )?;
+                    }
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        Some(CliCommand::Stats {
+            json,
+            account,
+            project,
+        }) => {
+            for (flag, value) in [("--account", &account), ("--project", &project)] {
+                if value
+                    .as_deref()
+                    .is_some_and(|value| value.trim().is_empty())
+                {
+                    bail!("{flag} cannot be empty");
+                }
+            }
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: true,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_lowercase);
+            let account_matches = |account: &hl_core::Account| {
+                wanted.as_ref().is_none_or(|wanted| {
+                    account.slug() == *wanted
+                        || account.display_name().eq_ignore_ascii_case(wanted)
+                        || account.provider.slug() == *wanted
+                })
+            };
+            if wanted.is_some() && !snapshot.accounts.iter().any(&account_matches) {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let wanted_project = project
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_owned);
+            let wanted_project_path = wanted_project
+                .as_deref()
+                .and_then(|requested| std::fs::canonicalize(requested).ok());
+            let project_matches = |project: &hl_core::Project, wanted: &str| {
+                project.id.to_string().eq_ignore_ascii_case(wanted)
+                    || project.name.eq_ignore_ascii_case(wanted)
+                    || wanted_project_path.as_ref().is_some_and(|path| {
+                        std::fs::canonicalize(&project.root)
+                            .unwrap_or_else(|_| project.root.clone())
+                            == *path
+                    })
+            };
+            if let Some(wanted) = &wanted_project
+                && !snapshot
+                    .projects
+                    .iter()
+                    .any(|project| project_matches(project, wanted))
+            {
+                bail!("no project matches {}", project.as_deref().unwrap());
+            }
+            let sessions: Vec<_> = snapshot
+                .sessions
+                .iter()
+                .filter(|session| {
+                    snapshot
+                        .accounts
+                        .iter()
+                        .find(|account| account.id == session.account)
+                        .is_some_and(&account_matches)
+                })
+                .filter(|session| {
+                    wanted_project.as_ref().is_none_or(|wanted| {
+                        snapshot
+                            .projects
+                            .iter()
+                            .find(|project| project.id == session.project)
+                            .is_some_and(|project| project_matches(project, wanted))
+                    })
+                })
+                .collect();
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let now = Utc::now();
+            let mut providers: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let mut projects: std::collections::BTreeMap<String, (String, usize)> =
+                std::collections::BTreeMap::new();
+            let mut project_ids = std::collections::BTreeSet::new();
+            let mut account_ids = std::collections::BTreeSet::new();
+            for session in &sessions {
+                project_ids.insert(session.project);
+                account_ids.insert(session.account);
+                let provider = snapshot
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == session.account)
+                    .map(|account| account.provider.slug().to_owned())
+                    .unwrap_or_else(|| "unknown".into());
+                *providers.entry(provider).or_default() += 1;
+                let project = snapshot
+                    .projects
+                    .iter()
+                    .find(|project| project.id == session.project)
+                    .map(|project| project.name.clone())
+                    .unwrap_or_else(|| session.project.to_string());
+                projects
+                    .entry(session.project.to_string())
+                    .or_insert_with(|| (project, 0))
+                    .1 += 1;
+            }
+            let latest = sessions.iter().map(|session| session.updated_at).max();
+            let last_24h = sessions
+                .iter()
+                .filter(|session| now - session.updated_at <= chrono::Duration::hours(24))
+                .count();
+            let last_7d = sessions
+                .iter()
+                .filter(|session| now - session.updated_at <= chrono::Duration::days(7))
+                .count();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            use std::io::Write;
+            if json {
+                serde_json::to_writer(
+                    &mut out,
+                    &serde_json::json!({
+                        "total": sessions.len(),
+                        "unarchived": sessions.iter().filter(|session| !session.archived).count(),
+                        "archived": sessions.iter().filter(|session| session.archived).count(),
+                        "accounts": account_ids.len(),
+                        "projects": project_ids.len(),
+                        "last_24h": last_24h,
+                        "last_7d": last_7d,
+                        "latest_updated_at": latest,
+                        "by_provider": providers,
+                        "by_project": projects
+                            .iter()
+                            .map(|(id, (name, count))| {
+                                serde_json::json!({"project": id, "name": name, "sessions": count})
+                            })
+                            .collect::<Vec<_>>(),
+                    }),
+                )?;
+                out.write_all(b"\n")?;
+            } else {
+                writeln!(
+                    out,
+                    "sessions\ttotal={}\tunarchived={}\tarchived={}\tworktrees={}\tforks={}",
+                    sessions.len(),
+                    sessions.iter().filter(|session| !session.archived).count(),
+                    sessions.iter().filter(|session| session.archived).count(),
+                    sessions.iter().filter(|session| session.worktree).count(),
+                    sessions
+                        .iter()
+                        .filter(|session| session.parent.is_some())
+                        .count()
+                )?;
+                writeln!(
+                    out,
+                    "activity\tlast_24h={last_24h}\tlast_7d={last_7d}\tlatest={}",
+                    latest
+                        .map(|time| time.to_rfc3339())
+                        .unwrap_or_else(|| "-".into())
+                )?;
+                writeln!(out, "accounts\t{}", account_ids.len())?;
+                writeln!(out, "projects\t{}", project_ids.len())?;
+                for (provider, count) in providers {
+                    writeln!(out, "provider\t{provider}\t{count}")?;
+                }
+                for (_, (project, count)) in projects {
+                    writeln!(out, "project\t{}\t{count}", terminal_safe(&project))?;
                 }
             }
             out.flush()?;
@@ -614,17 +985,15 @@ async fn run_cli(args: Args) -> Result<()> {
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             use std::io::Write;
+            let mut counts: std::collections::HashMap<hl_core::ProjectId, (usize, usize)> =
+                std::collections::HashMap::new();
+            for session in &snapshot.sessions {
+                let count = counts.entry(session.project).or_default();
+                count.0 += 1;
+                count.1 += usize::from(session.archived);
+            }
             for project in projects {
-                let sessions = snapshot
-                    .sessions
-                    .iter()
-                    .filter(|session| session.project == project.id)
-                    .count();
-                let archived = snapshot
-                    .sessions
-                    .iter()
-                    .filter(|session| session.project == project.id && session.archived)
-                    .count();
+                let (sessions, archived) = counts.get(&project.id).copied().unwrap_or_default();
                 if json {
                     let row = serde_json::json!({
                         "project": project.id,
@@ -744,6 +1113,135 @@ async fn run_cli(args: Args) -> Result<()> {
             out.flush()?;
             return Ok(());
         }
+        Some(CliCommand::Mcp { json, account }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: false,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_ascii_lowercase);
+            let account_matches = |account: &hl_core::Account| {
+                wanted.as_ref().is_none_or(|wanted| {
+                    account.slug() == *wanted
+                        || account.display_name().eq_ignore_ascii_case(wanted)
+                        || account.provider.slug() == *wanted
+                })
+            };
+            if wanted.is_some() && !snapshot.accounts.iter().any(&account_matches) {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let accounts: Vec<_> = snapshot
+                .accounts
+                .iter()
+                .filter(|account| account_matches(account))
+                .collect();
+            let mut pending: std::collections::HashSet<AccountId> =
+                accounts.iter().map(|account| account.id).collect();
+            let mut statuses = std::collections::HashMap::new();
+            engine
+                .commands
+                .send(EngineCommand::RefreshMcp { account: None })?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !pending.is_empty() {
+                let now = Instant::now();
+                if now >= deadline {
+                    bail!("MCP status timed out");
+                }
+                match timeout(deadline - now, engine.events.recv()).await {
+                    Ok(Some(EngineEvent::McpStatus { account, servers })) => {
+                        if pending.remove(&account) {
+                            statuses.insert(account, servers);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => bail!("engine stopped while checking MCP status"),
+                    Err(_) => bail!("MCP status timed out"),
+                }
+            }
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            use std::io::Write;
+            let state_text = |state: &McpState| match state {
+                McpState::Connected => "connected".into(),
+                McpState::Unverified => "unverified".into(),
+                McpState::Disconnected => "disconnected".into(),
+                McpState::NeedsAuth => "needs-auth".into(),
+                McpState::Error(error) => format!("error:{error}"),
+            };
+            for account in accounts {
+                let servers = statuses.get(&account.id).cloned().unwrap_or_default();
+                if json {
+                    let servers: Vec<_> = servers
+                        .iter()
+                        .map(|server| {
+                            serde_json::json!({
+                                "name": server.name,
+                                "transport": server.transport,
+                                "state": state_text(&server.state),
+                                "tools": server.tools,
+                            })
+                        })
+                        .collect();
+                    serde_json::to_writer(
+                        &mut out,
+                        &serde_json::json!({
+                            "account": account.slug(),
+                            "provider": account.provider.slug(),
+                            "display_name": account.display_name(),
+                            "servers": servers,
+                        }),
+                    )?;
+                    out.write_all(
+                        b"
+",
+                    )?;
+                } else if servers.is_empty() {
+                    writeln!(
+                        out,
+                        "{}	{}	-	-	no-servers	-",
+                        terminal_safe(&account.slug()),
+                        terminal_safe(account.provider.slug())
+                    )?;
+                } else {
+                    for server in servers {
+                        writeln!(
+                            out,
+                            "{}	{}	{}	{}	{}	{}",
+                            terminal_safe(&account.slug()),
+                            terminal_safe(account.provider.slug()),
+                            terminal_safe(&server.name),
+                            terminal_safe(&server.transport),
+                            terminal_safe(&state_text(&server.state)),
+                            terminal_safe(&server.tools.join(","))
+                        )?;
+                    }
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
         Some(CliCommand::Usage {
             json,
             account,
@@ -758,7 +1256,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     workspace,
                     scan_history: true,
                     startup_usage: true,
-                    startup_spend: include_spend,
+                    startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -810,6 +1308,12 @@ async fn run_cli(args: Args) -> Result<()> {
             let spend_deadline = Instant::now() + Duration::from_secs(10);
             let mut spend_complete = !collect_spend;
             let mut token_spend = std::collections::HashMap::new();
+            if collect_spend {
+                let target = (accounts.len() == 1).then_some(accounts[0].id);
+                engine
+                    .commands
+                    .send(EngineCommand::RefreshTokenSpend { account: target })?;
+            }
             loop {
                 let now = Instant::now();
                 let waiting_for_spend = !spend_complete && now < spend_deadline;
@@ -1080,12 +1584,11 @@ async fn run_cli(args: Args) -> Result<()> {
                 .par_iter()
                 .map(|meta| {
                     let key = export_cache_key(meta, format.name());
-                    let Some(content) = read_export_cache(&paths.data, &key) else {
+                    let path = output_dir.join(export::filename(&meta.title, meta.id, format));
+                    let Some(result) = copy_export_cache(&paths.data, &key, &path) else {
                         return (meta.clone(), None);
                     };
-                    let bytes = content.len();
-                    let path = output_dir.join(export::filename(&meta.title, meta.id, format));
-                    let result = std::fs::write(&path, content).map(|()| (path, bytes));
+                    let result = result.map(|bytes| (path, bytes as usize));
                     (meta.clone(), Some(result))
                 })
                 .collect();
@@ -1144,23 +1647,45 @@ async fn run_cli(args: Args) -> Result<()> {
                         rayon::spawn(move || {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let content = export::content_as_owned(
-                                        events,
-                                        &meta.title,
-                                        Some(&meta.cwd),
-                                        format,
-                                    );
                                     let key = export_cache_key(&meta, format.name());
-                                    write_export_cache(&data, &key, &content);
-                                    let bytes = content.len();
                                     let path = output_dir.join(export::filename(
                                         &meta.title,
                                         session,
                                         format,
                                     ));
-                                    std::fs::write(&path, content)
-                                        .map(|()| (path, bytes))
-                                        .map_err(|error| error.to_string())
+                                    if matches!(format, export::ExportFormat::Jsonl) {
+                                        let file = std::fs::File::create(&path)
+                                            .map_err(|error| error.to_string())?;
+                                        let mut writer = std::io::BufWriter::new(file);
+                                        export::write_jsonl_as_owned(
+                                            events,
+                                            &meta.title,
+                                            Some(&meta.cwd),
+                                            &mut writer,
+                                        )
+                                        .map_err(|error| error.to_string())?;
+                                        use std::io::Write;
+                                        writer.flush().map_err(|error| error.to_string())?;
+                                        drop(writer);
+                                        write_export_cache_file(&data, &key, &path);
+                                        let bytes = std::fs::metadata(&path)
+                                            .map_err(|error| error.to_string())?
+                                            .len()
+                                            as usize;
+                                        Ok((path, bytes))
+                                    } else {
+                                        let content = export::content_as_owned(
+                                            events,
+                                            &meta.title,
+                                            Some(&meta.cwd),
+                                            format,
+                                        );
+                                        write_export_cache(&data, &key, &content);
+                                        let bytes = content.len();
+                                        std::fs::write(&path, content)
+                                            .map(|()| (path, bytes))
+                                            .map_err(|error| error.to_string())
+                                    }
                                 }))
                                 .unwrap_or_else(|_| Err("export rendering panicked".into()));
                             let _ = rendered_tx.send((session, result));
@@ -1320,9 +1845,91 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             return Ok(());
         }
+        Some(CliCommand::Watch {
+            path,
+            prompt,
+            debounce_ms,
+            once,
+            include_generated,
+            ignore,
+            session,
+            account,
+            model,
+            effort,
+            permission,
+            timeout,
+            json,
+        }) => {
+            if prompt.trim().is_empty() {
+                bail!("the prompt is empty");
+            }
+            let session = session
+                .map(|value| {
+                    value
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {value}"))
+                })
+                .transpose()?;
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let cwd = std::env::current_dir()?.canonicalize()?;
+            let debounce = Duration::from_millis(debounce_ms);
+            let mut watcher = watch::FsWatcher::watch(&path, include_generated, &ignore)?;
+            loop {
+                let changed = watcher.wait_for_change(debounce).await?;
+                let prompt = watch::prompt_with_paths(&prompt, &changed);
+                let engine = match args.engine {
+                    EngineKind::Live => live::spawn(LiveOptions {
+                        data: paths.data.clone(),
+                        adopt: adopt_defaults,
+                        workspace: Some(cwd.clone()),
+                        scan_history: session.is_some(),
+                        startup_usage: false,
+                        startup_spend: false,
+                    }),
+                    EngineKind::Fake => fake::spawn(FakeOptions {
+                        fixture_root: Some(cwd.clone()),
+                        ..FakeOptions::default()
+                    }),
+                };
+                let result = headless::run(
+                    engine,
+                    headless::ExecOptions {
+                        cwd: cwd.clone(),
+                        prompt,
+                        attachments: Vec::new(),
+                        session,
+                        last: false,
+                        fork: None,
+                        worktree: false,
+                        branch: None,
+                        account: account.clone(),
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        permission,
+                        timeout_seconds: timeout,
+                        output_last_message: None,
+                        json,
+                        prefs_path: paths.prefs(),
+                    },
+                )
+                .await;
+                match result {
+                    Ok(code) if once => std::process::exit(code),
+                    Ok(code) if code != 0 => {
+                        eprintln!("watched prompt exited with status {code}; continuing to watch");
+                    }
+                    Ok(_) => {}
+                    Err(error) if once => return Err(error),
+                    Err(error) => {
+                        eprintln!("watched prompt failed: {error}; continuing to watch");
+                    }
+                }
+            }
+        }
         Some(CliCommand::Exec {
             prompt,
             session,
+            jobs,
             last,
             fork,
             worktree,
@@ -1353,15 +1960,27 @@ async fn run_cli(args: Args) -> Result<()> {
                         .parse::<SessionId>()
                         .map_err(|_| eyre!("invalid session id {value}"))
                 };
-                let session = session.map(parse_session).transpose()?;
+                let sessions = session
+                    .into_iter()
+                    .map(parse_session)
+                    .collect::<Result<Vec<_>, _>>()?;
                 let fork = fork.map(parse_session).transpose()?;
-                if (session.is_some() || last || fork.is_some()) && cwd.is_some() {
+                if jobs == 0 {
+                    bail!("--jobs must be at least 1");
+                }
+                if jobs > 1 && sessions.len() > 1 && !json {
+                    bail!("--jobs requires --json so concurrent events remain machine-readable");
+                }
+                if sessions.len() > 1 && output_last_message.is_some() {
+                    bail!("--output-last-message cannot be shared by multiple --session targets");
+                }
+                if (!sessions.is_empty() || last || fork.is_some()) && cwd.is_some() {
                     bail!("--cwd cannot be used with --session, --last, or --fork; the existing session keeps its working directory");
                 }
-                if fork.is_some() && (session.is_some() || last) {
+                if fork.is_some() && (!sessions.is_empty() || last) {
                     bail!("--fork cannot be used with --session or --last");
                 }
-                if worktree && (session.is_some() || last || fork.is_some()) {
+                if worktree && (!sessions.is_empty() || last || fork.is_some()) {
                     bail!("--worktree cannot be used with --session, --last, or --fork");
                 }
                 if branch.is_some() && !worktree {
@@ -1372,10 +1991,10 @@ async fn run_cli(args: Args) -> Result<()> {
                     bail!("{} is not a folder", cwd.display());
                 }
                 let attachments = headless::load_attachments(&image, &file)?;
-                Ok((paths, prompt, attachments, cwd, session, last, fork))
+                Ok((paths, prompt, attachments, cwd, sessions, last, fork))
             }
             .await;
-            let (paths, prompt, attachments, cwd, session, last, fork) = match prepared {
+            let (paths, prompt, attachments, cwd, sessions, last, fork) = match prepared {
                 Ok(prepared) => prepared,
                 Err(report) if json => {
                     let code = headless::emit_result(None, "", Some(&report.to_string()), None)?;
@@ -1383,12 +2002,13 @@ async fn run_cli(args: Args) -> Result<()> {
                 }
                 Err(report) => return Err(report),
             };
-            let engine = match args.engine {
+            let scan_history = !sessions.is_empty() || last || fork.is_some();
+            let spawn_engine = || match args.engine {
                 EngineKind::Live => live::spawn(LiveOptions {
                     data: paths.data.clone(),
                     adopt: adopt_defaults,
                     workspace: Some(cwd.clone()),
-                    scan_history: session.is_some() || last || fork.is_some(),
+                    scan_history,
                     startup_usage: false,
                     startup_spend: false,
                 }),
@@ -1397,31 +2017,69 @@ async fn run_cli(args: Args) -> Result<()> {
                     ..FakeOptions::default()
                 }),
             };
-            let code = headless::run(
-                engine,
-                headless::ExecOptions {
-                    cwd,
-                    prompt,
-                    attachments,
-                    session,
-                    last,
-                    fork,
-                    worktree,
-                    branch,
-                    account,
-                    model,
-                    effort,
-                    permission,
-                    timeout_seconds: timeout,
-                    output_last_message,
-                    json,
-                    prefs_path: paths.prefs(),
-                },
-            )
-            .await?;
-            std::process::exit(code);
+            let options_for = |session| headless::ExecOptions {
+                cwd: cwd.clone(),
+                prompt: prompt.clone(),
+                attachments: attachments.clone(),
+                session,
+                last,
+                fork,
+                worktree,
+                branch: branch.clone(),
+                account: account.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                permission,
+                timeout_seconds: timeout,
+                output_last_message: output_last_message.clone(),
+                json,
+                prefs_path: paths.prefs(),
+            };
+            if sessions.len() <= 1 {
+                let code =
+                    headless::run(spawn_engine(), options_for(sessions.first().copied())).await?;
+                std::process::exit(code);
+            }
+            let mut worst_code = 0;
+            if jobs == 1 {
+                for session in sessions {
+                    if !json {
+                        println!("==> {session} <==");
+                    }
+                    match headless::run(spawn_engine(), options_for(Some(session))).await {
+                        Ok(code) => worst_code = worst_code.max(code),
+                        Err(error) => {
+                            worst_code = worst_code.max(1);
+                            eprintln!("{session}: {error}");
+                        }
+                    }
+                }
+            } else {
+                let mut runs = Vec::new();
+                for chunk in sessions.chunks(jobs) {
+                    runs.extend(
+                        futures_util::future::join_all(chunk.iter().map(|session| async {
+                            (
+                                *session,
+                                headless::run(spawn_engine(), options_for(Some(*session))).await,
+                            )
+                        }))
+                        .await,
+                    );
+                }
+                for (session, result) in runs {
+                    match result {
+                        Ok(code) => worst_code = worst_code.max(code),
+                        Err(error) => {
+                            worst_code = worst_code.max(1);
+                            eprintln!("{session}: {error}");
+                        }
+                    }
+                }
+            }
+            std::process::exit(worst_code);
         }
-        None => {}
+        Some(CliCommand::Open { .. }) | None => {}
     }
     if !stdin().is_terminal() || !stdout().is_terminal() {
         bail!("Hyperlattice requires an interactive terminal. Run it directly from your shell.");
@@ -1478,13 +2136,76 @@ async fn run_cli(args: Args) -> Result<()> {
             false,
         ),
     };
-    runtime::run(engine, paths, live, launch).await
+    runtime::run(engine, paths, live, launch, requested_session).await
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct SessionSearchCache {
     version: u32,
     matches: std::collections::BTreeMap<String, usize>,
+}
+
+fn transcript_snippet(events: &[hl_core::AgentEvent], query: &str) -> Option<String> {
+    events
+        .iter()
+        .map(hl_core::event_search_text)
+        .find_map(|text| snippet_at(&text, query))
+}
+
+fn snippet_at(text: &str, query: &str) -> Option<String> {
+    let query = query.to_lowercase();
+    let mut folded = String::new();
+    let mut original_starts = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((original_start, ch)) = chars.next() {
+        original_starts.push((folded.len(), original_start));
+        if ch == 'Σ' && !chars.peek().is_some_and(|(_, next)| next.is_alphabetic()) {
+            folded.push('ς');
+        } else {
+            folded.extend(ch.to_lowercase());
+        }
+    }
+    let at = folded.find(&query)?;
+    let bytes = folded.as_bytes();
+    let line_start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |index| index + 1);
+    let end = at + query.len();
+    let line_end = memchr::memchr(b'\n', &bytes[end..]).map_or(folded.len(), |index| end + index);
+    let mut start = at.saturating_sub(48).max(line_start);
+    while !folded.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut stop = (end + 48).min(line_end);
+    while !folded.is_char_boundary(stop) {
+        stop += 1;
+    }
+    let original_start = original_starts
+        .iter()
+        .rev()
+        .find(|(folded_start, _)| *folded_start <= start)
+        .map_or(0, |(_, original_start)| *original_start);
+    let original_end = original_starts
+        .iter()
+        .find(|(folded_start, _)| *folded_start >= stop)
+        .map_or(text.len(), |(_, original_start)| *original_start);
+    let body: String = text[original_start..original_end]
+        .chars()
+        .map(|ch| {
+            if ch.is_whitespace() {
+                ' '
+            } else if ch.is_control() {
+                '\u{fffd}'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let body = body.trim();
+    Some(match (start > line_start, stop < line_end) {
+        (true, true) => format!("…{body}…"),
+        (true, false) => format!("…{body}"),
+        (false, true) => format!("{body}…"),
+        (false, false) => body.to_owned(),
+    })
 }
 
 fn session_search_cache_key(query: &str, sessions: &[&SessionMeta], engine: EngineKind) -> String {
@@ -1592,6 +2313,54 @@ fn export_cache_key(meta: &SessionMeta, format: &str) -> String {
 
 fn export_cache_path(data: &Path, key: &str) -> PathBuf {
     data.join("export-cache").join(key)
+}
+
+fn copy_export_cache(data: &Path, key: &str, output: &Path) -> Option<std::io::Result<u64>> {
+    let source = export_cache_path(data, key);
+    source.is_file().then(|| {
+        let mut input = std::fs::File::open(source)?;
+        let mut output_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(output)?;
+        std::io::copy(&mut input, &mut output_file)
+    })
+}
+
+fn export_source_directory_is_shared(source: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        source
+            .parent()
+            .and_then(|parent| std::fs::metadata(parent).ok())
+            .is_none_or(|metadata| metadata.permissions().mode() & 0o022 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = source;
+        false
+    }
+}
+
+fn write_export_cache_file(data: &Path, key: &str, source: &Path) {
+    if export_source_directory_is_shared(source) {
+        return;
+    }
+    let dir = data.join("export-cache");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(mut input) = std::fs::File::open(source) else {
+        return;
+    };
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) else {
+        return;
+    };
+    if std::io::copy(&mut input, file.as_file_mut()).is_ok() {
+        let _ = file.persist(export_cache_path(data, key));
+    }
 }
 
 fn read_export_cache(data: &Path, key: &str) -> Option<String> {
@@ -1944,6 +2713,114 @@ fn cli_api_key(argument: Option<String>) -> Result<String> {
     bail!("Run interactively to enter the key, or set {API_KEY_ENV} when using --method api-key")
 }
 
+fn clipboard_entries(data: &Path) -> Vec<ClipboardEntry> {
+    let mut entries = clipboard::load_history(&clipboard::history_path(data));
+    entries.reverse();
+    entries
+}
+
+fn clipboard_preview(text: &str) -> String {
+    let single_line = clipboard::single_line(text);
+    const MAX_PREVIEW_CHARS: usize = 72;
+    if single_line.chars().count() <= MAX_PREVIEW_CHARS {
+        return single_line;
+    }
+    let mut preview = single_line
+        .chars()
+        .take(MAX_PREVIEW_CHARS.saturating_sub(1))
+        .collect::<String>();
+    preview.push('…');
+    preview
+}
+
+fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
+    match command {
+        ClipboardCommand::Copy { text } => {
+            let text = match text {
+                Some(text) => text,
+                None => {
+                    let mut input = Vec::new();
+                    stdin()
+                        .take((clipboard::MAX_HISTORY_ENTRY_BYTES + 1) as u64)
+                        .read_to_end(&mut input)?;
+                    if input.len() > clipboard::MAX_HISTORY_ENTRY_BYTES {
+                        bail!(
+                            "clipboard text exceeds {} bytes",
+                            clipboard::MAX_HISTORY_ENTRY_BYTES
+                        );
+                    }
+                    String::from_utf8(input)?
+                }
+            };
+            if text.is_empty() {
+                bail!("clipboard text cannot be empty");
+            }
+            let entry = clipboard::record_text(&data, &text)
+                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+            if let Err(error) = clipboard::copy_text(&text) {
+                eprintln!("warning: system clipboard unavailable: {error}");
+            }
+            if entry.is_some() {
+                println!("Copied to shared clipboard history.");
+            } else {
+                println!("Copied to the system clipboard.");
+            }
+        }
+        ClipboardCommand::Paste { index, system } => {
+            if index == 0 {
+                bail!("--index must be at least 1");
+            }
+            let entries = clipboard_entries(&data);
+            let entry = entries
+                .get(index - 1)
+                .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))?;
+            print!("{}", entry.text);
+            stdout().flush()?;
+            if system && let Err(error) = clipboard::copy_text(&entry.text) {
+                eprintln!("warning: system clipboard unavailable: {error}");
+            }
+        }
+        ClipboardCommand::List { json, limit } => {
+            if limit == Some(0) {
+                bail!("--limit must be at least 1");
+            }
+            let entries = clipboard_entries(&data);
+            let entries = entries
+                .iter()
+                .take(limit.unwrap_or(entries.len()))
+                .collect::<Vec<_>>();
+            let stdout = stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            if json {
+                for entry in entries {
+                    serde_json::to_writer(&mut out, entry)?;
+                    out.write_all(b"\n")?;
+                }
+            } else {
+                for entry in entries {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}",
+                        entry.id,
+                        entry.created_at.to_rfc3339(),
+                        clipboard_preview(&entry.text)
+                    )?;
+                }
+            }
+            out.flush()?;
+        }
+        ClipboardCommand::Clear => {
+            let path = clipboard::history_path(&data);
+            let count = clipboard::load_history(&path).len();
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+            println!("Cleared {count} clipboard history entries.");
+        }
+    }
+    Ok(())
+}
+
 async fn run_cli_login(
     data: PathBuf,
     adopt: bool,
@@ -2092,6 +2969,30 @@ mod tests {
         let other: eyre::Report =
             std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
         assert!(!is_broken_pipe(&other));
+    }
+
+    #[test]
+    fn transcript_snippets_replace_terminal_controls() {
+        let event = hl_core::AgentEvent::UserMessage("before \x1b[2J retry after".into());
+        let snippet = transcript_snippet(&[event], "retry").unwrap();
+        assert!(!snippet.chars().any(char::is_control));
+        assert!(snippet.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn transcript_snippets_preserve_case_and_match_unicode_case() {
+        assert_eq!(
+            snippet_at("open src/RequestHandler.rs now", "requesthandler").as_deref(),
+            Some("open src/RequestHandler.rs now")
+        );
+        assert_eq!(
+            snippet_at("aller au CAFÉ maintenant", "café").as_deref(),
+            Some("aller au CAFÉ maintenant")
+        );
+        assert_eq!(
+            snippet_at("status ΟΣ complete", "ος").as_deref(),
+            Some("status ΟΣ complete")
+        );
     }
 
     #[test]

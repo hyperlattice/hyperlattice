@@ -121,6 +121,7 @@ pub async fn run(
     paths: Paths,
     live_usage: bool,
     launch: Launch,
+    requested_session: Option<String>,
 ) -> Result<()> {
     let _interrupts = interrupt_guard();
     let prefs_path = paths.prefs();
@@ -145,6 +146,7 @@ pub async fn run(
         size: (size.width, size.height),
         now: Utc::now(),
         actions: actions.clone(),
+        requested_session,
     });
     for text in keymap_warnings.into_iter().chain(theme_warnings) {
         let _ = actions.send(Action::Notify(Notice {
@@ -347,7 +349,8 @@ async fn event_loop(
         }
         for effect in effects {
             let failure = match effect {
-                Effect::Alert => write!(io::stdout(), "\x07")
+                Effect::Alert => io::stdout()
+                    .write_all(attention_alert_bytes())
                     .and_then(|()| io::stdout().flush())
                     .err()
                     .map(|error| error.to_string()),
@@ -504,7 +507,7 @@ async fn event_loop(
                         keymap,
                         theme: theme.for_terminal(color_depth),
                         themes,
-                        prefs,
+                        prefs: Box::new(prefs),
                     });
                     keymap_warnings
                         .into_iter()
@@ -531,7 +534,27 @@ async fn event_loop(
                     });
                     None
                 }
-                Effect::CopyText(text) => clipboard::copy_text(&text).err(),
+                Effect::CopyText(text) => {
+                    let actions = actions.clone();
+                    let data = paths.data.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let history_error = clipboard::record_text(&data, &text)
+                            .err()
+                            .map(|error| format!("Could not save clipboard history: {error}"));
+                        let clipboard_error = clipboard::copy_text(&text).err();
+                        if let Some(text) = [history_error, clipboard_error]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|all, next| format!("{all} {next}"))
+                        {
+                            let _ = actions.send(Action::Notify(Notice {
+                                level: NoticeLevel::Error,
+                                text,
+                            }));
+                        }
+                    });
+                    None
+                }
                 Effect::ReadClipboard => match clipboard::read() {
                     Ok(clip) => {
                         let _ = actions.send(Action::Clipboard(clip));
@@ -569,6 +592,15 @@ async fn event_loop(
                         };
                         let _ =
                             actions.send(Action::Composer(composer::Msg::Files { session, paths }));
+                    });
+                    None
+                }
+                Effect::LoadClipboardHistory => {
+                    let actions = actions.clone();
+                    let path = clipboard::history_path(&paths.data);
+                    tokio::task::spawn_blocking(move || {
+                        let entries = clipboard::load_history(&path);
+                        let _ = actions.send(Action::ClipboardHistoryLoaded(entries));
                     });
                     None
                 }
@@ -705,8 +737,12 @@ impl ShellFlow {
     }
 }
 
+const SHELL_INPUT_QUEUE_CHUNKS: usize = 64;
+const SHELL_INPUT_CHUNK_BYTES: usize = 16 * 1024;
+
 struct ShellProcess {
-    input: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    input: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    input_queued: Arc<std::sync::atomic::AtomicUsize>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     master: Option<Box<dyn MasterPty + Send>>,
     flow: Arc<ShellFlow>,
@@ -725,7 +761,7 @@ impl Drop for ShellProcess {
 
 fn retire_shell_action(shells: &mut HashMap<shell::PaneId, ShellProcess>, action: &Action) {
     let (pane, exited) = match action {
-        Action::Terminal(shell::Msg::Exited(pane)) => (*pane, true),
+        Action::Terminal(shell::Msg::Exited(pane, _)) => (*pane, true),
         Action::Terminal(shell::Msg::Drained(pane)) => (*pane, false),
         _ => return,
     };
@@ -809,9 +845,12 @@ fn open_shell(
         }
         let _ = output.send(Action::Terminal(shell::Msg::Drained(pane)));
     });
-    let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (input, queued) = std::sync::mpsc::sync_channel::<Vec<u8>>(SHELL_INPUT_QUEUE_CHUNKS);
+    let input_queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writer_queued = Arc::clone(&input_queued);
     std::thread::spawn(move || {
         for bytes in queued {
+            writer_queued.fetch_sub(1, Ordering::Relaxed);
             if writer
                 .write_all(&bytes)
                 .and_then(|()| writer.flush())
@@ -823,11 +862,15 @@ fn open_shell(
     });
     let ended = actions.clone();
     std::thread::spawn(move || {
-        let _ = child.wait();
-        let _ = ended.send(Action::Terminal(shell::Msg::Exited(pane)));
+        let status = child
+            .wait()
+            .ok()
+            .and_then(|status| status.signal().is_none().then(|| status.exit_code()));
+        let _ = ended.send(Action::Terminal(shell::Msg::Exited(pane, status)));
     });
     Ok(ShellProcess {
         input: Some(input),
+        input_queued,
         killer: Some(killer),
         master: Some(pty.master),
         flow,
@@ -853,7 +896,7 @@ fn shell_operation(
                 None
             }
             Err(err) => {
-                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane)));
+                let _ = actions.send(Action::Terminal(shell::Msg::Exited(pane, None)));
                 Some(format!("Could not start a shell: {err}"))
             }
         },
@@ -863,10 +906,30 @@ fn shell_operation(
             .and_then(|master| master.resize(pty_size(rows, cols)).err())
             .map(|err| format!("Could not resize the shell: {err}")),
         shell::Operation::Write { pane, bytes } => {
+            if bytes.is_empty() {
+                return None;
+            }
+            let chunks = bytes.chunks(SHELL_INPUT_CHUNK_BYTES);
+            let needed = chunks.len();
             if let Some(shell) = shells.get(&pane)
                 && let Some(input) = &shell.input
             {
-                let _ = input.send(bytes);
+                let queued = shell.input_queued.load(Ordering::Relaxed);
+                if needed > SHELL_INPUT_QUEUE_CHUNKS || queued + needed > SHELL_INPUT_QUEUE_CHUNKS {
+                    return Some(format!("Shell {} input queue is full", pane.number()));
+                }
+                let mut accepted = 0;
+                for chunk in chunks {
+                    match input.try_send(chunk.to_vec()) {
+                        Ok(()) => accepted += 1,
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                            shell.input_queued.fetch_add(accepted, Ordering::Relaxed);
+                            return Some(format!("Shell {} input queue is full", pane.number()));
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                    }
+                }
+                shell.input_queued.fetch_add(accepted, Ordering::Relaxed);
             }
             None
         }
@@ -1523,6 +1586,20 @@ async fn hand_off(
         )),
         Err(error) => Err(format!("Could not start {}: {error}", launch.program)),
     }
+}
+
+fn attention_alert_bytes() -> &'static [u8] {
+    attention_alert_bytes_for(std::env::var_os("KONSOLE_VERSION").is_some())
+}
+
+fn attention_alert_bytes_for(konsole: bool) -> &'static [u8] {
+    const OSC9_ALERT: &[u8] = b"\x07\x1b]9;Hyperlattice needs attention\x07";
+    const OSC777_ALERT: &[u8] = b"\x07\x1b]777;notify;Hyperlattice;Attention needed\x07";
+    // Keep the terminal bell for every terminal, then emit exactly one
+    // terminal-native desktop notification form. Konsole recognizes OSC 777,
+    // while OSC 9 is the broader default for other supporting terminals.
+    // Sending both formats creates duplicate alerts in terminals that know both.
+    if konsole { OSC777_ALERT } else { OSC9_ALERT }
 }
 
 fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<EngineEvent> {
@@ -2613,13 +2690,7 @@ mod tests {
     #[test]
     fn idle_ticks_within_the_same_minute_do_not_redraw() {
         let mut state = testing::booted(80, 24);
-        let sessions: Vec<_> = state.model.status.keys().copied().collect();
-        for session in sessions {
-            state
-                .model
-                .status
-                .insert(session, hl_core::SessionStatus::Idle);
-        }
+        state.model.status.set_all(hl_core::SessionStatus::Idle);
         let now = testing::now();
         state.model.now = now;
         assert!(!needs_redraw(
@@ -2635,13 +2706,7 @@ mod tests {
     #[test]
     fn insignificant_idle_ticks_are_not_applied() {
         let mut state = testing::booted(80, 24);
-        let sessions: Vec<_> = state.model.status.keys().copied().collect();
-        for session in sessions {
-            state
-                .model
-                .status
-                .insert(session, hl_core::SessionStatus::Idle);
-        }
+        state.model.status.set_all(hl_core::SessionStatus::Idle);
         let now = testing::now();
         state.model.now = now;
         let mut effects = Vec::new();
@@ -2932,6 +2997,64 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
+    fn test_shell_process() -> (
+        shell::PaneId,
+        HashMap<shell::PaneId, ShellProcess>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let pane = shell::PaneId::from_number(1);
+        let (input, receiver) = std::sync::mpsc::sync_channel(SHELL_INPUT_QUEUE_CHUNKS);
+        let process = ShellProcess {
+            input: Some(input),
+            input_queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            killer: None,
+            master: None,
+            flow: Arc::new(ShellFlow::new()),
+            exited: false,
+            drained: false,
+        };
+        (pane, HashMap::from([(pane, process)]), receiver)
+    }
+
+    #[test]
+    fn shell_input_is_chunked_without_changing_bytes() {
+        let (pane, mut shells, receiver) = test_shell_process();
+        let (actions, _inbox) = mpsc::unbounded_channel();
+        let input = vec![b'x'; 4 * SHELL_INPUT_CHUNK_BYTES + 17];
+        assert_eq!(
+            shell_operation(
+                &mut shells,
+                &actions,
+                shell::Operation::Write {
+                    pane,
+                    bytes: input.clone(),
+                },
+            ),
+            None
+        );
+        let mut written = Vec::new();
+        while let Ok(chunk) = receiver.try_recv() {
+            written.extend(chunk);
+        }
+        assert_eq!(written, input);
+    }
+
+    #[test]
+    fn oversized_shell_input_is_rejected_before_writing() {
+        let (pane, mut shells, receiver) = test_shell_process();
+        let (actions, _inbox) = mpsc::unbounded_channel();
+        let input = vec![b'x'; SHELL_INPUT_QUEUE_CHUNKS * SHELL_INPUT_CHUNK_BYTES + 1];
+        assert_eq!(
+            shell_operation(
+                &mut shells,
+                &actions,
+                shell::Operation::Write { pane, bytes: input }
+            ),
+            Some(format!("Shell {} input queue is full", pane.number()))
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
     #[test]
     fn shell_flow_blocks_until_output_is_acknowledged() {
         let flow = Arc::new(ShellFlow::new());
@@ -3155,5 +3278,24 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         result.unwrap();
         assert!(std::fs::read_to_string(&target).unwrap().contains("ctrl+x"));
+    }
+}
+
+#[cfg(test)]
+mod attention_alert_tests {
+    #[test]
+    fn standard_attention_alerts_use_bell_and_osc9() {
+        let bytes = super::attention_alert_bytes_for(false);
+        assert!(bytes.starts_with(b"\x07"));
+        assert!(bytes.windows(4).any(|window| window == b"\x1b]9;"));
+        assert!(!bytes.windows(5).any(|window| window == b"\x1b]777"));
+    }
+
+    #[test]
+    fn konsole_attention_alerts_use_bell_and_osc777() {
+        let bytes = super::attention_alert_bytes_for(true);
+        assert!(bytes.starts_with(b"\x07"));
+        assert!(bytes.windows(5).any(|window| window == b"\x1b]777"));
+        assert!(!bytes.windows(4).any(|window| window == b"\x1b]9;"));
     }
 }
