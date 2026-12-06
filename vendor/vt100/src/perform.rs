@@ -245,6 +245,13 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             [b"2", s] => {
                 self.callbacks.set_window_title(&mut self.screen, s);
             }
+            [b"9", parts @ ..] if !parts.is_empty() => {
+                self.callbacks.notification(&mut self.screen, b"9", parts);
+            }
+            [b"777", b"notify", parts @ ..] => {
+                self.callbacks
+                    .notification(&mut self.screen, b"777", parts);
+            }
             [b"52", ty, data] => {
                 match (
                     ty.iter().all(|c| CLIPBOARD_SELECTOR.contains(c)),

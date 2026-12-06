@@ -184,6 +184,7 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    notifications: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -214,6 +215,13 @@ impl vt100::Callbacks for PaneCallbacks {
 
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
+    }
+
+    fn notification(&mut self, _: &mut vt100::Screen, format: &[u8], parts: &[&[u8]]) {
+        self.notifications.push((
+            format.to_vec(),
+            parts.iter().map(|part| part.to_vec()).collect(),
+        ));
     }
 }
 
@@ -742,7 +750,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title, resize, notifications) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -750,10 +758,11 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                let notifications = std::mem::take(&mut callbacks.notifications);
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                (replies, title, resize, notifications)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -765,6 +774,28 @@ fn spawn_process(
                 core.parser.screen_mut().set_size(rows, cols);
             }
             dirty.fetch_add(1, Ordering::Relaxed);
+            for (format, parts) in notifications {
+                let lossy = |part: &[u8]| String::from_utf8_lossy(part).into_owned();
+                let data = match (format.as_slice(), parts.as_slice()) {
+                    (b"9", parts) if !parts.is_empty() => serde_json::json!({
+                        "format": "osc9",
+                        "text": parts.iter().map(|part| lossy(part)).collect::<Vec<_>>().join(";"),
+                    }),
+                    (b"777", [title, body @ ..]) => serde_json::json!({
+                        "format": "osc777",
+                        "title": lossy(title),
+                        "body": body.iter().map(|part| lossy(part)).collect::<Vec<_>>().join(";"),
+                    }),
+                    _ => continue,
+                };
+                state_for_read.event_for(
+                    "pane_notification",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    data,
+                );
+            }
             if let Some(title) = title {
                 state_for_read.event_for(
                     "pane_title_changed",

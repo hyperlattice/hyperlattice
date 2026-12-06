@@ -338,3 +338,54 @@ async fn read_only_clients_can_observe_but_not_modify() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+#[tokio::test]
+async fn terminal_notifications_emit_mux_events() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("notify-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    client
+        .input(
+            &pane,
+            b"printf '\\e]9;build complete\\a\\e]777;notify;Build;Passed clean\\a'\n",
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        assert!(Instant::now() < deadline, "missing notifications: {seen:?}");
+        let event = tokio::time::timeout(Duration::from_millis(500), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.pane.as_ref() == Some(&pane) && event.kind == "pane_notification" {
+            seen.push(event.data);
+        }
+    }
+    assert_eq!(seen[0]["format"], serde_json::json!("osc9"));
+    assert_eq!(seen[0]["text"], serde_json::json!("build complete"));
+    assert_eq!(seen[1]["format"], serde_json::json!("osc777"));
+    assert_eq!(seen[1]["title"], serde_json::json!("Build"));
+    assert_eq!(seen[1]["body"], serde_json::json!("Passed clean"));
+}

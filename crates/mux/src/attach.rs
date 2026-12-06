@@ -51,6 +51,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, read_only: bool) -> R
     let Response::Attach(_) = response else {
         bail!("unexpected mux attach response");
     };
+    let mut mux_events = client.events();
+    let _ = client
+        .request(Request::SubscribeEvents {
+            session: Some(session.to_owned()),
+            all: false,
+        })
+        .await;
     let _guard = TerminalGuard::enter()?;
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
@@ -68,6 +75,11 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, read_only: bool) -> R
     use futures_util::StreamExt as _;
     loop {
         tokio::select! {
+            mux_event = mux_events.recv() => {
+                if let Ok(mux_event) = mux_event {
+                    let _ = forward_notification(&mux_event);
+                }
+            }
             changed = snapshots.changed() => {
                 if changed.is_err() {
                     break;
@@ -139,6 +151,50 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, read_only: bool) -> R
     }
     let _ = client.detach().await;
     Ok(())
+}
+
+fn clean_notification_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == ';' { ':' } else { c })
+        .collect()
+}
+
+fn notification_sequence(event: &crate::model::Event) -> Option<Vec<u8>> {
+    if event.kind != "pane_notification" {
+        return None;
+    }
+    let format = event.data.get("format")?.as_str()?;
+    let mut out = Vec::new();
+    match format {
+        "osc9" => {
+            let text = clean_notification_text(event.data.get("text")?.as_str()?);
+            out.extend_from_slice(b"\x1b]9;");
+            out.extend_from_slice(text.as_bytes());
+            out.push(7);
+        }
+        "osc777" => {
+            let title = clean_notification_text(event.data.get("title")?.as_str()?);
+            let body = clean_notification_text(event.data.get("body")?.as_str()?);
+            out.extend_from_slice(b"\x1b]777;notify;");
+            out.extend_from_slice(title.as_bytes());
+            out.push(b';');
+            out.extend_from_slice(body.as_bytes());
+            out.push(7);
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn forward_notification(event: &crate::model::Event) -> std::io::Result<bool> {
+    let Some(sequence) = notification_sequence(event) else {
+        return Ok(false);
+    };
+    let mut out = std::io::stdout().lock();
+    out.write_all(&sequence)?;
+    out.flush()?;
+    Ok(true)
 }
 
 fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
@@ -458,6 +514,18 @@ mod tests {
         let text = String::from_utf8_lossy(&frame);
         assert!(text.contains("read-only"));
         assert!(!text.contains("c window"));
+    }
+
+    #[test]
+    fn notification_sequences_are_rebuilt_and_sanitized() {
+        let mut event = crate::model::Event::new("pane_notification");
+        event.data = serde_json::json!({"format":"osc9","text":"build\u{1b}[2J;done\n"});
+        let sequence = notification_sequence(&event).unwrap();
+        assert_eq!(sequence, b"\x1b]9;build[2J:done\x07");
+
+        event.data = serde_json::json!({"format":"osc777","title":"build","body":"passed;cleanly"});
+        let sequence = notification_sequence(&event).unwrap();
+        assert_eq!(sequence, b"\x1b]777;notify;build;passed:cleanly\x07");
     }
 
     #[test]
