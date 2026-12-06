@@ -14,8 +14,8 @@ use chrono::{DateTime, Utc};
 use hl_core::{
     Account, AccountId, AgentEvent, Attachment, EngineCommand, EngineEvent, HistorySearchHit,
     LoginMethod, NativeLaunch, Notice, NoticeLevel, PermissionKind, PlanDecision, ProjectId,
-    ProviderId, RequestId, RevertScope, ReviewTarget, SessionGoal, SessionId, SessionSetting,
-    SessionStatus, StopReason,
+    ProviderId, RequestId, RevertScope, ReviewTarget, SessionGoal, SessionId, SessionMeta,
+    SessionSetting, SessionStatus, StopReason,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -1580,23 +1580,8 @@ fn on_engine(state: &mut AppState, event: EngineEvent) -> Vec<Action> {
     }
     if is_snapshot && state.model.active.is_none() {
         if let Some(requested) = state.requested_session.take() {
-            let selected = if requested == "@last" {
-                state
-                    .model
-                    .sessions()
-                    .max_by_key(|session| session.updated_at)
-                    .map(|session| session.id)
-            } else if let Ok(id) = requested.parse::<SessionId>() {
-                state.model.session(id).map(|_| id)
-            } else {
-                let matches: Vec<_> = state
-                    .model
-                    .sessions()
-                    .filter(|session| session.title.eq_ignore_ascii_case(&requested))
-                    .map(|session| session.id)
-                    .collect();
-                (matches.len() == 1).then(|| matches[0])
-            };
+            let sessions: Vec<_> = state.model.sessions().collect();
+            let selected = resolve_requested_session(&sessions, &requested);
             if let Some(session) = selected {
                 follow_ups.push(Action::SelectSession(session));
             } else {
@@ -1656,6 +1641,27 @@ fn new_chat(state: &mut AppState, project: ProjectId) -> Option<Action> {
     Some(Action::Effect(Effect::Engine(
         EngineCommand::CreateSession { account, project },
     )))
+}
+
+fn resolve_requested_session(sessions: &[&SessionMeta], requested: &str) -> Option<SessionId> {
+    if requested == "@last" {
+        return sessions
+            .iter()
+            .max_by_key(|session| session.updated_at)
+            .map(|session| session.id);
+    }
+    if let Ok(id) = requested.parse::<SessionId>()
+        && sessions.iter().any(|session| session.id == id)
+    {
+        return Some(id);
+    }
+    let requested = requested.to_lowercase();
+    let matches: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.title.to_lowercase() == requested)
+        .map(|session| session.id)
+        .collect();
+    (matches.len() == 1).then(|| matches[0])
 }
 
 fn select_session(state: &mut AppState, session: SessionId) -> Vec<Action> {
@@ -4185,6 +4191,42 @@ mod tests {
     fn open_command_selects_a_unique_title_case_insensitively() {
         let state = booted_with_requested_session("REFACTOR-DB".into());
         assert_eq!(state.model.active, Some(SessionId::from_u128(0xC02)));
+    }
+
+    fn requested_meta(id: u128, title: &str) -> SessionMeta {
+        SessionMeta {
+            id: SessionId::from_u128(id),
+            account: AccountId::from_u128(1),
+            project: ProjectId::from_u128(1),
+            title: title.into(),
+            cwd: PathBuf::from("/tmp/project"),
+            branch: None,
+            updated_at: crate::testing::now(),
+            archived: false,
+            worktree: false,
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn open_command_title_lookup_accepts_uuid_shaped_titles() {
+        let title = SessionId::from_u128(0xdead).to_string();
+        let meta = requested_meta(0xC02, &title);
+        let sessions = [&meta];
+        assert_eq!(
+            resolve_requested_session(&sessions, &title),
+            Some(SessionId::from_u128(0xC02))
+        );
+    }
+
+    #[test]
+    fn open_command_title_lookup_uses_unicode_case_matching() {
+        let meta = requested_meta(0xC02, "Équipe Platform");
+        let sessions = [&meta];
+        assert_eq!(
+            resolve_requested_session(&sessions, "équipe platform"),
+            Some(SessionId::from_u128(0xC02))
+        );
     }
 
     #[test]
