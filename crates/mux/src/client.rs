@@ -30,6 +30,15 @@ impl MuxClient {
     }
 
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {
+        match Self::connect_with_protocol(endpoint, token, crate::model::PROTOCOL_VERSION).await {
+            Ok(client) => Ok(client),
+            Err(error) => Self::connect_with_protocol(endpoint, token, 1)
+                .await
+                .map_err(|_| error),
+        }
+    }
+
+    async fn connect_with_protocol(endpoint: &str, token: &str, protocol: u16) -> Result<Self> {
         let stream = connect_stream(endpoint).await?;
         stream.set_nodelay(true)?;
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -39,7 +48,7 @@ impl MuxClient {
                 wire::FRAME_HELLO,
                 &wire::Hello {
                     token: token.to_owned(),
-                    protocol: crate::model::PROTOCOL_VERSION,
+                    protocol,
                     client: "hyperlattice-cli".into(),
                 },
             )?,

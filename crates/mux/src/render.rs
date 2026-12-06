@@ -34,8 +34,22 @@ pub struct Snapshot {
 }
 
 pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
+    encode_snapshot_for_protocol(snapshot, crate::model::PROTOCOL_VERSION)
+}
+
+pub fn encode_snapshot_for_protocol(snapshot: &Snapshot, protocol: u16) -> Bytes {
+    let protocol = protocol.clamp(1, crate::model::PROTOCOL_VERSION);
+    let magic = match protocol {
+        1 => b"HMX1",
+        2 => b"HMX2",
+        3 => b"HMX3",
+        4 => b"HMX4",
+        5 => b"HMX5",
+        6 => b"HMX6",
+        _ => SNAPSHOT_MAGIC,
+    };
     let mut out = BytesMut::new();
-    out.extend_from_slice(SNAPSHOT_MAGIC);
+    out.extend_from_slice(magic);
     out.put_u64_le(snapshot.revision);
     out.put_u16_le(snapshot.cols);
     out.put_u16_le(snapshot.rows);
@@ -57,24 +71,36 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
         out.put_u16_le(pane.cursor_row);
         out.put_u16_le(pane.cursor_col);
         out.put_u8(u8::from(pane.cursor_visible));
-        out.put_u8(cursor_style_code(pane.cursor_style));
-        out.put_u8(u8::from(pane.bracketed_paste));
-        out.put_u8(u8::from(pane.focus_events));
-        out.put_u8(u8::from(pane.application_cursor));
-        out.put_u8(match pane.mouse_mode {
-            vt100::MouseProtocolMode::None => 0,
-            vt100::MouseProtocolMode::Press => 1,
-            vt100::MouseProtocolMode::PressRelease => 2,
-            vt100::MouseProtocolMode::ButtonMotion => 3,
-            vt100::MouseProtocolMode::AnyMotion => 4,
-        });
-        out.put_u8(match pane.mouse_encoding {
-            vt100::MouseProtocolEncoding::Default => 0,
-            vt100::MouseProtocolEncoding::Utf8 => 1,
-            vt100::MouseProtocolEncoding::Sgr => 2,
-        });
-        put_string(&mut out, &pane.label);
-        put_string(&mut out, &pane.title);
+        if protocol >= 7 {
+            out.put_u8(cursor_style_code(pane.cursor_style));
+        }
+        if protocol >= 2 {
+            out.put_u8(u8::from(pane.bracketed_paste));
+        }
+        if protocol >= 4 {
+            out.put_u8(u8::from(pane.focus_events));
+        }
+        if protocol >= 5 {
+            out.put_u8(u8::from(pane.application_cursor));
+        }
+        if protocol >= 3 {
+            out.put_u8(match pane.mouse_mode {
+                vt100::MouseProtocolMode::None => 0,
+                vt100::MouseProtocolMode::Press => 1,
+                vt100::MouseProtocolMode::PressRelease => 2,
+                vt100::MouseProtocolMode::ButtonMotion => 3,
+                vt100::MouseProtocolMode::AnyMotion => 4,
+            });
+            out.put_u8(match pane.mouse_encoding {
+                vt100::MouseProtocolEncoding::Default => 0,
+                vt100::MouseProtocolEncoding::Utf8 => 1,
+                vt100::MouseProtocolEncoding::Sgr => 2,
+            });
+        }
+        if protocol >= 6 {
+            put_string(&mut out, &pane.label);
+            put_string(&mut out, &pane.title);
+        }
         out.put_u16_le(pane.rows.len() as u16);
         for row in &pane.rows {
             out.put_u32_le(row.len() as u32);
@@ -127,14 +153,15 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     if bytes.remaining() < 4 {
         return None;
     }
-    let (has_cursor_style, has_pane_names) = if &bytes[..4] == SNAPSHOT_MAGIC {
-        (true, true)
-    } else if &bytes[..4] == b"HMX6" {
-        (false, true)
-    } else if &bytes[..4] == b"HMX5" {
-        (false, false)
-    } else {
-        return None;
+    let protocol = match &bytes[..4] {
+        b"HMX1" => 1,
+        b"HMX2" => 2,
+        b"HMX3" => 3,
+        b"HMX4" => 4,
+        b"HMX5" => 5,
+        b"HMX6" => 6,
+        magic if magic == SNAPSHOT_MAGIC => 7,
+        _ => return None,
     };
     bytes.advance(4);
     if bytes.remaining() < 12 {
@@ -152,7 +179,12 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     let mut panes = Vec::with_capacity(pane_count);
     for _ in 0..pane_count {
         let id = take_string(&mut bytes)?.parse().ok()?;
-        let fixed_len = if has_cursor_style { 23 } else { 22 };
+        let fixed_len = 15
+            + usize::from(protocol >= 2)
+            + usize::from(protocol >= 3) * 2
+            + usize::from(protocol >= 4)
+            + usize::from(protocol >= 5)
+            + usize::from(protocol >= 7);
         if bytes.remaining() < fixed_len {
             return None;
         }
@@ -171,27 +203,35 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         let cursor_row = bytes.get_u16_le();
         let cursor_col = bytes.get_u16_le();
         let cursor_visible = bytes.get_u8() != 0;
-        let cursor_style = if has_cursor_style {
+        let cursor_style = if protocol >= 7 {
             decode_cursor_style(bytes.get_u8())
         } else {
             vt100::CursorStyle::default()
         };
-        let bracketed_paste = bytes.get_u8() != 0;
-        let focus_events = bytes.get_u8() != 0;
-        let application_cursor = bytes.get_u8() != 0;
-        let mouse_mode = match bytes.get_u8() {
-            1 => vt100::MouseProtocolMode::Press,
-            2 => vt100::MouseProtocolMode::PressRelease,
-            3 => vt100::MouseProtocolMode::ButtonMotion,
-            4 => vt100::MouseProtocolMode::AnyMotion,
-            _ => vt100::MouseProtocolMode::None,
+        let bracketed_paste = protocol >= 2 && bytes.get_u8() != 0;
+        let focus_events = protocol >= 4 && bytes.get_u8() != 0;
+        let application_cursor = protocol >= 5 && bytes.get_u8() != 0;
+        let mouse_mode = if protocol >= 3 {
+            match bytes.get_u8() {
+                1 => vt100::MouseProtocolMode::Press,
+                2 => vt100::MouseProtocolMode::PressRelease,
+                3 => vt100::MouseProtocolMode::ButtonMotion,
+                4 => vt100::MouseProtocolMode::AnyMotion,
+                _ => vt100::MouseProtocolMode::None,
+            }
+        } else {
+            vt100::MouseProtocolMode::None
         };
-        let mouse_encoding = match bytes.get_u8() {
-            1 => vt100::MouseProtocolEncoding::Utf8,
-            2 => vt100::MouseProtocolEncoding::Sgr,
-            _ => vt100::MouseProtocolEncoding::Default,
+        let mouse_encoding = if protocol >= 3 {
+            match bytes.get_u8() {
+                1 => vt100::MouseProtocolEncoding::Utf8,
+                2 => vt100::MouseProtocolEncoding::Sgr,
+                _ => vt100::MouseProtocolEncoding::Default,
+            }
+        } else {
+            vt100::MouseProtocolEncoding::Default
         };
-        let (label, title) = if has_pane_names {
+        let (label, title) = if protocol >= 6 {
             (take_string(&mut bytes)?, take_string(&mut bytes)?)
         } else {
             (String::new(), String::new())
@@ -649,6 +689,58 @@ mod tests {
         assert_eq!(decoded.panes[0].label, "worker");
         assert_eq!(decoded.panes[0].title, "build output");
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+    }
+
+    #[test]
+    fn snapshot_encoding_roundtrips_every_protocol_version() {
+        for protocol in 1..=crate::model::PROTOCOL_VERSION {
+            let pane = SnapshotPane {
+                id: PaneId::new(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 30,
+                    rows: 10,
+                },
+                focused: true,
+                status: PaneStatus::Running,
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: true,
+                cursor_style: vt100::CursorStyle::SteadyBar,
+                bracketed_paste: true,
+                focus_events: true,
+                application_cursor: true,
+                mouse_mode: vt100::MouseProtocolMode::AnyMotion,
+                mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
+                label: "worker".into(),
+                title: "build output".into(),
+                rows: vec![Bytes::from_static(b"hello")],
+            };
+            let snapshot = Snapshot {
+                revision: 7,
+                cols: 80,
+                rows: 24,
+                session_label: "session".into(),
+                window_label: "window".into(),
+                panes: vec![pane],
+            };
+            let decoded = decode_snapshot(&encode_snapshot_for_protocol(&snapshot, protocol))
+                .unwrap_or_else(|| panic!("protocol {protocol} did not decode"));
+            assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+            assert_eq!(
+                decoded.panes[0].cursor_style,
+                if protocol >= 7 {
+                    vt100::CursorStyle::SteadyBar
+                } else {
+                    vt100::CursorStyle::BlinkingBlock
+                }
+            );
+            assert_eq!(decoded.panes[0].bracketed_paste, protocol >= 2);
+            assert_eq!(decoded.panes[0].focus_events, protocol >= 4);
+            assert_eq!(decoded.panes[0].application_cursor, protocol >= 5);
+            assert_eq!(decoded.panes[0].label.is_empty(), protocol < 6);
+        }
     }
 
     #[test]

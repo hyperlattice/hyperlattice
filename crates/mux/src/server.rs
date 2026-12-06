@@ -2,9 +2,7 @@ use crate::model::{
     CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
     SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
 };
-use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
-};
+use crate::render::{Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, pane_rows};
 use crate::wire::{
     self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
     ResponseEnvelope, ServerStatus, WaitResult,
@@ -385,9 +383,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     if hello.token != state.token {
         bail!("bad mux server token");
     }
-    if hello.protocol != crate::model::PROTOCOL_VERSION {
+    if hello.protocol == 0 || hello.protocol > crate::model::PROTOCOL_VERSION {
         bail!("unsupported mux protocol {}", hello.protocol);
     }
+    let protocol = hello.protocol;
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -421,7 +420,13 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
+                    let response = match handle_request(
+                        state,
+                        envelope.op,
+                        outgoing.clone(),
+                        protocol,
+                    )
+                    .await
                     {
                         Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
                         Err(error) => {
@@ -476,6 +481,7 @@ async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
     outgoing: mpsc::Sender<Frame>,
+    protocol: u16,
 ) -> Result<Response> {
     match op {
         Request::Ping => Ok(Response::Pong),
@@ -578,6 +584,7 @@ async fn handle_request(
                 Arc::clone(&state),
                 accepted.session.clone(),
                 outgoing,
+                protocol,
             ));
             Ok(Response::Attach(accepted))
         }
@@ -1794,6 +1801,7 @@ pub async fn render_attached(
     state: Arc<ServerState>,
     session_id: SessionId,
     outgoing: mpsc::Sender<Frame>,
+    protocol: u16,
 ) {
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1812,7 +1820,7 @@ pub async fn render_attached(
                 last = Some(version);
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
-                    payload: encode_snapshot(&snapshot),
+                    payload: crate::render::encode_snapshot_for_protocol(&snapshot, protocol),
                 };
                 if outgoing.try_send(frame).is_err() {
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
