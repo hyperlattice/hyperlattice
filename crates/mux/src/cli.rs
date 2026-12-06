@@ -312,6 +312,10 @@ pub enum ServerCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Set the scrollback row limit for existing and future panes")]
+    Scrollback {
+        rows: usize,
+    },
     Stop,
 }
 
@@ -932,6 +936,25 @@ async fn server_command(
 ) -> Result<()> {
     match command {
         ServerCommand::Run { .. } | ServerCommand::Start => unreachable!(),
+        ServerCommand::Scrollback { rows } => {
+            let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if !status
+                .capabilities
+                .iter()
+                .any(|capability| capability == "runtime_scrollback")
+            {
+                bail!(
+                    "mux server is too old for runtime scrollback changes; restart it when no sessions are needed"
+                );
+            }
+            client
+                .request(Request::SetServerScrollback { rows })
+                .await?;
+            println!("scrollback limit: {rows}");
+        }
         ServerCommand::Status { json } => {
             let file = read_server_file(root);
             let status = client.request(Request::ServerStatus).await;

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -316,7 +316,7 @@ pub struct ServerState {
     shutdown: Arc<Notify>,
     endpoint: String,
     token: String,
-    scrollback: usize,
+    scrollback: AtomicUsize,
     started: chrono::DateTime<chrono::Utc>,
 }
 
@@ -338,7 +338,7 @@ impl ServerState {
             shutdown: Arc::new(Notify::new()),
             endpoint,
             token,
-            scrollback,
+            scrollback: AtomicUsize::new(scrollback),
             started,
         }
     }
@@ -363,6 +363,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec!["runtime_scrollback".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -484,6 +485,10 @@ async fn handle_request(
             let shutdown = &state.shutdown;
             shutdown.notify_waiters();
             Ok(Response::ServerStopped)
+        }
+        Request::SetServerScrollback { rows } => {
+            set_scrollback(&state, rows);
+            Ok(Response::Done)
         }
         Request::NewSession {
             label,
@@ -608,6 +613,34 @@ async fn handle_request(
     }
 }
 
+fn set_scrollback(state: &Arc<ServerState>, rows: usize) {
+    state.scrollback.store(rows, Ordering::Relaxed);
+    let panes: Vec<_> = state
+        .inner
+        .read()
+        .unwrap()
+        .panes
+        .values()
+        .cloned()
+        .collect();
+    for pane in panes {
+        pane.core
+            .lock()
+            .unwrap()
+            .parser
+            .screen_mut()
+            .set_scrollback_len(rows);
+        pane.dirty.fetch_add(1, Ordering::Relaxed);
+    }
+    state.event_for(
+        "server_scrollback_changed",
+        None,
+        None,
+        None,
+        serde_json::json!({"rows": rows}),
+    );
+}
+
 fn spawn_process(
     state: &Arc<ServerState>,
     session: &SessionId,
@@ -667,7 +700,7 @@ fn spawn_process(
             parser: vt100::Parser::new_with_callbacks(
                 rows,
                 cols,
-                state.scrollback,
+                state.scrollback.load(Ordering::Relaxed),
                 PaneCallbacks::default(),
             ),
             status: PaneStatus::Running,

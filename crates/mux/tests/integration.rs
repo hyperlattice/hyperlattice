@@ -205,3 +205,90 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn server_scrollback_limit_updates_existing_panes() {
+    let (_temp, client) = server_client().await;
+    client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let Response::Panes(panes) = client
+        .request(Request::ListPanes { session: None })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = panes[0].id.to_string();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: None,
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"for i in $(seq 1 100); do echo line-$i; done
+",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: None,
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: false,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("line-100") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pane did not produce output");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client
+        .request(Request::SetServerScrollback { rows: 5 })
+        .await
+        .unwrap();
+    let Response::Capture(capture) = client
+        .request(Request::Capture {
+            pane: Some(pane),
+            session: None,
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: false,
+            unwrap: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &capture.bytes_base64,
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("line-1\n"), "{text}");
+    assert!(text.contains("line-100"), "{text}");
+}
