@@ -128,6 +128,7 @@ fn pure_ui_modules_do_not_perform_io() {
             "prompt_history.rs",
             "runtime.rs",
             "settings_transfer.rs",
+            "snippet.rs",
             "setup.rs",
             "theme.rs",
         ],

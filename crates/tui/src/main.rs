@@ -12,6 +12,7 @@ use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
+use hyperlattice::snippet;
 use hyperlattice::{export, runtime};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -218,9 +219,20 @@ enum CliCommand {
         #[arg(long, help = "Maximum number of sessions to export")]
         limit: Option<usize>,
     },
+    #[command(about = "Manage reusable prompt snippets", visible_alias = "snippets")]
+    Snippet {
+        #[command(subcommand)]
+        command: SnippetCommand,
+    },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
-        prompt: String,
+        prompt: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "prompt",
+            help = "Load the prompt from a saved snippet"
+        )]
+        snippet: Option<String>,
         #[arg(long, help = "Continue an existing session instead of creating one")]
         session: Option<String>,
         #[arg(
@@ -256,6 +268,26 @@ enum CliCommand {
         #[arg(long, help = "Attach a file to the prompt")]
         file: Vec<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SnippetCommand {
+    #[command(about = "Add or replace a reusable prompt snippet")]
+    Add {
+        name: String,
+        text: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    #[command(about = "List reusable prompt snippets")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Print the exact text of a reusable prompt snippet")]
+    Show { name: String },
+    #[command(about = "Remove a reusable prompt snippet")]
+    Remove { name: String },
 }
 
 fn main() -> Result<()> {
@@ -319,6 +351,56 @@ async fn run_cli(args: Args) -> Result<()> {
                     "hyperlattice",
                     &mut stdout(),
                 )?;
+            }
+            return Ok(());
+        }
+        Some(CliCommand::Snippet { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            match command {
+                SnippetCommand::Add { name, text, force } => {
+                    let text = match text {
+                        Some(text) => text,
+                        None => {
+                            if stdin().is_terminal() {
+                                bail!("pass snippet text or pipe it on standard input");
+                            }
+                            let mut input = String::new();
+                            stdin().read_to_string(&mut input)?;
+                            input
+                        }
+                    };
+                    snippet::add(&paths.config, &name, &text, force)?;
+                    println!("Saved snippet {name}");
+                }
+                SnippetCommand::List { json } => {
+                    let snippets = snippet::load(&paths.config)?.snippets;
+                    let stdout = stdout();
+                    let mut out = std::io::BufWriter::new(stdout.lock());
+                    for (name, text) in snippets {
+                        if json {
+                            serde_json::to_writer(
+                                &mut out,
+                                &serde_json::json!({"name": name, "text": text}),
+                            )?;
+                            out.write_all(b"\n")?;
+                        } else {
+                            let preview = text.lines().next().unwrap_or("");
+                            writeln!(out, "{name}\t{}\t{preview}", text.len())?;
+                        }
+                    }
+                    out.flush()?;
+                }
+                SnippetCommand::Show { name } => {
+                    print!("{}", snippet::get(&paths.config, &name)?);
+                    stdout().flush()?;
+                }
+                SnippetCommand::Remove { name } => {
+                    if snippet::remove(&paths.config, &name)? {
+                        println!("Removed snippet {name}");
+                    } else {
+                        bail!("no snippet named {name}");
+                    }
+                }
             }
             return Ok(());
         }
@@ -1322,6 +1404,7 @@ async fn run_cli(args: Args) -> Result<()> {
         }
         Some(CliCommand::Exec {
             prompt,
+            snippet,
             session,
             last,
             fork,
@@ -1340,10 +1423,15 @@ async fn run_cli(args: Args) -> Result<()> {
         }) => {
             let prepared = async {
                 let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-                let prompt = if prompt == "-" {
-                    read_stdin_prompt(timeout, json).await?
+                let prompt = if let Some(name) = snippet {
+                    snippet::get(&paths.config, &name)?
                 } else {
-                    prompt
+                    let prompt = prompt.ok_or_else(|| eyre!("pass a prompt or --snippet"))?;
+                    if prompt == "-" {
+                        read_stdin_prompt(timeout, json).await?
+                    } else {
+                        prompt
+                    }
                 };
                 if prompt.trim().is_empty() {
                     bail!("the prompt is empty");

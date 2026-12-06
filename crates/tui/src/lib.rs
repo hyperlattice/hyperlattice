@@ -26,6 +26,7 @@ pub(crate) mod settings;
 pub mod settings_transfer;
 pub mod setup;
 pub(crate) mod sidebar;
+pub mod snippet;
 pub mod terminal;
 pub mod testing;
 pub(crate) mod theme;
