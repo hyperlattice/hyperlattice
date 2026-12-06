@@ -1478,16 +1478,17 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         return Ok(());
     }
     if target == "last" {
-        let previous = session
-            .previous_window
-            .as_ref()
-            .ok_or_else(|| eyre!("no previous window"))?
-            .clone();
-        let index = session
+        let Some(previous) = session.previous_window.clone() else {
+            return Ok(());
+        };
+        let Some(index) = session
             .windows
             .iter()
             .position(|window| window.id == previous)
-            .ok_or_else(|| eyre!("previous window no longer exists"))?;
+        else {
+            session.previous_window = None;
+            return Ok(());
+        };
         activate_window(session, index);
         session.revision += 1;
         return Ok(());

@@ -338,3 +338,26 @@ async fn focus_last_toggles_between_windows() {
         .unwrap();
     assert_eq!(active_index(&client, &session).await, 0);
 }
+
+#[tokio::test]
+async fn focus_last_without_history_is_a_noop() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("last-empty".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::Focus {
+            session: Some(created.session_id.to_string()),
+            target: "last".into(),
+        })
+        .await
+        .unwrap();
+}
