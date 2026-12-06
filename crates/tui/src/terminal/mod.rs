@@ -207,7 +207,7 @@ pub enum Msg {
         bytes: Vec<u8>,
         len: usize,
     },
-    Exited(PaneId),
+    Exited(PaneId, Option<u32>),
     Drained(PaneId),
     Bind {
         pane: PaneId,
@@ -1563,9 +1563,33 @@ pub fn update(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                 return actions;
             }
         }
-        Msg::Exited(pane) => {
+        Msg::Exited(pane, status) => {
+            let visible = state.open
+                && state
+                    .tabs
+                    .get(state.tab)
+                    .and_then(|tab| tab.panes.get(tab.active))
+                    .is_some_and(|active| active.id == pane);
             if let Some(pane) = state.by_id(pane) {
                 pane.ended = true;
+                if !visible {
+                    let label = pane
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| format!("Shell {}", pane.id.number()));
+                    let detail = status.map_or_else(
+                        || "exited".into(),
+                        |code| format!("exited with status {code}"),
+                    );
+                    return vec![Action::Notify(Notice {
+                        level: if status == Some(0) {
+                            NoticeLevel::Success
+                        } else {
+                            NoticeLevel::Warning
+                        },
+                        text: format!("{label} {detail}."),
+                    })];
+                }
             }
         }
         Msg::Drained(_) => {}
@@ -2253,13 +2277,28 @@ mod tests {
             .parser
             .as_ref()
             .map(|parser| (parser.screen().size(), parser.screen().contents()));
-        update(&mut state, Action::Terminal(Msg::Exited(pane)));
+        update(&mut state, Action::Terminal(Msg::Exited(pane, Some(0))));
         update(&mut state, Action::Resize(60, 30));
         let after = state.terminal.tabs[state.terminal.tab].panes[0]
             .parser
             .as_ref()
             .map(|parser| (parser.screen().size(), parser.screen().contents()));
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn background_shell_exit_reports_its_status() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.toggle")),
+        );
+        update(&mut state, Action::Terminal(Msg::Exited(pane, Some(17))));
+        assert!(render(&state).contains("exited with status 17"));
     }
 
     #[test]
