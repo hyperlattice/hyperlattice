@@ -131,7 +131,8 @@ impl Screen {
 
     /// Drops all retained scrollback rows without changing future capacity.
     pub fn clear_scrollback(&mut self) {
-        self.grid_mut().clear_scrollback();
+        self.grid.clear_scrollback();
+        self.alternate_grid.clear_scrollback();
     }
 
     /// Returns the text contents of the terminal.
