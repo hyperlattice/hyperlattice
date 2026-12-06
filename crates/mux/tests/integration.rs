@@ -1081,3 +1081,92 @@ async fn automation_completion_chains_are_depth_limited() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_events_reach_subscribers_and_trigger_automations() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("custom-event-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    let output = temp.path().join("custom-event.out");
+    client
+        .request(Request::AutomationAdd {
+            name: "custom-event".into(),
+            event: "custom.integration_test".into(),
+            session: Some(session.clone()),
+            once: true,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: Some(2),
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("printf custom-fired > '{}'", output.display()),
+            ],
+        })
+        .await
+        .unwrap();
+    let Response::Event(emitted) = client
+        .request(Request::EmitEvent {
+            kind: "custom.integration_test".into(),
+            session: Some(session.clone()),
+            pane: None,
+            data: serde_json::json!({"source": "test"}),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected emit response");
+    };
+    assert_eq!(emitted.kind, "custom.integration_test");
+    assert_eq!(
+        emitted.session.as_ref().map(|id| id.to_string()),
+        Some(session)
+    );
+    assert_eq!(emitted.data["source"], "test");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "custom event was not broadcast");
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "custom.integration_test" {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_to_string(&output).ok().as_deref() != Some("custom-fired") {
+        assert!(
+            Instant::now() < deadline,
+            "custom event did not trigger automation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

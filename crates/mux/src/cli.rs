@@ -118,6 +118,18 @@ pub enum MuxCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Emit a custom event that can trigger server-side automations")]
+    Emit {
+        kind: String,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, short)]
+        pane: Option<String>,
+        #[arg(long, default_value = "{}", help = "JSON object attached to the event")]
+        data: String,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Manage server-side event automations")]
     Automation {
         #[command(subcommand)]
@@ -626,6 +638,32 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 }
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
+            }
+        }
+        MuxCommand::Emit {
+            kind,
+            session,
+            pane,
+            data,
+            json,
+        } => {
+            let data = serde_json::from_str(&data)
+                .map_err(|error| eyre!("--data must be valid JSON: {error}"))?;
+            let Response::Event(event) = client
+                .request(Request::EmitEvent {
+                    kind,
+                    session,
+                    pane,
+                    data,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string(&event)?);
+            } else {
+                println!("emitted {}", event.kind);
             }
         }
         MuxCommand::Automation { command } => automation_command(&client, command).await?,
