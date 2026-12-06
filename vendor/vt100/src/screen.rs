@@ -1313,8 +1313,16 @@ impl Screen {
             (9, false) => self.clear_mouse_mode(MouseProtocolMode::Press),
             (25, true) => self.clear_mode(MODE_HIDE_CURSOR),
             (25, false) => self.set_mode(MODE_HIDE_CURSOR),
-            (47, true) => self.enter_alternate_grid(),
-            (47, false) => self.exit_alternate_grid(),
+            (47, true) => {
+                if !self.mode(MODE_ALTERNATE_SCREEN) {
+                    self.enter_alternate_grid();
+                }
+            }
+            (47, false) => {
+                if self.mode(MODE_ALTERNATE_SCREEN) {
+                    self.exit_alternate_grid();
+                }
+            }
             (66, true) => self.set_mode(MODE_APPLICATION_KEYPAD),
             (66, false) => self.clear_mode(MODE_APPLICATION_KEYPAD),
             (1000, true) => self.set_mouse_mode(MouseProtocolMode::PressRelease),
@@ -1328,13 +1336,17 @@ impl Screen {
             (1006, true) => self.set_mouse_encoding(MouseProtocolEncoding::Sgr),
             (1006, false) => self.clear_mouse_encoding(MouseProtocolEncoding::Sgr),
             (1049, true) => {
-                self.decsc();
-                self.alternate_grid.clear();
-                self.enter_alternate_grid();
+                if !self.mode(MODE_ALTERNATE_SCREEN) {
+                    self.decsc();
+                    self.alternate_grid.clear();
+                    self.enter_alternate_grid();
+                }
             }
             (1049, false) => {
-                self.exit_alternate_grid();
-                self.decrc();
+                if self.mode(MODE_ALTERNATE_SCREEN) {
+                    self.exit_alternate_grid();
+                    self.decrc();
+                }
             }
             (2004, true) => self.set_mode(MODE_BRACKETED_PASTE),
             (2004, false) => self.clear_mode(MODE_BRACKETED_PASTE),

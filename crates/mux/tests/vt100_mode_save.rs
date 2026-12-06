@@ -22,3 +22,18 @@ fn private_modes_restore_disabled_state() {
     parser.process(b"\x1b[?1s\x1b[?1h\x1b[?1r");
     assert!(!parser.screen().application_cursor());
 }
+
+#[test]
+fn restoring_active_alternate_screen_does_not_erase_it() {
+    let mut parser = vt100::Parser::new(2, 10, 0);
+    parser.process(b"\x1b[?1049hX\x1b[?1049sY\x1b[?1049r");
+    assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "X");
+    assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "Y");
+}
+
+#[test]
+fn restoring_inactive_alternate_screen_does_not_restore_cursor() {
+    let mut parser = vt100::Parser::new(4, 10, 0);
+    parser.process(b"\x1b[2;5H\x1b[?1049s\x1b[3;7H\x1b[?1049r");
+    assert_eq!(parser.screen().cursor_position(), (2, 6));
+}
