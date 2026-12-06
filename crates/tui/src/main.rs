@@ -483,6 +483,10 @@ enum RemoteVmCommand {
         forward_agent: bool,
         #[arg(long, help = "Install an apt package through cloud-init")]
         package: Vec<String>,
+        #[arg(long, help = "Add a Multipass network specification")]
+        network: Vec<String>,
+        #[arg(long, help = "Attach the VM to the host network bridge")]
+        bridged: bool,
     },
     #[command(about = "Clone a stopped registered VM into a new cloud workspace")]
     Clone {
@@ -632,6 +636,8 @@ async fn run_cli(args: Args) -> Result<()> {
                             script,
                             forward_agent,
                             package,
+                            network,
+                            bridged,
                         } => {
                             let created = remote_vm::create_fleet(
                                 &paths.config,
@@ -647,6 +653,8 @@ async fn run_cli(args: Args) -> Result<()> {
                                     bootstrap_script: script,
                                     forward_agent,
                                     packages: package,
+                                    networks: network,
+                                    bridged,
                                     force,
                                     reuse,
                                     timeout_seconds: timeout,

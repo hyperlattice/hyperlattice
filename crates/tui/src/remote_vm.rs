@@ -40,6 +40,8 @@ pub struct CreateOptions {
     pub bootstrap_script: Option<PathBuf>,
     pub forward_agent: bool,
     pub packages: Vec<String>,
+    pub networks: Vec<String>,
+    pub bridged: bool,
     pub force: bool,
     pub reuse: bool,
     pub timeout_seconds: u64,
@@ -95,26 +97,7 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
             cloud_init_user_data(&public_key, &options.packages),
         )
         .context("could not write cloud-init file")?;
-        let mut args = vec![
-            "launch".to_owned(),
-            "--name".to_owned(),
-            options.name.clone(),
-            "--cloud-init".to_owned(),
-            cloud_init.to_string_lossy().into_owned(),
-        ];
-        if let Some(cpus) = options.cpus {
-            args.push("--cpus".to_owned());
-            args.push(cpus.to_string());
-        }
-        if let Some(memory) = &options.memory {
-            args.push("--memory".to_owned());
-            args.push(memory.clone());
-        }
-        if let Some(disk) = &options.disk {
-            args.push("--disk".to_owned());
-            args.push(disk.clone());
-        }
-        args.push(options.image.clone());
+        let args = launch_args(options, &cloud_init);
         multipass_status(
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
             "launch VM",
@@ -293,6 +276,37 @@ pub fn list(config: &Path) -> Result<Vec<VmListEntry>> {
 pub fn status(name: &str) -> Result<VmInfo> {
     validate_name(name)?;
     info(name)
+}
+
+fn launch_args(options: &CreateOptions, cloud_init: &Path) -> Vec<String> {
+    let mut args = vec![
+        "launch".to_owned(),
+        "--name".to_owned(),
+        options.name.clone(),
+        "--cloud-init".to_owned(),
+        cloud_init.to_string_lossy().into_owned(),
+    ];
+    if let Some(cpus) = options.cpus {
+        args.push("--cpus".to_owned());
+        args.push(cpus.to_string());
+    }
+    if let Some(memory) = &options.memory {
+        args.push("--memory".to_owned());
+        args.push(memory.clone());
+    }
+    if let Some(disk) = &options.disk {
+        args.push("--disk".to_owned());
+        args.push(disk.clone());
+    }
+    for network in &options.networks {
+        args.push("--network".to_owned());
+        args.push(network.clone());
+    }
+    if options.bridged {
+        args.push("--bridged".to_owned());
+    }
+    args.push(options.image.clone());
+    args
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -588,6 +602,39 @@ mod tests {
         let cloud_init = cloud_init_user_data("ssh-ed25519 AAA\\\" test key", &[]);
         assert!(cloud_init.starts_with("#cloud-config\n"));
         assert!(cloud_init.contains("ssh-ed25519 AAA\\\\\\\" test key"));
+    }
+
+    fn create_options() -> CreateOptions {
+        CreateOptions {
+            name: "builder".into(),
+            image: "lts".into(),
+            cpus: None,
+            memory: None,
+            disk: None,
+            identity: None,
+            workspace_path: "workspace".into(),
+            bootstrap: false,
+            bootstrap_script: None,
+            forward_agent: false,
+            packages: Vec::new(),
+            networks: Vec::new(),
+            bridged: false,
+            force: false,
+            reuse: false,
+            timeout_seconds: 90,
+        }
+    }
+
+    #[test]
+    fn launch_args_include_network_configuration() {
+        let mut options = create_options();
+        options.networks = vec!["name=br0,mode=manual".into()];
+        options.bridged = true;
+        let args = launch_args(&options, Path::new("/tmp/user-data"));
+        let network = args.iter().position(|arg| arg == "--network").unwrap();
+        assert_eq!(args[network + 1], "name=br0,mode=manual");
+        assert!(args.iter().any(|arg| arg == "--bridged"));
+        assert_eq!(args.last(), Some(&"lts".to_owned()));
     }
 
     #[test]
