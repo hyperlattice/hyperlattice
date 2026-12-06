@@ -63,7 +63,7 @@ fn put_string(out: &mut BytesMut, value: &str) {
     out.extend_from_slice(&value.as_bytes()[..value.len().min(u16::MAX as usize)]);
 }
 
-fn take_string(data: &mut &[u8]) -> Option<String> {
+fn take_bytes(data: &mut Bytes) -> Option<Bytes> {
     if data.remaining() < 2 {
         return None;
     }
@@ -71,11 +71,14 @@ fn take_string(data: &mut &[u8]) -> Option<String> {
     if data.remaining() < len {
         return None;
     }
-    let bytes = data.copy_to_bytes(len);
-    String::from_utf8(bytes.to_vec()).ok()
+    Some(data.split_to(len))
 }
 
-pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
+fn take_string(data: &mut Bytes) -> Option<String> {
+    String::from_utf8(take_bytes(data)?.to_vec()).ok()
+}
+
+pub fn decode_snapshot(mut bytes: Bytes) -> Option<Snapshot> {
     if bytes.remaining() < 4 || &bytes[..4] != SNAPSHOT_MAGIC {
         return None;
     }
@@ -126,7 +129,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             if bytes.remaining() < len {
                 return None;
             }
-            rows.push(bytes.copy_to_bytes(len));
+            rows.push(bytes.split_to(len));
         }
         panes.push(SnapshotPane {
             id,
@@ -532,7 +535,7 @@ mod tests {
             window_label: "window".into(),
             panes: vec![pane],
         };
-        let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
+        let decoded = decode_snapshot(encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 1);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");

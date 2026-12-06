@@ -1803,6 +1803,9 @@ pub async fn render_attached(
             break;
         }
         interval.tick().await;
+        if snapshot_version(&state, &session_id).is_some_and(|version| last == Some(version)) {
+            continue;
+        }
         let snapshot = build_snapshot(&state, &session_id);
         match snapshot {
             Some((version, snapshot)) => {
@@ -1821,6 +1824,33 @@ pub async fn render_attached(
             None => break,
         }
     }
+}
+
+fn snapshot_version(state: &Arc<ServerState>, session_id: &SessionId) -> Option<u64> {
+    let (revision, layout, area) = {
+        let inner = state.inner.read().unwrap();
+        let session = inner.sessions.get(session_id)?;
+        let window = session.windows.get(session.active_window)?;
+        (
+            session.revision,
+            window.layout.clone(),
+            Rect {
+                x: 0,
+                y: 0,
+                cols: session.cols,
+                rows: session.rows,
+            },
+        )
+    };
+    let mut version = revision;
+    for (pane_id, _) in layout_rects(&layout, area) {
+        let handle = {
+            let inner = state.inner.read().unwrap();
+            inner.panes.get(&pane_id).cloned()
+        }?;
+        version = version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+    }
+    Some(version)
 }
 
 fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
