@@ -519,11 +519,7 @@ impl ScrollbackView {
         let width = self.display_line_width(index);
         Some(TextPosition {
             line: index,
-            col: if width == 0 {
-                0
-            } else {
-                usize::from(col).min(width - 1)
-            },
+            col: usize::from(col).min(width),
         })
     }
 
@@ -1436,6 +1432,16 @@ mod tests {
         view.begin_selection(TextPosition { line: 0, col: 2 });
         view.extend_selection(TextPosition { line: 2, col: 4 });
         assert_eq!(view.selected_text().as_deref(), Some("pha\nbeta\ngamma"));
+    }
+
+    #[test]
+    fn scrollback_blank_space_drag_starts_after_short_line() {
+        let mut view = ScrollbackView::new("ab\nxy\n".into());
+        let start = view.position_at(0, 10, 2).unwrap();
+        let end = view.position_at(1, 1, 2).unwrap();
+        view.begin_selection(start);
+        view.extend_selection(end);
+        assert_eq!(view.selected_text().as_deref(), Some("\nxy"));
     }
 
     #[test]
