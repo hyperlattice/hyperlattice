@@ -553,6 +553,39 @@ fn find_forward(view: &ScrollbackView, query: &str, start: usize) -> Option<usiz
         })
 }
 
+fn display_width(ch: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+fn truncate_display(value: &str, width: usize) -> &str {
+    let mut used = 0;
+    for (index, ch) in value.char_indices() {
+        let ch_width = display_width(ch);
+        if used + ch_width > width {
+            return &value[..index];
+        }
+        used += ch_width;
+    }
+    value
+}
+
+fn tail_display(value: &str, width: usize) -> &str {
+    if width == 0 {
+        return "";
+    }
+    let mut used = 0;
+    let mut start = 0;
+    for (index, ch) in value.char_indices().rev() {
+        let ch_width = display_width(ch);
+        if used + ch_width > width {
+            start = index + ch.len_utf8();
+            break;
+        }
+        used += ch_width;
+    }
+    &value[start..]
+}
+
 fn append_search_text(view: &mut ScrollbackView, text: &str) {
     view.draft.extend(
         text.chars()
@@ -630,6 +663,9 @@ async fn open_scrollback(
 }
 
 fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
+    let cols = terminal::size()
+        .map(|(cols, _)| usize::from(cols))
+        .unwrap_or(80);
     let mut out = std::io::stdout().lock();
     out.write_all(b"\x1b[?25l")?;
     let end = view.lines.len().saturating_sub(view.offset);
@@ -641,7 +677,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
         if index < end
             && let Some(line) = view.line(index)
         {
-            out.write_all(line.as_bytes())?;
+            out.write_all(truncate_display(line, cols).as_bytes())?;
         }
     }
     write_move(&mut out, 0, rows)?;
@@ -649,7 +685,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
     let max = view.max_offset(rows);
     let position = ((max - view.offset) * 100).checked_div(max).unwrap_or(100);
     let status = if view.editing_search {
-        format!("/{}", view.draft)
+        format!("/{}", tail_display(&view.draft, cols.saturating_sub(1)))
     } else {
         let search = view
             .query
@@ -661,7 +697,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
             view.lines.len()
         )
     };
-    out.write_all(status.as_bytes())?;
+    out.write_all(truncate_display(&status, cols).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     out.flush()?;
     Ok(())
@@ -1146,6 +1182,13 @@ mod tests {
         assert_eq!(view.offset, 0);
         view.search_next(3, false);
         assert_eq!(view.current_match, Some(0));
+    }
+
+    #[test]
+    fn scrollback_status_truncation_keeps_search_tail() {
+        assert_eq!(truncate_display("abcdef", 3), "abc");
+        assert_eq!(tail_display("abcdef", 3), "def");
+        assert_eq!(tail_display("a中b", 2), "中");
     }
 
     #[test]
