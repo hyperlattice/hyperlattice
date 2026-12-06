@@ -163,6 +163,10 @@ fn push_html_escaped(out: &mut String, text: &str) {
 }
 
 impl Transcript {
+    pub(crate) fn cache_key(&self) -> (u64, u64) {
+        (self.generation, self.revision)
+    }
+
     pub fn apply(&mut self, event: &AgentEvent) {
         self.revision += 1;
         match event {
