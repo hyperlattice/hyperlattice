@@ -120,7 +120,34 @@ pub fn record_image(
     )
 }
 
-pub fn entry_image_bytes(entry: &ClipboardEntry) -> Result<Option<Vec<u8>>, String> {
+pub fn record_file(
+    data: &Path,
+    bytes: &[u8],
+    mime: &str,
+    name: &str,
+) -> Result<Option<ClipboardEntry>, String> {
+    let encoded = STANDARD.encode(bytes);
+    if encoded.len() > MAX_HISTORY_IMAGE_BYTES {
+        return Err(format!(
+            "file is too large for clipboard history ({} encoded bytes, limit {MAX_HISTORY_IMAGE_BYTES})",
+            encoded.len()
+        ));
+    }
+    let now = Utc::now();
+    store_entry(
+        data,
+        ClipboardEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            created_at: now,
+            ingested_at: Some(now),
+            text: format!("[{mime} file {name}, {} bytes]", bytes.len()),
+            mime: Some(mime.to_owned()),
+            data: Some(encoded),
+        },
+    )
+}
+
+pub fn entry_data_bytes(entry: &ClipboardEntry) -> Result<Option<Vec<u8>>, String> {
     let Some(data) = &entry.data else {
         return Ok(None);
     };

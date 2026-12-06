@@ -976,3 +976,39 @@ fn clipboard_image_entries_round_trip_as_png_bytes() {
     );
     assert_eq!(invalid.status.code(), Some(1));
 }
+
+#[test]
+fn clipboard_file_entries_round_trip_exact_binary_bytes() {
+    let bytes = [0_u8, 159, 146, 150, 1, 2, 250, 255];
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("payload.bin");
+    std::fs::write(&file, bytes).unwrap();
+    let copy = clipboard(
+        dir.path(),
+        &["copy", "--file", file.to_str().unwrap(), "--no-system"],
+        None,
+    );
+    assert_eq!(
+        copy.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+
+    let paste = clipboard(dir.path(), &["paste"], None);
+    assert_eq!(paste.status.code(), Some(0));
+    assert_eq!(paste.stdout, bytes);
+
+    let list = clipboard(dir.path(), &["list"], None);
+    let list_text = String::from_utf8(list.stdout).unwrap();
+    assert!(list_text.contains("payload.bin"), "{list_text}");
+    assert!(
+        list_text.contains("application/octet-stream"),
+        "{list_text}"
+    );
+
+    let export = clipboard(dir.path(), &["export", "-"], None);
+    let row: Value = serde_json::from_slice(&export.stdout).unwrap();
+    assert_eq!(row["mime"], "application/octet-stream");
+    assert!(row["data"].as_str().unwrap().len() > 8, "{row}");
+}
