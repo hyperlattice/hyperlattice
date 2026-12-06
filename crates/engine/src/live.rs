@@ -252,6 +252,15 @@ fn apply_saved_titles(found: &mut [Found], titles: &HashMap<String, String>) {
     }
 }
 
+fn prepare_found_for_search(
+    found: &mut Vec<Found>,
+    titles: &HashMap<String, String>,
+    cleared: &HashSet<String>,
+) {
+    found.retain(|item| !cleared.contains(&item.native_id));
+    apply_saved_titles(found, titles);
+}
+
 fn session_title_path(data: &Path, key: &str) -> PathBuf {
     let digest = Sha256::digest(key.as_bytes());
     let name = digest
@@ -2309,11 +2318,12 @@ impl Live {
         let mut index = std::mem::take(&mut self.search_index);
         let allowed: HashSet<SessionId> = self.sessions.keys().copied().collect();
         let titles = self.titles.clone();
+        let cleared = self.cleared_native.clone();
         self.tasks.spawn(async move {
             let search_query = query.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let mut found = history::scan_cached(&stores, &cache);
-                apply_saved_titles(&mut found, &titles);
+                prepare_found_for_search(&mut found, &titles, &cleared);
                 index.refresh(&found);
                 let mut hits = index.search(&search_query, limit.min(500));
                 hits.retain(|hit| allowed.contains(&hit.session));
@@ -3900,6 +3910,30 @@ mod tests {
 
         assert!(!live.renamed.contains(&session));
         assert!(!live.has_custom_title(session, &live.sessions[&session]));
+    }
+
+    #[test]
+    fn cleared_native_chats_are_removed_from_history_search() {
+        let account = AccountRef {
+            id: AccountSlot::CodexMain.id(),
+            provider: ProviderId::Codex,
+            slug: "codex".into(),
+        };
+        let mut found = vec![Found {
+            account,
+            native_id: "cleared-native".into(),
+            title: "provider title".into(),
+            cwd: PathBuf::from("/code/api"),
+            updated_at: Utc::now(),
+            source: Source::Codex(PathBuf::from("/missing-rollout.jsonl")),
+        }];
+        let mut titles = HashMap::new();
+        titles.insert(title_key("codex", "cleared-native"), "Old name".into());
+        let cleared = HashSet::from(["cleared-native".to_owned()]);
+
+        prepare_found_for_search(&mut found, &titles, &cleared);
+
+        assert!(found.is_empty());
     }
 
     #[test]
