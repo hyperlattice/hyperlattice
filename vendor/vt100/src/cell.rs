@@ -174,6 +174,12 @@ impl Cell {
         self.len() > 0
     }
 
+    /// Returns whether the cell has any non-default colors or text attributes.
+    #[must_use]
+    pub fn has_nondefault_style(&self) -> bool {
+        self.attrs != crate::attrs::Attrs::default()
+    }
+
     /// Returns whether the text data in the cell represents a wide character.
     #[must_use]
     pub fn is_wide(&self) -> bool {

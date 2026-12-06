@@ -120,6 +120,8 @@ pub enum Request {
         unwrap: bool,
         #[serde(default)]
         screen: bool,
+        #[serde(default)]
+        lines: Option<usize>,
     },
     ResizePane {
         pane: String,

@@ -543,6 +543,7 @@ async fn handle_request(
             trim,
             unwrap,
             screen,
+            lines,
         } => capture(
             &state,
             pane,
@@ -553,6 +554,7 @@ async fn handle_request(
                 trim,
                 unwrap,
                 screen_only: screen,
+                lines,
             },
         )
         .map(Response::Capture),
@@ -1392,6 +1394,7 @@ struct CaptureOptions {
     trim: bool,
     unwrap: bool,
     screen_only: bool,
+    lines: Option<usize>,
 }
 
 fn capture(
@@ -1410,6 +1413,7 @@ fn capture(
             options.trim,
             options.unwrap,
             include_scrollback,
+            options.lines,
         )
         .into_bytes(),
         CaptureFormat::Vt => capture_vt_scoped(
@@ -1417,12 +1421,14 @@ fn capture(
             options.trim,
             options.unwrap,
             include_scrollback,
+            options.lines,
         ),
         CaptureFormat::Html => capture_html_scoped(
             core.parser.screen(),
             options.trim,
             options.unwrap,
             include_scrollback,
+            options.lines,
         )
         .into_bytes(),
     };

@@ -163,8 +163,67 @@ pub fn rows_to_text(rows: &[(String, bool)], unwrap: bool) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CaptureWindow {
+    scrollback_start: usize,
+    scrollback_end: usize,
+    screen_start: usize,
+}
+
+fn capture_window(
+    screen: &vt100::Screen,
+    include_scrollback: bool,
+    tail: Option<usize>,
+) -> CaptureWindow {
+    let visible = usize::from(screen.size().0);
+    let scrollback_end = if include_scrollback {
+        screen.scrollback_rows()
+    } else {
+        0
+    };
+    let total = scrollback_end + visible;
+    let skip = tail.map_or(0, |tail| total.saturating_sub(tail));
+    let scrollback_start = skip.min(scrollback_end);
+    let screen_start = skip.saturating_sub(scrollback_end).min(visible);
+    CaptureWindow {
+        scrollback_start,
+        scrollback_end,
+        screen_start,
+    }
+}
+
 pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
-    capture_text_scoped(screen, trim, unwrap, true)
+    capture_text_scoped(screen, trim, unwrap, true, None)
+}
+
+fn write_row_contents<'a>(
+    out: &mut String,
+    cells: impl Iterator<Item = &'a vt100::Cell>,
+    start: u16,
+    width: u16,
+) {
+    let mut prev_was_wide = false;
+    let mut prev_col = start;
+    for (col, cell) in cells
+        .enumerate()
+        .skip(usize::from(start))
+        .take(usize::from(width))
+    {
+        if prev_was_wide {
+            prev_was_wide = false;
+            continue;
+        }
+        prev_was_wide = cell.is_wide();
+        let col: u16 = col.try_into().unwrap();
+        if cell.has_contents() {
+            for _ in 0..(col - prev_col) {
+                out.push(' ');
+            }
+            prev_col += col - prev_col;
+            out.push_str(cell.contents());
+            prev_col += if cell.is_wide() { 2 } else { 1 };
+        }
+    }
 }
 
 pub fn capture_text_scoped(
@@ -172,19 +231,32 @@ pub fn capture_text_scoped(
     trim: bool,
     unwrap: bool,
     include_scrollback: bool,
+    tail: Option<usize>,
 ) -> String {
     let (rows, cols) = screen.size();
-    let scrollback = if include_scrollback {
-        screen.scrollback_rows()
-    } else {
-        0
-    };
-    let mut all = Vec::with_capacity(scrollback + usize::from(rows));
+    let window = capture_window(screen, include_scrollback, tail);
+    let mut text = String::new();
     if include_scrollback {
-        all.extend(screen.scrollback_rows_detailed(0, cols));
+        for row in window.scrollback_start..window.scrollback_end {
+            if let Some(cells) = screen.scrollback_row_cells(row) {
+                write_row_contents(&mut text, cells, 0, cols);
+            }
+            if !(unwrap && screen.scrollback_row_wrapped(row)) {
+                text.push('\n');
+            }
+        }
     }
-    all.extend(screen.rows_detailed(0, cols));
-    let mut text = rows_to_text(&all, unwrap);
+    for row in window.screen_start as u16..rows {
+        if let Some(cells) = screen.row_cells(row) {
+            write_row_contents(&mut text, cells, 0, cols);
+        }
+        if !(unwrap && screen.row_wrapped(row)) {
+            text.push('\n');
+        }
+    }
+    while text.ends_with('\n') {
+        text.pop();
+    }
     if trim {
         while text.ends_with(['\n', ' ']) {
             text.pop();
@@ -294,31 +366,24 @@ fn push_html_escaped(html: &mut String, text: &str) {
     }
 }
 
-fn render_html_row<'a>(
-    html: &mut String,
-    cells: impl Iterator<Item = &'a vt100::Cell>,
-    width: u16,
-) {
-    let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
-    let mut end = cells.len();
-    while end > 0 {
-        let cell = cells[end - 1];
-        if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
-            break;
+fn trimmed_cell_end<'a>(cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) -> usize {
+    let mut end = 0;
+    for (index, cell) in cells.take(usize::from(width)).enumerate() {
+        if cell.has_contents() || cell.has_nondefault_style() {
+            end = index + 1;
         }
-        end -= 1;
     }
+    end
+}
 
+fn render_html_row<'a>(html: &mut String, cells: impl Iterator<Item = &'a vt100::Cell>) {
     let mut active_style = None::<HtmlCellStyle>;
-    let mut text = String::new();
-    for cell in &cells[..end] {
+    for cell in cells {
         if cell.is_wide_continuation() {
             continue;
         }
         let style = HtmlCellStyle::from_cell(cell);
         if active_style != Some(style) {
-            push_html_escaped(html, &text);
-            text.clear();
             if active_style.is_some() {
                 html.push_str("</span>");
             }
@@ -331,12 +396,11 @@ fn render_html_row<'a>(
             }
         }
         if cell.has_contents() {
-            text.push_str(cell.contents());
+            push_html_escaped(html, cell.contents());
         } else {
-            text.push(' ');
+            html.push(' ');
         }
     }
-    push_html_escaped(html, &text);
     if active_style.is_some() {
         html.push_str("</span>");
     }
@@ -398,18 +462,9 @@ fn style_sgr(style: HtmlCellStyle) -> Vec<u8> {
     codes.join(b";".as_slice())
 }
 
-fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>, width: u16) {
-    let cells = cells.take(usize::from(width)).collect::<Vec<_>>();
-    let mut end = cells.len();
-    while end > 0 {
-        let cell = cells[end - 1];
-        if cell.has_contents() || !HtmlCellStyle::from_cell(cell).is_default() {
-            break;
-        }
-        end -= 1;
-    }
+fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::Cell>) {
     let mut active = HtmlCellStyle::default();
-    for cell in &cells[..end] {
+    for cell in cells {
         if cell.is_wide_continuation() {
             continue;
         }
@@ -435,7 +490,7 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
 }
 
 pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
-    capture_vt_scoped(screen, trim, unwrap, true)
+    capture_vt_scoped(screen, trim, unwrap, true, None)
 }
 
 pub fn capture_vt_scoped(
@@ -443,36 +498,50 @@ pub fn capture_vt_scoped(
     trim: bool,
     unwrap: bool,
     include_scrollback: bool,
+    tail: Option<usize>,
 ) -> Vec<u8> {
     let (rows, cols) = screen.size();
-    let mut rendered = Vec::new();
-    if include_scrollback {
-        for row in 0..screen.scrollback_rows() {
-            let mut bytes = Vec::new();
-            if let Some(cells) = screen.scrollback_row_cells(row) {
-                render_vt_row(&mut bytes, cells, cols);
-            }
-            rendered.push((bytes, screen.scrollback_row_wrapped(row)));
-        }
-    }
-    for row in 0..rows {
-        let mut bytes = Vec::new();
-        if let Some(cells) = screen.row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
-        }
-        rendered.push((bytes, screen.row_wrapped(row)));
-    }
-    if trim {
-        while rendered.last().is_some_and(|(row, _)| row.is_empty()) {
-            rendered.pop();
-        }
-    }
+    let window = capture_window(screen, include_scrollback, tail);
     let mut out = Vec::new();
-    for (row, wrapped) in rendered {
-        out.extend_from_slice(&row);
-        if !(unwrap && wrapped) {
+    let mut trim_len = 0;
+    if include_scrollback {
+        for row in window.scrollback_start..window.scrollback_end {
+            let row_start = out.len();
+            let end = screen
+                .scrollback_row_cells(row)
+                .map(|cells| trimmed_cell_end(cells, cols))
+                .unwrap_or(0);
+            if let Some(cells) = screen.scrollback_row_cells(row) {
+                render_vt_row(&mut out, cells.take(end));
+            }
+            let row_end = out.len();
+            if !(unwrap && screen.scrollback_row_wrapped(row)) {
+                out.extend_from_slice(b"\r\n");
+            }
+            if row_end != row_start {
+                trim_len = out.len();
+            }
+        }
+    }
+    for row in window.screen_start as u16..rows {
+        let row_start = out.len();
+        let end = screen
+            .row_cells(row)
+            .map(|cells| trimmed_cell_end(cells, cols))
+            .unwrap_or(0);
+        if let Some(cells) = screen.row_cells(row) {
+            render_vt_row(&mut out, cells.take(end));
+        }
+        let row_end = out.len();
+        if !(unwrap && screen.row_wrapped(row)) {
             out.extend_from_slice(b"\r\n");
         }
+        if row_end != row_start {
+            trim_len = out.len();
+        }
+    }
+    if trim {
+        out.truncate(trim_len);
     }
     if !out.ends_with(b"\n") {
         out.extend_from_slice(b"\r\n");
@@ -481,7 +550,7 @@ pub fn capture_vt_scoped(
 }
 
 pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String {
-    capture_html_scoped(screen, trim, unwrap, true)
+    capture_html_scoped(screen, trim, unwrap, true, None)
 }
 
 pub fn capture_html_scoped(
@@ -489,22 +558,32 @@ pub fn capture_html_scoped(
     trim: bool,
     unwrap: bool,
     include_scrollback: bool,
+    tail: Option<usize>,
 ) -> String {
     let (rows, cols) = screen.size();
+    let window = capture_window(screen, include_scrollback, tail);
     let mut body = String::new();
     if include_scrollback {
-        for row in 0..screen.scrollback_rows() {
+        for row in window.scrollback_start..window.scrollback_end {
+            let end = screen
+                .scrollback_row_cells(row)
+                .map(|cells| trimmed_cell_end(cells, cols))
+                .unwrap_or(0);
             if let Some(cells) = screen.scrollback_row_cells(row) {
-                render_html_row(&mut body, cells, cols);
+                render_html_row(&mut body, cells.take(end));
             }
             if !(unwrap && screen.scrollback_row_wrapped(row)) {
                 body.push('\n');
             }
         }
     }
-    for row in 0..rows {
+    for row in window.screen_start as u16..rows {
+        let end = screen
+            .row_cells(row)
+            .map(|cells| trimmed_cell_end(cells, cols))
+            .unwrap_or(0);
         if let Some(cells) = screen.row_cells(row) {
-            render_html_row(&mut body, cells, cols);
+            render_html_row(&mut body, cells.take(end));
         }
         if !(unwrap && screen.row_wrapped(row)) {
             body.push('\n');
@@ -584,14 +663,24 @@ mod tests {
         assert!(text.contains("five"));
         assert!(text.find("one").unwrap() < text.find("five").unwrap());
 
-        let visible = capture_text_scoped(parser.screen(), false, false, false);
+        let visible = capture_text_scoped(parser.screen(), false, false, false, None);
         assert!(!visible.contains("one"));
         assert!(visible.contains("five"));
         assert!(
-            !String::from_utf8_lossy(&capture_vt_scoped(parser.screen(), false, false, false))
-                .contains("one")
+            !String::from_utf8_lossy(&capture_vt_scoped(
+                parser.screen(),
+                false,
+                false,
+                false,
+                None
+            ))
+            .contains("one")
         );
-        assert!(!capture_html_scoped(parser.screen(), false, false, false).contains("one"));
+        assert!(!capture_html_scoped(parser.screen(), false, false, false, None).contains("one"));
+
+        let tail = capture_text_scoped(parser.screen(), false, false, true, Some(2));
+        assert!(tail.contains("five"));
+        assert!(!tail.contains("one"));
     }
 
     #[test]
