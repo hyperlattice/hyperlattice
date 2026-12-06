@@ -106,6 +106,11 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    SetPanePaused {
+        pane: Option<String>,
+        session: Option<String>,
+        paused: bool,
+    },
     Input {
         pane: String,
         session: Option<String>,

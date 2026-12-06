@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -232,6 +232,8 @@ struct PaneHandle {
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    paused: AtomicBool,
+    pid: Option<u32>,
     dirty: Arc<AtomicU64>,
 }
 
@@ -250,6 +252,8 @@ impl PaneHandle {
             cwd: self.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
+            paused: self.paused.load(Ordering::Relaxed),
+            pid: self.pid,
         }
     }
 
@@ -524,6 +528,14 @@ async fn handle_request(
             close_window(&state, &target, session)?;
             Ok(Response::Done)
         }
+        Request::SetPanePaused {
+            pane,
+            session,
+            paused,
+        } => {
+            set_pane_paused(&state, pane, session, paused)?;
+            Ok(Response::Done)
+        }
         Request::Input {
             pane,
             session,
@@ -679,6 +691,8 @@ fn spawn_process(
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
         killer: Mutex::new(Some(killer)),
+        paused: AtomicBool::new(false),
+        pid: child.process_id(),
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
@@ -1244,6 +1258,54 @@ fn inspect_pane(
         })
         .map(|window| window.id.clone());
     Ok(pane.info(window))
+}
+
+#[cfg(unix)]
+fn pause_process_group(pid: u32, paused: bool) -> Result<()> {
+    let pid = rustix::process::Pid::from_raw(pid as i32)
+        .ok_or_else(|| eyre!("invalid pane process id"))?;
+    let signal = if paused {
+        rustix::process::Signal::STOP
+    } else {
+        rustix::process::Signal::CONT
+    };
+    rustix::process::kill_process_group(pid, signal)
+        .map_err(|error| eyre!("could not signal pane process group: {error}"))
+}
+
+#[cfg(not(unix))]
+fn pause_process_group(_pid: u32, _paused: bool) -> Result<()> {
+    bail!("pausing panes is not supported on this platform")
+}
+
+fn set_pane_paused(
+    state: &Arc<ServerState>,
+    pane_target: Option<String>,
+    session: Option<String>,
+    paused: bool,
+) -> Result<()> {
+    let pane = resolve_pane(state, pane_target.as_deref(), session.as_deref())?;
+    if !matches!(pane.core.lock().unwrap().status, PaneStatus::Running) {
+        bail!("pane {} is not running", pane.id);
+    }
+    let pid = pane
+        .pid
+        .ok_or_else(|| eyre!("pane process id is unavailable"))?;
+    pause_process_group(pid, paused)?;
+    pane.paused.store(paused, Ordering::Relaxed);
+    pane.dirty.fetch_add(1, Ordering::Relaxed);
+    state.event_for(
+        if paused {
+            "pane_paused"
+        } else {
+            "pane_resumed"
+        },
+        Some(&pane.session),
+        None,
+        Some(&pane.id),
+        serde_json::json!({"pid": pid}),
+    );
+    Ok(())
 }
 
 fn close_panes(

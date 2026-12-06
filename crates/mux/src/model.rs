@@ -447,6 +447,8 @@ pub struct PaneInfo {
     pub cwd: Option<String>,
     pub command: Vec<String>,
     pub title: Option<String>,
+    pub paused: bool,
+    pub pid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

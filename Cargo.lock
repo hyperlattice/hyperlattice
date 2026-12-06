@@ -819,6 +819,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "portable-pty",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

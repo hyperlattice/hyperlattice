@@ -205,3 +205,61 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pane_pause_and_resume_signal_the_process_group() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let pane = created.pane_ids[0].to_string();
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane.clone(),
+            session: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let pid = info.pid.unwrap();
+    client
+        .request(Request::SetPanePaused {
+            pane: Some(pane.clone()),
+            session: None,
+            paused: true,
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or_default();
+        if state == "T" || state == "t" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "process did not stop: {state}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client
+        .request(Request::SetPanePaused {
+            pane: Some(pane),
+            session: None,
+            paused: false,
+        })
+        .await
+        .unwrap();
+}

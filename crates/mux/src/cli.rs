@@ -297,6 +297,16 @@ pub enum PaneCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    Pause {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
+    Resume {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -855,7 +865,11 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                         "{}\t{}\t{}\t{}x{}\t{}",
                         pane.id.short(),
                         pane.label.unwrap_or_else(|| "-".into()),
-                        status_text(&pane.status),
+                        if pane.paused {
+                            "paused".into()
+                        } else {
+                            status_text(&pane.status)
+                        },
                         pane.cols,
                         pane.rows,
                         pane.window
@@ -888,7 +902,20 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
                         .unwrap_or_else(|| "-".into())
                 );
                 println!("label: {}", pane.label.unwrap_or_else(|| "-".into()));
-                println!("status: {}", status_text(&pane.status));
+                println!(
+                    "status: {}",
+                    if pane.paused {
+                        "paused".into()
+                    } else {
+                        status_text(&pane.status)
+                    }
+                );
+                println!(
+                    "pid: {}",
+                    pane.pid
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| "-".into())
+                );
                 println!("size: {}x{}", pane.cols, pane.rows);
                 println!("output-bytes: {}", pane.output_bytes);
                 println!("title: {}", pane.title.unwrap_or_else(|| "-".into()));
@@ -899,6 +926,24 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
         PaneCommand::Close { targets, session } => {
             client
                 .request(Request::ClosePanes { targets, session })
+                .await?;
+        }
+        PaneCommand::Pause { target, session } => {
+            client
+                .request(Request::SetPanePaused {
+                    pane: target,
+                    session,
+                    paused: true,
+                })
+                .await?;
+        }
+        PaneCommand::Resume { target, session } => {
+            client
+                .request(Request::SetPanePaused {
+                    pane: target,
+                    session,
+                    paused: false,
+                })
                 .await?;
         }
     }
