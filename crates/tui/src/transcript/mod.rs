@@ -93,6 +93,25 @@ impl CompressedText {
         }
     }
 
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(text) => text,
+            Self::Compressed {
+                data,
+                uncompressed_len,
+                text_cache,
+            } => text_cache.get_or_init(|| {
+                miniz_oxide::inflate::decompress_to_vec_with_limit(
+                    data,
+                    uncompressed_len.saturating_add(1),
+                )
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default()
+            }),
+        }
+    }
+
     pub fn text(&self) -> Cow<'_, str> {
         match self {
             Self::Inline(text) => Cow::Borrowed(text),
@@ -329,7 +348,7 @@ impl From<ToolCall> for StoredToolCall {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
-    User(String),
+    User(CompressedText),
     Assistant(CompressedText),
     Thought(CompressedText),
     Tool(StoredToolCall),
@@ -812,7 +831,8 @@ impl Transcript {
 
     pub fn push_user(&mut self, text: &str) {
         self.revision += 1;
-        self.items.push(Item::User(text.to_owned()));
+        self.items
+            .push(Item::User(CompressedText::new(text.to_owned())));
     }
 
     pub(crate) fn user_messages(&self) -> impl Iterator<Item = &str> {
@@ -911,7 +931,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             match item {
                 Item::User(text) => {
                     out.push_str("<div class=\"user\"><strong>User</strong><pre>");
-                    push_html_escaped(&mut out, text);
+                    push_html_escaped(&mut out, text.as_str());
                     out.push_str("</pre></div>\n");
                 }
                 Item::Assistant(text) => {
@@ -989,7 +1009,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
         );
         for item in &self.items {
             let value = match item {
-                Item::User(text) => serde_json::json!({ "role": "user", "text": text }),
+                Item::User(text) => serde_json::json!({ "role": "user", "text": text.as_str() }),
                 Item::Assistant(text) => {
                     serde_json::json!({ "role": "assistant", "text": text.text() })
                 }
@@ -1159,7 +1179,8 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             .items
             .iter()
             .map(|item| match item {
-                Item::User(text) | Item::StatusNote(text) => string(text),
+                Item::User(text) => text.memory_bytes(),
+                Item::StatusNote(text) => string(text),
                 Item::Assistant(text) | Item::Thought(text) => text.memory_bytes(),
                 Item::Tool(call) => {
                     string(&call.title) + call.content.iter().map(tool_content).sum::<usize>()
@@ -1318,7 +1339,7 @@ pre{{background:#1b1b1f;padding:0.8rem;border-radius:6px;overflow:auto}} \
             match item {
                 Item::User(text) => {
                     out.push_str("## User\n\n");
-                    out.push_str(text);
+                    out.push_str(text.as_str());
                     out.push_str("\n\n");
                 }
                 Item::Assistant(text) => {
@@ -3082,6 +3103,23 @@ mod tests {
         assert_eq!(core.overall_explanation, explanation);
         assert_eq!(core.findings[0].body, body);
         assert!(transcript.to_markdown("Demo").contains(&explanation));
+    }
+
+    #[test]
+    fn large_user_messages_are_compressed_and_round_trip() {
+        let prompt = "pasted diagnostic context repeated\n".repeat(220);
+        let mut transcript = Transcript::default();
+        transcript.push_user(&prompt);
+        let Some(Item::User(text)) = transcript.items.first() else {
+            panic!("missing user message");
+        };
+        assert!(text.compressed_len().is_some());
+        assert!(text.compressed_len().unwrap() < prompt.len() / 2);
+        assert_eq!(text.as_str(), prompt);
+        assert_eq!(transcript.user_messages().next(), Some(prompt.as_str()));
+        assert_eq!(transcript.checkpoints()[0].1, prompt);
+        assert!(transcript.to_markdown("Demo").contains(&prompt));
+        assert!(transcript.to_html("Demo").contains("pasted diagnostic"));
     }
 
     #[test]

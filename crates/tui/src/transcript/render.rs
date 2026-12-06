@@ -576,6 +576,7 @@ pub(super) fn rows(
             match item {
                 Item::User(text) => {
                     let start = rows.len();
+                    let text = text.as_str();
                     plain(
                         &mut rows,
                         &format!("› {}", text.replace('\n', "\n  ")),
