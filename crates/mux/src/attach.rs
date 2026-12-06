@@ -54,9 +54,9 @@ fn pane_at(snapshot: &Snapshot, column: u16, row: u16) -> Option<MouseTarget> {
         .find(|pane| {
             !pane.rect.is_empty()
                 && column >= pane.rect.x
-                && column < pane.rect.x.saturating_add(pane.rect.cols)
+                && u32::from(column) < u32::from(pane.rect.x) + u32::from(pane.rect.cols)
                 && row >= pane.rect.y
-                && row < pane.rect.y.saturating_add(pane.rect.rows)
+                && u32::from(row) < u32::from(pane.rect.y) + u32::from(pane.rect.rows)
         })
         .map(|pane| MouseTarget {
             id: pane.id.clone(),
@@ -460,9 +460,9 @@ fn encode_mouse(target: &MouseTarget, mouse: MouseEvent) -> Option<Vec<u8>> {
         return None;
     }
     if mouse.column < target.rect.x
-        || mouse.column >= target.rect.x.saturating_add(target.rect.cols)
+        || u32::from(mouse.column) >= u32::from(target.rect.x) + u32::from(target.rect.cols)
         || mouse.row < target.rect.y
-        || mouse.row >= target.rect.y.saturating_add(target.rect.rows)
+        || u32::from(mouse.row) >= u32::from(target.rect.y) + u32::from(target.rect.rows)
     {
         return None;
     }
