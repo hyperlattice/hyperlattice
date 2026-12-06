@@ -881,6 +881,9 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
             && let Some(line) = view.line(index)
         {
             let selection = view.selection.and_then(|selection| {
+                if !selection.active {
+                    return None;
+                }
                 let (start, end) = selection.bounds();
                 if index < start.line || index > end.line {
                     return None;
