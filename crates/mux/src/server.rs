@@ -602,7 +602,7 @@ async fn handle_request(
             .await
             .map(Response::Wait),
         Request::SubscribeEvents { session, all } => {
-            subscribe_events(state, session, all, outgoing);
+            subscribe_events(state, session, all, outgoing)?;
             Ok(Response::EventsSubscribed)
         }
     }
@@ -719,10 +719,11 @@ fn spawn_process(
             }
             dirty.fetch_add(1, Ordering::Relaxed);
             if let Some(title) = title {
+                let window = window_for_pane(&state_for_read, &session_for_read, &pane_for_read);
                 state_for_read.event_for(
                     "pane_title_changed",
                     Some(&session_for_read),
-                    None,
+                    window.as_ref(),
                     Some(&pane_for_read),
                     serde_json::json!({"title": String::from_utf8_lossy(&title)}),
                 );
@@ -745,10 +746,11 @@ fn spawn_process(
             }
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
+        let window = window_for_pane(&exit_state, &exit_session, &exit_pane);
         exit_state.event_for(
             "pane_exited",
             Some(&exit_session),
-            None,
+            window.as_ref(),
             Some(&exit_pane),
             serde_json::json!({"exit_status": code}),
         );
@@ -1755,13 +1757,30 @@ fn target_state(
     None
 }
 
+fn window_for_pane(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    pane_id: &PaneId,
+) -> Option<WindowId> {
+    let inner = state.inner.read().unwrap();
+    inner
+        .sessions
+        .get(session_id)?
+        .windows
+        .iter()
+        .find(|window| window.layout.contains(pane_id))
+        .map(|window| window.id.clone())
+}
+
 fn subscribe_events(
     state: Arc<ServerState>,
     session: Option<String>,
     all: bool,
     outgoing: mpsc::Sender<Frame>,
-) {
-    let session_filter = session.and_then(|target| resolve_session(&state, Some(&target)).ok());
+) -> Result<()> {
+    let session_filter = session
+        .map(|target| resolve_session(&state, Some(&target)))
+        .transpose()?;
     let mut events = state.events.subscribe();
     tokio::spawn(async move {
         loop {
@@ -1788,6 +1807,7 @@ fn subscribe_events(
             }
         }
     });
+    Ok(())
 }
 
 pub async fn render_attached(

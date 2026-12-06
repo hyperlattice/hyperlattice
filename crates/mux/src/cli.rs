@@ -592,6 +592,9 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                             bail!("mux event stream closed")
                         }
                     };
+                    if event.kind == "mux_disconnected" {
+                        bail!("mux server disconnected");
+                    }
                     if event.kind != kind
                         || !event_id_matches(event.pane.as_ref(), pane.as_ref())
                         || !event_id_matches(event.window.as_ref(), window.as_ref())

@@ -205,3 +205,66 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn event_subscription_rejects_unknown_sessions() {
+    let (_temp, client) = server_client().await;
+    assert!(
+        client
+            .request(Request::SubscribeEvents {
+                session: Some("missing".into()),
+                all: false,
+            })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn pane_exit_events_include_window_and_status() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"exit 7\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+        if let Ok(Ok(event)) = event
+            && event.kind == "pane_exited"
+            && event.data["exit_status"] == serde_json::json!(7)
+        {
+            assert_eq!(event.window, Some(created.window_id.clone()));
+            break;
+        }
+        assert!(Instant::now() < deadline, "pane exit event was not emitted");
+    }
+}
