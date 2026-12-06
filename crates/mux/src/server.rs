@@ -1950,4 +1950,13 @@ mod tests {
         assert_eq!(parser.callbacks_mut().replies, b"\x1b[8;10;20t");
         assert_eq!(parser.screen().size(), (10, 20));
     }
+    #[test]
+    fn repeated_same_size_resize_preserves_pending_wraps() {
+        let mut parser = vt100::Parser::new_with_callbacks(2, 3, 0, PaneCallbacks::default());
+        parser.process(b"abc\x1b[8;2;3t");
+        parser.screen_mut().set_size(2, 3);
+        parser.process(b"d");
+        assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "c");
+        assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "d");
+    }
 }
