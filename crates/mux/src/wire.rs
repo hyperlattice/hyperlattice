@@ -158,6 +158,11 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    ClipboardGet,
+    ClipboardSet {
+        data_base64: String,
+    },
+    ClipboardClear,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -232,6 +237,12 @@ pub struct WaitResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardContents {
+    pub data_base64: String,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
@@ -247,6 +258,7 @@ pub enum Response {
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,
+    Clipboard(ClipboardContents),
     Done,
 }
 
