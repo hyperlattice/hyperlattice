@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::process::Command;
 
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -44,6 +44,8 @@ pub struct Step {
     pub name: String,
     pub command: Option<String>,
     pub prompt: Option<String>,
+    pub prompt_file: Option<String>,
+    pub session: Option<String>,
     #[serde(default)]
     pub when: When,
     pub cwd: Option<PathBuf>,
@@ -96,6 +98,87 @@ pub struct RunReport {
     pub steps: Vec<StepResult>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct StoredReport {
+    pub path: PathBuf,
+    pub automation: String,
+    pub success: bool,
+    pub duration_ms: u128,
+    pub steps: usize,
+    pub failed_steps: usize,
+}
+
+#[derive(Deserialize)]
+struct ReportMeta<'a> {
+    #[serde(borrow)]
+    automation: &'a str,
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(borrow, default)]
+    steps: Vec<StepMeta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct StepMeta<'a> {
+    #[serde(borrow, default)]
+    status: Option<&'a str>,
+}
+
+pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
+    let dir = data.join("automation-runs");
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            paths.push((path, modified));
+        }
+    }
+    paths.sort_by(|(left_path, left_time), (right_path, right_time)| {
+        right_time
+            .cmp(left_time)
+            .then_with(|| left_path.file_name().cmp(&right_path.file_name()))
+    });
+    let mut reports = Vec::new();
+    for (path, _) in paths {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(report) = serde_json::from_slice::<ReportMeta<'_>>(&bytes) else {
+            continue;
+        };
+        let failed_steps = report
+            .steps
+            .iter()
+            .filter(|step| step.status == Some("failed"))
+            .count();
+        reports.push(StoredReport {
+            path,
+            automation: report.automation.to_owned(),
+            success: report.success,
+            duration_ms: u128::from(report.duration_ms),
+            steps: report.steps.len(),
+            failed_steps,
+        });
+        if limit.is_some_and(|limit| reports.len() >= limit) {
+            break;
+        }
+    }
+    Ok(reports)
+}
+
 pub fn automation_path(config: &Path, value: &str) -> Result<PathBuf> {
     let direct = PathBuf::from(value);
     if direct.is_file() {
@@ -138,12 +221,20 @@ pub fn validate(automation: &Automation) -> Result<()> {
         if !names.insert(step.name.clone()) {
             bail!("duplicate automation step name {}", step.name);
         }
-        match (&step.command, &step.prompt) {
-            (Some(_), None) | (None, Some(_)) => {}
-            (Some(_), Some(_)) => {
-                bail!("step {} cannot contain both command and prompt", step.name)
-            }
-            (None, None) => bail!("step {} needs command or prompt", step.name),
+        let action_count = usize::from(step.command.is_some())
+            + usize::from(step.prompt.is_some())
+            + usize::from(step.prompt_file.is_some());
+        if step.command.is_some() && step.prompt.is_some() {
+            bail!("step {} cannot contain both command and prompt", step.name);
+        }
+        if action_count > 1 {
+            bail!(
+                "step {} cannot contain more than one of command, prompt, or prompt_file",
+                step.name
+            );
+        }
+        if action_count == 0 {
+            bail!("step {} needs command, prompt, or prompt_file", step.name);
         }
         if let Some(command) = &step.command
             && command.trim().is_empty()
@@ -154,6 +245,19 @@ pub fn validate(automation: &Automation) -> Result<()> {
             && prompt.trim().is_empty()
         {
             bail!("step {} has an empty prompt", step.name);
+        }
+        if let Some(prompt_file) = &step.prompt_file
+            && prompt_file.trim().is_empty()
+        {
+            bail!("step {} has an empty prompt_file", step.name);
+        }
+        if step.command.is_some() && step.session.is_some() {
+            bail!("step {} cannot use session with a shell command", step.name);
+        }
+        if let Some(session) = &step.session
+            && session.trim().is_empty()
+        {
+            bail!("step {} has an empty session", step.name);
         }
         if let Some(permission) = &step.permission {
             validate_permission(permission)?;
@@ -317,6 +421,7 @@ pub fn render_variables(
     for step in &mut automation.steps {
         render_optional_deferred(&mut step.command, variables)?;
         render_optional_deferred(&mut step.prompt, variables)?;
+        render_optional_deferred(&mut step.prompt_file, variables)?;
         render_path(&mut step.cwd, variables)?;
         render_optional(&mut step.account, variables)?;
         render_optional(&mut step.model, variables)?;
@@ -469,6 +574,7 @@ async fn execute_step_once(
     base: &Path,
     defaults: &StepDefaults,
     env: &[(String, String)],
+    variables: &[(String, String)],
 ) -> StepResult {
     let started = Instant::now();
     let kind = step_kind(step);
@@ -485,7 +591,28 @@ async fn execute_step_once(
             command.arg(flag).arg(shell_command);
             command
         } else {
-            let prompt = step.prompt.as_deref().unwrap_or_default();
+            let prompt = if let Some(prompt) = &step.prompt {
+                prompt.clone()
+            } else {
+                let prompt_file = step.prompt_file.as_deref().unwrap_or_default();
+                let prompt_path = PathBuf::from(prompt_file);
+                let prompt_path = if prompt_path.is_absolute() {
+                    prompt_path
+                } else {
+                    base.join(prompt_path)
+                };
+                let text = std::fs::read_to_string(&prompt_path).with_context(|| {
+                    format!(
+                        "could not read prompt file {} for step {}",
+                        prompt_path.display(),
+                        step.name
+                    )
+                })?;
+                if text.trim().is_empty() {
+                    bail!("prompt file {} is empty", prompt_path.display());
+                }
+                render_text_inner(&text, variables, true)?
+            };
             let mut command = Command::new(&runner.executable);
             command
                 .arg("--engine")
@@ -496,9 +623,12 @@ async fn execute_step_once(
                 .arg(&runner.data)
                 .arg("exec")
                 .arg(prompt)
-                .arg("--cwd")
-                .arg(&cwd)
                 .arg("--json");
+            if let Some(session) = &step.session {
+                command.arg("--session").arg(session);
+            } else {
+                command.arg("--cwd").arg(&cwd);
+            }
             if let Some(account) = merged.account {
                 command.arg("--account").arg(account);
             }
@@ -603,13 +733,14 @@ async fn execute_step(
     base: &Path,
     defaults: &StepDefaults,
     env: &[(String, String)],
+    variables: &[(String, String)],
 ) -> StepResult {
     let retries = merged(step, defaults).retries.unwrap_or(0).min(10);
-    let mut result = execute_step_once(runner, step, base, defaults, env).await;
+    let mut result = execute_step_once(runner, step, base, defaults, env, variables).await;
     let mut attempts = 1;
     while result.status == StepStatus::Failed && attempts <= retries {
         attempts += 1;
-        let next = execute_step_once(runner, step, base, defaults, env).await;
+        let next = execute_step_once(runner, step, base, defaults, env, variables).await;
         result.status = next.status;
         result.exit_code = next.exit_code;
         result.duration_ms += next.duration_ms;
@@ -665,6 +796,8 @@ fn render_runtime_step(step: &Step, variables: &[(String, String)]) -> Result<St
     let mut step = step.clone();
     render_optional(&mut step.command, variables)?;
     render_optional(&mut step.prompt, variables)?;
+    render_optional(&mut step.prompt_file, variables)?;
+    render_optional(&mut step.session, variables)?;
     Ok(step)
 }
 
@@ -826,7 +959,17 @@ pub async fn run_file_with_variables(
         let mut runtime_variables = variables.to_vec();
         runtime_variables.extend(step_output_variables(&results));
         let result = match render_runtime_step(step, &runtime_variables) {
-            Ok(rendered) => execute_step(runner, &rendered, base, &automation.defaults, env).await,
+            Ok(rendered) => {
+                execute_step(
+                    runner,
+                    &rendered,
+                    base,
+                    &automation.defaults,
+                    env,
+                    &runtime_variables,
+                )
+                .await
+            }
             Err(error) => configuration_error_step(step, error),
         };
         if result.status == StepStatus::Failed {
