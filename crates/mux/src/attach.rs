@@ -181,7 +181,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         latest = Some(snapshot);
     }
     let mut prefix = false;
-    let mut mouse_drag = None::<MouseTarget>;
+    let mut mouse_buttons = std::collections::HashMap::<MouseButton, MouseTarget>::new();
     let mut events = event::EventStream::new();
     use futures_util::StreamExt as _;
     loop {
@@ -220,46 +220,51 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         let direct = latest
                             .as_ref()
                             .and_then(|snapshot| pane_at(snapshot, mouse.column, mouse.row));
+                        let button = match mouse.kind {
+                            MouseEventKind::Down(button)
+                            | MouseEventKind::Drag(button)
+                            | MouseEventKind::Up(button) => Some(button),
+                            _ => None,
+                        };
                         let dragging = matches!(
                             mouse.kind,
                             MouseEventKind::Drag(_) | MouseEventKind::Up(_)
                         );
+                        let captured = dragging
+                            && button.is_some_and(|button| mouse_buttons.contains_key(&button));
                         let target = if dragging {
-                            mouse_drag.clone().and_then(|active| {
-                                latest
-                                    .as_ref()
-                                    .and_then(|snapshot| refresh_mouse_target(snapshot, &active))
-                            })
+                            button
+                                .and_then(|button| mouse_buttons.get(&button).cloned())
+                                .and_then(|active| {
+                                    latest
+                                        .as_ref()
+                                        .and_then(|snapshot| refresh_mouse_target(snapshot, &active))
+                                })
                         } else {
                             direct
                         };
-                        if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                            mouse_drag = None;
-                        }
-                        if dragging && mouse_drag.is_some() && target.is_none() {
-                            mouse_drag = None;
+                        if dragging && target.is_none()
+                            && let Some(button) = button
+                        {
+                            mouse_buttons.remove(&button);
                         }
                         if let Some(target) = target {
                             if mouse.kind == MouseEventKind::Down(MouseButton::Left) && !target.focused {
                                 focus(&client, session, target.id.as_str()).await?;
                             }
-                            let captured = dragging
-                                && mouse_drag
-                                    .as_ref()
-                                    .is_some_and(|active| active.id == target.id);
                             let bytes = if captured {
                                 encode_captured_mouse(&target, mouse)
                             } else {
                                 encode_mouse(&target, mouse)
                             };
                             if let Some(bytes) = bytes {
-                                if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                                    mouse_drag = Some(target.clone());
+                                if let MouseEventKind::Down(button) = mouse.kind {
+                                    mouse_buttons.insert(button, target.clone());
                                 }
                                 client.input(&target.id, &bytes).await?;
                             }
-                            if matches!(mouse.kind, MouseEventKind::Up(_)) {
-                                mouse_drag = None;
+                            if let MouseEventKind::Up(button) = mouse.kind {
+                                mouse_buttons.remove(&button);
                             }
                         }
                     }
