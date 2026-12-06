@@ -2618,8 +2618,12 @@ mod tests {
     #[test]
     fn idle_ticks_within_the_same_minute_do_not_redraw() {
         let mut state = testing::booted(80, 24);
-        for status in state.model.status.values_mut() {
-            *status = hl_core::SessionStatus::Idle;
+        let sessions: Vec<_> = state.model.status.keys().copied().collect();
+        for session in sessions {
+            state
+                .model
+                .status
+                .insert(session, hl_core::SessionStatus::Idle);
         }
         let now = testing::now();
         state.model.now = now;
@@ -2636,8 +2640,12 @@ mod tests {
     #[test]
     fn insignificant_idle_ticks_are_not_applied() {
         let mut state = testing::booted(80, 24);
-        for status in state.model.status.values_mut() {
-            *status = hl_core::SessionStatus::Idle;
+        let sessions: Vec<_> = state.model.status.keys().copied().collect();
+        for session in sessions {
+            state
+                .model
+                .status
+                .insert(session, hl_core::SessionStatus::Idle);
         }
         let now = testing::now();
         state.model.now = now;

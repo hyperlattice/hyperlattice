@@ -66,15 +66,141 @@ pub enum Attention {
     Unread,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SessionStatuses {
+    inner: HashMap<SessionId, SessionStatus>,
+    revision: u64,
+}
+
+impl SessionStatuses {
+    pub fn insert(&mut self, session: SessionId, status: SessionStatus) -> Option<SessionStatus> {
+        let old = self.inner.insert(session, status);
+        if old != Some(status) {
+            self.revision += 1;
+        }
+        old
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&SessionId, &SessionStatus) -> bool) {
+        let len = self.inner.len();
+        self.inner.retain(|session, status| keep(session, status));
+        if self.inner.len() != len {
+            self.revision += 1;
+        }
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl std::ops::Deref for SessionStatuses {
+    type Target = HashMap<SessionId, SessionStatus>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl PartialEq for SessionStatuses {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionSet {
+    inner: HashSet<SessionId>,
+    revision: u64,
+}
+
+impl SessionSet {
+    pub fn insert(&mut self, session: SessionId) -> bool {
+        let inserted = self.inner.insert(session);
+        if inserted {
+            self.revision += 1;
+        }
+        inserted
+    }
+
+    pub fn remove(&mut self, session: &SessionId) -> bool {
+        let removed = self.inner.remove(session);
+        if removed {
+            self.revision += 1;
+        }
+        removed
+    }
+
+    pub fn clear(&mut self) {
+        if !self.inner.is_empty() {
+            self.inner.clear();
+            self.revision += 1;
+        }
+    }
+
+    pub fn retain(&mut self, keep: impl FnMut(&SessionId) -> bool) {
+        let len = self.inner.len();
+        self.inner.retain(keep);
+        if self.inner.len() != len {
+            self.revision += 1;
+        }
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl std::ops::Deref for SessionSet {
+    type Target = HashSet<SessionId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl PartialEq for SessionSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AttentionCount {
+    session_revision: u64,
+    status_revision: u64,
+    unread_revision: u64,
+    pending_revision: u64,
+    acknowledged_revision: u64,
+    active: Option<SessionId>,
+    count: usize,
+}
+
+#[derive(Clone, Default)]
+struct AttentionCountCache(RefCell<Option<AttentionCount>>);
+
+impl std::fmt::Debug for AttentionCountCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttentionCountCache")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for AttentionCountCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
     pub(crate) projects: Vec<Project>,
     pub(crate) sessions: Vec<SessionMeta>,
-    pub status: HashMap<SessionId, SessionStatus>,
-    pub unread: HashSet<SessionId>,
-    pub attention_pending: HashSet<SessionId>,
-    pub acknowledged_failures: HashSet<SessionId>,
+    pub status: SessionStatuses,
+    pub unread: SessionSet,
+    pub attention_pending: SessionSet,
+    pub acknowledged_failures: SessionSet,
     pub usage: HashMap<AccountId, UsageState>,
     pub usage_read_at: HashMap<AccountId, DateTime<Utc>>,
     pub capabilities: HashMap<AccountId, Capabilities>,
@@ -91,8 +217,10 @@ pub struct Model {
     pub now: DateTime<Utc>,
     session_order_revision: u64,
     account_revision: u64,
+    attention_revision: u64,
     session_order_cache: SessionOrderCache,
     lookup_cache: LookupCache,
+    attention_count_cache: AttentionCountCache,
 }
 
 #[derive(Clone, Default)]
@@ -145,10 +273,10 @@ impl Model {
             accounts: Vec::new(),
             projects: Vec::new(),
             sessions: Vec::new(),
-            status: HashMap::new(),
-            unread: HashSet::new(),
-            attention_pending: HashSet::new(),
-            acknowledged_failures: HashSet::new(),
+            status: SessionStatuses::default(),
+            unread: SessionSet::default(),
+            attention_pending: SessionSet::default(),
+            acknowledged_failures: SessionSet::default(),
             usage: HashMap::new(),
             usage_read_at: HashMap::new(),
             capabilities: HashMap::new(),
@@ -165,8 +293,10 @@ impl Model {
             now,
             session_order_revision: 0,
             account_revision: 0,
+            attention_revision: 0,
             session_order_cache: SessionOrderCache::default(),
             lookup_cache: LookupCache::default(),
+            attention_count_cache: AttentionCountCache::default(),
         }
     }
 
@@ -219,6 +349,7 @@ impl Model {
                 self.workspace = snapshot.workspace;
                 self.session_order_revision += 1;
                 self.account_revision += 1;
+                self.attention_revision += 1;
                 self.forget_missing_sessions();
             }
             EngineEvent::AccountUpserted(account) => {
@@ -250,6 +381,7 @@ impl Model {
                 self.sessions.retain(|known| known.id != session);
                 self.tags.remove(&session);
                 self.session_order_revision += 1;
+                self.attention_revision += 1;
                 self.forget_missing_sessions();
             }
             EngineEvent::SessionStatus { session, status } => {
@@ -285,6 +417,7 @@ impl Model {
                     self.tags.entry(id).or_insert(tags);
                 }
                 self.session_order_revision += 1;
+                self.attention_revision += 1;
                 if self.active == Some(old) {
                     self.active = Some(id);
                 }
@@ -478,6 +611,7 @@ impl Model {
     #[cfg(test)]
     pub(crate) fn sessions_mut(&mut self) -> impl Iterator<Item = &mut SessionMeta> {
         self.session_order_revision += 1;
+        self.attention_revision += 1;
         self.sessions.iter_mut()
     }
 
@@ -631,6 +765,26 @@ impl Model {
     }
 
     pub fn attention_count(&self) -> usize {
+        let key = AttentionCount {
+            session_revision: self.attention_revision,
+            status_revision: self.status.revision(),
+            unread_revision: self.unread.revision(),
+            pending_revision: self.attention_pending.revision(),
+            acknowledged_revision: self.acknowledged_failures.revision(),
+            active: self.active,
+            count: 0,
+        };
+        if let Some(cached) = self.attention_count_cache.0.borrow().as_ref()
+            && cached.session_revision == key.session_revision
+            && cached.status_revision == key.status_revision
+            && cached.unread_revision == key.unread_revision
+            && cached.pending_revision == key.pending_revision
+            && cached.acknowledged_revision == key.acknowledged_revision
+            && cached.active == key.active
+        {
+            return cached.count;
+        }
+
         let mut candidates = HashSet::new();
         candidates.extend(self.attention_pending.iter().copied());
         candidates.extend(self.unread.iter().copied());
@@ -641,7 +795,7 @@ impl Model {
             )
             .then_some(session)
         }));
-        candidates
+        let count = candidates
             .into_iter()
             .filter(|&session| {
                 self.session(session).is_some_and(|meta| {
@@ -650,7 +804,9 @@ impl Model {
                         && self.attention(session).is_some()
                 })
             })
-            .count()
+            .count();
+        *self.attention_count_cache.0.borrow_mut() = Some(AttentionCount { count, ..key });
+        count
     }
 
     pub fn attention_inbox(&self) -> Vec<(Attention, &SessionMeta)> {
@@ -702,6 +858,12 @@ impl Model {
                 (self.sessions.len() - 1, None)
             }
         };
+        if old
+            .as_ref()
+            .is_none_or(|old| old.archived != self.sessions[index].archived)
+        {
+            self.attention_revision += 1;
+        }
         self.session_order_revision += 1;
 
         let lookup = self.lookup_cache.0.borrow_mut().take();
