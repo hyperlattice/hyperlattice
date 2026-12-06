@@ -822,6 +822,31 @@ command = "true"
 }
 
 #[test]
+fn serve_max_runs_reports_failed_recurring_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir.path().join("config/automations");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(
+        installed.join("scheduled.toml"),
+        r##"
+name = "scheduled"
+every = "10s"
+[[step]]
+name = "fail"
+command = "exit 1"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["serve", "--max-runs", "1"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("one or more scheduled automation runs failed")
+    );
+}
+
+#[test]
 fn serve_max_runs_exits_after_bounded_recurring_runs() {
     let dir = tempfile::tempdir().unwrap();
     let installed = dir.path().join("config/automations");

@@ -1082,14 +1082,15 @@ pub async fn serve(runner: &Runner, json: bool, max_runs: Option<u64>) -> Result
     if !json {
         println!("serving\t{} automation(s)", automations.len());
     }
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks: tokio::task::JoinSet<Result<i32>> = tokio::task::JoinSet::new();
     for (path, interval) in automations {
         let runner = runner.clone();
         tasks.spawn(async move {
             if let Some(max_runs) = max_runs {
+                let mut failed = false;
                 for run in 0..max_runs {
                     let started = Instant::now();
-                    let _ = run_file(&runner, &path, json).await;
+                    failed |= run_file(&runner, &path, json).await? != 0;
                     if run + 1 < max_runs {
                         let elapsed = started.elapsed();
                         if elapsed < interval {
@@ -1097,7 +1098,7 @@ pub async fn serve(runner: &Runner, json: bool, max_runs: Option<u64>) -> Result
                         }
                     }
                 }
-                return;
+                return Ok(if failed { 1 } else { 0 });
             }
             loop {
                 let started = Instant::now();
@@ -1111,15 +1112,19 @@ pub async fn serve(runner: &Runner, json: bool, max_runs: Option<u64>) -> Result
     }
     if max_runs.is_some() {
         let count = tasks.len();
+        let mut failed = false;
         for _ in 0..count {
             if let Some(result) = tasks.join_next().await {
-                result?;
+                failed |= result?? != 0;
             }
+        }
+        if failed {
+            bail!("one or more scheduled automation runs failed");
         }
         return Ok(());
     }
     if let Some(result) = tasks.join_next().await {
-        result?;
+        result??;
     }
     std::future::pending::<()>().await;
     Ok(())
