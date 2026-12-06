@@ -319,6 +319,7 @@ impl PaneHandle {
 }
 
 const MAX_AUTOMATION_PROCESSES: usize = 16;
+const MAX_AUTOMATION_CHAIN_DEPTH: u64 = 8;
 const AUTOMATION_OUTPUT_LIMIT: usize = 16 * 1024;
 
 fn automation_template_value(event: &Event, key: &str) -> Option<String> {
@@ -576,13 +577,13 @@ impl ServerState {
     }
 
     fn event_for(
-        &self,
+        self: &Arc<Self>,
         kind: &str,
         session: Option<&SessionId>,
         window: Option<&WindowId>,
         pane: Option<&PaneId>,
         data: serde_json::Value,
-    ) {
+    ) -> Event {
         let mut event = Event::new(kind);
         event.session = session.cloned();
         event.window = window.cloned();
@@ -590,6 +591,7 @@ impl ServerState {
         event.data = data;
         let _ = self.events.send(event.clone());
         self.run_automations(&event);
+        event
     }
 
     fn persist_automations(&self) {
@@ -620,14 +622,34 @@ impl ServerState {
         session.is_some_and(|session| matches_id(session.as_str(), filter))
     }
 
-    fn run_automations(&self, event: &Event) {
+    fn run_automations(self: &Arc<Self>, event: &Event) {
         let matches: Vec<crate::wire::AutomationInfo> = self
             .automations
             .read()
             .unwrap()
             .values()
             .filter(|automation| {
-                (automation.event == "*" || automation.event == event.kind)
+                let completion = matches!(
+                    event.kind.as_str(),
+                    "automation_completed" | "automation_failed"
+                );
+                let chain_depth = if completion {
+                    event
+                        .data
+                        .get("automation_chain_depth")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let self_completion = completion
+                    && event
+                        .data
+                        .get("automation_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(automation.id.as_str());
+                !(self_completion || (completion && chain_depth >= MAX_AUTOMATION_CHAIN_DEPTH))
+                    && (automation.event == "*" || automation.event == event.kind)
                     && automation.session.as_ref().is_none_or(|filter| {
                         self.automation_session_matches(filter, event.session.as_ref())
                     })
@@ -639,7 +661,7 @@ impl ServerState {
         }
     }
 
-    fn run_scheduled_automations(&self) {
+    fn run_scheduled_automations(self: &Arc<Self>) {
         let now = std::time::Instant::now();
         let due: Vec<crate::wire::AutomationInfo> = {
             let automations = self.automations.read().unwrap();
@@ -673,7 +695,11 @@ impl ServerState {
         }
     }
 
-    fn start_automation(&self, mut automation: crate::wire::AutomationInfo, event: &Event) {
+    fn start_automation(
+        self: &Arc<Self>,
+        mut automation: crate::wire::AutomationInfo,
+        event: &Event,
+    ) {
         let inflight = Arc::clone(&self.automation_inflight);
         if inflight.fetch_add(1, Ordering::Relaxed) >= MAX_AUTOMATION_PROCESSES {
             inflight.fetch_sub(1, Ordering::Relaxed);
@@ -739,6 +765,7 @@ impl ServerState {
         let retry_delay = automation
             .retry_delay_secs
             .map(std::time::Duration::from_secs);
+        let state = Arc::clone(self);
         std::thread::spawn(move || {
             let _guard = guard;
             let _running_guard = running_guard;
@@ -813,39 +840,74 @@ impl ServerState {
                     std::thread::sleep(delay);
                 }
             };
-            if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
-                stored.last_attempts = attempts;
-                stored.last_duration_ms =
-                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                if let Some(capture) = &output_capture {
-                    let (stdout, stderr, truncated) = capture.finish();
-                    stored.last_stdout = stdout;
-                    stored.last_stderr = stderr;
-                    stored.last_output_truncated = truncated;
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (outcome, exit_status, error) = match &result {
+                Ok(AutomationWait::Exited(status)) if status.success() => {
+                    ("success", status.code(), None)
                 }
-                match result {
-                    Ok(AutomationWait::Exited(status)) => {
-                        stored.last_exit_status = status.code();
-                        stored.last_error = None;
-                        if status.success() {
-                            stored.success_count += 1;
-                        } else {
-                            stored.failure_count += 1;
-                        }
+                Ok(AutomationWait::Exited(status)) => ("failure", status.code(), None),
+                Ok(AutomationWait::TimedOut) => (
+                    "timeout",
+                    None,
+                    automation
+                        .timeout_secs
+                        .map(|seconds| format!("timed out after {seconds}s")),
+                ),
+                Err(error) => ("error", None, Some(error.to_string())),
+            };
+            {
+                if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
+                    stored.last_attempts = attempts;
+                    stored.last_duration_ms = Some(duration_ms);
+                    if let Some(capture) = &output_capture {
+                        let (stdout, stderr, truncated) = capture.finish();
+                        stored.last_stdout = stdout;
+                        stored.last_stderr = stderr;
+                        stored.last_output_truncated = truncated;
                     }
-                    Ok(AutomationWait::TimedOut) => {
-                        stored.last_exit_status = None;
-                        stored.last_error = automation
-                            .timeout_secs
-                            .map(|seconds| format!("timed out after {seconds}s"));
-                        stored.failure_count += 1;
-                    }
-                    Err(error) => {
-                        stored.last_error = Some(error.to_string());
+                    stored.last_exit_status = exit_status;
+                    stored.last_error = error.clone();
+                    if outcome == "success" {
+                        stored.success_count += 1;
+                    } else {
                         stored.failure_count += 1;
                     }
                 }
             }
+            let parent_depth = if matches!(
+                event.kind.as_str(),
+                "automation_completed" | "automation_failed"
+            ) {
+                event
+                    .data
+                    .get("automation_chain_depth")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let chain_depth = parent_depth.saturating_add(1);
+            let kind = if outcome == "success" {
+                "automation_completed"
+            } else {
+                "automation_failed"
+            };
+            state.event_for(
+                kind,
+                event.session.as_ref(),
+                event.window.as_ref(),
+                event.pane.as_ref(),
+                serde_json::json!({
+                    "automation_id": automation_id,
+                    "automation_name": automation.name,
+                    "outcome": outcome,
+                    "duration_ms": duration_ms,
+                    "attempts": attempts,
+                    "exit_status": exit_status,
+                    "error": error,
+                    "automation_chain_depth": chain_depth,
+                }),
+            );
         });
     }
 
@@ -1094,6 +1156,38 @@ async fn handle_request(
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
+        }
+        Request::EmitEvent {
+            kind,
+            session,
+            pane,
+            data,
+        } => {
+            if !valid_custom_event_kind(&kind) {
+                bail!(
+                    "custom event kinds must use the custom. namespace and contain only letters, numbers, dots, dashes, and underscores"
+                );
+            }
+            let pane_handle = pane
+                .as_deref()
+                .map(|target| resolve_pane(&state, Some(target), session.as_deref()))
+                .transpose()?;
+            let (session_id, pane_id) = if let Some(pane_handle) = pane_handle {
+                (
+                    Some(pane_handle.session.clone()),
+                    Some(pane_handle.id.clone()),
+                )
+            } else {
+                (
+                    session
+                        .as_deref()
+                        .map(|target| resolve_session(&state, Some(target)))
+                        .transpose()?,
+                    None,
+                )
+            };
+            let event = state.event_for(&kind, session_id.as_ref(), None, pane_id.as_ref(), data);
+            Ok(Response::Event(event))
         }
         Request::AutomationAdd {
             name,
@@ -1558,6 +1652,17 @@ fn matches_id(id: &str, target: &str) -> bool {
         || id
             .split_once(':')
             .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
+}
+
+fn valid_custom_event_kind(kind: &str) -> bool {
+    let Some(suffix) = kind.strip_prefix("custom.") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.len() <= 128
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
