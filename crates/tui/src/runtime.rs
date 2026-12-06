@@ -1466,7 +1466,7 @@ fn project_files(cwd: &Path) -> io::Result<Vec<String>> {
                 } else if kind.is_file()
                     && let Some(path) = path.strip_prefix(cwd).ok().and_then(Path::to_str)
                 {
-                    result.push(path.to_owned());
+                    result.push(path.replace('\\', "/"));
                 }
                 if result.len() >= LIMIT {
                     break;
