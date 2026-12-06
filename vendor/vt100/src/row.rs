@@ -93,25 +93,39 @@ fn plain_cell(byte: u8) -> &'static crate::Cell {
     &cells[usize::from(byte)]
 }
 
-fn styled_cells(attrs: crate::attrs::Attrs) -> Option<&'static [crate::Cell; 128]> {
+type InternedStyleTable = &'static [crate::Cell; 128];
+
+thread_local! {
+    static LOCAL_STYLE_CACHE: std::cell::RefCell<
+        std::collections::HashMap<crate::attrs::Attrs, InternedStyleTable>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn cache_style_lookup(
+    cache: &mut std::collections::HashMap<crate::attrs::Attrs, InternedStyleTable>,
+    attrs: crate::attrs::Attrs,
+    cells: Option<InternedStyleTable>,
+) -> Option<InternedStyleTable> {
+    if let Some(cells) = cells {
+        cache.insert(attrs, cells);
+    }
+    cells
+}
+
+fn styled_cells(attrs: crate::attrs::Attrs) -> Option<InternedStyleTable> {
     // Interned tables are immutable and intentionally live for process exit;
     // the cache is bounded so attribute-heavy or adversarial output cannot grow
     // it without limit. Parser threads also keep a local
     // lookup cache: taking one global mutex for every scrolled row measurably
     // serializes concurrent panes.
     const MAX_INTERNED_STYLES: usize = 32;
-    type Table = &'static [crate::Cell; 128];
+    type Table = InternedStyleTable;
     static INTERNER: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<crate::attrs::Attrs, Table>>,
     > = std::sync::OnceLock::new();
-    thread_local! {
-        static LOCAL_CACHE: std::cell::RefCell<
-            std::collections::HashMap<crate::attrs::Attrs, Option<Table>>,
-        > = std::cell::RefCell::new(std::collections::HashMap::new());
-    }
-    LOCAL_CACHE.with(|local| {
+    LOCAL_STYLE_CACHE.with(|local| {
         if let Some(cached) = local.borrow().get(&attrs) {
-            return *cached;
+            return Some(*cached);
         }
         let interner = INTERNER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut interner = interner.lock().unwrap();
@@ -132,8 +146,10 @@ fn styled_cells(attrs: crate::attrs::Attrs) -> Option<&'static [crate::Cell; 128
             interner.insert(attrs, cells);
             Some(cells)
         };
-        local.borrow_mut().insert(attrs, cells);
-        cells
+        // Negative results are deliberately not cached. Once the bounded global
+        // interner is full, caching every rejected attribute combination would
+        // reintroduce unbounded per-thread memory growth for color-heavy output.
+        cache_style_lookup(&mut local.borrow_mut(), attrs, cells)
     })
 }
 
@@ -1556,5 +1572,19 @@ impl Row {
         }
 
         (prev_pos, prev_attrs)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_style_lookups_are_not_cached() {
+        let mut cache = std::collections::HashMap::new();
+        let attrs = crate::attrs::Attrs::default();
+        assert_eq!(cache_style_lookup(&mut cache, attrs, None), None);
+        assert!(cache.is_empty());
     }
 }
