@@ -636,6 +636,13 @@ impl Screen {
         self.mode(MODE_ALTERNATE_SCREEN)
     }
 
+    /// Copies saved private-mode state used by XTSAVE/XTRESTORE.
+    pub fn copy_private_mode_save_state_from(&mut self, other: &Self) {
+        self.xt_saved_modes = other.xt_saved_modes;
+        self.xt_saved_mouse_mode = other.xt_saved_mouse_mode;
+        self.xt_saved_mouse_encoding = other.xt_saved_mouse_encoding;
+    }
+
     /// Returns whether the terminal should be in application keypad mode.
     #[must_use]
     pub fn application_keypad(&self) -> bool {

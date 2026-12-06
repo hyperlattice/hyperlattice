@@ -1363,6 +1363,9 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                     scrollback_for_panes(pane_count),
                     Replies::default(),
                 );
+                cleared
+                    .screen_mut()
+                    .copy_private_mode_save_state_from(parser.screen());
                 if application_cursor {
                     cleared.process(b"\x1b[?1h");
                 }
@@ -2526,6 +2529,45 @@ mod tests {
         update(
             &mut state,
             Action::Command(crate::commands::Command::new("terminal.clear")),
+        );
+        let parser = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .expect("shell parser missing");
+        assert!(parser.screen().application_cursor());
+        assert!(parser.screen().bracketed_paste());
+    }
+
+    #[test]
+    fn clearing_a_shell_preserves_saved_private_modes() {
+        let mut state = booted(100, 30);
+        let [Effect::Terminal(Operation::Spawn { pane, .. })] = press(&mut state, "ctrl+alt+d")[..]
+        else {
+            panic!("splitting with a shell did not spawn one");
+        };
+        let bytes = b"\x1b[?1h\x1b[?2004h\x1b[?1;2004s\x1b[?1l\x1b[?2004l".to_vec();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: bytes.len(),
+                bytes,
+            }),
+        );
+        update(
+            &mut state,
+            Action::Command(crate::commands::Command::new("terminal.clear")),
+        );
+        let bytes = b"\x1b[?1;2004r".to_vec();
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: bytes.len(),
+                bytes,
+            }),
         );
         let parser = state.terminal.tabs[state.terminal.tab]
             .panes
