@@ -79,6 +79,8 @@ pub struct LiveOptions {
     pub adopt: bool,
     pub workspace: Option<PathBuf>,
     pub scan_history: bool,
+    pub startup_usage: bool,
+    pub startup_spend: bool,
 }
 
 pub fn spawn(options: LiveOptions) -> EngineHandle {
@@ -128,6 +130,8 @@ enum Job {
     Reading(AccountId, u64, Result<Reading, Failure>),
     Login(AccountId, bool, Result<(), &'static str>),
     History(SessionId, u64, Result<Vec<AgentEvent>, String>),
+    HistoryBatchComplete,
+    HistoryCounts(Vec<(SessionId, Result<usize, String>)>),
     PromptCommands(SessionId, Vec<PromptCommand>),
     Rescan {
         found: Vec<Found>,
@@ -480,9 +484,15 @@ async fn run(
     let found = if options.scan_history {
         let stores = live.stores(None);
         let cache = options.data.join("history-scan");
-        tokio::task::spawn_blocking(move || history::scan_cached(&stores, &cache))
+        let (cache_path, hit) = history::scan_cache_lookup(&stores, &cache);
+        match hit {
+            Some(found) => found,
+            None => tokio::task::spawn_blocking(move || {
+                history::scan_cached_with_path(&stores, &cache, cache_path)
+            })
             .await
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        }
     } else {
         Vec::new()
     };
@@ -516,10 +526,14 @@ async fn run(
             .collect(),
         workspace,
     }));
-    for id in account_ids {
-        live.refresh(id);
+    if options.startup_usage {
+        for id in account_ids {
+            live.refresh(id);
+        }
     }
-    live.tally();
+    if options.startup_spend {
+        live.tally();
+    }
     let mut interval = interval_at(Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
     loop {
         tokio::select! {
@@ -1185,6 +1199,24 @@ impl Live {
             }
             EngineCommand::RefreshPromptCommands { session } => self.emit_prompt_commands(session),
             EngineCommand::LoadHistory { session } => self.load_history(session, None),
+            EngineCommand::LoadHistoryUncached {
+                session,
+                tool_content,
+            } => {
+                self.load_history_inner(session, None, None, false, tool_content, false);
+            }
+            EngineCommand::LoadHistoryBatch {
+                sessions,
+                tool_content,
+            } => self.load_history_batch(sessions, tool_content),
+            EngineCommand::LoadHistoryPrefilter { session, query } => {
+                self.load_history_prefilter(session, query);
+            }
+            EngineCommand::CountHistoryBatch {
+                sessions,
+                query,
+                jobs,
+            } => self.count_history_batch(sessions, query, jobs),
             EngineCommand::SearchHistory { query, limit } => self.search_history(query, limit),
             EngineCommand::LaunchEnded { id, success } => self.launch_ended(id, success),
             EngineCommand::RefreshUsage { account } => {
@@ -1524,7 +1556,25 @@ impl Live {
     }
 
     fn load_history(&mut self, session: SessionId, truncate_turn: Option<usize>) {
-        self.emit_prompt_commands(session);
+        self.load_history_inner(session, truncate_turn, None, true, true, true);
+    }
+
+    fn load_history_prefilter(&mut self, session: SessionId, query: String) {
+        self.load_history_inner(session, None, Some(query), true, true, true);
+    }
+
+    fn load_history_inner(
+        &mut self,
+        session: SessionId,
+        truncate_turn: Option<usize>,
+        query: Option<String>,
+        cache_events: bool,
+        tool_content: bool,
+        prompt_commands: bool,
+    ) {
+        if prompt_commands {
+            self.emit_prompt_commands(session);
+        }
         let generation = self.history_generation.entry(session).or_insert(0);
         *generation += 1;
         let generation = *generation;
@@ -1535,15 +1585,37 @@ impl Live {
         {
             Some((Some(source), cutoff)) => {
                 let cutoff = truncate_turn.or(cutoff);
+                let cache_dir = self.data.join("history-events");
                 self.tasks.spawn(async move {
-                    let result = tokio::task::spawn_blocking(move || history::load(&source))
-                        .await
-                        .unwrap_or_else(|_| Err("Could not read the session".into()))
-                        .map(|events| {
-                            cutoff
-                                .map(|turn| history::truncate(&events, turn))
-                                .unwrap_or(events)
-                        });
+                    let result = tokio::task::spawn_blocking(move || {
+                        let cache_fresh = history::cached_events_fresh(&source, &cache_dir);
+                        let skip = !cache_fresh
+                            && query.as_deref().is_some_and(|query| {
+                                let path = match &source {
+                                    Source::Codex(path) | Source::Claude(path) => Some(path),
+                                    Source::Devin { .. } => None,
+                                };
+                                path.and_then(|path| history::ascii_file_may_contain(path, query))
+                                    == Some(false)
+                            });
+                        if skip {
+                            Ok(Vec::new())
+                        } else if cache_events || history::cached_events_fresh(&source, &cache_dir)
+                        {
+                            history::load_cached(&source, &cache_dir)
+                        } else if tool_content {
+                            history::load(&source)
+                        } else {
+                            history::load_without_tool_outputs(&source)
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Could not read the session".into()))
+                    .map(|events| {
+                        cutoff
+                            .map(|turn| history::truncate(&events, turn))
+                            .unwrap_or(events)
+                    });
                     Job::History(session, generation, result)
                 });
             }
@@ -1553,6 +1625,90 @@ impl Live {
             }),
             None => {}
         }
+    }
+
+    fn load_history_batch(&mut self, sessions: Vec<SessionId>, tool_content: bool) {
+        let items: Vec<_> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                let entry = self.sessions.get(&session)?;
+                Some((session, entry.source.clone(), entry.history_cutoff))
+            })
+            .collect();
+        let cache_dir = self.data.join("history-events");
+        let events = self.events.clone();
+        self.tasks.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                use rayon::prelude::*;
+                items.into_par_iter().for_each(
+                    |(session, source, cutoff): (SessionId, Option<Source>, Option<usize>)| {
+                        let result = source.map_or_else(
+                            || Ok(Vec::new()),
+                            |source| {
+                                if history::cached_events_fresh(&source, &cache_dir) {
+                                    history::load_cached(&source, &cache_dir)
+                                } else if tool_content {
+                                    history::load(&source)
+                                } else {
+                                    history::load_without_tool_outputs(&source)
+                                }
+                            },
+                        );
+                        let result = result.map(|events| {
+                            cutoff
+                                .map(|turn| history::truncate(&events, turn))
+                                .unwrap_or(events)
+                        });
+                        let event = match result {
+                            Ok(events) => EngineEvent::History { session, events },
+                            Err(error) => EngineEvent::HistoryError { session, error },
+                        };
+                        let _ = events.send(event);
+                    },
+                );
+            })
+            .await
+            .unwrap_or_default();
+            Job::HistoryBatchComplete
+        });
+    }
+
+    fn count_history_batch(&mut self, sessions: Vec<SessionId>, query: String, jobs: usize) {
+        let items: Vec<_> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                let entry = self.sessions.get(&session)?;
+                Some((session, entry.source.clone(), entry.history_cutoff))
+            })
+            .collect();
+        let cache_root = self.data.clone();
+        let fallback_session = items.first().map(|(session, _, _)| *session);
+        self.tasks.spawn(async move {
+            let results = tokio::task::spawn_blocking(move || {
+                let count =
+                    |(session, source, cutoff): (SessionId, Option<Source>, Option<usize>)| {
+                        let result = source.map_or(Ok(0), |source| {
+                            history::count_matches_cached(&source, &cache_root, &query, cutoff)
+                        });
+                        (session, result)
+                    };
+                if jobs <= 1 || items.len() <= 1 {
+                    return items.into_iter().map(count).collect();
+                }
+                let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(jobs).build() else {
+                    return items.into_iter().map(count).collect();
+                };
+                use rayon::prelude::*;
+                pool.install(|| items.into_par_iter().map(count).collect())
+            })
+            .await
+            .unwrap_or_else(|_| {
+                fallback_session
+                    .map(|session| vec![(session, Err("Could not read the session".into()))])
+                    .unwrap_or_default()
+            });
+            Job::HistoryCounts(results)
+        });
     }
 
     fn next_id(&mut self) -> u64 {
@@ -2380,6 +2536,18 @@ impl Live {
                     Err(error) => self.notice(NoticeLevel::Warning, error),
                 }
             }
+            Job::HistoryBatchComplete => {}
+            Job::HistoryCounts(results) => {
+                let mut counts = Vec::new();
+                let mut errors = Vec::new();
+                for (session, result) in results {
+                    match result {
+                        Ok(matches) => counts.push((session, matches)),
+                        Err(error) => errors.push((session, error)),
+                    }
+                }
+                self.emit(EngineEvent::HistoryMatchCounts { counts, errors });
+            }
             Job::PromptCommands(session, commands) => {
                 if self.sessions.contains_key(&session) {
                     self.emit(EngineEvent::PromptCommands { session, commands });
@@ -3202,6 +3370,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3255,6 +3425,8 @@ mod tests {
                 adopt: false,
                 workspace: None,
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             pending_connector(),
         );
@@ -3507,6 +3679,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3558,6 +3732,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3688,6 +3864,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3842,6 +4020,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -3958,6 +4138,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );
@@ -4032,6 +4214,8 @@ mod tests {
                 adopt: false,
                 workspace: Some(workspace.path().to_owned()),
                 scan_history: true,
+                startup_usage: true,
+                startup_spend: true,
             },
             connector,
         );

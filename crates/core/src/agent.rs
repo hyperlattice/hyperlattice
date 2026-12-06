@@ -270,3 +270,120 @@ pub struct SessionGoal {
     #[serde(default)]
     pub paused: bool,
 }
+
+fn push_search_text(out: &mut String, text: &str) {
+    out.push_str(text);
+    out.push('\n');
+}
+
+fn diff_search_text(out: &mut String, diff: &FileDiff) {
+    push_search_text(out, &diff.path.display().to_string());
+    if let Some(old) = &diff.old_text {
+        push_search_text(out, old);
+    }
+    push_search_text(out, &diff.new_text);
+}
+
+fn content_search_text(out: &mut String, content: &[ToolContent]) {
+    for content in content {
+        match content {
+            ToolContent::Text(text) => push_search_text(out, text),
+            ToolContent::Diff(diff) => diff_search_text(out, diff),
+            ToolContent::Terminal(output) => {
+                push_search_text(out, &output.command);
+                push_search_text(out, &output.output);
+            }
+        }
+    }
+}
+
+pub fn event_matches_search(event: &AgentEvent, query: &str) -> bool {
+    event_search_text(event)
+        .to_lowercase()
+        .contains(&query.to_lowercase())
+}
+
+pub fn event_search_text(event: &AgentEvent) -> String {
+    let mut out = String::new();
+    append_event_search_text(&mut out, event);
+    out
+}
+
+pub fn append_event_search_text(out: &mut String, event: &AgentEvent) {
+    match event {
+        AgentEvent::UserMessage(text)
+        | AgentEvent::TextDelta(text)
+        | AgentEvent::ThoughtDelta(text)
+        | AgentEvent::StatusNote(text) => push_search_text(out, text),
+        AgentEvent::ToolCall(call) => {
+            push_search_text(out, &call.title);
+            content_search_text(out, &call.content);
+        }
+        AgentEvent::ToolUpdate(update) => {
+            if let Some(title) = &update.title {
+                push_search_text(out, title);
+            }
+            if let Some(content) = &update.content {
+                content_search_text(out, content);
+            }
+        }
+        AgentEvent::Diff(diff) => diff_search_text(out, diff),
+        AgentEvent::Plan(items) => {
+            for item in items {
+                push_search_text(out, &item.content);
+            }
+        }
+        AgentEvent::PlanProposal(proposal) => {
+            push_search_text(out, &proposal.title);
+            push_search_text(out, &proposal.summary);
+            for step in &proposal.steps {
+                push_search_text(out, &step.content);
+            }
+        }
+        AgentEvent::PermissionRequest { title, options, .. } => {
+            push_search_text(out, title);
+            for option in options {
+                push_search_text(out, &option.id);
+                push_search_text(out, &option.label);
+            }
+        }
+        AgentEvent::PermissionResolved { option, .. } => push_search_text(out, option),
+        AgentEvent::QuestionRequest {
+            title, questions, ..
+        } => {
+            push_search_text(out, title);
+            for question in questions {
+                push_search_text(out, &question.header);
+                push_search_text(out, &question.question);
+                for option in &question.options {
+                    push_search_text(out, &option.label);
+                    push_search_text(out, &option.description);
+                }
+            }
+        }
+        AgentEvent::SubagentUpdate(info) => {
+            push_search_text(out, &info.id);
+            push_search_text(out, &info.title);
+            push_search_text(out, &info.kind);
+            push_search_text(out, &info.summary);
+        }
+        AgentEvent::ReviewResult(result) => {
+            push_search_text(out, &result.overall_correctness);
+            push_search_text(out, &result.overall_explanation);
+            for finding in &result.findings {
+                push_search_text(out, &finding.title);
+                push_search_text(out, &finding.body);
+                push_search_text(out, &finding.path.display().to_string());
+            }
+        }
+        AgentEvent::Compacted { summary, .. } => push_search_text(out, summary),
+        AgentEvent::ShellOutput {
+            command, output, ..
+        } => {
+            push_search_text(out, command);
+            push_search_text(out, output);
+        }
+        AgentEvent::Error(error) => push_search_text(out, &error.message),
+        AgentEvent::TextItemStarted | AgentEvent::TurnEnded(_) => {}
+    }
+}

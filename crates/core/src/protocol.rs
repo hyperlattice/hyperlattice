@@ -154,6 +154,23 @@ pub enum EngineCommand {
     LoadHistory {
         session: SessionId,
     },
+    LoadHistoryUncached {
+        session: SessionId,
+        tool_content: bool,
+    },
+    LoadHistoryBatch {
+        sessions: Vec<SessionId>,
+        tool_content: bool,
+    },
+    LoadHistoryPrefilter {
+        session: SessionId,
+        query: String,
+    },
+    CountHistoryBatch {
+        sessions: Vec<SessionId>,
+        query: String,
+        jobs: usize,
+    },
     SearchHistory {
         query: String,
         limit: usize,
@@ -263,6 +280,10 @@ pub enum EngineEvent {
     HistoryError {
         session: SessionId,
         error: String,
+    },
+    HistoryMatchCounts {
+        counts: Vec<(SessionId, usize)>,
+        errors: Vec<(SessionId, String)>,
     },
     HistorySearch {
         query: String,
