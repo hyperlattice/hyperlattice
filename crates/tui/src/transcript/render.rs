@@ -576,6 +576,7 @@ pub(super) fn rows(
             match item {
                 Item::User(text) => {
                     let start = rows.len();
+                    let text = text.text();
                     plain(
                         &mut rows,
                         &format!("› {}", text.replace('\n', "\n  ")),
@@ -662,16 +663,17 @@ pub(super) fn rows(
                     );
                 }
                 Item::Review(result) => {
-                    let verdict = if result.overall_correctness.is_empty() {
+                    let correctness = result.correctness();
+                    let verdict = if correctness.is_empty() {
                         "complete".to_owned()
                     } else {
-                        result.overall_correctness.clone()
+                        correctness.into_owned()
                     };
                     plain(
                         &mut rows,
                         &format!(
                             "  ✓ Review {verdict}: {} finding(s)  ·  /fix-review",
-                            result.findings.len()
+                            result.findings_len()
                         ),
                         theme.fg(Role::Accent),
                         width,
@@ -691,15 +693,15 @@ pub(super) fn rows(
                                 "  [P{} · {}%] {}  —  {}:{}",
                                 finding.priority,
                                 confidence,
-                                finding.title,
+                                finding.title(),
                                 finding.path.display(),
                                 lines
                             ),
                             theme.fg(Role::Text),
                             width,
                         );
-                        if let Some(body) =
-                            finding.body.lines().next().filter(|line| !line.is_empty())
+                        let body_text = finding.body();
+                        if let Some(body) = body_text.lines().next().filter(|line| !line.is_empty())
                         {
                             plain(
                                 &mut rows,
@@ -721,7 +723,7 @@ pub(super) fn rows(
                     };
                     plain(
                         &mut rows,
-                        &format!("── Context compacted{counts}: {summary} ──"),
+                        &format!("── Context compacted{counts}: {} ──", summary.text()),
                         theme.fg(Role::TextMuted),
                         width,
                     );
@@ -1084,9 +1086,9 @@ fn work_body(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                 Line::styled(format!("    {mark} {}", item.content), theme.fg(role))
             }));
         }
-        Item::Subagent(agent) if !agent.summary.is_empty() => {
+        Item::Subagent(agent) if agent.summary_len() > 0 => {
             body.push(Line::styled(
-                format!("    {}", agent.summary),
+                format!("    {}", agent.summary()),
                 theme.fg(Role::Text),
             ));
         }
