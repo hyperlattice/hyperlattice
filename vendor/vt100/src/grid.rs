@@ -751,14 +751,6 @@ impl Grid {
         self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
     }
 
-    pub fn origin_mode(&self) -> bool {
-        self.origin_mode
-    }
-
-    pub fn scroll_top(&self) -> u16 {
-        self.scroll_top
-    }
-
     pub fn scroll_bottom(&self) -> u16 {
         self.scroll_bottom
     }
