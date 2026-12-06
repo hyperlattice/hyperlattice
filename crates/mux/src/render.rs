@@ -84,9 +84,16 @@ fn take_string(data: &mut &[u8]) -> Option<String> {
 }
 
 pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
-    if bytes.remaining() < 4 || &bytes[..4] != SNAPSHOT_MAGIC {
+    if bytes.remaining() < 4 {
         return None;
     }
+    let include_progress = if &bytes[..4] == b"HMX1" {
+        false
+    } else if &bytes[..4] == SNAPSHOT_MAGIC {
+        true
+    } else {
+        return None;
+    };
     bytes.advance(4);
     if bytes.remaining() < 12 {
         return None;
@@ -103,7 +110,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     let mut panes = Vec::with_capacity(pane_count);
     for _ in 0..pane_count {
         let id = take_string(&mut bytes)?.parse().ok()?;
-        if bytes.remaining() < 20 {
+        if bytes.remaining() < if include_progress { 20 } else { 17 } {
             return None;
         }
         let rect = Rect {
@@ -121,13 +128,17 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         let cursor_row = bytes.get_u16_le();
         let cursor_col = bytes.get_u16_le();
         let cursor_visible = bytes.get_u8() != 0;
-        let progress_present = bytes.get_u8() != 0;
-        let progress_state = bytes.get_u8();
-        let progress_value = bytes.get_u8();
-        let progress = progress_present.then_some((
-            progress_state,
-            (progress_value != u8::MAX).then_some(progress_value),
-        ));
+        let progress = if include_progress {
+            let progress_present = bytes.get_u8() != 0;
+            let progress_state = bytes.get_u8();
+            let progress_value = bytes.get_u8();
+            progress_present.then_some((
+                progress_state,
+                (progress_value != u8::MAX).then_some(progress_value),
+            ))
+        } else {
+            None
+        };
         if bytes.remaining() < 2 {
             return None;
         }
@@ -571,6 +582,42 @@ mod tests {
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.revision, 7);
         assert_eq!(decoded.panes.len(), 2);
+        assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
+    }
+
+    #[test]
+    fn legacy_snapshot_without_progress_decodes() {
+        let pane = SnapshotPane {
+            id: PaneId::new(),
+            rect: Rect {
+                x: 1,
+                y: 2,
+                cols: 30,
+                rows: 10,
+            },
+            focused: true,
+            status: PaneStatus::Running,
+            cursor_row: 3,
+            cursor_col: 4,
+            cursor_visible: true,
+            progress: None,
+            rows: vec![Bytes::from_static(b"hello")],
+        };
+        let snapshot = Snapshot {
+            revision: 7,
+            cols: 80,
+            rows: 24,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![pane],
+        };
+        let mut encoded = encode_snapshot(&snapshot).to_vec();
+        encoded[..4].copy_from_slice(b"HMX1");
+        let progress_offset = encoded.len() - 14;
+        encoded.drain(progress_offset..progress_offset + 3);
+        let decoded = decode_snapshot(&encoded).unwrap();
+        assert_eq!(decoded.panes.len(), 1);
+        assert_eq!(decoded.panes[0].progress, None);
         assert_eq!(decoded.panes[0].rows[0].as_ref(), b"hello");
     }
 
