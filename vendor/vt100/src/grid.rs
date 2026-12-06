@@ -750,6 +750,64 @@ impl Grid {
         self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
     }
 
+    pub fn origin_mode(&self) -> bool {
+        self.origin_mode
+    }
+
+    pub fn scroll_top(&self) -> u16 {
+        self.scroll_top
+    }
+
+    pub fn fill_rectangle(
+        &mut self,
+        top: u16,
+        left: u16,
+        bottom: u16,
+        right: u16,
+        fill: Option<char>,
+        attrs: crate::attrs::Attrs,
+    ) {
+        let fill_width = fill.and_then(unicode_width::UnicodeWidthChar::width).unwrap_or(0);
+        for row_index in top..=bottom {
+            let mut col = left;
+            while col <= right {
+                let existing = self.drawing_cell(Pos { row: row_index, col }).map(|cell| {
+                    (cell.fgcolor(), cell.bgcolor(), cell.has_contents(), *cell.attrs())
+                });
+                let mut attrs = attrs;
+                if let Some((fgcolor, bgcolor, _, _)) = existing {
+                    attrs.fgcolor = fgcolor;
+                    attrs.bgcolor = bgcolor;
+                }
+                if fill.is_none()
+                    && existing.is_some_and(|(_, _, has_contents, existing_attrs)| {
+                        !has_contents && existing_attrs == attrs
+                    })
+                {
+                    col = col.saturating_add(1);
+                    continue;
+                }
+                let width = if fill_width == 2 && col == right { 0 } else { fill_width };
+                let row = self.drawing_row_mut(row_index).unwrap();
+                row.erase(col, attrs);
+                if width == 2 {
+                    row.erase(col + 1, attrs);
+                }
+                if let Some(fill) = fill.filter(|_| width > 0) {
+                    row.get_mut(col).unwrap().set(fill, attrs);
+                    if width == 2 {
+                        let continuation = row.get_mut(col + 1).unwrap();
+                        continuation.clear(attrs);
+                        continuation.set_wide_continuation(true);
+                    }
+                    col = col.saturating_add(width as u16);
+                } else {
+                    col = col.saturating_add(1);
+                }
+            }
+        }
+    }
+
     pub fn set_origin_mode(&mut self, mode: bool) {
         self.origin_mode = mode;
         self.set_pos(Pos { row: 0, col: 0 });
