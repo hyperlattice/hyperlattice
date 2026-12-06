@@ -1824,10 +1824,21 @@ pub async fn render_attached(
 }
 
 fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
-    let (revision, session_label, window_label, layout, focused, zoomed, area) = {
+    let (revision, session_label, window_label, focused, zoomed, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
+        let area = Rect {
+            x: 0,
+            y: 0,
+            cols: session.cols,
+            rows: session.rows,
+        };
+        let mut pane_handles = Vec::new();
+        for (pane_id, rect) in layout_rects(&window.layout, area) {
+            let handle = inner.panes.get(&pane_id).cloned()?;
+            pane_handles.push((pane_id, rect, handle));
+        }
         (
             session.revision,
             session
@@ -1838,25 +1849,15 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
                 .label
                 .clone()
                 .unwrap_or_else(|| window.id.short().to_owned()),
-            window.layout.clone(),
             window.focused.clone(),
             window.zoomed.clone(),
-            Rect {
-                x: 0,
-                y: 0,
-                cols: session.cols,
-                rows: session.rows,
-            },
+            area,
+            pane_handles,
         )
     };
-    let rects = layout_rects(&layout, area);
     let mut panes = Vec::new();
     let mut dirty_version = revision;
-    for (pane_id, mut rect) in rects {
-        let handle = {
-            let inner = state.inner.read().unwrap();
-            inner.panes.get(&pane_id).cloned()
-        }?;
+    for (pane_id, mut rect, handle) in pane_handles {
         dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
