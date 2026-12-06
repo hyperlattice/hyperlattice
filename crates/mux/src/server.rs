@@ -1505,7 +1505,7 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
         .sessions
         .get_mut(&session_id)
         .ok_or_else(|| eyre!("session not found"))?;
-    if matches!(target, "left" | "right" | "up" | "down") {
+    if let Some(direction) = target.strip_prefix("direction:") {
         let window = &mut session.windows[session.active_window];
         let area = Rect {
             x: 0,
@@ -1513,7 +1513,10 @@ fn focus(state: &Arc<ServerState>, session_target: Option<String>, target: &str)
             cols: session.cols,
             rows: session.rows,
         };
-        if let Some(pane) = directional_pane(&window.layout, &window.focused, area, target)
+        if !matches!(direction, "left" | "right" | "up" | "down") {
+            bail!("direction must be left, right, up, or down");
+        }
+        if let Some(pane) = directional_pane(&window.layout, &window.focused, area, direction)
             && window.focused != pane
         {
             window.focus_pane(&pane);

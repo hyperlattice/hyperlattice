@@ -279,7 +279,7 @@ async fn directional_focus_uses_pane_geometry() {
         client
             .request(Request::Focus {
                 session: Some(session.clone()),
-                target: target.into(),
+                target: format!("direction:{target}"),
             })
             .await
             .unwrap();
