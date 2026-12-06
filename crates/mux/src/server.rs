@@ -407,9 +407,14 @@ impl ServerState {
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let hello_frame = wire::read_frame(&mut reader)
-        .await?
-        .ok_or_else(|| eyre!("connection closed before hello"))?;
+    const MAX_HELLO_FRAME: usize = 16 * 1024;
+    let hello_frame = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wire::read_frame_with_limit(&mut reader, MAX_HELLO_FRAME),
+    )
+    .await
+    .map_err(|_| eyre!("mux client hello timed out"))??
+    .ok_or_else(|| eyre!("connection closed before hello"))?;
     if hello_frame.kind != wire::FRAME_HELLO {
         bail!("first frame was not hello");
     }
@@ -1928,12 +1933,12 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
 }
 
 pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
-    let mut address = endpoint
-        .strip_prefix("tcp://")
-        .unwrap_or(endpoint)
-        .parse::<SocketAddr>()?;
-    if address.ip().is_unspecified() {
-        address.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let address = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
+    if let Ok(mut socket) = address.parse::<SocketAddr>() {
+        if socket.ip().is_unspecified() {
+            socket.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        return Ok(TcpStream::connect(socket).await?);
     }
     Ok(TcpStream::connect(address).await?)
 }

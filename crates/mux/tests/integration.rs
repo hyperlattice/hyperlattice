@@ -230,7 +230,7 @@ async fn configured_listener_accepts_remote_style_clients() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     assert_eq!(file.endpoint, format!("tcp://127.0.0.1:{port}"));
-    let client = MuxClient::connect(&file.endpoint, &file.token)
+    let client = MuxClient::connect(&format!("tcp://localhost:{port}"), &file.token)
         .await
         .unwrap();
     assert!(matches!(

@@ -288,6 +288,16 @@ pub async fn read_frame<R>(reader: &mut R) -> std::io::Result<Option<Frame>>
 where
     R: AsyncRead + Unpin + ?Sized,
 {
+    read_frame_with_limit(reader, MAX_FRAME).await
+}
+
+pub async fn read_frame_with_limit<R>(
+    reader: &mut R,
+    max_frame: usize,
+) -> std::io::Result<Option<Frame>>
+where
+    R: AsyncRead + Unpin + ?Sized,
+{
     let mut len_buf = [0_u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -295,7 +305,7 @@ where
         Err(err) => return Err(err),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME {
+    if len == 0 || len > max_frame {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid frame length",
