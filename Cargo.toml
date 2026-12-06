@@ -34,6 +34,8 @@ form_urlencoded = "1.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 memchr = "2.7"
 nucleo-matcher = "0.3"
+notify = "8"
+globset = "0.4"
 open = "5"
 portable-pty = "0.9"
 process-wrap = { version = "11", default-features = false, features = ["std", "job-object"] }

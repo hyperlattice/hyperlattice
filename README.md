@@ -90,6 +90,16 @@ The output extension selects Markdown, HTML, or JSON Lines, matching the interac
 
 Export every non-archived chat into a folder with `hyperlattice export-all <folder>`, or list session ids after the folder to export only those chats (including archived chats selected explicitly). It loads up to eight transcripts at a time by default (`--jobs` adjusts the limit), names files from the title and session id, and prints tab-separated `session id`/`path` rows; add `--json` for machine-readable rows, `--format html` or `--format jsonl` for another format, `--archived` to include archived chats, `--since`/`--limit` for incremental backups, and `--account` or `--project` to filter by the same case-insensitive account/provider and project/id/folder selectors as `hyperlattice sessions`.
 
+Run a prompt automatically whenever files change:
+
+```sh
+hyperlattice watch src "Review the changed files" --once
+hyperlattice watch . "Run focused tests for these changes:
+{paths}"
+```
+
+The watcher ignores `.git`, `target`, `node_modules`, and similar generated directories unless `--include-generated` is passed, supports additional `--ignore <glob>` filters, and debounces bursts with `--debounce-ms`, and appends the changed file list to the prompt (or substitutes `{paths}`). Prompts run one at a time; changes made while a prompt is running are queued for the next run. Use `--session` to continue the same session, `--timeout` to bound each run, and `--json` for machine-readable events.
+
 Run one prompt without opening the interface, for scripts or CI-like automation:
 
 ```sh

@@ -32,3 +32,4 @@ pub(crate) mod theme;
 pub(crate) mod transcript;
 pub(crate) mod tree;
 pub(crate) mod ui;
+pub mod watch;

@@ -13,7 +13,7 @@ use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
-use hyperlattice::{export, runtime};
+use hyperlattice::{export, runtime, watch};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read, Write, stdin, stdout};
@@ -242,6 +242,43 @@ enum CliCommand {
         since: Option<String>,
         #[arg(long, help = "Maximum number of sessions to export")]
         limit: Option<usize>,
+    },
+    #[command(about = "Run a prompt whenever files change")]
+    Watch {
+        path: PathBuf,
+        prompt: String,
+        #[arg(
+            long,
+            default_value_t = 500,
+            help = "Quiet time before running, in milliseconds"
+        )]
+        debounce_ms: u64,
+        #[arg(long, help = "Exit after the first prompt run")]
+        once: bool,
+        #[arg(
+            long,
+            help = "Include .git, target, node_modules, and other generated directories"
+        )]
+        include_generated: bool,
+        #[arg(
+            long = "ignore",
+            help = "Ignore changes matching this glob, relative to the watched path"
+        )]
+        ignore: Vec<String>,
+        #[arg(long, help = "Continue an existing session for every triggered prompt")]
+        session: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, value_enum, default_value_t = ExecPermission::Auto)]
+        permission: ExecPermission,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long, help = "Print newline-delimited JSON events")]
+        json: bool,
     },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
@@ -1530,6 +1567,87 @@ async fn run_cli(args: Args) -> Result<()> {
                 println!("Exported {} to {}", meta.title, output.display());
             }
             return Ok(());
+        }
+        Some(CliCommand::Watch {
+            path,
+            prompt,
+            debounce_ms,
+            once,
+            include_generated,
+            ignore,
+            session,
+            account,
+            model,
+            effort,
+            permission,
+            timeout,
+            json,
+        }) => {
+            if prompt.trim().is_empty() {
+                bail!("the prompt is empty");
+            }
+            let session = session
+                .map(|value| {
+                    value
+                        .parse::<SessionId>()
+                        .map_err(|_| eyre!("invalid session id {value}"))
+                })
+                .transpose()?;
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let cwd = std::env::current_dir()?.canonicalize()?;
+            let debounce = Duration::from_millis(debounce_ms);
+            let mut watcher = watch::FsWatcher::watch(&path, include_generated, &ignore)?;
+            loop {
+                let changed = watcher.wait_for_change(debounce).await?;
+                let prompt = watch::prompt_with_paths(&prompt, &changed);
+                let engine = match args.engine {
+                    EngineKind::Live => live::spawn(LiveOptions {
+                        data: paths.data.clone(),
+                        adopt: adopt_defaults,
+                        workspace: Some(cwd.clone()),
+                        scan_history: session.is_some(),
+                        startup_usage: false,
+                        startup_spend: false,
+                    }),
+                    EngineKind::Fake => fake::spawn(FakeOptions {
+                        fixture_root: Some(cwd.clone()),
+                        ..FakeOptions::default()
+                    }),
+                };
+                let result = headless::run(
+                    engine,
+                    headless::ExecOptions {
+                        cwd: cwd.clone(),
+                        prompt,
+                        attachments: Vec::new(),
+                        session,
+                        last: false,
+                        fork: None,
+                        worktree: false,
+                        branch: None,
+                        account: account.clone(),
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        permission,
+                        timeout_seconds: timeout,
+                        output_last_message: None,
+                        json,
+                        prefs_path: paths.prefs(),
+                    },
+                )
+                .await;
+                match result {
+                    Ok(code) if once => std::process::exit(code),
+                    Ok(code) if code != 0 => {
+                        eprintln!("watched prompt exited with status {code}; continuing to watch");
+                    }
+                    Ok(_) => {}
+                    Err(error) if once => return Err(error),
+                    Err(error) => {
+                        eprintln!("watched prompt failed: {error}; continuing to watch");
+                    }
+                }
+            }
         }
         Some(CliCommand::Exec {
             prompt,
