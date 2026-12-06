@@ -246,6 +246,19 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                     );
                 }
             },
+            Some(b'#') => match c {
+                '{' | 'p' => self.screen.xtpushsgr(params),
+                '}' | 'q' => self.screen.xtpopsgr(),
+                _ => {
+                    self.callbacks.unhandled_csi(
+                        &mut self.screen,
+                        Some(b'#'),
+                        intermediates.get(1).copied(),
+                        &params.iter().collect::<Vec<_>>(),
+                        c,
+                    );
+                }
+            },
             Some(i) => {
                 self.callbacks.unhandled_csi(
                     &mut self.screen,
