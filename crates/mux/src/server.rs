@@ -1803,12 +1803,8 @@ pub async fn render_attached(
             break;
         }
         interval.tick().await;
-        let snapshot = build_snapshot(&state, &session_id);
-        match snapshot {
-            Some((version, snapshot)) => {
-                if last == Some(version) {
-                    continue;
-                }
+        match build_snapshot(&state, &session_id, last) {
+            Some((version, Some(snapshot))) => {
                 last = Some(version);
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
@@ -1818,12 +1814,19 @@ pub async fn render_attached(
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
+            Some((version, None)) => {
+                last = Some(version);
+            }
             None => break,
         }
     }
 }
 
-fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
+fn build_snapshot(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    unchanged_version: Option<u64>,
+) -> Option<(u64, Option<Snapshot>)> {
     let (revision, session_label, window_label, layout, focused, zoomed, area) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
@@ -1850,14 +1853,21 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
         )
     };
     let rects = layout_rects(&layout, area);
-    let mut panes = Vec::new();
+    let mut handles = Vec::with_capacity(rects.len());
     let mut dirty_version = revision;
-    for (pane_id, mut rect) in rects {
+    for (pane_id, rect) in rects {
         let handle = {
             let inner = state.inner.read().unwrap();
             inner.panes.get(&pane_id).cloned()
         }?;
         dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+        handles.push((pane_id, rect, handle));
+    }
+    if unchanged_version == Some(dirty_version) {
+        return Some((dirty_version, None));
+    }
+    let mut panes = Vec::with_capacity(handles.len());
+    for (pane_id, mut rect, handle) in handles {
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
@@ -1884,14 +1894,14 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
     }
     Some((
         dirty_version,
-        Snapshot {
+        Some(Snapshot {
             revision,
             cols: area.cols,
             rows: area.rows,
             session_label,
             window_label,
             panes,
-        },
+        }),
     ))
 }
 
