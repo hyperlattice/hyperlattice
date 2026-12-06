@@ -276,9 +276,7 @@ pub fn doctor(remote: &Remote) -> Result<DoctorReport> {
     let remote_hyperlattice = if connect {
         let binary = remote_path("~/.local/bin/hyperlattice");
         let mut command = ssh_command(remote);
-        command.arg(format!(
-            "test -x {binary} || command -v hyperlattice >/dev/null 2>&1"
-        ));
+        command.arg(format!("test -x {binary}"));
         quiet_status(&mut command, "ssh")? == 0
     } else {
         false

@@ -567,6 +567,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         println!("connect\t{}", report.connect);
                         println!("workspace\t{}", report.workspace);
                         println!("remote-rsync\t{}", report.remote_rsync);
+                        println!("remote-hyperlattice\t{}", report.remote_hyperlattice);
                     }
                     std::process::exit(if report.healthy() { 0 } else { 1 });
                 }
