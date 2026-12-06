@@ -320,7 +320,7 @@ async fn run_cli(args: Args) -> Result<()> {
         }
         Some(CliCommand::Automation { command }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
-            return automation::run(paths, command, engine_name(args.engine)).await;
+            return automation::run(paths, command, engine_name(args.engine), default_paths).await;
         }
         Some(CliCommand::Completion { shell, install }) => {
             let Some(completer) = dynamic_completer(shell) else {

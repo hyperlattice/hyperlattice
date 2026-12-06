@@ -136,7 +136,7 @@ impl AutomationStore {
     fn save(&self, path: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self)?;
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)?;
+        write_private(&tmp, text.as_bytes())?;
         std::fs::rename(tmp, path)?;
         Ok(())
     }
@@ -151,6 +151,7 @@ struct RunOutcome {
     error: Option<String>,
     session: Option<String>,
     log: PathBuf,
+    overlapped: bool,
 }
 
 #[derive(Serialize)]
@@ -162,7 +163,16 @@ struct StatusJson<'a> {
     path: &'a Path,
 }
 
-pub async fn run(paths: Paths, command: AutomationCommand, engine: &str) -> Result<()> {
+pub async fn run(
+    paths: Paths,
+    command: AutomationCommand,
+    engine: &str,
+    default_paths: bool,
+) -> Result<()> {
+    let paths = Paths {
+        config: paths.config.canonicalize()?,
+        data: paths.data.canonicalize()?,
+    };
     match command {
         AutomationCommand::Add {
             name,
@@ -201,6 +211,7 @@ pub async fn run(paths: Paths, command: AutomationCommand, engine: &str) -> Resu
                 bail!("--every must be at least one second");
             }
             let path = automation_store_path(&paths);
+            let _lock = StoreLock::acquire(&path)?;
             let mut store = AutomationStore::load(&path)?;
             if store.automations.contains_key(&name) {
                 bail!("automation already exists: {name}");
@@ -261,6 +272,7 @@ pub async fn run(paths: Paths, command: AutomationCommand, engine: &str) -> Resu
         }
         AutomationCommand::Remove { names } => {
             let path = automation_store_path(&paths);
+            let _lock = StoreLock::acquire(&path)?;
             let mut store = AutomationStore::load(&path)?;
             for name in names {
                 if store.automations.remove(&name).is_none() {
@@ -283,8 +295,10 @@ pub async fn run(paths: Paths, command: AutomationCommand, engine: &str) -> Resu
                 .get(&name)
                 .cloned()
                 .ok_or_else(|| eyre!("automation not found: {name}"))?;
-            let outcome = execute_automation(&paths, name, automation, engine).await;
-            record_outcome(&path, &outcome)?;
+            let outcome = execute_automation(&paths, name, automation, engine, default_paths).await;
+            if !outcome.overlapped {
+                record_outcome(&path, &outcome)?;
+            }
             if !outcome.success {
                 bail!(
                     "automation failed: {}",
@@ -320,10 +334,10 @@ pub async fn run(paths: Paths, command: AutomationCommand, engine: &str) -> Resu
                 }
             }
         }
-        AutomationCommand::Start => start_daemon(&paths, engine)?,
+        AutomationCommand::Start => start_daemon(&paths, engine, default_paths)?,
         AutomationCommand::Stop => stop_daemon(&paths)?,
         AutomationCommand::Status { json } => print_status(&paths, json)?,
-        AutomationCommand::Daemon => daemon(&paths, engine).await?,
+        AutomationCommand::Daemon => daemon(&paths, engine, default_paths).await?,
     }
     Ok(())
 }
@@ -342,6 +356,98 @@ fn daemon_log_path(paths: &Paths) -> PathBuf {
 
 fn automation_log_dir(paths: &Paths) -> PathBuf {
     paths.data.join("automation-logs")
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true).mode(0o600);
+        std::io::Write::write_all(&mut options.open(path)?, bytes)?;
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+struct StoreLock(PathBuf);
+
+impl StoreLock {
+    fn acquire(store_path: &Path) -> Result<Self> {
+        let path = store_path.with_extension("lock");
+        for _ in 0..100 {
+            let mut options = std::fs::OpenOptions::new();
+            match options.create_new(true).write(true).open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self(path));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(30));
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        bail!("timed out waiting for the automation store lock")
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct ActiveRun(PathBuf);
+
+impl ActiveRun {
+    fn acquire(paths: &Paths, name: &str) -> Option<Self> {
+        let path = paths
+            .data
+            .join("automation-active")
+            .join(format!("{name}.pid"));
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        for _ in 0..2 {
+            let mut options = std::fs::OpenOptions::new();
+            match options.create_new(true).write(true).open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    writeln!(file, "{}", std::process::id()).ok()?;
+                    return Some(Self(path));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let live = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok())
+                        .is_some_and(pid_alive);
+                    if live {
+                        return None;
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ActiveRun {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -386,6 +492,7 @@ pub fn parse_duration_seconds(value: &str) -> Result<u64> {
 
 fn set_enabled(paths: &Paths, names: &[String], enabled: bool) -> Result<()> {
     let path = automation_store_path(paths);
+    let _lock = StoreLock::acquire(&path)?;
     let mut store = AutomationStore::load(&path)?;
     for name in names {
         let automation = store
@@ -397,7 +504,7 @@ fn set_enabled(paths: &Paths, names: &[String], enabled: bool) -> Result<()> {
     store.save(&path)
 }
 
-fn start_daemon(paths: &Paths, engine: &str) -> Result<()> {
+fn start_daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> {
     if let Some(pid) = read_pid(paths)
         && pid_alive(pid)
     {
@@ -411,13 +518,15 @@ fn start_daemon(paths: &Paths, engine: &str) -> Result<()> {
     let err = log.try_clone()?;
     let exe = std::env::current_exe()?;
     let mut command = std::process::Command::new(exe);
+    command.arg("--engine").arg(engine);
+    if !default_paths {
+        command
+            .arg("--config-dir")
+            .arg(&paths.config)
+            .arg("--data-dir")
+            .arg(&paths.data);
+    }
     command
-        .arg("--engine")
-        .arg(engine)
-        .arg("--config-dir")
-        .arg(&paths.config)
-        .arg("--data-dir")
-        .arg(&paths.data)
         .arg("automation")
         .arg("daemon")
         .stdin(std::process::Stdio::null())
@@ -519,7 +628,7 @@ fn print_status(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn daemon(paths: &Paths, engine: &str) -> Result<()> {
+async fn daemon(paths: &Paths, engine: &str, default_paths: bool) -> Result<()> {
     if let Some(pid) = read_pid(paths)
         && pid != std::process::id()
         && pid_alive(pid)
@@ -535,7 +644,9 @@ async fn daemon(paths: &Paths, engine: &str) -> Result<()> {
             match joined {
                 Ok(outcome) => {
                     active.remove(&outcome.name);
-                    if let Err(error) = record_outcome(&automation_store_path(paths), &outcome) {
+                    if !outcome.overlapped
+                        && let Err(error) = record_outcome(&automation_store_path(paths), &outcome)
+                    {
                         eprintln!("could not record automation {}: {error}", outcome.name);
                     }
                 }
@@ -559,7 +670,9 @@ async fn daemon(paths: &Paths, engine: &str) -> Result<()> {
             active.insert(name.clone());
             let paths = paths.clone();
             let engine = engine.to_owned();
-            tasks.spawn(async move { execute_automation(&paths, name, automation, &engine).await });
+            tasks.spawn(async move {
+                execute_automation(&paths, name, automation, &engine, default_paths).await
+            });
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -577,18 +690,47 @@ async fn execute_automation(
     name: String,
     automation: Automation,
     engine: &str,
+    default_paths: bool,
 ) -> RunOutcome {
     let started_at = Utc::now();
+    let finished_at = started_at;
+    let log_dir = automation_log_dir(paths);
+    let _ = std::fs::create_dir_all(&log_dir);
+    let active = ActiveRun::acquire(paths, &name);
+    if active.is_none() {
+        let log = log_dir.join(format!(
+            "{}-{}-overlap.jsonl",
+            name,
+            started_at.format("%Y%m%dT%H%M%SZ")
+        ));
+        let _ = write_private(
+            &log,
+            b"automation is already running
+",
+        );
+        return RunOutcome {
+            name,
+            started_at,
+            finished_at,
+            success: false,
+            error: Some("automation is already running".into()),
+            session: None,
+            log,
+            overlapped: true,
+        };
+    }
     let mut command = tokio::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("hyperlattice")),
     );
+    command.arg("--engine").arg(engine);
+    if !default_paths {
+        command
+            .arg("--config-dir")
+            .arg(&paths.config)
+            .arg("--data-dir")
+            .arg(&paths.data);
+    }
     command
-        .arg("--engine")
-        .arg(engine)
-        .arg("--config-dir")
-        .arg(&paths.config)
-        .arg("--data-dir")
-        .arg(&paths.data)
         .arg("exec")
         .arg("-")
         .arg("--cwd")
@@ -612,7 +754,11 @@ async fn execute_automation(
         command.arg("--worktree");
     }
     if let Some(branch) = &automation.branch {
-        command.arg("--branch").arg(branch);
+        command.arg("--branch").arg(format!(
+            "{}-{}",
+            branch,
+            started_at.format("%Y%m%dT%H%M%SZ")
+        ));
     }
     command
         .stdin(std::process::Stdio::piped())
@@ -674,7 +820,7 @@ async fn execute_automation(
             String::new(),
         ),
     };
-    if let Err(write_error) = std::fs::write(&log, contents) {
+    if let Err(write_error) = write_private(&log, contents.as_bytes()) {
         eprintln!(
             "could not write automation log {}: {write_error}",
             log.display()
@@ -688,6 +834,7 @@ async fn execute_automation(
         error,
         session,
         log,
+        overlapped: false,
     }
 }
 
@@ -712,6 +859,7 @@ fn parse_exec_result(stdout: &str) -> Option<ExecResultLine> {
 }
 
 fn record_outcome(path: &Path, outcome: &RunOutcome) -> Result<()> {
+    let _lock = StoreLock::acquire(path)?;
     let mut store = AutomationStore::load(path)?;
     let Some(automation) = store.automations.get_mut(&outcome.name) else {
         return Ok(());
