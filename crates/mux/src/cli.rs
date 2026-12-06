@@ -1,6 +1,6 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::model::{CaptureFormat, PaneId, PaneStatus, SplitDirection, WindowInfo};
+use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowInfo};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
@@ -478,10 +478,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             if keys.is_empty() {
                 return Ok(());
             }
-            let (panes, exact) = input_panes(&client, block, session.clone(), window, all).await?;
+            let panes = input_panes(&client, block, session.clone(), window, all).await?;
             for key in keys {
                 let bytes = key_bytes(&key).ok_or_else(|| eyre!("unknown key: {key}"))?;
-                send_input(&client, &panes, exact, session.clone(), &bytes).await?;
+                send_input(&client, &panes, session.clone(), &bytes).await?;
             }
         }
         MuxCommand::Capture {
@@ -677,8 +677,8 @@ async fn input(
     all: bool,
     bytes: &[u8],
 ) -> Result<()> {
-    let (panes, exact) = input_panes(client, block, session.clone(), window, all).await?;
-    send_input(client, &panes, exact, session, bytes).await
+    let panes = input_panes(client, block, session.clone(), window, all).await?;
+    send_input(client, &panes, session, bytes).await
 }
 
 async fn input_panes(
@@ -687,8 +687,7 @@ async fn input_panes(
     session: Option<String>,
     window: Option<String>,
     all: bool,
-) -> Result<(Vec<String>, bool)> {
-    let exact = all || block.is_none();
+) -> Result<Vec<String>> {
     let panes = if all {
         let Response::Panes(panes) = client
             .request(Request::ListPanes {
@@ -732,30 +731,21 @@ async fn input_panes(
     if panes.is_empty() {
         bail!("no running mux panes matched the input target");
     }
-    Ok((panes, exact))
+    Ok(panes)
 }
 
 async fn send_input(
     client: &Arc<MuxClient>,
     panes: &[String],
-    exact: bool,
     session: Option<String>,
     bytes: &[u8],
 ) -> Result<()> {
-    if exact {
-        for pane in panes {
-            let pane: PaneId = pane.parse().expect("pane id parsing is infallible");
-            client.input(&pane, bytes).await?;
-        }
-        return Ok(());
-    }
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     for pane in panes {
         client
             .request(Request::Input {
                 pane: pane.clone(),
                 session: session.clone(),
-                data_base64: data_base64.clone(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             })
             .await?;
     }
