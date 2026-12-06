@@ -108,16 +108,26 @@ fn tracingless_eprintln(args: std::fmt::Arguments<'_>) {
     let _ = std::io::stderr().write_fmt(args);
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true).mode(0o600);
+        options.open(path)?.write_all(bytes)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
 fn write_server_file(root: &Path, file: &ServerFile) -> Result<()> {
     let path = server_file(root);
     let tmp = root.join("server.json.tmp");
     let bytes = serde_json::to_vec_pretty(file)?;
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
+    write_private_file(&tmp, &bytes)?;
     std::fs::rename(tmp, path)?;
     Ok(())
 }
@@ -540,13 +550,8 @@ impl ServerState {
         let Ok(bytes) = serde_json::to_vec_pretty(&automations) else {
             return;
         };
-        if std::fs::write(&tmp, bytes).is_err() {
+        if write_private_file(&tmp, &bytes).is_err() {
             return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
         let _ = std::fs::rename(tmp, path);
     }
