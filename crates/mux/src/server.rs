@@ -984,15 +984,12 @@ fn resolve_pane(
     }
     let target = target.unwrap();
     let inner = state.inner.read().unwrap();
-    if let Some(pane) = inner.panes.get(target) {
-        return if session_filter
+    if let Some(pane) = inner.panes.get(target)
+        && session_filter
             .as_ref()
-            .is_some_and(|session| pane.session != *session)
-        {
-            Err(eyre!("pane not found: {target}"))
-        } else {
-            Ok(pane.clone())
-        };
+            .is_none_or(|session| pane.session == *session)
+    {
+        return Ok(pane.clone());
     }
     let matches: Vec<_> = inner
         .panes
@@ -1717,13 +1714,11 @@ fn target_state(
     let session_filter =
         session_target.and_then(|target| resolve_session(state, Some(target)).ok());
     let inner = state.inner.read().unwrap();
-    if let Some(pane) = inner.panes.get(target) {
-        if session_filter
+    if let Some(pane) = inner.panes.get(target)
+        && session_filter
             .as_ref()
-            .is_some_and(|session| pane.session != *session)
-        {
-            return None;
-        }
+            .is_none_or(|session| pane.session == *session)
+    {
         let status = pane.core.lock().unwrap().status.clone();
         return Some((
             "pane".into(),
