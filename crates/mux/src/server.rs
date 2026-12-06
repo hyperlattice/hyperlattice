@@ -191,15 +191,29 @@ impl vt100::Callbacks for PaneCallbacks {
         params: &[&[u16]],
         final_char: char,
     ) {
-        if first.is_none() && second.is_none() && final_char == 'n' {
+        if final_char == 'n'
+            && ((first.is_none() && second.is_none() && matches!(params, [[5] | [6]]))
+                || (first == Some(b'?') && second.is_none() && matches!(params, [[6]])))
+        {
             match params {
-                [[5]] => self.replies.extend_from_slice(b"\x1b[0n"),
+                [[5]] if first.is_none() => self.replies.extend_from_slice(b"\x1b[0n"),
                 [[6]] => {
                     let (row, column) = screen.cursor_position();
-                    self.replies
-                        .extend_from_slice(format!("\x1b[{};{}R", row + 1, column + 1).as_bytes());
+                    let private = if first == Some(b'?') { "?" } else { "" };
+                    self.replies.extend_from_slice(
+                        format!("\x1b[{private}{};{}R", row + 1, column + 1).as_bytes(),
+                    );
                 }
                 _ => {}
+            }
+        } else if first.is_none() && second.is_none() && final_char == 't' {
+            let (rows, cols) = screen.size();
+            if matches!(params, [[18]]) {
+                self.replies
+                    .extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes());
+            } else if matches!(params, [[19]]) {
+                self.replies
+                    .extend_from_slice(format!("\x1b[9;{rows};{cols}t").as_bytes());
             }
         } else if first.is_none()
             && second.is_none()
@@ -1927,6 +1941,18 @@ mod tests {
         assert_eq!(
             parser.callbacks().replies,
             b"\x1b[?1;2c\x1b[>0;0;0c".to_vec()
+        );
+    }
+
+    #[test]
+    fn cursor_and_size_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[?6n");
+        parser.process(b"\x1b[18t");
+        parser.process(b"\x1b[19t");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[?1;1R\x1b[8;4;8t\x1b[9;4;8t".to_vec()
         );
     }
 }
