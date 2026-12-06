@@ -9,6 +9,10 @@ use crate::wire::{
     self, AttachAccept, ClipboardContents, CreatedPane, CreatedSession, Frame, MAX_CLIPBOARD_BYTES,
     Request, RequestEnvelope, Response, ResponseEnvelope, ServerStatus, WaitResult,
 };
+use crate::wire::{
+    self, AttachAccept, CreatedPane, CreatedSession, Frame, RenameResult, Request, RequestEnvelope,
+    Response, ResponseEnvelope, ServerStatus, WaitResult,
+};
 use base64::Engine as _;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -1052,6 +1056,13 @@ async fn handle_request(
         } => wait_target(state, target, session, timeout_ms)
             .await
             .map(Response::Wait),
+        Request::Rename {
+            target,
+            session,
+            kind,
+            label,
+        } => rename_target(&state, &target, session.as_deref(), kind.as_deref(), label)
+            .map(Response::Renamed),
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
@@ -2269,6 +2280,170 @@ fn apply_window_size(
         session.revision += 1;
     }
     Ok(())
+}
+
+struct RenameMatch {
+    kind: &'static str,
+    session: SessionId,
+    window: Option<WindowId>,
+    pane: Option<PaneId>,
+    target: String,
+}
+
+fn rename_target(
+    state: &Arc<ServerState>,
+    target: &str,
+    session_target: Option<&str>,
+    kind_filter: Option<&str>,
+    label: Option<String>,
+) -> Result<RenameResult> {
+    if let Some(kind) = kind_filter
+        && !matches!(kind, "session" | "window" | "pane")
+    {
+        bail!("rename kind must be session, window, or pane");
+    }
+    let session_filter = session_target
+        .map(|target| resolve_session(state, Some(target)))
+        .transpose()?;
+    let selected = {
+        let inner = state.inner.read().unwrap();
+        let mut matches = Vec::new();
+        if kind_filter.is_none_or(|kind| kind == "pane") {
+            for pane in inner.panes.values() {
+                if session_filter
+                    .as_ref()
+                    .is_some_and(|session| pane.session != *session)
+                {
+                    continue;
+                }
+                if pane.id.as_str() == target
+                    || pane.label.read().unwrap().as_deref() == Some(target)
+                    || matches_id(pane.id.as_str(), target)
+                {
+                    let window = inner
+                        .sessions
+                        .get(&pane.session)
+                        .and_then(|session| {
+                            session
+                                .windows
+                                .iter()
+                                .find(|window| window.layout.contains(&pane.id))
+                        })
+                        .map(|window| window.id.clone());
+                    matches.push(RenameMatch {
+                        kind: "pane",
+                        session: pane.session.clone(),
+                        window,
+                        pane: Some(pane.id.clone()),
+                        target: pane.id.as_str().to_owned(),
+                    });
+                }
+            }
+        }
+        if kind_filter.is_none_or(|kind| kind == "window") {
+            for session in inner.sessions.values() {
+                if session_filter
+                    .as_ref()
+                    .is_some_and(|selected| session.id != *selected)
+                {
+                    continue;
+                }
+                for window in &session.windows {
+                    if window.id.as_str() == target
+                        || window.label.as_deref() == Some(target)
+                        || matches_id(window.id.as_str(), target)
+                    {
+                        matches.push(RenameMatch {
+                            kind: "window",
+                            session: session.id.clone(),
+                            window: Some(window.id.clone()),
+                            pane: None,
+                            target: window.id.as_str().to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        if kind_filter.is_none_or(|kind| kind == "session") {
+            for session in inner.sessions.values() {
+                if session_filter
+                    .as_ref()
+                    .is_some_and(|selected| session.id != *selected)
+                {
+                    continue;
+                }
+                if session.id.as_str() == target
+                    || session.label.as_deref() == Some(target)
+                    || matches_id(session.id.as_str(), target)
+                {
+                    matches.push(RenameMatch {
+                        kind: "session",
+                        session: session.id.clone(),
+                        window: None,
+                        pane: None,
+                        target: session.id.as_str().to_owned(),
+                    });
+                }
+            }
+        }
+        match matches.len() {
+            0 => bail!("rename target not found: {target}"),
+            1 => matches.pop().unwrap(),
+            _ => bail!("rename target is ambiguous: {target}; pass --kind"),
+        }
+    };
+
+    {
+        let mut inner = state.inner.write().unwrap();
+        match selected.kind {
+            "pane" => {
+                let pane = selected
+                    .pane
+                    .as_ref()
+                    .and_then(|pane| inner.panes.get(pane))
+                    .ok_or_else(|| eyre!("pane closed before it could be renamed"))?;
+                *pane.label.write().unwrap() = label.clone();
+            }
+            "window" => {
+                let session = inner
+                    .sessions
+                    .get_mut(&selected.session)
+                    .ok_or_else(|| eyre!("session closed before it could be renamed"))?;
+                let window = session
+                    .windows
+                    .iter_mut()
+                    .find(|window| selected.window.as_ref() == Some(&window.id))
+                    .ok_or_else(|| eyre!("window closed before it could be renamed"))?;
+                window.label = label.clone();
+                session.revision += 1;
+            }
+            _ => {
+                let session = inner
+                    .sessions
+                    .get_mut(&selected.session)
+                    .ok_or_else(|| eyre!("session closed before it could be renamed"))?;
+                session.label = label.clone();
+                session.revision += 1;
+            }
+        }
+    }
+
+    state.event_for(
+        match selected.kind {
+            "pane" => "pane_renamed",
+            "window" => "window_renamed",
+            _ => "session_renamed",
+        },
+        Some(&selected.session),
+        selected.window.as_ref(),
+        selected.pane.as_ref(),
+        serde_json::json!({"label": label}),
+    );
+    Ok(RenameResult {
+        target: selected.target,
+        kind: selected.kind.into(),
+        label,
+    })
 }
 
 async fn wait_target(

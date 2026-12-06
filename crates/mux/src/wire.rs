@@ -173,6 +173,12 @@ pub enum Request {
         session: Option<String>,
         timeout_ms: Option<u64>,
     },
+    Rename {
+        target: String,
+        session: Option<String>,
+        kind: Option<String>,
+        label: Option<String>,
+    },
     SubscribeEvents {
         session: Option<String>,
         all: bool,
@@ -294,6 +300,13 @@ pub struct WaitResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameResult {
+    pub target: String,
+    pub kind: String,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
@@ -309,6 +322,7 @@ pub enum Response {
     Clipboard(ClipboardContents),
     Attach(AttachAccept),
     Wait(WaitResult),
+    Renamed(RenameResult),
     EventsSubscribed,
     Automation(AutomationInfo),
     Automations(Vec<AutomationInfo>),

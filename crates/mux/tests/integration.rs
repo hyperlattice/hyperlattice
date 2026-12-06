@@ -733,3 +733,80 @@ async fn capture_honors_window_targets() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn rename_updates_session_window_and_pane_labels() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("before".into()),
+            window_label: Some("window-before".into()),
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+
+    for (target, kind, label) in [
+        ("before", Some("session"), Some("after")),
+        ("window-before", Some("window"), Some("window-after")),
+        (pane.as_str(), None, Some("worker")),
+    ] {
+        let Response::Renamed(renamed) = client
+            .request(Request::Rename {
+                target: target.into(),
+                session: Some(session.clone()),
+                kind: kind.map(str::to_owned),
+                label: label.map(str::to_owned),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        assert_eq!(renamed.label.as_deref(), label);
+    }
+
+    let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(sessions[0].label.as_deref(), Some("after"));
+    let Response::Windows(windows) = client
+        .request(Request::ListWindows {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(windows[0].label.as_deref(), Some("window-after"));
+    let Response::Panes(panes) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(panes[0].label.as_deref(), Some("worker"));
+
+    let Response::Renamed(renamed) = client
+        .request(Request::Rename {
+            target: "worker".into(),
+            session: Some(session),
+            kind: Some("pane".into()),
+            label: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(renamed.label, None);
+}
