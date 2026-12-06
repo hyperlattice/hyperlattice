@@ -341,7 +341,8 @@ struct HistoryMatchCountsRef<'a> {
 }
 
 fn write_envelope<T: serde::Serialize>(out: &mut impl Write, kind: &str, event: &T) -> Result<()> {
-    serde_json::to_writer(&mut *out, &EngineEventEnvelope { kind, event })?;
+    let encoded = serde_json::to_vec(&EngineEventEnvelope { kind, event })?;
+    out.write_all(&encoded)?;
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(())
@@ -378,7 +379,8 @@ fn write_engine_event(out: &mut impl Write, event: &EngineEvent) -> Result<()> {
             &HistoryMatchCountsRef { counts, errors },
         ),
         _ => {
-            serde_json::to_writer(&mut *out, &engine_event_json(event)?)?;
+            let encoded = serde_json::to_vec(&engine_event_json(event)?)?;
+            out.write_all(&encoded)?;
             out.write_all(b"\n")?;
             out.flush()?;
             Ok(())
