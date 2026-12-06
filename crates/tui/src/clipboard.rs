@@ -125,10 +125,10 @@ pub fn record_image_with_label(
     if bytes.is_empty() {
         return Ok(None);
     }
-    let encoded = STANDARD.encode(bytes);
-    if encoded.len() > MAX_HISTORY_IMAGE_BYTES {
+    if bytes.len().div_ceil(3) * 4 > MAX_HISTORY_IMAGE_BYTES {
         return Ok(None);
     }
+    let encoded = STANDARD.encode(bytes);
     let now = Utc::now();
     store_entry(
         data,
