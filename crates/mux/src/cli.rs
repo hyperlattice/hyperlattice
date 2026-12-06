@@ -38,6 +38,12 @@ pub enum MuxCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Inspect a multiplexor session's windows and panes")]
+    Inspect {
+        session: String,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(visible_alias = "list", about = "List multiplexor sessions")]
     Ls {
         #[arg(long)]
@@ -509,6 +515,40 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand, connection: ConnectionA
                 );
             } else {
                 println!("{}", created.session_id);
+            }
+        }
+        MuxCommand::Inspect { session, json } => {
+            let Response::Session(inspection) = client
+                .request(Request::InspectSession { target: session })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&inspection)?);
+            } else {
+                println!(
+                    "{}\t{} window(s)\t{} pane(s)",
+                    inspection.session.label.unwrap_or_else(|| "-".into()),
+                    inspection.session.windows,
+                    inspection.session.panes
+                );
+                for window in inspection.windows {
+                    println!(
+                        "window\t{}\t{}\t{} pane(s)",
+                        window.label.unwrap_or_else(|| "-".into()),
+                        window.id.short(),
+                        window.panes.len()
+                    );
+                }
+                for pane in inspection.panes {
+                    println!(
+                        "pane\t{}\t{}\t{}",
+                        pane.label.unwrap_or_else(|| "-".into()),
+                        pane.id.short(),
+                        pane.command.join(" ")
+                    );
+                }
             }
         }
         MuxCommand::Ls { json, quiet, short } => {
