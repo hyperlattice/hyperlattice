@@ -65,6 +65,8 @@ struct ScrollbackView {
     pane: crate::model::PaneId,
     lines: Vec<String>,
     offset: usize,
+    search: String,
+    searching: bool,
     cols: u16,
     rows: u16,
 }
@@ -112,6 +114,54 @@ fn visible_scrollback_lines(view: &ScrollbackView) -> Vec<&str> {
     view.lines[start..end].iter().map(String::as_str).collect()
 }
 
+fn search_matches(lines: &[String], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| line.contains(query).then_some(index))
+        .collect()
+}
+
+fn scrollback_top_line(view: &ScrollbackView) -> usize {
+    let end = view.lines.len().saturating_sub(view.offset);
+    end.saturating_sub(view.height())
+}
+
+fn set_scrollback_top_line(view: &mut ScrollbackView, line: usize) {
+    view.offset = view
+        .lines
+        .len()
+        .saturating_sub(view.height())
+        .saturating_sub(line);
+    view.clamp();
+}
+
+fn jump_search(view: &mut ScrollbackView, backwards: bool) {
+    let matches = search_matches(&view.lines, &view.search);
+    if matches.is_empty() {
+        return;
+    }
+    let current = scrollback_top_line(view);
+    let target = if backwards {
+        matches
+            .iter()
+            .rev()
+            .copied()
+            .find(|index| *index < current)
+            .unwrap_or(*matches.last().unwrap())
+    } else {
+        matches
+            .iter()
+            .copied()
+            .find(|index| *index > current)
+            .unwrap_or(matches[0])
+    };
+    set_scrollback_top_line(view, target);
+}
+
 fn copy_to_terminal_clipboard(text: &str) -> Result<()> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     let mut out = std::io::stdout().lock();
@@ -145,6 +195,8 @@ async fn capture_scrollback(
         pane,
         lines: text.lines().map(str::to_owned).collect(),
         offset: 0,
+        search: String::new(),
+        searching: false,
         cols,
         rows,
     };
@@ -170,12 +222,16 @@ fn draw_scrollback(view: &ScrollbackView) -> Result<()> {
     }
     write_move(&mut out, 0, u16::try_from(height).unwrap_or(u16::MAX))?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
-    let status = format!(
-        " scrollback {}  {}/{}  |  Up/Down/PgUp/PgDn scroll  y copy page  r refresh  q/Esc close ",
-        view.pane.short(),
-        end.min(view.lines.len()),
-        view.lines.len()
-    );
+    let status = if view.searching {
+        format!(" /{}", view.search)
+    } else {
+        format!(
+            " scrollback {}  {}/{}  |  Up/Down/PgUp/PgDn scroll  / search  n/N match  y copy page  r refresh  q/Esc close ",
+            view.pane.short(),
+            end.min(view.lines.len()),
+            view.lines.len()
+        )
+    };
     out.write_all(fit_terminal_line(&status, view.cols).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     out.flush()?;
@@ -235,6 +291,24 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                 match key {
                     Some(Ok(Event::Key(key))) => {
                         if let Some(view) = scrollback.as_mut() {
+                            if view.searching {
+                                match key.code {
+                                    KeyCode::Enter => {
+                                        view.searching = false;
+                                        jump_search(view, false);
+                                    }
+                                    KeyCode::Esc => view.searching = false,
+                                    KeyCode::Backspace => {
+                                        view.search.pop();
+                                    }
+                                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                        view.search.push(ch);
+                                    }
+                                    _ => {}
+                                }
+                                draw_scrollback(view)?;
+                                continue;
+                            }
                             let page = view.height().saturating_sub(1).max(1);
                             let mut close = false;
                             match key.code {
@@ -245,6 +319,12 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                                 KeyCode::PageDown => view.scroll_lines(page, false),
                                 KeyCode::Home | KeyCode::Char('g') => view.offset = view.max_offset(),
                                 KeyCode::End | KeyCode::Char('G') => view.offset = 0,
+                                KeyCode::Char('/') => {
+                                    view.search.clear();
+                                    view.searching = true;
+                                }
+                                KeyCode::Char('n') => jump_search(view, false),
+                                KeyCode::Char('N') => jump_search(view, true),
                                 KeyCode::Char('y') => {
                                     let text = visible_scrollback_lines(view).join("\n");
                                     let _ = copy_to_terminal_clipboard(&text);
@@ -259,6 +339,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                                         Err(error) => {
                                             view.lines = vec![format!("could not refresh scrollback: {error}")];
                                             view.offset = 0;
+                                            view.searching = false;
                                         }
                                     }
                                 }
@@ -289,6 +370,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                                                 pane,
                                                 lines: vec![format!("could not read scrollback: {error}")],
                                                 offset: 0,
+                                                search: String::new(),
+                                                searching: false,
                                                 cols,
                                                 rows,
                                             };
@@ -330,6 +413,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str, prefix_key: char) -> 
                         });
                     }
                     Some(Ok(Event::Paste(text))) => {
+                        if let Some(view) = scrollback.as_mut() {
+                            if view.searching {
+                                view.search.push_str(&text);
+                                draw_scrollback(view)?;
+                            }
+                            continue;
+                        }
                         if let Some(pane) = latest.as_ref().and_then(focused_pane) {
                             client.input(&pane, text.as_bytes()).await?;
                         }
@@ -562,7 +652,10 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScrollbackView, fit_terminal_line, parse_prefix_key, visible_scrollback_lines};
+    use super::{
+        ScrollbackView, fit_terminal_line, jump_search, parse_prefix_key, scrollback_top_line,
+        visible_scrollback_lines,
+    };
 
     #[test]
     fn parses_control_prefix_letters() {
@@ -579,6 +672,8 @@ mod tests {
             pane: crate::model::PaneId::new(),
             lines: (0..10).map(|line| line.to_string()).collect(),
             offset: 0,
+            search: String::new(),
+            searching: false,
             cols: 80,
             rows: 6,
         };
@@ -601,9 +696,40 @@ mod tests {
             pane: crate::model::PaneId::new(),
             lines: (0..10).map(|line| line.to_string()).collect(),
             offset: 2,
+            search: String::new(),
+            searching: false,
             cols: 80,
             rows: 5,
         };
         assert_eq!(visible_scrollback_lines(&view), ["4", "5", "6", "7"]);
+    }
+
+    #[test]
+    fn scrollback_search_wraps_between_matches() {
+        let mut view = ScrollbackView {
+            pane: crate::model::PaneId::new(),
+            lines: (0..20)
+                .map(|line| {
+                    if line == 3 || line == 12 {
+                        format!("needle {line}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect(),
+            offset: 0,
+            search: "needle".into(),
+            searching: false,
+            cols: 80,
+            rows: 6,
+        };
+        jump_search(&mut view, false);
+        assert_eq!(scrollback_top_line(&view), 3);
+        jump_search(&mut view, false);
+        assert_eq!(scrollback_top_line(&view), 12);
+        jump_search(&mut view, false);
+        assert_eq!(scrollback_top_line(&view), 3);
+        jump_search(&mut view, true);
+        assert_eq!(scrollback_top_line(&view), 12);
     }
 }
