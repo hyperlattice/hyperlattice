@@ -7,6 +7,7 @@ const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 const MODE_NO_AUTOWRAP: u8 = 0b0100_0000;
+const MODE_INSERT: u8 = 0b1000_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -653,6 +654,12 @@ impl Screen {
         !self.mode(MODE_NO_AUTOWRAP)
     }
 
+    /// Returns whether printable output inserts cells instead of replacing them.
+    #[must_use]
+    pub fn insert_mode(&self) -> bool {
+        self.mode(MODE_INSERT)
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -783,6 +790,12 @@ impl Screen {
 
 impl Screen {
     pub(crate) fn text_ascii_batch(&mut self, bytes: &[u8]) {
+        if self.insert_mode() {
+            for &byte in bytes {
+                self.text(char::from(byte));
+            }
+            return;
+        }
         let mut index = 0;
         while index < bytes.len() {
             let pos = self.grid().pos();
@@ -857,6 +870,9 @@ impl Screen {
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && pos.col < size.cols {
             let autowrap = self.autowrap();
+            if self.insert_mode() {
+                self.grid_mut().insert_cells(1);
+            }
             let grid = self.grid_mut();
             let row = grid.drawing_row_mut(pos.row).unwrap();
             if row
@@ -902,6 +918,9 @@ impl Screen {
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && width == 1 {
             let autowrap = self.autowrap();
+            if self.insert_mode() {
+                self.grid_mut().insert_cells(1);
+            }
             let grid = self.grid_mut();
             let row = grid.drawing_row_mut(pos.row).unwrap();
             if row
@@ -984,6 +1003,9 @@ impl Screen {
                 }
             }
         } else {
+            if self.insert_mode() {
+                self.grid_mut().insert_cells(width);
+            }
             if self
                 .grid()
                 .drawing_cell(pos)
@@ -1308,6 +1330,34 @@ impl Screen {
     // CSI d
     pub(crate) fn vpa(&mut self, row: u16) {
         self.grid_mut().row_set(row - 1);
+    }
+
+    // CSI h
+    pub(crate) fn sm(
+        &mut self,
+        params: &vte::Params,
+        mut unhandled: impl FnMut(&mut Self),
+    ) {
+        for param in params {
+            match param {
+                [4] => self.set_mode(MODE_INSERT),
+                _ => unhandled(self),
+            }
+        }
+    }
+
+    // CSI l
+    pub(crate) fn rm(
+        &mut self,
+        params: &vte::Params,
+        mut unhandled: impl FnMut(&mut Self),
+    ) {
+        for param in params {
+            match param {
+                [4] => self.clear_mode(MODE_INSERT),
+                _ => unhandled(self),
+            }
+        }
     }
 
     // CSI ? h
