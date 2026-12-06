@@ -124,13 +124,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             } else if let Some(view) = scrollback.as_mut()
                                 && handle_scrollback_key(view, key, workspace_rows)
                             {
-                                draw_scrollback(view, workspace_rows, host_cols)?;
+                                draw_scrollback(view, workspace_rows)?;
                             }
                             continue;
                         }
                         if prefix {
                             prefix = false;
-                            if handle_prefix(&client, session, key, &latest, workspace_rows, host_cols, &mut scrollback).await? {
+                            if handle_prefix(&client, session, key, &latest, workspace_rows, &mut scrollback).await? {
                                 break;
                             }
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
@@ -148,7 +148,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         workspace_rows = rows.saturating_sub(1).max(1);
                         if let Some(view) = scrollback.as_mut() {
                             view.clamp(workspace_rows);
-                            draw_scrollback(view, workspace_rows, host_cols)?;
+                            draw_scrollback(view, workspace_rows)?;
                         }
                         let client = Arc::clone(&client);
                         let session = session.to_owned();
@@ -169,7 +169,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                                 MouseEventKind::ScrollDown => view.scroll_down(3),
                                 _ => {}
                             }
-                            draw_scrollback(view, workspace_rows, host_cols)?;
+                            draw_scrollback(view, workspace_rows)?;
                             continue;
                         }
                         if let Some(snapshot) = latest.as_ref()
@@ -211,6 +211,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         host_focused = false;
                     }
                     Some(Ok(Event::Paste(text))) => {
+                        if let Some(view) = scrollback.as_mut() {
+                            if view.editing_search {
+                                append_search_text(view, &text);
+                                draw_scrollback(view, workspace_rows)?;
+                            }
+                            continue;
+                        }
                         if let Some(pane) = latest.as_ref().and_then(focused_pane) {
                             let bytes = paste_bytes(&text, pane.bracketed_paste);
                             client.input(&pane.id, &bytes).await?;
@@ -380,29 +387,47 @@ fn encode_mouse(mouse: MouseEvent, pane: &crate::render::SnapshotPane) -> Option
 }
 
 struct ScrollbackView {
-    lines: Vec<String>,
+    text: String,
+    lines: Vec<std::ops::Range<usize>>,
     offset: usize,
     query: Option<String>,
     draft: String,
     editing_search: bool,
+    current_match: Option<usize>,
 }
 
 impl ScrollbackView {
-    fn new(text: &str) -> Self {
-        let mut lines: Vec<String> = text
-            .split('\n')
-            .map(|line| line.trim_end_matches('\r').to_owned())
-            .collect();
-        if lines.last().is_some_and(|line| line.is_empty()) {
-            lines.pop();
+    fn new(text: String) -> Self {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        let trim_end = |mut end: usize, start: usize| {
+            while end > start && text.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
+            end
+        };
+        for (index, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                lines.push(start..trim_end(index, start));
+                start = index + 1;
+            }
+        }
+        if start < text.len() {
+            lines.push(start..trim_end(text.len(), start));
         }
         Self {
+            text,
             lines,
             offset: 0,
             query: None,
             draft: String::new(),
             editing_search: false,
+            current_match: None,
         }
+    }
+
+    fn line(&self, index: usize) -> Option<&str> {
+        self.lines.get(index).map(|range| &self.text[range.clone()])
     }
 
     fn max_offset(&self, rows: u16) -> usize {
@@ -432,6 +457,7 @@ impl ScrollbackView {
     fn scroll_to_line(&mut self, line: usize, rows: u16) {
         let end = (line + usize::from(rows)).min(self.lines.len());
         self.offset = self.lines.len() - end;
+        self.current_match = Some(line);
     }
 
     fn finish_search(&mut self, rows: u16) {
@@ -440,7 +466,7 @@ impl ScrollbackView {
             return;
         }
         let query = self.draft.clone();
-        if let Some(line) = find_backward(&self.lines, &query, self.end()) {
+        if let Some(line) = find_backward(self, &query, self.end()) {
             self.scroll_to_line(line, rows);
         }
         self.query = Some(query);
@@ -451,10 +477,11 @@ impl ScrollbackView {
         let Some(query) = self.query.clone() else {
             return;
         };
+        let anchor = self.current_match.unwrap_or_else(|| self.start(rows));
         let line = if backwards {
-            find_backward(&self.lines, &query, self.start(rows))
+            find_backward(self, &query, anchor)
         } else {
-            find_forward(&self.lines, &query, self.start(rows))
+            find_forward(self, &query, anchor)
         };
         if let Some(line) = line {
             self.scroll_to_line(line, rows);
@@ -462,38 +489,109 @@ impl ScrollbackView {
     }
 }
 
+fn position_ascii_case_insensitive(text: &str, query: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let query = query.as_bytes();
+    let (&first, rest) = query.split_first()?;
+    let mut offset = 0;
+    while let Some(found) = memchr::memchr2(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        &bytes[offset..],
+    ) {
+        let at = offset + found;
+        if bytes.len() - at < query.len() {
+            return None;
+        }
+        if bytes[at + 1..at + query.len()].eq_ignore_ascii_case(rest) {
+            return Some(at);
+        }
+        offset = at + 1;
+    }
+    None
+}
+
 fn line_matches(line: &str, query: &str) -> bool {
-    line.to_lowercase().contains(&query.to_lowercase())
+    if query.is_ascii() {
+        position_ascii_case_insensitive(line, query).is_some()
+    } else {
+        line.to_lowercase().contains(query)
+    }
 }
 
-fn find_backward(lines: &[String], query: &str, before: usize) -> Option<usize> {
+fn find_backward(view: &ScrollbackView, query: &str, before: usize) -> Option<usize> {
     let query = query.to_lowercase();
     let query = query.as_str();
-    let before = before.min(lines.len());
-    lines[..before]
-        .iter()
-        .rposition(|line| line_matches(line, query))
+    let before = before.min(view.lines.len());
+    (0..before)
+        .rev()
+        .find(|&index| {
+            view.line(index)
+                .is_some_and(|line| line_matches(line, query))
+        })
         .or_else(|| {
-            lines[before..]
-                .iter()
-                .rposition(|line| line_matches(line, query))
-                .map(|index| before + index)
+            (before..view.lines.len()).rev().find(|&index| {
+                view.line(index)
+                    .is_some_and(|line| line_matches(line, query))
+            })
         })
 }
 
-fn find_forward(lines: &[String], query: &str, start: usize) -> Option<usize> {
+fn find_forward(view: &ScrollbackView, query: &str, start: usize) -> Option<usize> {
     let query = query.to_lowercase();
     let query = query.as_str();
-    let start = start.min(lines.len().saturating_sub(1));
-    lines[start + 1..]
-        .iter()
-        .position(|line| line_matches(line, query))
-        .map(|index| start + 1 + index)
-        .or_else(|| {
-            lines[..=start]
-                .iter()
-                .position(|line| line_matches(line, query))
+    let start = start.min(view.lines.len().saturating_sub(1));
+    (start + 1..view.lines.len())
+        .find(|&index| {
+            view.line(index)
+                .is_some_and(|line| line_matches(line, query))
         })
+        .or_else(|| {
+            (0..=start).find(|&index| {
+                view.line(index)
+                    .is_some_and(|line| line_matches(line, query))
+            })
+        })
+}
+
+fn display_width(ch: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+fn truncate_display(value: &str, width: usize) -> &str {
+    let mut used = 0;
+    for (index, ch) in value.char_indices() {
+        let ch_width = display_width(ch);
+        if used + ch_width > width {
+            return &value[..index];
+        }
+        used += ch_width;
+    }
+    value
+}
+
+fn tail_display(value: &str, width: usize) -> &str {
+    if width == 0 {
+        return "";
+    }
+    let mut used = 0;
+    let mut start = 0;
+    for (index, ch) in value.char_indices().rev() {
+        let ch_width = display_width(ch);
+        if used + ch_width > width {
+            start = index + ch.len_utf8();
+            break;
+        }
+        used += ch_width;
+    }
+    &value[start..]
+}
+
+fn append_search_text(view: &mut ScrollbackView, text: &str) {
+    view.draft.extend(
+        text.chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch }),
+    );
 }
 
 fn handle_scrollback_key(view: &mut ScrollbackView, key: KeyEvent, rows: u16) -> bool {
@@ -556,13 +654,19 @@ async fn open_scrollback(
         bail!("unexpected mux response");
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut view = ScrollbackView::new(&text);
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    let mut view = ScrollbackView::new(text);
     view.clamp(rows);
     Ok(Some(view))
 }
 
-fn draw_scrollback(view: &ScrollbackView, rows: u16, cols: u16) -> Result<()> {
+fn draw_scrollback(view: &ScrollbackView, rows: u16) -> Result<()> {
+    let cols = terminal::size()
+        .map(|(cols, _)| usize::from(cols))
+        .unwrap_or(80);
     let mut out = std::io::stdout().lock();
     out.write_all(b"\x1b[?25l")?;
     let end = view.lines.len().saturating_sub(view.offset);
@@ -572,9 +676,9 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16, cols: u16) -> Result<()> {
         out.write_all(b"\x1b[K")?;
         let index = start + usize::from(row);
         if index < end
-            && let Some(line) = view.lines.get(index)
+            && let Some(line) = view.line(index)
         {
-            out.write_all(truncate_display(line, usize::from(cols)).as_bytes())?;
+            out.write_all(truncate_display(line, cols).as_bytes())?;
         }
     }
     write_move(&mut out, 0, rows)?;
@@ -582,7 +686,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16, cols: u16) -> Result<()> {
     let max = view.max_offset(rows);
     let position = ((max - view.offset) * 100).checked_div(max).unwrap_or(100);
     let status = if view.editing_search {
-        format!("/{}", view.draft)
+        format!("/{}", tail_display(&view.draft, cols.saturating_sub(1)))
     } else {
         let search = view
             .query
@@ -594,7 +698,7 @@ fn draw_scrollback(view: &ScrollbackView, rows: u16, cols: u16) -> Result<()> {
             view.lines.len()
         )
     };
-    out.write_all(truncate_display(&status, usize::from(cols)).as_bytes())?;
+    out.write_all(truncate_display(&status, cols).as_bytes())?;
     out.write_all(b"\x1b[m")?;
     out.flush()?;
     Ok(())
@@ -614,7 +718,6 @@ async fn handle_prefix(
     key: KeyEvent,
     latest: &Option<Snapshot>,
     workspace_rows: u16,
-    host_cols: u16,
     scrollback: &mut Option<ScrollbackView>,
 ) -> Result<bool> {
     match key.code {
@@ -649,7 +752,7 @@ async fn handle_prefix(
                 *scrollback =
                     open_scrollback(client, session, &pane.id.to_string(), workspace_rows).await?;
                 if let Some(view) = scrollback.as_ref() {
-                    draw_scrollback(view, workspace_rows, host_cols)?;
+                    draw_scrollback(view, workspace_rows)?;
                 }
             }
         }
@@ -755,21 +858,6 @@ fn pane_display_name(pane: &crate::render::SnapshotPane) -> Option<String> {
         (_, false) => Some(title),
         _ => None,
     }
-}
-
-fn truncate_display(value: &str, width: usize) -> String {
-    use unicode_width::UnicodeWidthChar as _;
-    let mut used = 0;
-    let mut end = value.len();
-    for (index, ch) in value.char_indices() {
-        let ch_width = ch.width().unwrap_or(0);
-        if used + ch_width > width {
-            end = index;
-            break;
-        }
-        used += ch_width;
-    }
-    value[..end].to_owned()
 }
 
 fn write_move(out: &mut impl std::io::Write, x: u16, y: u16) -> std::io::Result<()> {
@@ -1115,7 +1203,7 @@ mod tests {
 
     #[test]
     fn scrollback_offsets_are_bounded_by_visible_rows() {
-        let mut view = ScrollbackView::new("one\ntwo\nthree\nfour\n");
+        let mut view = ScrollbackView::new("one\ntwo\nthree\nfour\n".into());
         assert_eq!(view.lines.len(), 4);
         view.scroll_up(99, 3);
         assert_eq!(view.offset, 1);
@@ -1125,16 +1213,40 @@ mod tests {
 
     #[test]
     fn scrollback_search_wraps_and_scrolls_to_matches() {
-        let mut view = ScrollbackView::new("alpha\nbeta\ngamma\nAlpha\ndelta\n");
-        assert_eq!(find_backward(&view.lines, "alpha", view.end()), Some(3));
+        let mut view = ScrollbackView::new("alpha\nbeta\ngamma\nAlpha\ndelta\n".into());
+        assert_eq!(find_backward(&view, "alpha", view.end()), Some(3));
         view.scroll_to_line(3, 2);
         assert!(view.offset <= 1);
-        assert_eq!(find_forward(&view.lines, "alpha", view.start(2)), Some(0));
+        assert_eq!(find_forward(&view, "alpha", view.start(2)), Some(0));
+    }
+
+    #[test]
+    fn scrollback_repeat_search_advances_from_the_current_match() {
+        let mut view = ScrollbackView::new("match\n1\n2\n3\n4\n5\n6\n7\nmatch".into());
+        view.query = Some("match".into());
+        view.scroll_to_line(9, 3);
+        assert_eq!(view.offset, 0);
+        view.search_next(3, false);
+        assert_eq!(view.current_match, Some(0));
+    }
+
+    #[test]
+    fn scrollback_status_truncation_keeps_search_tail() {
+        assert_eq!(truncate_display("abcdef", 3), "abc");
+        assert_eq!(tail_display("abcdef", 3), "def");
+        assert_eq!(tail_display("a中b", 2), "b");
+    }
+
+    #[test]
+    fn scrollback_search_paste_sanitizes_control_characters() {
+        let mut view = ScrollbackView::new("one\n".into());
+        append_search_text(&mut view, "he\nllo\t!");
+        assert_eq!(view.draft, "he llo !");
     }
 
     #[test]
     fn scrollback_search_editing_accepts_text_and_finishes() {
-        let mut view = ScrollbackView::new("one\ntwo\nthree\n");
+        let mut view = ScrollbackView::new("one\ntwo\nthree\n".into());
         assert!(handle_scrollback_key(
             &mut view,
             KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
@@ -1159,7 +1271,7 @@ mod tests {
 
     #[test]
     fn scrollback_keys_page_and_jump() {
-        let mut view = ScrollbackView::new("1\n2\n3\n4\n5\n6\n7\n8");
+        let mut view = ScrollbackView::new("1\n2\n3\n4\n5\n6\n7\n8".into());
         assert!(handle_scrollback_key(
             &mut view,
             KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
