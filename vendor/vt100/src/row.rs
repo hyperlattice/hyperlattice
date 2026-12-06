@@ -711,13 +711,47 @@ impl Row {
         self.wrapped = false;
     }
 
-    pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
-        self.materialize();
-        let wide = self.cells_vec()[usize::from(i)].is_wide();
-        self.clear_wide(i);
-        self.cells_vec_mut()[usize::from(i)].clear(attrs);
-        if i == self.cols() - if wide { 2 } else { 1 } {
-            self.wrapped = false;
+    pub fn erase_range(&mut self, start: u16, end: u16, attrs: crate::attrs::Attrs) {
+        let end = end.min(self.cols());
+        if start >= end {
+            return;
+        }
+        let dirty = self.dirty;
+        let fresh_len = self.fresh_len;
+        let compressed = match &mut self.storage {
+            RowStorage::Fresh(_) if attrs == crate::attrs::Attrs::default() => true,
+            RowStorage::Plain(bytes) if attrs == crate::attrs::Attrs::default() => {
+                bytes[usize::from(start)..usize::from(end)].fill(0);
+                true
+            }
+            RowStorage::StyledPlain { bytes, cells }
+                if styled_attrs(cells) == attrs && (!dirty || start <= fresh_len) =>
+            {
+                bytes[usize::from(start)..usize::from(end)].fill(0);
+                true
+            }
+            _ => false,
+        };
+        if compressed {
+            if self.dirty && matches!(self.storage, RowStorage::StyledPlain { .. }) {
+                self.fresh_len = self.fresh_len.max(end);
+                if self.fresh_len == self.cols() {
+                    self.dirty = false;
+                }
+            }
+            if end == self.cols() {
+                self.wrapped = false;
+            }
+            return;
+        }
+        for i in start..end {
+            self.materialize();
+            let wide = self.cells_vec()[usize::from(i)].is_wide();
+            self.clear_wide(i);
+            self.cells_vec_mut()[usize::from(i)].clear(attrs);
+            if i == self.cols() - if wide { 2 } else { 1 } {
+                self.wrapped = false;
+            }
         }
     }
 
