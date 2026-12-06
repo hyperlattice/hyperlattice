@@ -8,7 +8,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn resolve(
+    pub fn select(
         config: Option<PathBuf>,
         data: Option<PathBuf>,
         home: Option<PathBuf>,
@@ -52,6 +52,15 @@ impl Paths {
             data: choose(data, data_env, home, base("XDG_DATA_HOME", ".local/share"))
                 .ok_or_else(no_home)?,
         };
+        Ok(paths)
+    }
+
+    pub fn resolve(
+        config: Option<PathBuf>,
+        data: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let paths = Self::select(config, data, home)?;
         std::fs::create_dir_all(&paths.config)?;
         std::fs::create_dir_all(&paths.data)?;
         Ok(paths)
