@@ -100,9 +100,16 @@ fn take_string(data: &mut &[u8]) -> Option<String> {
 }
 
 pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
-    if bytes.remaining() < 4 || &bytes[..4] != SNAPSHOT_MAGIC {
+    if bytes.remaining() < 4 {
         return None;
     }
+    let has_pane_names = if &bytes[..4] == SNAPSHOT_MAGIC {
+        true
+    } else if &bytes[..4] == b"HMX5" {
+        false
+    } else {
+        return None;
+    };
     bytes.advance(4);
     if bytes.remaining() < 12 {
         return None;
@@ -152,8 +159,11 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             2 => vt100::MouseProtocolEncoding::Sgr,
             _ => vt100::MouseProtocolEncoding::Default,
         };
-        let label = take_string(&mut bytes)?;
-        let title = take_string(&mut bytes)?;
+        let (label, title) = if has_pane_names {
+            (take_string(&mut bytes)?, take_string(&mut bytes)?)
+        } else {
+            (String::new(), String::new())
+        };
         if bytes.remaining() < 2 {
             return None;
         }
