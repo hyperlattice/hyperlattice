@@ -1199,12 +1199,14 @@ fn list_windows(
 }
 
 fn list_panes(state: &Arc<ServerState>, session_target: Option<String>) -> Result<Vec<PaneInfo>> {
+    let session_id = session_target
+        .as_deref()
+        .map(|target| resolve_session(state, Some(target)))
+        .transpose()?;
     let inner = state.inner.read().unwrap();
-    let session_id = if session_target.is_some() || inner.sessions.len() == 1 {
-        Some(resolve_session(state, session_target.as_deref())?)
-    } else {
-        None
-    };
+    let session_id = session_id.or_else(|| {
+        (inner.sessions.len() == 1).then(|| inner.sessions.values().next().unwrap().id.clone())
+    });
     let mut out = Vec::new();
     for pane in inner.panes.values() {
         if session_id.as_ref().is_some_and(|id| pane.session != *id) {
