@@ -1881,6 +1881,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             cursor_visible: !core.parser.screen().hide_cursor(),
             bracketed_paste: core.parser.screen().bracketed_paste(),
             focus_events: core.parser.screen().focus_events(),
+            application_cursor: core.parser.screen().application_cursor(),
             mouse_mode: core.parser.screen().mouse_protocol_mode(),
             mouse_encoding: core.parser.screen().mouse_protocol_encoding(),
             rows,

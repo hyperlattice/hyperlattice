@@ -1,7 +1,7 @@
 use crate::model::{PaneId, PaneStatus, Rect};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX4";
+pub const SNAPSHOT_MAGIC: &[u8; 4] = b"HMX5";
 
 #[derive(Clone, Debug)]
 pub struct SnapshotPane {
@@ -14,6 +14,7 @@ pub struct SnapshotPane {
     pub cursor_visible: bool,
     pub bracketed_paste: bool,
     pub focus_events: bool,
+    pub application_cursor: bool,
     pub mouse_mode: vt100::MouseProtocolMode,
     pub mouse_encoding: vt100::MouseProtocolEncoding,
     pub rows: Vec<Bytes>,
@@ -55,6 +56,7 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> Bytes {
         out.put_u8(u8::from(pane.cursor_visible));
         out.put_u8(u8::from(pane.bracketed_paste));
         out.put_u8(u8::from(pane.focus_events));
+        out.put_u8(u8::from(pane.application_cursor));
         out.put_u8(match pane.mouse_mode {
             vt100::MouseProtocolMode::None => 0,
             vt100::MouseProtocolMode::Press => 1,
@@ -113,7 +115,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
     let mut panes = Vec::with_capacity(pane_count);
     for _ in 0..pane_count {
         let id = take_string(&mut bytes)?.parse().ok()?;
-        if bytes.remaining() < 21 {
+        if bytes.remaining() < 22 {
             return None;
         }
         let rect = Rect {
@@ -133,6 +135,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
         let cursor_visible = bytes.get_u8() != 0;
         let bracketed_paste = bytes.get_u8() != 0;
         let focus_events = bytes.get_u8() != 0;
+        let application_cursor = bytes.get_u8() != 0;
         let mouse_mode = match bytes.get_u8() {
             1 => vt100::MouseProtocolMode::Press,
             2 => vt100::MouseProtocolMode::PressRelease,
@@ -170,6 +173,7 @@ pub fn decode_snapshot(mut bytes: &[u8]) -> Option<Snapshot> {
             cursor_visible,
             bracketed_paste,
             focus_events,
+            application_cursor,
             mouse_mode,
             mouse_encoding,
             rows,
@@ -560,6 +564,7 @@ mod tests {
             cursor_visible: true,
             bracketed_paste: true,
             focus_events: true,
+            application_cursor: true,
             mouse_mode: vt100::MouseProtocolMode::AnyMotion,
             mouse_encoding: vt100::MouseProtocolEncoding::Sgr,
             rows: vec![Bytes::from_static(b"hello")],
@@ -577,6 +582,7 @@ mod tests {
         assert_eq!(decoded.panes.len(), 1);
         assert!(decoded.panes[0].bracketed_paste);
         assert!(decoded.panes[0].focus_events);
+        assert!(decoded.panes[0].application_cursor);
         assert_eq!(
             decoded.panes[0].mouse_mode,
             vt100::MouseProtocolMode::AnyMotion

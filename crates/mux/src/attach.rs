@@ -103,8 +103,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             prefix = true;
                         } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
                             break;
-                        } else if let Some(bytes) = encode_key(key)
-                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                        } else if let Some(pane) = latest.as_ref().and_then(focused_pane)
+                            && let Some(bytes) = encode_key(key, pane.application_cursor)
                         {
                             client.input(&pane.id, &bytes).await?;
                         }
@@ -494,7 +494,7 @@ fn draw_dividers(out: &mut impl std::io::Write, snapshot: &Snapshot) -> std::io:
     Ok(())
 }
 
-pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
+pub fn encode_key(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     if key.modifiers.contains(KeyModifiers::ALT) {
         out.push(0x1b);
@@ -523,12 +523,36 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Tab => out.push(b'\t'),
         KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
         KeyCode::Esc => out.push(0x1b),
-        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
-        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
-        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
-        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
-        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
-        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
+        KeyCode::Up => out.extend_from_slice(if application_cursor {
+            b"\x1bOA"
+        } else {
+            b"\x1b[A"
+        }),
+        KeyCode::Down => out.extend_from_slice(if application_cursor {
+            b"\x1bOB"
+        } else {
+            b"\x1b[B"
+        }),
+        KeyCode::Right => out.extend_from_slice(if application_cursor {
+            b"\x1bOC"
+        } else {
+            b"\x1b[C"
+        }),
+        KeyCode::Left => out.extend_from_slice(if application_cursor {
+            b"\x1bOD"
+        } else {
+            b"\x1b[D"
+        }),
+        KeyCode::Home => out.extend_from_slice(if application_cursor {
+            b"\x1bOH"
+        } else {
+            b"\x1b[H"
+        }),
+        KeyCode::End => out.extend_from_slice(if application_cursor {
+            b"\x1bOF"
+        } else {
+            b"\x1b[F"
+        }),
         KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
         KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
         KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
@@ -567,6 +591,7 @@ mod tests {
             cursor_visible: true,
             bracketed_paste: false,
             focus_events: false,
+            application_cursor: false,
             mouse_mode: mode,
             mouse_encoding: encoding,
             rows: Vec::new(),
@@ -586,6 +611,13 @@ mod tests {
     fn paste_is_wrapped_only_when_the_pane_requests_it() {
         assert_eq!(paste_bytes("abc", false), b"abc");
         assert_eq!(paste_bytes("abc", true), b"\x1b[200~abc\x1b[201~");
+    }
+
+    #[test]
+    fn application_cursor_changes_cursor_key_sequences() {
+        let key = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(encode_key(key, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(encode_key(key, true), Some(b"\x1bOA".to_vec()));
     }
 
     #[test]
