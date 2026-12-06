@@ -743,20 +743,23 @@ async fn send_input(
 ) -> Result<()> {
     let mut delivered = 0_usize;
     let mut first_error = None;
-    for pane in panes {
-        let result = client
-            .request(Request::Input {
-                pane: pane.clone(),
-                session: session.clone(),
-                data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-            })
-            .await;
-        match result {
-            Ok(_) => delivered += 1,
-            Err(error) if best_effort => {
-                first_error.get_or_insert(error);
+    for chunk in bytes.chunks(32 * 1024 * 1024) {
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+        for pane in panes {
+            let result = client
+                .request(Request::Input {
+                    pane: pane.clone(),
+                    session: session.clone(),
+                    data_base64: data_base64.clone(),
+                })
+                .await;
+            match result {
+                Ok(_) => delivered += 1,
+                Err(error) if best_effort => {
+                    first_error.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         }
     }
     if delivered == 0
