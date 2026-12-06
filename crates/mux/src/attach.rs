@@ -114,6 +114,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         } else if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
                             prefix = true;
                         } else if key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::CONTROL {
+                            detaching = true;
                             break;
                         } else if let Some((pane, application_cursor)) =
                             latest.as_ref().and_then(focused_pane_state)
