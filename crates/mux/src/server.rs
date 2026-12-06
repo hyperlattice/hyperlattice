@@ -190,6 +190,9 @@ impl Window {
         }
         self.previous_focused = Some(self.focused.clone());
         self.focused = pane.clone();
+        if self.zoomed.as_ref() != Some(pane) {
+            self.zoomed = None;
+        }
     }
 }
 
@@ -1932,4 +1935,29 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, Window};
+    use crate::model::{PaneId, WindowId};
+
+    #[test]
+    fn changing_focus_clears_zoom() {
+        let first = PaneId::new();
+        let second = PaneId::new();
+        let mut window = Window {
+            id: WindowId::new(),
+            label: None,
+            layout: Layout::Pane(first.clone()),
+            focused: first,
+            previous_focused: None,
+            zoomed: Some(second.clone()),
+        };
+        window.focus_pane(&second);
+        assert_eq!(window.zoomed, Some(second));
+        let first = window.previous_focused.clone().unwrap();
+        window.focus_pane(&first);
+        assert_eq!(window.zoomed, None);
+    }
 }
