@@ -210,6 +210,13 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         host_focused = false;
                     }
                     Some(Ok(Event::Paste(text))) => {
+                        if let Some(view) = scrollback.as_mut() {
+                            if view.editing_search {
+                                append_search_text(view, &text);
+                                draw_scrollback(view, workspace_rows)?;
+                            }
+                            continue;
+                        }
                         if let Some(pane) = latest.as_ref().and_then(focused_pane) {
                             let bytes = paste_bytes(&text, pane.bracketed_paste);
                             client.input(&pane.id, &bytes).await?;
@@ -544,6 +551,13 @@ fn find_forward(view: &ScrollbackView, query: &str, start: usize) -> Option<usiz
                     .is_some_and(|line| line_matches(line, query))
             })
         })
+}
+
+fn append_search_text(view: &mut ScrollbackView, text: &str) {
+    view.draft.extend(
+        text.chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch }),
+    );
 }
 
 fn handle_scrollback_key(view: &mut ScrollbackView, key: KeyEvent, rows: u16) -> bool {
@@ -1132,6 +1146,13 @@ mod tests {
         assert_eq!(view.offset, 0);
         view.search_next(3, false);
         assert_eq!(view.current_match, Some(0));
+    }
+
+    #[test]
+    fn scrollback_search_paste_sanitizes_control_characters() {
+        let mut view = ScrollbackView::new("one\n".into());
+        append_search_text(&mut view, "he\nllo\t!");
+        assert_eq!(view.draft, "he llo !");
     }
 
     #[test]
