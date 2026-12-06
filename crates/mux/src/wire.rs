@@ -1,7 +1,8 @@
 use crate::model::{
-    CaptureFormat, CommandSpec, Event, PaneId, PaneInfo, SessionId, SessionInfo, SessionInspection,
-    SplitDirection, WindowId, WindowInfo,
+    CaptureFormat, CommandSpec, Event, PaneId, PaneInfo, PaneStatus, SessionId, SessionInfo,
+    SessionInspection, SplitDirection, WindowId, WindowInfo,
 };
+use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -14,6 +15,7 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
+pub const FRAME_CAPTURE_RESPONSE: u8 = 10;
 pub const FRAME_COMPRESSED: u8 = 128;
 
 const COMPRESSION_THRESHOLD: usize = 1024;
@@ -27,6 +29,8 @@ pub struct Hello {
     pub client: String,
     #[serde(default)]
     pub compression: bool,
+    #[serde(default)]
+    pub binary_capture: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,7 +214,74 @@ pub struct CreatedPane {
 pub struct CaptureResult {
     pub pane: PaneId,
     pub bytes_base64: String,
-    pub status: crate::model::PaneStatus,
+    pub status: PaneStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryCaptureResult {
+    pub pane: PaneId,
+    pub bytes: Bytes,
+    pub status: PaneStatus,
+}
+
+impl BinaryCaptureResult {
+    pub fn into_legacy(self) -> CaptureResult {
+        CaptureResult {
+            pane: self.pane,
+            bytes_base64: base64::engine::general_purpose::STANDARD.encode(&self.bytes),
+            status: self.status,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CaptureResponseHeader {
+    pane: PaneId,
+    status: PaneStatus,
+}
+
+pub fn encode_capture_response(
+    request_id: u64,
+    capture: &BinaryCaptureResult,
+) -> std::io::Result<Frame> {
+    let header = serde_json::to_vec(&CaptureResponseHeader {
+        pane: capture.pane.clone(),
+        status: capture.status.clone(),
+    })
+    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let header_len = u32::try_from(header.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "capture header too large")
+    })?;
+    let mut payload = Vec::with_capacity(12 + header.len() + capture.bytes.len());
+    payload.extend_from_slice(&request_id.to_le_bytes());
+    payload.extend_from_slice(&header_len.to_le_bytes());
+    payload.extend_from_slice(&header);
+    payload.extend_from_slice(&capture.bytes);
+    Ok(Frame {
+        kind: FRAME_CAPTURE_RESPONSE,
+        payload: Bytes::from(payload),
+    })
+}
+
+pub fn decode_capture_response(payload: Bytes) -> Option<(u64, BinaryCaptureResult)> {
+    if payload.len() < 12 {
+        return None;
+    }
+    let request_id = u64::from_le_bytes(payload[..8].try_into().ok()?);
+    let header_len = u32::from_le_bytes(payload[8..12].try_into().ok()?) as usize;
+    let header_end = 12_usize.checked_add(header_len)?;
+    if payload.len() < header_end {
+        return None;
+    }
+    let header: CaptureResponseHeader = serde_json::from_slice(&payload[12..header_end]).ok()?;
+    Some((
+        request_id,
+        BinaryCaptureResult {
+            pane: header.pane,
+            bytes: payload.slice(header_end..),
+            status: header.status,
+        },
+    ))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -434,6 +505,33 @@ pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_capture_frames_roundtrip_and_share_payload_storage() {
+        let capture = BinaryCaptureResult {
+            pane: PaneId::new(),
+            bytes: Bytes::from(vec![b'x'; 8192]),
+            status: PaneStatus::Running,
+        };
+        let frame = encode_capture_response(42, &capture).unwrap();
+        assert_eq!(frame.kind, FRAME_CAPTURE_RESPONSE);
+        let header_len = u32::from_le_bytes(frame.payload[8..12].try_into().unwrap()) as usize;
+        let bytes_offset = 12 + header_len;
+        let (request_id, decoded) = decode_capture_response(frame.payload.clone()).unwrap();
+        assert_eq!(request_id, 42);
+        assert_eq!(decoded.pane, capture.pane);
+        assert_eq!(decoded.status, capture.status);
+        assert_eq!(decoded.bytes, capture.bytes);
+        assert_eq!(
+            decoded.bytes.as_ptr(),
+            frame.payload[bytes_offset..].as_ptr()
+        );
+    }
+
+    #[test]
+    fn binary_capture_frames_reject_truncated_payloads() {
+        assert!(decode_capture_response(Bytes::from_static(&[1, 2, 3])).is_none());
+    }
 
     #[tokio::test]
     async fn negotiated_large_frames_round_trip_compressed() {

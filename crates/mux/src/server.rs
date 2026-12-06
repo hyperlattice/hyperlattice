@@ -10,6 +10,7 @@ use crate::wire::{
     ResponseEnvelope, ServerStatus, WaitResult,
 };
 use base64::Engine as _;
+use bytes::Bytes;
 use eyre::{Context as _, Result, bail, eyre};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -389,6 +390,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         bail!("unsupported mux protocol {}", hello.protocol);
     }
     let compression = hello.compression;
+    let binary_capture = hello.binary_capture;
     let client_id = uuid::Uuid::new_v4().to_string();
     state.event_for(
         "client_connected",
@@ -426,14 +428,52 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
                 let state = Arc::clone(&state);
                 let outgoing = outgoing.clone();
                 tokio::spawn(async move {
-                    let response = match handle_request(state, envelope.op, outgoing.clone()).await
-                    {
-                        Ok(response) => ResponseEnvelope::ok(envelope.request_id, response),
-                        Err(error) => {
-                            ResponseEnvelope::error(envelope.request_id, error.to_string())
+                    let capture_request = if binary_capture {
+                        match &envelope.op {
+                            Request::Capture {
+                                pane,
+                                session,
+                                window,
+                                format,
+                                trim,
+                                unwrap,
+                            } => Some((
+                                pane.clone(),
+                                session.clone(),
+                                window.clone(),
+                                *format,
+                                *trim,
+                                *unwrap,
+                            )),
+                            _ => None,
                         }
+                    } else {
+                        None
                     };
-                    if let Ok(frame) = Frame::json(wire::FRAME_RESPONSE, &response) {
+                    let response = if let Some((pane, session, window, format, trim, unwrap)) =
+                        capture_request
+                    {
+                        capture(&state, pane, session, window, format, trim, unwrap)
+                            .map(HandledResponse::Capture)
+                    } else {
+                        handle_request(state, envelope.op, outgoing.clone())
+                            .await
+                            .map(HandledResponse::Standard)
+                    };
+                    let frame = match response {
+                        Ok(HandledResponse::Standard(response)) => Frame::json(
+                            wire::FRAME_RESPONSE,
+                            &ResponseEnvelope::ok(envelope.request_id, response),
+                        ),
+                        Ok(HandledResponse::Capture(capture)) => {
+                            wire::encode_capture_response(envelope.request_id, &capture)
+                        }
+                        Err(error) => Frame::json(
+                            wire::FRAME_RESPONSE,
+                            &ResponseEnvelope::error(envelope.request_id, error.to_string()),
+                        ),
+                    };
+                    if let Ok(frame) = frame {
                         let _ = outgoing.send(frame).await;
                     }
                 });
@@ -546,7 +586,8 @@ async fn handle_request(
             format,
             trim,
             unwrap,
-        } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        } => capture(&state, pane, session, window, format, trim, unwrap)
+            .map(|capture| Response::Capture(capture.into_legacy())),
         Request::ResizePane {
             pane,
             session,
@@ -1378,6 +1419,11 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     );
 }
 
+enum HandledResponse {
+    Standard(Response),
+    Capture(wire::BinaryCaptureResult),
+}
+
 fn capture(
     state: &Arc<ServerState>,
     pane: Option<String>,
@@ -1386,18 +1432,22 @@ fn capture(
     format: CaptureFormat,
     trim: bool,
     unwrap: bool,
-) -> Result<wire::CaptureResult> {
+) -> Result<wire::BinaryCaptureResult> {
     let pane = resolve_pane(state, pane.as_deref(), session.as_deref())?;
-    let core = pane.core.lock().unwrap();
-    let bytes = match format {
-        CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
-        CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
-        CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+    let pane_id = pane.id.clone();
+    let (bytes, status) = {
+        let core = pane.core.lock().unwrap();
+        let bytes = match format {
+            CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
+            CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
+            CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+        };
+        (bytes, core.status.clone())
     };
-    Ok(wire::CaptureResult {
-        pane: pane.id.clone(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        status: core.status.clone(),
+    Ok(wire::BinaryCaptureResult {
+        pane: pane_id,
+        bytes: Bytes::from(bytes),
+        status,
     })
 }
 

@@ -1,6 +1,7 @@
-use crate::model::{Event, PaneId};
+use crate::model::{CaptureFormat, Event, PaneId};
 use crate::server::{connect_stream, read_server_file, start_detached};
 use crate::wire::{self, Frame, Request, RequestEnvelope, Response, ResponseEnvelope};
+use base64::Engine as _;
 use bytes::Bytes;
 use eyre::{Result, bail, eyre};
 use std::collections::HashMap;
@@ -9,7 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, oneshot, watch};
 
-type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
+enum PendingResponse {
+    Standard(Response),
+    Capture(wire::BinaryCaptureResult),
+}
+
+type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<PendingResponse, String>>>>>;
 
 pub struct MuxClient {
     writer: tokio::sync::Mutex<tokio::io::WriteHalf<tokio::net::TcpStream>>,
@@ -43,6 +49,7 @@ impl MuxClient {
                     protocol: crate::model::PROTOCOL_VERSION,
                     client: "hyperlattice-cli".into(),
                     compression: true,
+                    binary_capture: true,
                 },
             )?,
         )
@@ -72,11 +79,21 @@ impl MuxClient {
                             let sender = read_pending.lock().unwrap().remove(&envelope.request_id);
                             if let Some(sender) = sender {
                                 let result = match (envelope.response, envelope.error) {
-                                    (Some(response), _) => Ok(response),
+                                    (Some(response), _) => Ok(PendingResponse::Standard(response)),
                                     (_, Some(error)) => Err(error),
                                     _ => Err("empty mux response".into()),
                                 };
                                 let _ = sender.send(result);
+                            }
+                        }
+                    }
+                    wire::FRAME_CAPTURE_RESPONSE => {
+                        if let Some((request_id, capture)) =
+                            wire::decode_capture_response(frame.payload)
+                        {
+                            let sender = read_pending.lock().unwrap().remove(&request_id);
+                            if let Some(sender) = sender {
+                                let _ = sender.send(Ok(PendingResponse::Capture(capture)));
                             }
                         }
                     }
@@ -106,19 +123,74 @@ impl MuxClient {
         })
     }
 
-    pub async fn request(&self, op: Request) -> Result<Response> {
+    async fn send_request(
+        &self,
+        op: Request,
+    ) -> Result<oneshot::Receiver<Result<PendingResponse, String>>> {
         let request_id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(request_id, sender);
         let frame = Frame::json(wire::FRAME_REQUEST, &RequestEnvelope { request_id, op })?;
         {
             let mut writer = self.writer.lock().await;
-            wire::write_frame_with_compression(&mut *writer, &frame, self.compression).await?;
+            if let Err(error) =
+                wire::write_frame_with_compression(&mut *writer, &frame, self.compression).await
+            {
+                self.pending.lock().unwrap().remove(&request_id);
+                return Err(error.into());
+            }
         }
-        receiver
+        Ok(receiver)
+    }
+
+    pub async fn request(&self, op: Request) -> Result<Response> {
+        let receiver = self.send_request(op).await?;
+        match receiver
             .await
             .map_err(|_| eyre!("mux response task stopped"))?
-            .map_err(|error| eyre!(error))
+        {
+            Ok(PendingResponse::Standard(response)) => Ok(response),
+            Ok(PendingResponse::Capture(capture)) => Ok(Response::Capture(capture.into_legacy())),
+            Err(error) => bail!(error),
+        }
+    }
+
+    pub async fn capture(
+        &self,
+        pane: Option<String>,
+        session: Option<String>,
+        window: Option<String>,
+        format: CaptureFormat,
+        trim: bool,
+        unwrap: bool,
+    ) -> Result<wire::BinaryCaptureResult> {
+        let receiver = self
+            .send_request(Request::Capture {
+                pane,
+                session,
+                window,
+                format,
+                trim,
+                unwrap,
+            })
+            .await?;
+        match receiver
+            .await
+            .map_err(|_| eyre!("mux response task stopped"))?
+        {
+            Ok(PendingResponse::Capture(capture)) => Ok(capture),
+            Ok(PendingResponse::Standard(Response::Capture(capture))) => {
+                let bytes =
+                    base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
+                Ok(wire::BinaryCaptureResult {
+                    pane: capture.pane,
+                    bytes: Bytes::from(bytes),
+                    status: capture.status,
+                })
+            }
+            Ok(PendingResponse::Standard(_)) => bail!("unexpected mux capture response"),
+            Err(error) => bail!(error),
+        }
     }
 
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {

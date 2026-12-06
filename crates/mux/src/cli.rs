@@ -476,21 +476,10 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             trim,
             unwrap,
         } => {
-            let Response::Capture(capture) = client
-                .request(Request::Capture {
-                    pane: block,
-                    session,
-                    window,
-                    format: format.into(),
-                    trim,
-                    unwrap,
-                })
-                .await?
-            else {
-                bail!("unexpected mux response");
-            };
-            let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
-            std::io::stdout().write_all(&bytes)?;
+            let capture = client
+                .capture(block, session, window, format.into(), trim, unwrap)
+                .await?;
+            std::io::stdout().write_all(&capture.bytes)?;
             std::io::stdout().flush()?;
         }
         MuxCommand::Kill { sessions } => {

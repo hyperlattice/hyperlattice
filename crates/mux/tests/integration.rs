@@ -77,26 +77,18 @@ async fn session_split_input_capture_resize_and_close() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let capture = loop {
-        let Response::Capture(capture) = client
-            .request(Request::Capture {
-                pane: Some(first.clone()),
-                session: Some(session.clone()),
-                window: None,
-                format: hl_mux::model::CaptureFormat::Text,
-                trim: true,
-                unwrap: false,
-            })
+        let capture = client
+            .capture(
+                Some(first.clone()),
+                Some(session.clone()),
+                None,
+                hl_mux::model::CaptureFormat::Text,
+                true,
+                false,
+            )
             .await
-            .unwrap()
-        else {
-            panic!("unexpected response");
-        };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            &capture.bytes_base64,
-        )
-        .unwrap();
-        let text = String::from_utf8_lossy(&bytes);
+            .unwrap();
+        let text = String::from_utf8_lossy(&capture.bytes);
         if text.contains("mux-integration-ok") {
             break text.into_owned();
         }
@@ -204,4 +196,132 @@ async fn wait_reports_command_exit_status() {
     };
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
+}
+
+#[tokio::test]
+async fn legacy_capture_clients_keep_json_responses() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("legacy-capture".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].clone();
+    client
+        .input(&pane, b"echo legacy-capture-ok\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let capture = client
+            .capture(
+                Some(pane.to_string()),
+                Some(created.session_id.to_string()),
+                None,
+                hl_mux::model::CaptureFormat::Text,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        if String::from_utf8_lossy(&capture.bytes).contains("legacy-capture-ok") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "output did not appear");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let Response::Capture(generic_capture) = client
+        .request(Request::Capture {
+            pane: Some(pane.to_string()),
+            session: Some(created.session_id.to_string()),
+            window: None,
+            format: hl_mux::model::CaptureFormat::Text,
+            trim: true,
+            unwrap: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("generic capture request did not return a capture response");
+    };
+    let generic_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &generic_capture.bytes_base64,
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&generic_bytes).contains("legacy-capture-ok"));
+
+    let file = hl_mux::server::read_server_file(temp.path()).unwrap();
+    let mut stream = hl_mux::server::connect_stream(&file.endpoint)
+        .await
+        .unwrap();
+    hl_mux::wire::write_frame(
+        &mut stream,
+        &hl_mux::wire::Frame::json(
+            hl_mux::wire::FRAME_HELLO,
+            &hl_mux::wire::Hello {
+                token: file.token,
+                protocol: hl_mux::model::PROTOCOL_VERSION,
+                client: "legacy-test".into(),
+                compression: false,
+                binary_capture: false,
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let hello = hl_mux::wire::read_frame(&mut stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hello.kind, hl_mux::wire::FRAME_HELLO_OK);
+    hl_mux::wire::write_frame(
+        &mut stream,
+        &hl_mux::wire::Frame::json(
+            hl_mux::wire::FRAME_REQUEST,
+            &hl_mux::wire::RequestEnvelope {
+                request_id: 77,
+                op: Request::Capture {
+                    pane: Some(pane.to_string()),
+                    session: Some(created.session_id.to_string()),
+                    window: None,
+                    format: hl_mux::model::CaptureFormat::Text,
+                    trim: true,
+                    unwrap: false,
+                },
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let response = loop {
+        let frame = hl_mux::wire::read_frame(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
+        if frame.kind == hl_mux::wire::FRAME_RESPONSE {
+            break frame;
+        }
+    };
+    let envelope: hl_mux::wire::ResponseEnvelope = response.parse_json().unwrap();
+    assert_eq!(envelope.request_id, 77);
+    assert!(envelope.error.is_none());
+    let Some(Response::Capture(capture)) = envelope.response else {
+        panic!("unexpected legacy response");
+    };
+    let bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &capture.bytes_base64,
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("legacy-capture-ok"));
 }
