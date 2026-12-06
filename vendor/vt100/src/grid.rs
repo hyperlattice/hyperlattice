@@ -204,6 +204,11 @@ impl Grid {
             }
         }
         self.scrollback_offset = self.scrollback_offset.min(self.scrollback_row_count);
+        // Rebalancing can remove many entries at once. Release large excess
+        // backing capacity without copying the ring for routine reductions.
+        if self.scrollback.capacity() > self.scrollback.len().saturating_mul(2).saturating_add(64) {
+            self.scrollback.shrink_to_fit();
+        }
     }
 
     pub fn scrollback_rows(&self) -> usize {

@@ -779,7 +779,7 @@ fn spawn_process(
             serde_json::json!({"exit_status": code}),
         );
         if !keep_open {
-            close_pane_by_id(&exit_state, &exit_pane, false);
+            close_pane_by_id(&exit_state, &exit_pane, false, true);
         }
     });
     Ok(handle)
@@ -1094,8 +1094,9 @@ fn kill_sessions(state: &Arc<ServerState>, targets: &[String]) -> Result<()> {
                 .unwrap_or_default()
         };
         for pane in panes {
-            close_pane_by_id(state, &pane, true);
+            close_pane_by_id(state, &pane, true, false);
         }
+        rebalance_scrollback(state);
         let removed = {
             let mut inner = state.inner.write().unwrap();
             inner.sessions.remove(&id)
@@ -1286,8 +1287,9 @@ fn close_panes(
         })
         .collect::<Result<_>>()?;
     for pane in panes {
-        close_pane_by_id(state, &pane, true);
+        close_pane_by_id(state, &pane, true, false);
     }
+    rebalance_scrollback(state);
     Ok(())
 }
 
@@ -1307,8 +1309,9 @@ fn close_window(
         session.windows[index].layout.pane_ids()
     };
     for pane in panes {
-        close_pane_by_id(state, &pane, true);
+        close_pane_by_id(state, &pane, true, false);
     }
+    rebalance_scrollback(state);
     Ok(())
 }
 
@@ -1322,16 +1325,14 @@ fn rebalance_scrollback(state: &Arc<ServerState>) {
         )
     };
     for pane in panes {
-        pane.core
-            .lock()
-            .unwrap()
-            .parser
-            .screen_mut()
-            .set_scrollback_len(scrollback);
+        let mut core = pane.core.lock().unwrap();
+        if core.parser.screen().scrollback_capacity() != scrollback {
+            core.parser.screen_mut().set_scrollback_len(scrollback);
+        }
     }
 }
 
-fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) {
+fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool, rebalance: bool) {
     let handle = {
         let inner = state.inner.read().unwrap();
         inner.panes.get(pane_id).cloned()
@@ -1406,7 +1407,9 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
     if let Some(window_id) = window_id.as_ref() {
         resize_window_panes(state, &session_id, window_id);
     }
-    rebalance_scrollback(state);
+    if rebalance {
+        rebalance_scrollback(state);
+    }
     handle.close();
     state.event_for(
         if explicit {
