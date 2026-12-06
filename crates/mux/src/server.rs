@@ -701,7 +701,7 @@ async fn wait_output(
                     bail!("pane output closed");
                 }
             };
-            let Some((_, bytes)) = wire::decode_input_owned(encoded) else {
+            let Some(bytes) = wire::decode_input_bytes(encoded) else {
                 continue;
             };
             if output_chunk_matches(&tail, &bytes, &wait_pattern) {

@@ -360,6 +360,14 @@ pub fn decode_input_owned(payload: Bytes) -> Option<(String, Bytes)> {
     Some((id, payload.slice(2 + len..)))
 }
 
+pub fn decode_input_bytes(payload: Bytes) -> Option<Bytes> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    (payload.len() >= 2 + len).then(|| payload.slice(2 + len..))
+}
+
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {
     Frame::json(FRAME_EVENT, event)
 }
