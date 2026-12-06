@@ -220,7 +220,8 @@ impl vt100::Callbacks for PaneCallbacks {
         self.title = Some(title.to_vec());
     }
 
-    fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
+    fn resize(&mut self, screen: &mut vt100::Screen, request: (u16, u16)) {
+        screen.set_size(request.0, request.1);
         self.resize = Some(request);
     }
 }
@@ -1932,5 +1933,11 @@ mod tests {
             parser.process(query);
             assert_eq!(parser.callbacks_mut().replies, reply);
         }
+    }
+    #[test]
+    fn resize_requests_apply_before_later_size_queries() {
+        let mut parser = vt100::Parser::new_with_callbacks(24, 80, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[8;10;20t\x1b[18t");
+        assert_eq!(parser.callbacks_mut().replies, b"\x1b[8;10;20t");
     }
 }
