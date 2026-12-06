@@ -205,3 +205,86 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[tokio::test]
+async fn terminal_palette_queries_receive_replies() {
+    let (temp, client) = server_client().await;
+    let script = temp.path().join("query_palette.py");
+    std::fs::write(
+        &script,
+        r#"import os, select, sys, termios, tty
+old = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    os.write(1, b'\x1b]4;1;?\x1b\\')
+    data = b''
+    while not data.endswith(b'\x1b\\') and len(data) < 128:
+        ready, _, _ = select.select([0], [], [], 2)
+        if not ready:
+            break
+        data += os.read(0, 128)
+finally:
+    termios.tcsetattr(0, termios.TCSADRAIN, old)
+os.write(1, data.hex().encode())
+"#,
+    )
+    .unwrap();
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("palette-it".into()),
+            window_label: None,
+            spawn: SpawnRequest {
+                argv: vec!["python3".into(), script.display().to_string()],
+                cwd: None,
+                keep_open: true,
+                shell: None,
+                shell_none: true,
+                interactive: false,
+                env: Vec::new(),
+                label: None,
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    let session = created.session_id.to_string();
+    let expected = hex_encode(b"\x1b]4;1;rgb:8080/0000/0000\x1b\\");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: Some(session.clone()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains(&expected) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "capture did not contain palette reply hex {expected}: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

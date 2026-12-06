@@ -211,6 +211,56 @@ impl vt100::Callbacks for PaneCallbacks {
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
         self.resize = Some(request);
     }
+
+    fn color_palette_query(&mut self, _: &mut vt100::Screen, index: u8, bel_terminated: bool) {
+        let (red, green, blue) = ansi_palette_color(index);
+        let terminator = if bel_terminated { "\x07" } else { "\x1b\\" };
+        self.replies.extend_from_slice(
+            format!(
+                "\x1b]4;{index};rgb:{:04x}/{:04x}/{:04x}{terminator}",
+                u16::from(red) * 257,
+                u16::from(green) * 257,
+                u16::from(blue) * 257,
+            )
+            .as_bytes(),
+        );
+    }
+}
+
+fn ansi_palette_color(index: u8) -> (u8, u8, u8) {
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (128, 0, 0),
+        (0, 128, 0),
+        (128, 128, 0),
+        (0, 0, 128),
+        (128, 0, 128),
+        (0, 128, 128),
+        (192, 192, 192),
+        (128, 128, 128),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (0, 0, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    if index < 16 {
+        return ANSI[index as usize];
+    }
+    if index < 232 {
+        let cube = index - 16;
+        (
+            CUBE_LEVELS[(cube / 36) as usize],
+            CUBE_LEVELS[((cube / 6) % 6) as usize],
+            CUBE_LEVELS[(cube % 6) as usize],
+        )
+    } else {
+        let level = 8 + (index - 232) * 10;
+        (level, level, level)
+    }
 }
 
 struct PaneCore {
