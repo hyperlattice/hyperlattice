@@ -245,6 +245,10 @@ enum CliCommand {
         since: Option<String>,
         #[arg(long, help = "Maximum number of sessions to export")]
         limit: Option<usize>,
+        #[arg(long = "tag", help = "Only export sessions with this tag (repeatable)")]
+        tag: Vec<String>,
+        #[arg(long, help = "Only export pinned sessions")]
+        pinned: bool,
     },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
@@ -1111,7 +1115,21 @@ async fn run_cli(args: Args) -> Result<()> {
             jobs,
             since,
             limit,
+            tag,
+            pinned,
         }) => {
+            if tag
+                .iter()
+                .any(|value| session_tags::normalize_tag(value).is_none())
+            {
+                bail!(
+                    "tags must be at most 24 letters, numbers, dots, dashes, slashes, or underscores"
+                );
+            }
+            let tag_filters: Vec<String> = tag
+                .iter()
+                .filter_map(|value| session_tags::normalize_tag(value))
+                .collect();
             if !(1..=32).contains(&jobs) {
                 bail!("--jobs must be between 1 and 32");
             }
@@ -1204,6 +1222,8 @@ async fn run_cli(args: Args) -> Result<()> {
                 let _ = engine.commands.send(EngineCommand::Shutdown);
                 bail!("no session matches {missing}");
             }
+            let tags_by_session = session_tags::load(&paths.data);
+            let pinned_sessions = session_pins::load(&paths.data);
             let selected: Vec<_> = snapshot
                 .sessions
                 .iter()
@@ -1215,6 +1235,14 @@ async fn run_cli(args: Args) -> Result<()> {
                 .filter(|session| {
                     wanted_projects.is_empty() || wanted_projects.contains(&session.project)
                 })
+                .filter(|session| {
+                    tag_filters.iter().all(|wanted| {
+                        tags_by_session
+                            .get(&session.id)
+                            .is_some_and(|tags| tags.iter().any(|existing| existing == wanted))
+                    })
+                })
+                .filter(|session| !pinned || pinned_sessions.contains(&session.id))
                 .cloned()
                 .collect();
             let mut selected = selected;

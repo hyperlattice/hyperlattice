@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn export_all(dir: &Path, output_dir: &Path, args: &[&str]) -> Output {
+fn command(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .arg("--engine")
         .arg("fake")
@@ -9,11 +9,15 @@ fn export_all(dir: &Path, output_dir: &Path, args: &[&str]) -> Output {
         .arg(dir.join("config"))
         .arg("--data-dir")
         .arg(dir.join("data"))
-        .arg("export-all")
-        .arg(output_dir)
         .args(args)
         .output()
         .unwrap()
+}
+
+fn export_all(dir: &Path, output_dir: &Path, args: &[&str]) -> Output {
+    let mut all = vec!["export-all", output_dir.to_str().unwrap()];
+    all.extend_from_slice(args);
+    command(dir, &all)
 }
 
 fn live(dir: &Path, args: &[&str]) -> Output {
@@ -226,6 +230,55 @@ fn export_all_filters_by_recency_and_limit() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("invalid --since"), "{value}: {stderr}");
     }
+}
+
+#[test]
+fn export_all_filters_by_tags_and_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let tagged = "00000000-0000-0000-0000-000000000c02";
+    let pinned = "00000000-0000-0000-0000-000000000c06";
+    assert_eq!(
+        command(dir.path(), &["tag", tagged, "release"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(command(dir.path(), &["pin", pinned]).status.code(), Some(0));
+
+    let tagged_dir = dir.path().join("tagged");
+    let output = export_all(dir.path(), &tagged_dir, &["--json", "--tag", " #Release "]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(tagged), "{stdout}");
+    assert_eq!(std::fs::read_dir(&tagged_dir).unwrap().count(), 1);
+
+    let pinned_dir = dir.path().join("pinned");
+    let output = export_all(dir.path(), &pinned_dir, &["--json", "--pinned"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(pinned), "{stdout}");
+    assert_eq!(std::fs::read_dir(&pinned_dir).unwrap().count(), 1);
+
+    let empty_dir = dir.path().join("empty");
+    let output = export_all(
+        dir.path(),
+        &empty_dir,
+        &["--json", "--tag", "release", "--pinned"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    assert_eq!(std::fs::read_dir(&empty_dir).unwrap().count(), 0);
+
+    let output = export_all(
+        dir.path(),
+        &dir.path().join("bad"),
+        &["--tag", "abcdefghijklmnopqrstuvwxy"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("tags must be at most 24"), "{stderr}");
 }
 
 #[test]
