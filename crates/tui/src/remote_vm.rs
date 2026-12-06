@@ -39,6 +39,7 @@ pub struct CreateOptions {
     pub bootstrap: bool,
     pub bootstrap_script: Option<PathBuf>,
     pub forward_agent: bool,
+    pub packages: Vec<String>,
     pub force: bool,
     pub reuse: bool,
     pub timeout_seconds: u64,
@@ -89,8 +90,11 @@ pub fn create(config: &Path, options: &CreateOptions) -> Result<VmInfo> {
     } else {
         let cloud_init_dir = tempfile::tempdir().context("could not create cloud-init folder")?;
         let cloud_init = cloud_init_dir.path().join("user-data");
-        std::fs::write(&cloud_init, cloud_init_user_data(&public_key))
-            .context("could not write cloud-init file")?;
+        std::fs::write(
+            &cloud_init,
+            cloud_init_user_data(&public_key, &options.packages),
+        )
+        .context("could not write cloud-init file")?;
         let mut args = vec![
             "launch".to_owned(),
             "--name".to_owned(),
@@ -427,14 +431,26 @@ fn public_key(identity: &Path) -> Result<String> {
 }
 
 fn yaml_double_quoted(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
 
-fn cloud_init_user_data(public_key: &str) -> String {
-    format!(
+fn cloud_init_user_data(public_key: &str, packages: &[String]) -> String {
+    let mut output = format!(
         "#cloud-config\nssh_authorized_keys:\n  - \"{}\"\n",
         yaml_double_quoted(public_key)
-    )
+    );
+    if !packages.is_empty() {
+        output.push_str("packages:\n");
+        for package in packages {
+            output.push_str(&format!("  - \"{}\"\n", yaml_double_quoted(package)));
+        }
+    }
+    output
 }
 
 fn parse_list(output: &str) -> Result<Vec<VmListEntry>> {
@@ -569,9 +585,18 @@ mod tests {
 
     #[test]
     fn cloud_init_quotes_public_keys() {
-        let cloud_init = cloud_init_user_data("ssh-ed25519 AAA\\\" test key");
+        let cloud_init = cloud_init_user_data("ssh-ed25519 AAA\\\" test key", &[]);
         assert!(cloud_init.starts_with("#cloud-config\n"));
         assert!(cloud_init.contains("ssh-ed25519 AAA\\\\\\\" test key"));
+    }
+
+    #[test]
+    fn cloud_init_includes_packages() {
+        let cloud_init = cloud_init_user_data(
+            "ssh-ed25519 AAA test",
+            &["git".to_owned(), "build-essential".to_owned()],
+        );
+        assert!(cloud_init.contains("packages:\n  - \"git\"\n  - \"build-essential\""));
     }
 
     #[test]

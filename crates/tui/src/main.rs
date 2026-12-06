@@ -481,6 +481,8 @@ enum RemoteVmCommand {
         script: Option<PathBuf>,
         #[arg(long, help = "Forward the local SSH agent to these trusted VMs")]
         forward_agent: bool,
+        #[arg(long, help = "Install an apt package through cloud-init")]
+        package: Vec<String>,
     },
     #[command(about = "Clone a stopped registered VM into a new cloud workspace")]
     Clone {
@@ -629,6 +631,7 @@ async fn run_cli(args: Args) -> Result<()> {
                             bootstrap,
                             script,
                             forward_agent,
+                            package,
                         } => {
                             let created = remote_vm::create_fleet(
                                 &paths.config,
@@ -643,6 +646,7 @@ async fn run_cli(args: Args) -> Result<()> {
                                     bootstrap,
                                     bootstrap_script: script,
                                     forward_agent,
+                                    packages: package,
                                     force,
                                     reuse,
                                     timeout_seconds: timeout,
