@@ -1,13 +1,14 @@
 use crate::prefs::Prefs;
 use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
+use hashbrown::{HashMap, HashSet};
 use hl_core::{
     Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
     PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend,
     TokenUsage, UsageState,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 const MAX_TAG_LEN: usize = 24;
@@ -66,12 +67,72 @@ pub enum Attention {
     Unread,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StatusMap {
+    values: HashMap<SessionId, SessionStatus>,
+    waiting_or_failed: HashSet<SessionId>,
+}
+
+impl StatusMap {
+    fn indexed(status: SessionStatus) -> bool {
+        matches!(
+            status,
+            SessionStatus::WaitingPermission | SessionStatus::Failed
+        )
+    }
+
+    pub fn insert(&mut self, session: SessionId, status: SessionStatus) -> Option<SessionStatus> {
+        if Self::indexed(status) {
+            self.waiting_or_failed.insert(session);
+        } else {
+            self.waiting_or_failed.remove(&session);
+        }
+        self.values.insert(session, status)
+    }
+
+    pub fn get(&self, session: &SessionId) -> Option<&SessionStatus> {
+        self.values.get(session)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &SessionStatus> {
+        self.values.values()
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&SessionId, &mut SessionStatus) -> bool) {
+        self.values.retain(|session, status| keep(session, status));
+        self.waiting_or_failed = self
+            .values
+            .iter()
+            .filter_map(|(session, status)| Self::indexed(*status).then_some(*session))
+            .collect();
+    }
+
+    pub fn set_all(&mut self, status: SessionStatus) {
+        for value in self.values.values_mut() {
+            *value = status;
+        }
+        self.waiting_or_failed = if Self::indexed(status) {
+            self.values.keys().copied().collect()
+        } else {
+            HashSet::new()
+        };
+    }
+
+    fn attentional(&self) -> impl Iterator<Item = &SessionId> {
+        self.waiting_or_failed.iter()
+    }
+
+    fn is_attentional(&self, session: &SessionId) -> bool {
+        self.waiting_or_failed.contains(session)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
     pub(crate) projects: Vec<Project>,
     pub(crate) sessions: Vec<SessionMeta>,
-    pub status: HashMap<SessionId, SessionStatus>,
+    pub status: StatusMap,
     pub unread: HashSet<SessionId>,
     pub attention_pending: HashSet<SessionId>,
     pub acknowledged_failures: HashSet<SessionId>,
@@ -81,6 +142,7 @@ pub struct Model {
     pub configs: HashMap<SessionId, SessionConfig>,
     pub goals: HashMap<SessionId, SessionGoal>,
     pub tags: HashMap<SessionId, Vec<String>>,
+    pub notes: HashMap<SessionId, String>,
     pub transcripts: HashMap<SessionId, Transcript>,
     pub prompt_commands: HashMap<SessionId, Vec<PromptCommand>>,
     pub token_usage: HashMap<SessionId, TokenUsage>,
@@ -145,7 +207,7 @@ impl Model {
             accounts: Vec::new(),
             projects: Vec::new(),
             sessions: Vec::new(),
-            status: HashMap::new(),
+            status: StatusMap::default(),
             unread: HashSet::new(),
             attention_pending: HashSet::new(),
             acknowledged_failures: HashSet::new(),
@@ -155,6 +217,7 @@ impl Model {
             configs: HashMap::new(),
             goals: HashMap::new(),
             tags: HashMap::new(),
+            notes: HashMap::new(),
             transcripts: HashMap::new(),
             prompt_commands: HashMap::new(),
             token_usage: HashMap::new(),
@@ -249,6 +312,7 @@ impl Model {
             EngineEvent::SessionRemoved(session) => {
                 self.sessions.retain(|known| known.id != session);
                 self.tags.remove(&session);
+                self.notes.remove(&session);
                 self.session_order_revision += 1;
                 self.forget_missing_sessions();
             }
@@ -284,6 +348,9 @@ impl Model {
                 if let Some(tags) = self.tags.remove(&old) {
                     self.tags.entry(id).or_insert(tags);
                 }
+                if let Some(note) = self.notes.remove(&old) {
+                    self.notes.entry(id).or_insert(note);
+                }
                 self.session_order_revision += 1;
                 if self.active == Some(old) {
                     self.active = Some(id);
@@ -316,39 +383,45 @@ impl Model {
                             | crate::transcript::Item::StatusNote(_)
                     )
                 };
-                let merged = match self.transcripts.get(&session) {
-                    None => Some(transcript),
-                    Some(existing) => {
-                        let existing_provider: Vec<_> = existing
-                            .items
-                            .iter()
-                            .filter(|item| !local_overlay(item))
-                            .collect();
-                        let history_provider: Vec<_> = transcript
-                            .items
-                            .iter()
-                            .filter(|item| !local_overlay(item))
-                            .collect();
-                        if existing_provider.len() <= history_provider.len()
-                            && existing_provider
-                                .iter()
-                                .zip(&history_provider)
-                                .all(|(existing, history)| *existing == *history)
-                        {
-                            let mut merged = existing.clone();
-                            merged.extend_items(
-                                history_provider[existing_provider.len()..]
-                                    .iter()
-                                    .map(|item| (*item).clone()),
-                            );
-                            Some(merged)
-                        } else {
-                            None
+                let mut replace = false;
+                let mut extension = None;
+                if let Some(existing) = self.transcripts.get(&session) {
+                    let mut existing_provider =
+                        existing.items.iter().filter(|item| !local_overlay(item));
+                    let mut history_provider =
+                        transcript.items.iter().filter(|item| !local_overlay(item));
+                    let mut prefix_len = 0;
+                    let mut is_prefix = true;
+                    loop {
+                        match (existing_provider.next(), history_provider.next()) {
+                            (Some(existing), Some(history)) if existing == history => {
+                                prefix_len += 1;
+                            }
+                            (None, _) => break,
+                            _ => {
+                                is_prefix = false;
+                                break;
+                            }
                         }
                     }
-                };
-                if let Some(transcript) = merged {
+                    if is_prefix {
+                        extension = Some(prefix_len);
+                    }
+                } else {
+                    replace = true;
+                }
+                if replace {
                     self.transcripts.insert(session, transcript);
+                } else if let Some(skip) = extension
+                    && let Some(existing) = self.transcripts.get_mut(&session)
+                {
+                    existing.extend_items(
+                        transcript
+                            .items
+                            .into_iter()
+                            .filter(|item| !local_overlay(item))
+                            .skip(skip),
+                    );
                 }
                 self.refresh_attention(session);
             }
@@ -583,6 +656,46 @@ impl Model {
         self.session_order_revision += 1;
     }
 
+    pub fn session_note(&self, session: SessionId) -> Option<&str> {
+        self.notes.get(&session).map(String::as_str)
+    }
+
+    pub fn set_session_note(&mut self, session: SessionId, note: &str) -> bool {
+        let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            let changed = self.notes.remove(&session).is_some();
+            if changed {
+                self.session_order_revision += 1;
+            }
+            return changed;
+        }
+        if self.session_note(session) == Some(normalized.as_str()) {
+            return false;
+        }
+        self.notes.insert(session, normalized);
+        self.session_order_revision += 1;
+        true
+    }
+
+    pub fn apply_note_prefs(&mut self, prefs: &Prefs) {
+        self.notes.clear();
+        for (&session, note) in &prefs.session_notes {
+            let normalized = note.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !normalized.is_empty() {
+                self.notes.insert(session, normalized);
+            }
+        }
+        self.session_order_revision += 1;
+    }
+
+    pub fn write_note_prefs(&self, prefs: &mut Prefs) {
+        prefs.session_notes = self
+            .notes
+            .iter()
+            .map(|(&session, note)| (session, note.clone()))
+            .collect();
+    }
+
     pub fn write_tag_prefs(&self, prefs: &mut Prefs) {
         prefs.session_tags = self
             .tags
@@ -631,26 +744,31 @@ impl Model {
     }
 
     pub fn attention_count(&self) -> usize {
-        let mut candidates = HashSet::new();
-        candidates.extend(self.attention_pending.iter().copied());
-        candidates.extend(self.unread.iter().copied());
-        candidates.extend(self.status.iter().filter_map(|(&session, status)| {
-            matches!(
-                status,
-                SessionStatus::WaitingPermission | SessionStatus::Failed
-            )
-            .then_some(session)
-        }));
-        candidates
-            .into_iter()
-            .filter(|&session| {
-                self.session(session).is_some_and(|meta| {
-                    !meta.archived
-                        && Some(session) != self.active
-                        && self.attention(session).is_some()
-                })
+        let counts = |session| {
+            self.session(session).is_some_and(|meta| {
+                !meta.archived && Some(session) != self.active && self.attention(session).is_some()
             })
-            .count()
+        };
+        let mut count = self
+            .status
+            .attentional()
+            .filter(|&&session| counts(session))
+            .count();
+        count += self
+            .unread
+            .iter()
+            .filter(|session| !self.status.is_attentional(session))
+            .filter(|&&session| counts(session))
+            .count();
+        count += self
+            .attention_pending
+            .iter()
+            .filter(|session| {
+                !self.unread.contains(*session) && !self.status.is_attentional(session)
+            })
+            .filter(|&&session| counts(session))
+            .count();
+        count
     }
 
     pub fn attention_inbox(&self) -> Vec<(Attention, &SessionMeta)> {
@@ -1146,6 +1264,32 @@ mod tests {
     }
 
     #[test]
+    fn attention_count_deduplicates_overlapping_states() {
+        let proj = project(1, "app");
+        let waiting = session(2, proj.id, 5, false);
+        let unread = session(3, proj.id, 4, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![waiting.clone(), unread.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+
+        model
+            .status
+            .insert(waiting.id, SessionStatus::WaitingPermission);
+        model.unread.insert(waiting.id);
+        model.attention_pending.insert(waiting.id);
+        model.unread.insert(unread.id);
+        model.attention_pending.insert(unread.id);
+
+        assert_eq!(model.attention_count(), 2);
+    }
+
+    #[test]
     fn session_tags_normalize_migrate_and_round_trip_through_prefs() {
         assert_eq!(normalize_tag(" #Bug Fix "), Some("bug-fix".into()));
         assert_eq!(normalize_tag("PR/123"), Some("pr/123".into()));
@@ -1193,5 +1337,42 @@ mod tests {
         assert_eq!(model.session_tags(replaced.id), &["urgent"]);
         model.apply(EngineEvent::SessionRemoved(replaced.id));
         assert!(model.session_tags(replaced.id).is_empty());
+    }
+
+    #[test]
+    fn session_notes_normalize_migrate_and_round_trip_through_prefs() {
+        let proj = project(1, "app");
+        let first = session(10, proj.id, 5, false);
+        let replaced = session(12, proj.id, 1, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::SessionUpserted(first.clone()));
+
+        assert!(model.set_session_note(first.id, "  investigate\n billing   regression  "));
+        assert_eq!(
+            model.session_note(first.id),
+            Some("investigate billing regression")
+        );
+        assert!(!model.set_session_note(first.id, "investigate billing regression"));
+
+        let mut prefs = Prefs::default();
+        model.write_note_prefs(&mut prefs);
+        let mut reloaded = Model::new(Utc::now());
+        reloaded.apply_note_prefs(&prefs);
+        assert_eq!(
+            reloaded.session_note(first.id),
+            Some("investigate billing regression")
+        );
+
+        model.apply(EngineEvent::SessionReplaced {
+            old: first.id,
+            new: replaced.clone(),
+        });
+        assert!(model.session_note(first.id).is_none());
+        assert_eq!(
+            model.session_note(replaced.id),
+            Some("investigate billing regression")
+        );
+        assert!(model.set_session_note(replaced.id, ""));
+        assert!(model.session_note(replaced.id).is_none());
     }
 }

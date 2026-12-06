@@ -176,11 +176,110 @@ struct Window {
     zoomed: Option<PaneId>,
 }
 
+const TITLE_SLOTS: usize = 10;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum TitlePart {
+    #[default]
+    Missing,
+    Unset,
+    Value(Vec<u8>),
+}
+
+impl TitlePart {
+    fn current(value: &Option<Vec<u8>>) -> Self {
+        value
+            .as_ref()
+            .map_or(Self::Unset, |value| Self::Value(value.clone()))
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SavedTitle {
+    icon: TitlePart,
+    window: TitlePart,
+}
+
+#[derive(Debug)]
+struct TitleStack {
+    entries: [SavedTitle; TITLE_SLOTS],
+    used: usize,
+}
+
+impl Default for TitleStack {
+    fn default() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| SavedTitle::default()),
+            used: 0,
+        }
+    }
+}
+
+impl TitleStack {
+    fn save(&mut self, position: u16, item: SavedTitle) {
+        let index = if position == 0 {
+            let index = self.used % TITLE_SLOTS;
+            self.used = self.used.wrapping_add(1);
+            index
+        } else {
+            (usize::from(position) - 1) % TITLE_SLOTS
+        };
+        self.entries[index] = item;
+    }
+
+    fn restore(&mut self, position: u16) -> Option<SavedTitle> {
+        let (index, popped) = if position == 0 {
+            if self.used == 0 {
+                return None;
+            }
+            self.used -= 1;
+            (self.used % TITLE_SLOTS, true)
+        } else {
+            ((usize::from(position) - 1) % TITLE_SLOTS, false)
+        };
+        let mut item = self.entries[index].clone();
+        for offset in 1..TITLE_SLOTS {
+            let fallback = &self.entries[(index + TITLE_SLOTS - offset) % TITLE_SLOTS];
+            if item.icon == TitlePart::Missing {
+                item.icon = fallback.icon.clone();
+            }
+            if item.window == TitlePart::Missing {
+                item.window = fallback.window.clone();
+            }
+        }
+        if popped {
+            self.entries[index] = SavedTitle::default();
+        }
+        Some(item)
+    }
+}
+
 #[derive(Default)]
 struct PaneCallbacks {
     replies: Vec<u8>,
-    title: Option<Vec<u8>>,
+    title: Option<Option<Vec<u8>>>,
+    window_title: Option<Vec<u8>>,
+    icon_title: Option<Vec<u8>>,
+    title_stack: TitleStack,
     resize: Option<(u16, u16)>,
+}
+
+fn dec_mode_state(screen: &vt100::Screen, mode: u16) -> Option<bool> {
+    match mode {
+        1 => Some(screen.application_cursor()),
+        6 => Some(screen.origin_mode()),
+        25 => Some(!screen.hide_cursor()),
+        66 => Some(screen.application_keypad()),
+        9 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::Press),
+        47 | 1049 => Some(screen.alternate_screen()),
+        1000 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::PressRelease),
+        1002 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::ButtonMotion),
+        1003 => Some(screen.mouse_protocol_mode() == vt100::MouseProtocolMode::AnyMotion),
+        1005 => Some(screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Utf8),
+        1006 => Some(screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr),
+        2004 => Some(screen.bracketed_paste()),
+        _ => None,
+    }
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -192,21 +291,125 @@ impl vt100::Callbacks for PaneCallbacks {
         params: &[&[u16]],
         final_char: char,
     ) {
-        if first.is_none() && second.is_none() && final_char == 'n' {
+        if first.is_none() && second.is_none() && final_char == 'x' && matches!(params, [[0 | 1]]) {
+            let response_mode = params[0][0] + 2;
+            self.replies
+                .extend_from_slice(format!("\x1b[{response_mode};1;1;112;112;1;0x").as_bytes());
+        } else if first == Some(b'>')
+            && second.is_none()
+            && final_char == 'q'
+            && matches!(params, [] | [[0]])
+        {
+            self.replies.extend_from_slice(
+                format!("\x1bP>|Hyperlattice({})\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes(),
+            );
+        } else if first == Some(b'?') && second == Some(b'$') && final_char == 'p' {
+            if let [[mode]] = params {
+                let value = dec_mode_state(screen, *mode).map_or(0, |set| if set { 1 } else { 2 });
+                self.replies
+                    .extend_from_slice(format!("\x1b[?{mode};{value}$y").as_bytes());
+            }
+        } else if final_char == 'n'
+            && ((first.is_none() && second.is_none() && matches!(params, [[5] | [6]]))
+                || (first == Some(b'?') && second.is_none() && matches!(params, [[6]])))
+        {
             match params {
-                [[5]] => self.replies.extend_from_slice(b"\x1b[0n"),
+                [[5]] if first.is_none() => self.replies.extend_from_slice(b"\x1b[0n"),
                 [[6]] => {
-                    let (row, column) = screen.cursor_position();
-                    self.replies
-                        .extend_from_slice(format!("\x1b[{};{}R", row + 1, column + 1).as_bytes());
+                    let (row, column) = screen.cursor_report_position();
+                    let private = if first == Some(b'?') { "?" } else { "" };
+                    self.replies.extend_from_slice(
+                        format!("\x1b[{private}{};{}R", row + 1, column + 1).as_bytes(),
+                    );
                 }
                 _ => {}
             }
+        } else if first.is_none() && second.is_none() && final_char == 't' {
+            let (rows, cols) = screen.size();
+            if matches!(params, [[18]]) {
+                self.replies
+                    .extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes());
+            } else if matches!(params, [[19]]) {
+                self.replies
+                    .extend_from_slice(format!("\x1b[9;{rows};{cols}t").as_bytes());
+            } else if matches!(params, [[21]]) {
+                self.replies.extend_from_slice(b"\x1b]l");
+                if let Some(title) = &self.window_title {
+                    self.replies.extend_from_slice(title);
+                }
+                self.replies.extend_from_slice(b"\x1b\\");
+            } else if matches!(params, [[22], [0..=2]] | [[22], [0..=2], [0..=10]]) {
+                let mode = params[1][0];
+                let position = params
+                    .get(2)
+                    .and_then(|param| param.first())
+                    .copied()
+                    .unwrap_or(0);
+                let item = SavedTitle {
+                    icon: if matches!(mode, 0 | 1) {
+                        TitlePart::current(&self.icon_title)
+                    } else {
+                        TitlePart::Missing
+                    },
+                    window: if matches!(mode, 0 | 2) {
+                        TitlePart::current(&self.window_title)
+                    } else {
+                        TitlePart::Missing
+                    },
+                };
+                self.title_stack.save(position, item);
+            } else if matches!(params, [[23], [0..=2]] | [[23], [0..=2], [0..=10]]) {
+                let mode = params[1][0];
+                let position = params
+                    .get(2)
+                    .and_then(|param| param.first())
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(item) = self.title_stack.restore(position) {
+                    if matches!(mode, 0 | 1) {
+                        match item.icon {
+                            TitlePart::Unset => self.icon_title = None,
+                            TitlePart::Value(icon) => self.icon_title = Some(icon),
+                            TitlePart::Missing => {}
+                        }
+                    }
+                    if matches!(mode, 0 | 2) {
+                        match item.window {
+                            TitlePart::Unset => {
+                                self.window_title = None;
+                                self.title = Some(None);
+                            }
+                            TitlePart::Value(title) => {
+                                self.window_title = Some(title.clone());
+                                self.title = Some(Some(title));
+                            }
+                            TitlePart::Missing => {}
+                        }
+                    }
+                }
+            }
+        } else if first.is_none()
+            && second.is_none()
+            && final_char == 'c'
+            && matches!(params, [] | [[]] | [[0]])
+        {
+            self.replies.extend_from_slice(b"\x1b[?1;2c");
+        } else if first == Some(b'>')
+            && second.is_none()
+            && final_char == 'c'
+            && matches!(params, [] | [[]] | [[0]])
+        {
+            self.replies.extend_from_slice(b"\x1b[>0;0;0c");
         }
     }
 
+    fn set_window_icon_name(&mut self, _: &mut vt100::Screen, icon_name: &[u8]) {
+        self.icon_title = Some(icon_name.to_vec());
+    }
+
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        self.title = Some(title.to_vec());
+        self.window_title = Some(title.to_vec());
+        self.title = Some(Some(title.to_vec()));
     }
 
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
@@ -221,6 +424,7 @@ struct PaneCore {
     cols: u16,
     output_bytes: u64,
     title: Option<String>,
+    formatted_rows: Option<(u64, u16, u16, Vec<bytes::Bytes>)>,
 }
 
 struct PaneHandle {
@@ -364,7 +568,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: vec!["json_capture".into()],
+            capabilities: vec!["json_capture".into(), "pane_scrollback".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -669,7 +873,7 @@ fn spawn_process(
             parser: vt100::Parser::new_with_callbacks(
                 rows,
                 cols,
-                state.scrollback,
+                spawn.scrollback.unwrap_or(state.scrollback),
                 PaneCallbacks::default(),
             ),
             status: PaneStatus::Running,
@@ -677,6 +881,7 @@ fn spawn_process(
             cols,
             output_bytes: 0,
             title: None,
+            formatted_rows: None,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -705,8 +910,10 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
-                if let Some(title_bytes) = &title {
-                    core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
+                if let Some(title_update) = &title {
+                    core.title = title_update
+                        .as_ref()
+                        .map(|title_bytes| String::from_utf8_lossy(title_bytes).into_owned());
                 }
                 (replies, title, resize)
             };
@@ -726,7 +933,7 @@ fn spawn_process(
                     Some(&session_for_read),
                     None,
                     Some(&pane_for_read),
-                    serde_json::json!({"title": String::from_utf8_lossy(&title)}),
+                    serde_json::json!({"title": title.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned())}),
                 );
             }
         }
@@ -1813,12 +2020,8 @@ pub async fn render_attached(
             break;
         }
         interval.tick().await;
-        let snapshot = build_snapshot(&state, &session_id);
-        match snapshot {
-            Some((version, snapshot)) => {
-                if last == Some(version) {
-                    continue;
-                }
+        match build_snapshot(&state, &session_id, last) {
+            Some((version, Some(snapshot))) => {
                 last = Some(version);
                 let frame = Frame {
                     kind: wire::FRAME_SNAPSHOT,
@@ -1828,18 +2031,41 @@ pub async fn render_attached(
                     tokio::time::sleep(std::time::Duration::from_millis(16)).await;
                 }
             }
+            Some((version, None)) => {
+                last = Some(version);
+            }
             None => break,
         }
     }
 }
 
-fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u64, Snapshot)> {
-    let (revision, session_label, window_label, layout, focused, zoomed, area) = {
+fn build_snapshot(
+    state: &Arc<ServerState>,
+    session_id: &SessionId,
+    unchanged_version: Option<u64>,
+) -> Option<(u64, Option<Snapshot>)> {
+    let (revision, dirty_version, session_label, window_label, focused, zoomed, area, pane_handles) = {
         let inner = state.inner.read().unwrap();
         let session = inner.sessions.get(session_id)?;
         let window = session.windows.get(session.active_window)?;
+        let area = Rect {
+            x: 0,
+            y: 0,
+            cols: session.cols,
+            rows: session.rows,
+        };
+        let pane_rects = layout_rects(&window.layout, area);
+        let mut dirty_version = session.revision;
+        let mut pane_handles = Vec::with_capacity(pane_rects.len());
+        for (pane_id, rect) in pane_rects {
+            let handle = inner.panes.get(&pane_id).cloned()?;
+            let pane_dirty = handle.dirty.load(Ordering::Relaxed);
+            dirty_version = dirty_version.wrapping_add(pane_dirty);
+            pane_handles.push((pane_id, rect, handle, pane_dirty));
+        }
         (
             session.revision,
+            dirty_version,
             session
                 .label
                 .clone()
@@ -1848,26 +2074,18 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
                 .label
                 .clone()
                 .unwrap_or_else(|| window.id.short().to_owned()),
-            window.layout.clone(),
             window.focused.clone(),
             window.zoomed.clone(),
-            Rect {
-                x: 0,
-                y: 0,
-                cols: session.cols,
-                rows: session.rows,
-            },
+            area,
+            pane_handles,
         )
     };
-    let rects = layout_rects(&layout, area);
-    let mut panes = Vec::new();
-    let mut dirty_version = revision;
-    for (pane_id, mut rect) in rects {
-        let handle = {
-            let inner = state.inner.read().unwrap();
-            inner.panes.get(&pane_id).cloned()
-        }?;
-        dirty_version = dirty_version.wrapping_add(handle.dirty.load(Ordering::Relaxed));
+    let handles = pane_handles;
+    if unchanged_version == Some(dirty_version) {
+        return Some((dirty_version, None));
+    }
+    let mut panes = Vec::with_capacity(handles.len());
+    for (pane_id, mut rect, handle, pane_dirty) in handles {
         if zoomed.as_ref().is_some_and(|zoomed| *zoomed != pane_id) {
             rect = Rect::default();
         } else if zoomed.as_ref() == Some(&pane_id) {
@@ -1878,8 +2096,21 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
                 rows: area.rows,
             };
         }
-        let core = handle.core.lock().unwrap();
-        let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+        let mut core = handle.core.lock().unwrap();
+        let rows = match &core.formatted_rows {
+            Some((cached_dirty, cached_rows, cached_cols, rows))
+                if *cached_dirty == pane_dirty
+                    && *cached_rows == core.rows
+                    && *cached_cols == core.cols =>
+            {
+                rows.clone()
+            }
+            _ => {
+                let rows = pane_rows(core.parser.screen(), core.cols, core.rows);
+                core.formatted_rows = Some((pane_dirty, core.rows, core.cols, rows.clone()));
+                rows
+            }
+        };
         let (cursor_row, cursor_col) = core.parser.screen().cursor_position();
         panes.push(SnapshotPane {
             id: pane_id.clone(),
@@ -1894,14 +2125,14 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
     }
     Some((
         dirty_version,
-        Snapshot {
+        Some(Snapshot {
             revision,
             cols: area.cols,
             rows: area.rows,
             session_label,
             window_label,
             panes,
-        },
+        }),
     ))
 }
 
@@ -1911,4 +2142,153 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PaneCallbacks, TITLE_SLOTS};
+
+    #[test]
+    fn device_attribute_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[c");
+        parser.process(b"\x1b[>c");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[?1;2c\x1b[>0;0;0c".to_vec()
+        );
+    }
+
+    #[test]
+    fn cursor_and_size_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[?6n");
+        parser.process(b"\x1b[18t");
+        parser.process(b"\x1b[19t");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[?1;1R\x1b[8;4;8t\x1b[9;4;8t".to_vec()
+        );
+    }
+
+    #[test]
+    fn cursor_reports_clamp_pending_wrap_columns() {
+        let mut parser = vt100::Parser::new_with_callbacks(1, 4, 0, PaneCallbacks::default());
+        parser.process(b"abcd\x1b[6n");
+        assert_eq!(parser.callbacks().replies, b"\x1b[1;4R".to_vec());
+    }
+
+    #[test]
+    fn cursor_reports_are_relative_in_origin_mode() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[2;3r\x1b[?6h\x1b[1;1H\x1b[?6n");
+        assert_eq!(parser.callbacks().replies, b"\x1b[?1;1R".to_vec());
+    }
+
+    #[test]
+    fn terminal_parameter_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[0x\x1b[1x");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[2;1;1;112;112;1;0x\x1b[3;1;1;112;112;1;0x".to_vec()
+        );
+    }
+
+    #[test]
+    fn terminal_version_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[>0q");
+        assert_eq!(
+            parser.callbacks().replies,
+            format!("\x1bP>|Hyperlattice({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
+        );
+    }
+
+    #[test]
+    fn dec_private_mode_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b=\x1b[?2004h\x1b[?25l\x1b[?1006h");
+        parser.process(b"\x1b[?2004$p\x1b[?25$p\x1b[?1006$p\x1b[?66$p\x1b[?69$p");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[?2004;1$y\x1b[?25;2$y\x1b[?1006;1$y\x1b[?66;1$y\x1b[?69;0$y".to_vec()
+        );
+    }
+
+    #[test]
+    fn window_title_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]0;build shell\x07\x1b[21t");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b]lbuild shell\x1b\\".to_vec()
+        );
+    }
+
+    #[test]
+    fn window_titles_can_be_pushed_and_restored() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]0;first\x07\x1b[22;2t\x1b]0;second\x07\x1b[23;2t");
+        assert_eq!(parser.callbacks().title, Some(Some(b"first".to_vec())));
+    }
+
+    #[test]
+    fn window_titles_support_terminfo_stack_parameters() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b]0;first\x07\x1b[22;2;0t\x1b]0;second\x07\x1b[23;2;0t");
+        assert_eq!(parser.callbacks().title, Some(Some(b"first".to_vec())));
+    }
+
+    #[test]
+    fn icon_title_restore_does_not_replace_the_window_title() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(
+            b"\x1b]2;first window\x07\x1b]1;first icon\x07\x1b[22;1t\x1b]1;second icon\x07\x1b]2;second window\x07\x1b[23;1t",
+        );
+        assert_eq!(
+            parser.callbacks().title,
+            Some(Some(b"second window".to_vec()))
+        );
+    }
+
+    #[test]
+    fn unset_window_titles_restore_as_unset() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[22;2t\x1b]0;temporary\x07\x1b[23;2t");
+        assert_eq!(parser.callbacks().title, Some(None));
+    }
+
+    #[test]
+    fn window_title_save_stack_is_bounded() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        for _ in 0..TITLE_SLOTS + 8 {
+            parser.process(b"\x1b[22;2t");
+        }
+        assert_eq!(parser.callbacks().title_stack.entries.len(), TITLE_SLOTS);
+    }
+
+    #[test]
+    fn numbered_window_title_saves_update_the_stack() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(
+            b"\x1b]0;first\x07\x1b[22;2t\x1b]0;replacement\x07\x1b[22;2;1t\x1b]0;temporary\x07\x1b[23;2t",
+        );
+        assert_eq!(
+            parser.callbacks().title,
+            Some(Some(b"replacement".to_vec()))
+        );
+    }
+
+    #[test]
+    fn selective_window_title_pops_consume_stack_entries() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(
+            b"\x1b]2;first window\x07\x1b]1;first icon\x07\x1b[22;0t\x1b]2;second window\x07\x1b]1;second icon\x07\x1b[22;0t\x1b[23;1t\x1b[23;2t",
+        );
+        assert_eq!(
+            parser.callbacks().title,
+            Some(Some(b"first window".to_vec()))
+        );
+    }
 }

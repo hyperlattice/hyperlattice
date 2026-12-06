@@ -3092,8 +3092,9 @@ fn slash_usage(name: &str) -> &'static str {
         "cd" | "mention" | "add-dir" => " <path>",
         "rename" => " [title]",
         "tag" | "untag" | "filter-tag" => " [tag]",
+        "note" => " [text]",
         "export" | "import" => " [path]",
-        "find" | "search-all" | "grep" => " <text>",
+        "find" | "search-all" | "grep" | "recall" => " <text>",
         "commit" => " [message]",
         "worktree" => " [branch]",
         "statusline" => " [items]",
@@ -3128,9 +3129,11 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("pwd", "session.pwd"),
     ("cd", "session.cd"),
     ("copy-path", "session.copyPath"),
+    ("clipboard", "app.clipboardHistory"),
     ("init", "session.init"),
     ("rename", "session.rename"),
     ("tag", "session.tag"),
+    ("note", "session.note"),
     ("untag", "session.untag"),
     ("filter-tag", "sidebar.filterTag"),
     ("session", "session.info"),
@@ -3148,6 +3151,7 @@ const SLASH_NAMES: &[(&str, &str)] = &[
     ("clear-view", "transcript.clearView"),
     ("search", "transcript.search"),
     ("search-all", "session.search"),
+    ("recall", "session.recall"),
     ("diff", "review.open"),
     ("branch", "git.branch"),
     ("commit", "git.commit"),
@@ -5310,10 +5314,10 @@ mod tests {
             keymap: crate::keymap::Keymap::defaults(),
             theme: crate::theme::Theme::dark(),
             themes: vec!["dark".into()],
-            prefs: crate::prefs::Prefs {
+            prefs: Box::new(crate::prefs::Prefs {
                 save_prompt_history,
                 ..crate::prefs::Prefs::default()
-            },
+            }),
         };
         assert!(!update(&mut state, reload(false)).contains(&Effect::LoadPromptHistory));
         press(&mut state, "ctrl+r");
