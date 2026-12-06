@@ -527,11 +527,21 @@ async fn run_cli(args: Args) -> Result<()> {
                     ..FakeOptions::default()
                 }),
             };
-            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
-                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
-                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
-                Ok(None) => bail!("engine stopped before startup completed"),
-                Err(_) => bail!("engine startup timed out"),
+            let snapshot = {
+                let startup = async {
+                    loop {
+                        match engine.events.recv().await {
+                            Some(EngineEvent::Snapshot(snapshot)) => break Ok(snapshot),
+                            Some(EngineEvent::Notice(_)) => {}
+                            Some(_) => bail!("engine sent an unexpected startup event"),
+                            None => bail!("engine stopped before startup completed"),
+                        }
+                    }
+                };
+                match timeout(Duration::from_secs(30), startup).await {
+                    Ok(snapshot) => snapshot?,
+                    Err(_) => bail!("engine startup timed out"),
+                }
             };
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
@@ -954,6 +964,9 @@ async fn run_cli(args: Args) -> Result<()> {
             if title.trim().is_empty() {
                 bail!("title cannot be empty");
             }
+            if title.chars().any(char::is_control) {
+                bail!("title cannot contain control characters");
+            }
             let last = session == "@last";
             let requested = (!last)
                 .then(|| {
@@ -1009,6 +1022,12 @@ async fn run_cli(args: Args) -> Result<()> {
                         if updated.id == meta.id && updated.title == title =>
                     {
                         break;
+                    }
+                    Ok(Some(EngineEvent::Notice(notice)))
+                        if notice.level == hl_core::NoticeLevel::Warning
+                            && notice.text.contains("Couldn't save the chat title") =>
+                    {
+                        bail!("could not save the session title");
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => bail!("engine stopped while renaming the session"),
