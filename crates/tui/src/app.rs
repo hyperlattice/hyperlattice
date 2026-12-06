@@ -906,7 +906,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
             attachments,
         } => {
             let orchestrated = terminal::orchestrated_sessions(&state.terminal, session);
-            let compressed_prompt = CompressedText::new(text.clone());
+            let compressed_prompt = CompressedText::from(text.as_str());
             state
                 .last_prompts
                 .insert(session, (compressed_prompt.clone(), attachments.clone()));
@@ -952,7 +952,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         } => {
             state.last_prompts.insert(
                 session,
-                (CompressedText::new(text.clone()), attachments.clone()),
+                (CompressedText::from(text.as_str()), attachments.clone()),
             );
             state
                 .model

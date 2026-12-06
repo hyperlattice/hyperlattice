@@ -204,7 +204,18 @@ impl From<String> for CompressedText {
 
 impl From<&str> for CompressedText {
     fn from(text: &str) -> Self {
-        Self::new(text.to_owned())
+        if text.len() < TEXT_COMPRESSION_THRESHOLD {
+            return Self::Inline(text.to_owned());
+        }
+        let mut compressed = miniz_oxide::deflate::compress_to_vec(text.as_bytes(), 1);
+        if compressed.len() >= text.len() / 2 {
+            return Self::Inline(text.to_owned());
+        }
+        compressed.shrink_to_fit();
+        Self::Compressed {
+            data: Arc::new(compressed),
+            uncompressed_len: text.len(),
+        }
     }
 }
 
