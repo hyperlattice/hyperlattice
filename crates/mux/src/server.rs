@@ -1879,6 +1879,7 @@ fn build_snapshot(state: &Arc<ServerState>, session_id: &SessionId) -> Option<(u
             cursor_row,
             cursor_col,
             cursor_visible: !core.parser.screen().hide_cursor(),
+            bracketed_paste: core.parser.screen().bracketed_paste(),
             rows,
         });
     }

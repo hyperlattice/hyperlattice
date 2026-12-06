@@ -15,6 +15,7 @@ impl TerminalGuard {
         execute!(
             std::io::stdout(),
             terminal::EnterAlternateScreen,
+            event::EnableBracketedPaste,
             terminal::Clear(terminal::ClearType::All),
             cursor::Hide
         )?;
@@ -27,6 +28,7 @@ impl Drop for TerminalGuard {
         let _ = execute!(
             std::io::stdout(),
             cursor::Show,
+            event::DisableBracketedPaste,
             terminal::LeaveAlternateScreen
         );
         let _ = terminal::disable_raw_mode();
@@ -94,7 +96,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         } else if let Some(bytes) = encode_key(key)
                             && let Some(pane) = latest.as_ref().and_then(focused_pane)
                         {
-                            client.input(&pane, &bytes).await?;
+                            client.input(&pane.id, &bytes).await?;
                         }
                     }
                     Some(Ok(Event::Resize(cols, rows))) => {
@@ -112,7 +114,8 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                     }
                     Some(Ok(Event::Paste(text))) => {
                         if let Some(pane) = latest.as_ref().and_then(focused_pane) {
-                            client.input(&pane, text.as_bytes()).await?;
+                            let bytes = paste_bytes(&text, pane.bracketed_paste);
+                            client.input(&pane.id, &bytes).await?;
                         }
                     }
                     Some(Err(_)) | None => break,
@@ -125,13 +128,23 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     Ok(())
 }
 
-fn focused_pane(snapshot: &Snapshot) -> Option<crate::model::PaneId> {
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let mut bytes = Vec::with_capacity(text.len() + 12);
+    bytes.extend_from_slice(b"\x1b[200~");
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.extend_from_slice(b"\x1b[201~");
+    bytes
+}
+
+fn focused_pane(snapshot: &Snapshot) -> Option<&crate::render::SnapshotPane> {
     snapshot
         .panes
         .iter()
         .find(|pane| pane.focused)
-        .map(|pane| pane.id.clone())
-        .or_else(|| snapshot.panes.first().map(|pane| pane.id.clone()))
+        .or_else(|| snapshot.panes.first())
 }
 
 async fn handle_prefix(
@@ -180,7 +193,7 @@ async fn handle_prefix(
             if let Some(pane) = latest.as_ref().and_then(focused_pane) {
                 client
                     .request(Request::ClosePanes {
-                        targets: vec![pane.to_string()],
+                        targets: vec![pane.id.to_string()],
                         session: Some(session.to_owned()),
                     })
                     .await?;
@@ -337,4 +350,15 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paste_bytes;
+
+    #[test]
+    fn paste_is_wrapped_only_when_the_pane_requests_it() {
+        assert_eq!(paste_bytes("abc", false), b"abc");
+        assert_eq!(paste_bytes("abc", true), b"\x1b[200~abc\x1b[201~");
+    }
 }
