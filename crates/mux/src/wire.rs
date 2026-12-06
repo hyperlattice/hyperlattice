@@ -134,6 +134,10 @@ pub enum Request {
         session: Option<String>,
         target: String,
     },
+    CycleWindow {
+        session: Option<String>,
+        reverse: bool,
+    },
     Zoom {
         session: Option<String>,
         pane: Option<String>,

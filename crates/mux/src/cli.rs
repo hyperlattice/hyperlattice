@@ -124,6 +124,13 @@ pub enum MuxCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Cycle the active multiplexor window")]
+    CycleWindow {
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, short, help = "Cycle backward instead of forward")]
+        reverse: bool,
+    },
     #[command(about = "Zoom a pane or restore the layout")]
     Zoom {
         pane: Option<String>,
@@ -546,6 +553,11 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         }
         MuxCommand::Focus { target, session } => {
             client.request(Request::Focus { session, target }).await?;
+        }
+        MuxCommand::CycleWindow { session, reverse } => {
+            client
+                .request(Request::CycleWindow { session, reverse })
+                .await?;
         }
         MuxCommand::Zoom {
             pane,

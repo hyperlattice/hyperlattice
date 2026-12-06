@@ -168,6 +168,65 @@ async fn session_split_input_capture_resize_and_close() {
 }
 
 #[tokio::test]
+async fn cycle_window_moves_forward_backward_and_wraps() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("cycle".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let active_index = async |client: &MuxClient| {
+        let Response::Session(inspection) = client
+            .request(Request::InspectSession {
+                target: session.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        inspection.windows.iter().position(|window| window.active)
+    };
+    assert_eq!(active_index(&client).await, Some(1));
+    client
+        .request(Request::CycleWindow {
+            session: Some(session.clone()),
+            reverse: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_index(&client).await, Some(0));
+    client
+        .request(Request::CycleWindow {
+            session: Some(session.clone()),
+            reverse: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_index(&client).await, Some(1));
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
