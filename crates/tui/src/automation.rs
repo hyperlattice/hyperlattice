@@ -114,6 +114,34 @@ pub struct StoredReport {
     pub failed_steps: usize,
 }
 
+#[derive(Deserialize)]
+struct StoredStepMetadata {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StoredReportMetadata {
+    automation: String,
+    success: bool,
+    duration_ms: u64,
+    steps: Vec<StoredStepMetadata>,
+}
+
+#[derive(Deserialize)]
+struct StoredReportArtifacts {
+    artifacts: Option<PathBuf>,
+}
+
+fn stored_report_metadata(path: &Path) -> Option<StoredReportMetadata> {
+    let file = std::fs::File::open(path).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+fn stored_report_artifacts(path: &Path) -> Option<StoredReportArtifacts> {
+    let file = std::fs::File::open(path).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
 pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     let dir = data.join("automation-runs");
     if !dir.is_dir() {
@@ -132,27 +160,20 @@ pub fn reports(data: &Path, limit: Option<usize>) -> Result<Vec<StoredReport>> {
     paths.sort_by_key(|path| std::cmp::Reverse(path.file_name().map(|name| name.to_owned())));
     let mut reports = Vec::new();
     for path in paths {
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(report) = stored_report_metadata(&path) else {
             continue;
         };
-        let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        let Some(automation) = report["automation"].as_str() else {
-            continue;
-        };
-        let steps = report["steps"].as_array().map_or(0, Vec::len);
-        let failed_steps = report["steps"].as_array().map_or(0, |steps| {
-            steps
-                .iter()
-                .filter(|step| step["status"].as_str() == Some("failed"))
-                .count()
-        });
+        let steps = report.steps.len();
+        let failed_steps = report
+            .steps
+            .iter()
+            .filter(|step| step.status.as_deref() == Some("failed"))
+            .count();
         reports.push(StoredReport {
             path,
-            automation: automation.to_owned(),
-            success: report["success"].as_bool().unwrap_or_default(),
-            duration_ms: report["duration_ms"].as_u64().unwrap_or_default() as u128,
+            automation: report.automation,
+            success: report.success,
+            duration_ms: u128::from(report.duration_ms),
             steps,
             failed_steps,
         });
@@ -198,9 +219,8 @@ pub fn prune_reports(
         }
         removed += 1;
         if !dry_run {
-            if let Ok(bytes) = std::fs::read(path)
-                && let Ok(report) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                && let Some(artifacts) = report["artifacts"].as_str().map(PathBuf::from)
+            if let Some(report) = stored_report_artifacts(path)
+                && let Some(artifacts) = report.artifacts
                 && artifacts.parent() == Some(data.join("automation-artifacts").as_path())
                 && artifacts.is_dir()
             {
