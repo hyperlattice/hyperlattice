@@ -385,6 +385,7 @@ struct ScrollbackView {
     query: Option<String>,
     draft: String,
     editing_search: bool,
+    current_match: Option<usize>,
 }
 
 impl ScrollbackView {
@@ -413,6 +414,7 @@ impl ScrollbackView {
             query: None,
             draft: String::new(),
             editing_search: false,
+            current_match: None,
         }
     }
 
@@ -447,6 +449,7 @@ impl ScrollbackView {
     fn scroll_to_line(&mut self, line: usize, rows: u16) {
         let end = (line + usize::from(rows)).min(self.lines.len());
         self.offset = self.lines.len() - end;
+        self.current_match = Some(line);
     }
 
     fn finish_search(&mut self, rows: u16) {
@@ -466,10 +469,11 @@ impl ScrollbackView {
         let Some(query) = self.query.clone() else {
             return;
         };
+        let anchor = self.current_match.unwrap_or_else(|| self.start(rows));
         let line = if backwards {
-            find_backward(self, &query, self.start(rows))
+            find_backward(self, &query, anchor)
         } else {
-            find_forward(self, &query, self.start(rows))
+            find_forward(self, &query, anchor)
         };
         if let Some(line) = line {
             self.scroll_to_line(line, rows);
@@ -1118,6 +1122,16 @@ mod tests {
         view.scroll_to_line(3, 2);
         assert!(view.offset <= 1);
         assert_eq!(find_forward(&view, "alpha", view.start(2)), Some(0));
+    }
+
+    #[test]
+    fn scrollback_repeat_search_advances_from_the_current_match() {
+        let mut view = ScrollbackView::new("match\n1\n2\n3\n4\n5\n6\n7\nmatch".into());
+        view.query = Some("match".into());
+        view.scroll_to_line(9, 3);
+        assert_eq!(view.offset, 0);
+        view.search_next(3, false);
+        assert_eq!(view.current_match, Some(0));
     }
 
     #[test]
