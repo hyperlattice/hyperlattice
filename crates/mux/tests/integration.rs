@@ -205,3 +205,49 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn close_other_windows_keeps_only_the_target_window() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    let session = created.session_id.to_string();
+    client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: None,
+            ratio: 50,
+            new_window: true,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::CloseOtherWindows {
+            window: Some(created.window_id.to_string()),
+            session: Some(session),
+        })
+        .await
+        .unwrap();
+    let Response::Windows(windows) = client
+        .request(Request::ListWindows { session: None })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response")
+    };
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].id, created.window_id);
+}

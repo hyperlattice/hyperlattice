@@ -270,9 +270,11 @@ pub enum WindowCommand {
         json: bool,
     },
     Close {
-        target: String,
+        target: Option<String>,
         #[arg(long, short)]
         session: Option<String>,
+        #[arg(long, help = "Close every window except TARGET or the active window")]
+        others: bool,
     },
 }
 
@@ -830,10 +832,24 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
                 println!("panes: {}", window.panes.len());
             }
         }
-        WindowCommand::Close { target, session } => {
-            client
-                .request(Request::CloseWindow { target, session })
-                .await?;
+        WindowCommand::Close {
+            target,
+            session,
+            others,
+        } => {
+            if others {
+                client
+                    .request(Request::CloseOtherWindows {
+                        window: target,
+                        session,
+                    })
+                    .await?;
+            } else {
+                let target = target.ok_or_else(|| eyre!("pass a window target or --others"))?;
+                client
+                    .request(Request::CloseWindow { target, session })
+                    .await?;
+            }
         }
     }
     Ok(())
