@@ -1228,7 +1228,7 @@ fn automation_artifacts_capture_full_step_output() {
 name = "artifacts"
 [[step]]
 name = "emit"
-command = "printf 'full stdout'; printf 'full stderr' >&2"
+command = "yes abcdefghijklmnopqrstuvwxyz | head -c 27000; printf 'full stderr' >&2"
 "##,
     )
     .unwrap();
@@ -1251,9 +1251,15 @@ command = "printf 'full stdout'; printf 'full stderr' >&2"
     let report: Value = serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
     let artifacts = report["artifacts"].as_str().unwrap();
     let artifact_dir = std::path::Path::new(artifacts);
-    assert_eq!(
-        std::fs::read_to_string(artifact_dir.join("001-emit.attempt1.stdout")).unwrap(),
-        "full stdout"
+    let stdout = std::fs::read_to_string(artifact_dir.join("001-emit.attempt1.stdout")).unwrap();
+    assert_eq!(stdout.len(), 27_000);
+    assert!(stdout.ends_with("abcdefghijklmnopqrstuvwxyz\n"));
+    let stdout_tail = report["steps"][0]["stdout_tail"].as_str().unwrap();
+    assert!(stdout_tail.len() <= 8192, "{}", stdout_tail.len());
+    assert!(
+        stdout_tail
+            .trim_end()
+            .ends_with("abcdefghijklmnopqrstuvwxyz")
     );
     assert_eq!(
         std::fs::read_to_string(artifact_dir.join("001-emit.attempt1.stderr")).unwrap(),

@@ -678,6 +678,16 @@ fn human_step_finished(result: &StepResult) {
     );
 }
 
+fn file_tail(path: &Path, bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(len.saturating_sub(bytes as u64)))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    Ok(tail)
+}
+
 async fn wait_with_timeout(
     output: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
     timeout_seconds: Option<u64>,
@@ -715,6 +725,7 @@ async fn command_output(
     mut command: Command,
     timeout_seconds: Option<u64>,
     bounded: bool,
+    artifact_files: Option<(&Path, &Path)>,
 ) -> Result<std::process::Output> {
     if !bounded {
         let output = command.output();
@@ -727,6 +738,20 @@ async fn command_output(
             }
             None => Ok(output.await?),
         };
+    }
+    if let Some((stdout_path, stderr_path)) = artifact_files {
+        if let Some(parent) = stdout_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        command.stdout(std::fs::File::create(stdout_path)?);
+        command.stderr(std::fs::File::create(stderr_path)?);
+        let mut child = command.spawn()?;
+        let status = wait_with_timeout(child.wait(), timeout_seconds).await?;
+        return Ok(std::process::Output {
+            status,
+            stdout: file_tail(stdout_path, OUTPUT_TAIL_BYTES)?,
+            stderr: file_tail(stderr_path, OUTPUT_TAIL_BYTES)?,
+        });
     }
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
@@ -780,6 +805,11 @@ async fn execute_step_once(
     let started = Instant::now();
     let kind = step_kind(step);
     let merged = merged(step, defaults);
+    let stream_artifact_files = if step.command.is_some() {
+        artifact_dir.map(|dir| artifact_paths(dir, ordinal, attempt, &step.name))
+    } else {
+        None
+    };
     let result = async {
         let cwd = step_cwd(step, &merged, base)?;
         let mut command = if let Some(shell_command) = &step.command {
@@ -863,7 +893,10 @@ async fn execute_step_once(
         let output = command_output(
             command,
             merged.timeout,
-            step.command.is_some() && artifact_dir.is_none(),
+            step.command.is_some(),
+            stream_artifact_files
+                .as_ref()
+                .map(|(stdout, stderr)| (stdout.as_path(), stderr.as_path())),
         )
         .await?;
         Ok::<_, eyre::Report>((output, step.command.is_none()))
@@ -872,17 +905,21 @@ async fn execute_step_once(
 
     match result {
         Ok((output, agent)) => {
-            let artifact_error = artifact_dir.and_then(|dir| {
-                write_step_artifacts(
-                    dir,
-                    ordinal,
-                    attempt,
-                    &step.name,
-                    &output.stdout,
-                    &output.stderr,
-                )
-                .err()
-            });
+            let artifact_error = if stream_artifact_files.is_some() {
+                None
+            } else {
+                artifact_dir.and_then(|dir| {
+                    write_step_artifacts(
+                        dir,
+                        ordinal,
+                        attempt,
+                        &step.name,
+                        &output.stdout,
+                        &output.stderr,
+                    )
+                    .err()
+                })
+            };
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let mut response = None;
@@ -1090,6 +1127,14 @@ fn slug(value: &str) -> String {
         .collect()
 }
 
+fn artifact_paths(dir: &Path, ordinal: usize, attempt: u32, step: &str) -> (PathBuf, PathBuf) {
+    let prefix = format!("{:03}-{}.attempt{}", ordinal + 1, slug(step), attempt);
+    (
+        dir.join(format!("{prefix}.stdout")),
+        dir.join(format!("{prefix}.stderr")),
+    )
+}
+
 fn write_step_artifacts(
     dir: &Path,
     ordinal: usize,
@@ -1099,9 +1144,9 @@ fn write_step_artifacts(
     stderr: &[u8],
 ) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let prefix = format!("{:03}-{}.attempt{}", ordinal + 1, slug(step), attempt);
-    std::fs::write(dir.join(format!("{prefix}.stdout")), stdout)?;
-    std::fs::write(dir.join(format!("{prefix}.stderr")), stderr)?;
+    let (stdout_path, stderr_path) = artifact_paths(dir, ordinal, attempt, step);
+    std::fs::write(stdout_path, stdout)?;
+    std::fs::write(stderr_path, stderr)?;
     Ok(())
 }
 
