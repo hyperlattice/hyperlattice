@@ -170,9 +170,27 @@ pub fn export_history(data: &Path, output: &Path, force: bool) -> Result<usize, 
     Ok(count)
 }
 
+fn for_each_imported_entry(
+    reader: impl BufRead,
+    mut visit: impl FnMut(ClipboardEntry),
+) -> Result<usize, String> {
+    let mut imported = 0usize;
+    for line in reader.lines() {
+        let line = line.map_err(|error| error.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<ClipboardEntry>(&line) {
+            imported += 1;
+            visit(entry);
+        }
+    }
+    Ok(imported)
+}
+
 fn merge_imported_entries(
     data: &Path,
-    imported: impl IntoIterator<Item = ClipboardEntry>,
+    reader: impl BufRead,
     replace: bool,
 ) -> Result<(usize, usize), String> {
     let existing = load_history(&history_path(data));
@@ -181,15 +199,13 @@ fn merge_imported_entries(
         by_id.insert(entry.id.clone(), entry);
     }
     let before = by_id.len();
-    let mut total_before = 0usize;
-    for entry in imported {
-        total_before += 1;
+    let total_before = for_each_imported_entry(reader, |entry| {
         if replace {
             by_id.insert(entry.id.clone(), entry);
         } else {
             by_id.entry(entry.id.clone()).or_insert(entry);
         }
-    }
+    })?;
     let mut entries: Vec<_> = by_id.into_values().collect();
     entries.sort_by_key(|entry| entry.created_at);
     while entries.len() > HISTORY_LIMIT
@@ -202,25 +218,16 @@ fn merge_imported_entries(
     Ok((added, total_before.saturating_sub(added)))
 }
 
-fn parse_import_lines(reader: impl BufRead) -> impl Iterator<Item = ClipboardEntry> {
-    reader
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
-}
-
 pub fn import_counts_reader(data: &Path, reader: impl BufRead) -> Result<(usize, usize), String> {
     let existing = load_history(&history_path(data));
     let existing_ids: std::collections::BTreeSet<_> =
         existing.iter().map(|entry| entry.id.as_str()).collect();
-    let mut imported = 0usize;
     let mut added = 0usize;
-    for entry in parse_import_lines(reader) {
-        imported += 1;
+    let imported = for_each_imported_entry(reader, |entry| {
         if !existing_ids.contains(entry.id.as_str()) {
             added += 1;
         }
-    }
+    })?;
     Ok((added, imported.saturating_sub(added)))
 }
 
@@ -237,7 +244,7 @@ pub fn import_history_reader(
     reader: impl BufRead,
     replace: bool,
 ) -> Result<(usize, usize), String> {
-    merge_imported_entries(data, parse_import_lines(reader), replace)
+    merge_imported_entries(data, reader, replace)
 }
 
 pub fn import_history(data: &Path, input: &Path, replace: bool) -> Result<(usize, usize), String> {
@@ -462,17 +469,19 @@ pub fn send_history_ssh(
     )?;
     command.stdin(Stdio::piped());
     let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let count = {
+    let write_result = {
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "could not open ssh input".to_owned())?;
-        export_history_writer(data, &mut stdin)?
+        export_history_writer(data, &mut stdin)
     };
     let output = child
         .wait_with_output()
         .map_err(|error| error.to_string())?;
     if output.status.success() {
+        let count =
+            write_result.map_err(|error| format!("could not stream clipboard history: {error}"))?;
         Ok(count)
     } else {
         Err(format!(
@@ -558,6 +567,54 @@ pub fn copy_text(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailingLineReader {
+        first: Option<&'static [u8]>,
+    }
+
+    impl std::io::Read for FailingLineReader {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(first) = self.first {
+                let count = first.len().min(output.len());
+                output[..count].copy_from_slice(&first[..count]);
+                if count == first.len() {
+                    self.first = None;
+                }
+                Ok(count)
+            } else {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+    }
+
+    impl BufRead for FailingLineReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if let Some(first) = self.first {
+                Ok(first)
+            } else {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+
+        fn consume(&mut self, amount: usize) {
+            if amount > 0 {
+                self.first = None;
+            }
+        }
+    }
+
+    #[test]
+    fn import_readers_propagate_input_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = FailingLineReader {
+            first: Some(b"{\"id\":\"a\",\"created_at\":\"2026-01-01T00:00:00Z\",\"text\":\"a\"}\n"),
+        };
+        assert!(
+            import_counts_reader(dir.path(), reader)
+                .unwrap_err()
+                .contains("read failed")
+        );
+    }
 
     #[test]
     fn history_deduplicates_bounds_and_survives_a_reload() {
