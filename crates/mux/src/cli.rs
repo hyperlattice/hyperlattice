@@ -1086,6 +1086,7 @@ mod tests {
                     interactive: false,
                     env: Vec::new(),
                     label: Some("shell".into()),
+                    scrollback: None,
                 },
             })
             .await
