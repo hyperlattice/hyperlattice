@@ -40,6 +40,7 @@ pub struct StepDefaults {
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
     pub retry_backoff: Option<bool>,
+    pub retry_jitter: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -60,6 +61,7 @@ pub struct Step {
     pub retries: Option<u32>,
     pub retry_delay: Option<u64>,
     pub retry_backoff: Option<bool>,
+    pub retry_jitter: Option<bool>,
     #[serde(default)]
     pub parallel: bool,
     pub env: Option<std::collections::BTreeMap<String, String>>,
@@ -624,6 +626,7 @@ fn merged<'a>(step: &'a Step, defaults: &'a StepDefaults) -> MergedStep<'a> {
         retries: step.retries.or(defaults.retries),
         retry_delay: step.retry_delay.or(defaults.retry_delay),
         retry_backoff: step.retry_backoff.or(defaults.retry_backoff),
+        retry_jitter: step.retry_jitter.or(defaults.retry_jitter),
     }
 }
 
@@ -637,6 +640,7 @@ struct MergedStep<'a> {
     retries: Option<u32>,
     retry_delay: Option<u64>,
     retry_backoff: Option<bool>,
+    retry_jitter: Option<bool>,
 }
 
 fn step_cwd(step: &Step, merged: &MergedStep, base: &Path) -> Result<PathBuf> {
@@ -1080,17 +1084,30 @@ fn retry_delay_for(base: u64, backoff: bool, attempt: u32) -> u64 {
     base.saturating_mul(1u64 << shift).min(300)
 }
 
+fn jitter_retry_delay(delay: u64, seed: u64) -> u64 {
+    if delay <= 1 {
+        return delay;
+    }
+    let minimum = delay.div_ceil(2);
+    let range = delay - minimum + 1;
+    minimum + seed % range
+}
+
 async fn execute_step(context: StepExecution<'_>, step: &Step, ordinal: usize) -> StepResult {
     let defaults = context.defaults;
     let merged = merged(step, defaults);
     let retries = merged.retries.unwrap_or(0).min(10);
     let retry_delay = merged.retry_delay.unwrap_or(0).min(300);
     let retry_backoff = merged.retry_backoff.unwrap_or(false);
+    let retry_jitter = merged.retry_jitter.unwrap_or(false);
     let mut result = execute_step_once(context, step, ordinal, 1).await;
     let mut attempts = 1;
     while result.status == StepStatus::Failed && attempts <= retries {
         attempts += 1;
-        let delay = retry_delay_for(retry_delay, retry_backoff, attempts);
+        let mut delay = retry_delay_for(retry_delay, retry_backoff, attempts);
+        if retry_jitter {
+            delay = jitter_retry_delay(delay, random_seed());
+        }
         if delay > 0 {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
@@ -1732,6 +1749,7 @@ when = "failure"
 name = "backoff"
 [defaults]
 retry_backoff = true
+retry_jitter = true
 [[step]]
 name = "flaky"
 command = "test -f ready"
@@ -1742,10 +1760,17 @@ retry_delay = 5
         .unwrap();
         validate(&automation).unwrap();
         assert_eq!(automation.defaults.retry_backoff, Some(true));
+        assert_eq!(automation.defaults.retry_jitter, Some(true));
         assert_eq!(retry_delay_for(5, false, 4), 5);
         assert_eq!(retry_delay_for(5, true, 2), 5);
         assert_eq!(retry_delay_for(5, true, 3), 10);
         assert_eq!(retry_delay_for(5, true, 4), 20);
         assert_eq!(retry_delay_for(200, true, 3), 300);
+        assert_eq!(jitter_retry_delay(0, u64::MAX), 0);
+        assert_eq!(jitter_retry_delay(1, u64::MAX), 1);
+        for seed in [0, 1, u64::MAX / 2, u64::MAX] {
+            let jittered = jitter_retry_delay(10, seed);
+            assert!((5..=10).contains(&jittered), "{jittered}");
+        }
     }
 }
