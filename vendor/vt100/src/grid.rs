@@ -80,12 +80,23 @@ impl Grid {
         for row in &mut self.rows {
             row.resize(size.cols, crate::Cell::new());
         }
+        let mut removed_rows = 0_u16;
         while self.rows.len() > usize::from(size.rows) {
             let Some(archived) = self.rows.pop_front() else {
                 break;
             };
+            removed_rows += 1;
             if self.scrollback_len > 0 {
                 self.push_compressed_scrollback(archived);
+            }
+        }
+        if removed_rows > 0 {
+            self.pos.row = self.pos.row.saturating_sub(removed_rows);
+            self.saved_pos.row = self.saved_pos.row.saturating_sub(removed_rows);
+            if self.scrollback_offset > 0 {
+                self.scrollback_offset = self
+                    .scrollback_row_count
+                    .min(self.scrollback_offset + usize::from(removed_rows));
             }
         }
         self.rows.resize(usize::from(size.rows), self.new_row());

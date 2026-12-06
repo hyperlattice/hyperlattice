@@ -550,6 +550,16 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_rows_keeps_the_cursor_on_the_same_content() {
+        let mut parser = vt100::Parser::new(3, 8, 10);
+        parser.process(b"one[2;1Htwo");
+        parser.screen_mut().set_size(2, 8);
+        parser.process(b"x");
+        let text = capture_text(parser.screen(), false, false);
+        assert!(text.contains("twox"), "{text:?}");
+    }
+
+    #[test]
     fn capture_preserves_scrollback() {
         let mut parser = vt100::Parser::new(3, 8, 10);
         parser.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
