@@ -369,8 +369,14 @@ impl Row {
         if len == 0 {
             row.storage = RowStorage::Fresh(cols);
         } else {
+            let RowStorage::Plain(mut bytes) =
+                std::mem::replace(&mut row.storage, RowStorage::Fresh(cols))
+            else {
+                unreachable!()
+            };
+            bytes.truncate(len);
             row.storage = RowStorage::TrimmedPlain {
-                bytes: bytes[..len].to_vec().into_boxed_slice(),
+                bytes: bytes.into_boxed_slice(),
                 cols,
             };
         }
