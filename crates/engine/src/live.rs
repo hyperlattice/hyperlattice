@@ -176,6 +176,7 @@ struct Live {
     history_generation: HashMap<SessionId, u64>,
     cleared_native: HashSet<String>,
     titles: HashMap<String, String>,
+    removed_accounts: HashMap<AccountId, AccountRef>,
     renamed: HashSet<SessionId>,
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
@@ -507,6 +508,7 @@ async fn run(
         history_generation: HashMap::new(),
         cleared_native: load_cleared_native(&options.data),
         titles: load_session_titles(&options.data),
+        removed_accounts: HashMap::new(),
         renamed: HashSet::new(),
         steered: HashSet::new(),
         reverting: HashMap::new(),
@@ -639,6 +641,11 @@ impl Live {
             provider: record.provider,
             slug: record.slug.clone(),
         })
+    }
+
+    fn title_account_ref(&self, account: AccountId) -> Option<AccountRef> {
+        self.account_ref(account)
+            .or_else(|| self.removed_accounts.get(&account).cloned())
     }
 
     fn stores(&self, account: Option<AccountId>) -> Stores {
@@ -809,7 +816,7 @@ impl Live {
             .get(&session)
             .and_then(|entry| entry.native.clone().map(|native| (native, entry.account)));
         if let Some((native, account)) = binding {
-            if let Some(account) = self.account_ref(account) {
+            if let Some(account) = self.title_account_ref(account) {
                 self.remember_title(title_key(&account.slug, &native), title.clone());
             } else {
                 self.renamed.insert(session);
@@ -1507,7 +1514,7 @@ impl Live {
                 "This chat does not expose a native checkpoint for that turn yet.",
             );
         };
-        if self.account_ref(account).is_some_and(|account| {
+        if self.title_account_ref(account).is_some_and(|account| {
             self.titles
                 .contains_key(&title_key(&account.slug, &native_id))
         }) {
@@ -2346,6 +2353,10 @@ impl Live {
                     && !self
                         .sessions
                         .contains_key(&history::session_id(&target_ref.slug, &item.native_id))
+                    && !self.sessions.values().any(|entry| {
+                        entry.account == target_ref.id
+                            && entry.native.as_deref() == Some(item.native_id.as_str())
+                    })
             })
             .max_by_key(|(_, item)| item.updated_at)
             .map(|(index, _)| index);
@@ -2469,7 +2480,15 @@ impl Live {
             self.close_agent(session);
         }
         match self.profiles.remove(account) {
-            Ok(Some(_)) => {
+            Ok(Some(record)) => {
+                self.removed_accounts.insert(
+                    account,
+                    AccountRef {
+                        id: record.id,
+                        provider: record.provider,
+                        slug: record.slug,
+                    },
+                );
                 if self.signing_in == Some(account) {
                     self.signing_in = None;
                 }
@@ -2677,8 +2696,17 @@ impl Live {
                         self.rescan(account, None);
                     }
                     Err(error) => {
-                        if rollback_on_err && self.profiles.remove(account).ok().flatten().is_some()
+                        if rollback_on_err
+                            && let Some(record) = self.profiles.remove(account).ok().flatten()
                         {
+                            self.removed_accounts.insert(
+                                account,
+                                AccountRef {
+                                    id: record.id,
+                                    provider: record.provider,
+                                    slug: record.slug,
+                                },
+                            );
                             self.usage.remove(&account);
                             self.capabilities.remove(&account);
                             self.emit(EngineEvent::AccountRemoved(account));
@@ -3168,6 +3196,7 @@ mod tests {
             history_generation: HashMap::new(),
             cleared_native: HashSet::new(),
             titles: HashMap::new(),
+            removed_accounts: HashMap::new(),
             renamed: HashSet::new(),
             steered: HashSet::new(),
             reverting: HashMap::new(),
@@ -3681,6 +3710,107 @@ mod tests {
         assert_eq!(
             live.titles.get(&title_key(&slug, "cli-thread")),
             Some(&"Release investigation".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_drafts_do_not_rename_existing_random_id_chats() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let account = AccountSlot::CodexMain.id();
+        let slug = live.profiles.get(account).unwrap().slug.clone();
+        let cwd = PathBuf::from("/code/api");
+        let existing = SessionId::random();
+        for (id, title, native) in [
+            (existing, "Existing chat", Some("cli-thread".to_owned())),
+            (SessionId::random(), "Draft rename", None),
+        ] {
+            live.sessions.insert(
+                id,
+                Entry {
+                    meta: SessionMeta {
+                        id,
+                        account,
+                        project: ProjectId::random(),
+                        title: title.into(),
+                        cwd: cwd.clone(),
+                        branch: None,
+                        updated_at: Utc::now(),
+                        archived: false,
+                        worktree: false,
+                        parent: None,
+                    },
+                    account,
+                    native,
+                    source: None,
+                    fork: None,
+                    history_cutoff: None,
+                },
+            );
+        }
+        let draft = live
+            .sessions
+            .iter()
+            .find_map(|(id, entry)| (entry.native.is_none()).then_some(*id))
+            .unwrap();
+        live.renamed.insert(draft);
+        let found = Found {
+            account: AccountRef {
+                id: account,
+                provider: ProviderId::Codex,
+                slug: slug.clone(),
+            },
+            native_id: "cli-thread".into(),
+            title: "provider title".into(),
+            cwd,
+            updated_at: Utc::now(),
+            source: Source::Codex(PathBuf::from("/missing-rollout.jsonl")),
+        };
+
+        live.resolve(&mut vec![found], draft, Utc::now());
+
+        assert!(live.sessions.contains_key(&draft));
+        assert_eq!(live.sessions[&existing].meta.title, "Existing chat");
+        assert!(!live.titles.contains_key(&title_key(&slug, "cli-thread")));
+    }
+
+    #[test]
+    fn retained_chat_renames_are_saved_after_account_removal() {
+        let (_data, mut live, _events, _notices) = test_live(pending_connector());
+        let record = live
+            .profiles
+            .add(ProviderId::Codex, "Alt".into(), None)
+            .unwrap();
+        let session = SessionId::random();
+        live.sessions.insert(
+            session,
+            Entry {
+                meta: SessionMeta {
+                    id: session,
+                    account: record.id,
+                    project: ProjectId::random(),
+                    title: "Before removal".into(),
+                    cwd: PathBuf::from("/code/api"),
+                    branch: None,
+                    updated_at: Utc::now(),
+                    archived: false,
+                    worktree: false,
+                    parent: None,
+                },
+                account: record.id,
+                native: Some("retained-native".into()),
+                source: None,
+                fork: None,
+                history_cutoff: None,
+            },
+        );
+        live.remove_account(record.id);
+        assert!(live.profiles.get(record.id).is_none());
+
+        live.rename_session(session, "After removal".into());
+
+        assert_eq!(
+            live.titles.get(&title_key(&record.slug, "retained-native")),
+            Some(&"After removal".to_owned())
         );
     }
 
