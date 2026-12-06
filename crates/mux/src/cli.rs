@@ -269,6 +269,12 @@ pub enum WindowCommand {
         #[arg(long)]
         json: bool,
     },
+    Rename {
+        target: String,
+        label: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
     Close {
         target: String,
         #[arg(long, short)]
@@ -835,6 +841,19 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
                 println!("active: {}", window.active);
                 println!("panes: {}", window.panes.len());
             }
+        }
+        WindowCommand::Rename {
+            target,
+            label,
+            session,
+        } => {
+            client
+                .request(Request::RenameWindow {
+                    target,
+                    session,
+                    label,
+                })
+                .await?;
         }
         WindowCommand::Close { target, session } => {
             client
