@@ -4,7 +4,7 @@ use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
-use crate::wire::{Request, Response, SpawnRequest};
+use crate::wire::{Request, Response, ServerMetrics, SpawnRequest};
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Result, bail, eyre};
@@ -316,6 +316,8 @@ pub enum ServerCommand {
     Metrics {
         #[arg(long)]
         json: bool,
+        #[arg(long, conflicts_with = "json")]
+        prometheus: bool,
     },
     Stop,
 }
@@ -963,13 +965,15 @@ async fn server_command(
                 _ => println!("mux server is not running"),
             }
         }
-        ServerCommand::Metrics { json } => {
+        ServerCommand::Metrics { json, prometheus } => {
             let Response::ServerMetrics(metrics) = client.request(Request::ServerMetrics).await?
             else {
                 bail!("unexpected mux metrics response");
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&metrics)?);
+            } else if prometheus {
+                print!("{}", prometheus_metrics(&metrics));
             } else {
                 println!("connections_active: {}", metrics.connections_active);
                 println!("connections_total: {}", metrics.connections_total);
@@ -997,4 +1001,88 @@ async fn server_command(
         }
     }
     Ok(())
+}
+
+fn prometheus_metrics(metrics: &ServerMetrics) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let mut metric = |name: &str, kind: &str, value: u64| {
+        let _ = writeln!(out, "# TYPE hyperlattice_mux_{name} {kind}");
+        let _ = writeln!(out, "hyperlattice_mux_{name} {value}");
+    };
+    metric("connections_active", "gauge", metrics.connections_active);
+    metric("connections_total", "counter", metrics.connections_total);
+    metric("requests_total", "counter", metrics.requests_total);
+    metric(
+        "request_errors_total",
+        "counter",
+        metrics.request_errors_total,
+    );
+    metric(
+        "frames_received_total",
+        "counter",
+        metrics.frames_received_total,
+    );
+    metric(
+        "frame_payload_bytes_received_total",
+        "counter",
+        metrics.frame_payload_bytes_received_total,
+    );
+    metric("frames_sent_total", "counter", metrics.frames_sent_total);
+    metric(
+        "frame_payload_bytes_sent_total",
+        "counter",
+        metrics.frame_payload_bytes_sent_total,
+    );
+    metric("input_frames_total", "counter", metrics.input_frames_total);
+    metric("input_bytes_total", "counter", metrics.input_bytes_total);
+    metric("output_bytes_total", "counter", metrics.output_bytes_total);
+    metric("events_total", "counter", metrics.events_total);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prometheus_metrics;
+    use crate::wire::ServerMetrics;
+
+    #[test]
+    fn prometheus_output_uses_standard_types_and_names() {
+        let metrics = ServerMetrics {
+            connections_active: 2,
+            connections_total: 7,
+            requests_total: 11,
+            request_errors_total: 1,
+            frames_received_total: 13,
+            frame_payload_bytes_received_total: 140,
+            frames_sent_total: 17,
+            frame_payload_bytes_sent_total: 190,
+            input_frames_total: 3,
+            input_bytes_total: 5,
+            output_bytes_total: 23,
+            events_total: 29,
+        };
+        let text = prometheus_metrics(&metrics);
+        assert!(text.contains(
+            "# TYPE hyperlattice_mux_connections_active gauge
+"
+        ));
+        assert!(text.contains(
+            "hyperlattice_mux_connections_active 2
+"
+        ));
+        assert!(text.contains(
+            "# TYPE hyperlattice_mux_requests_total counter
+"
+        ));
+        assert!(text.contains(
+            "hyperlattice_mux_output_bytes_total 23
+"
+        ));
+        assert!(text.ends_with(
+            "hyperlattice_mux_events_total 29
+"
+        ));
+    }
 }
