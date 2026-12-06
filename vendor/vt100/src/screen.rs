@@ -1,13 +1,14 @@
 use crate::term::BufWrite as _;
 use unicode_width::UnicodeWidthChar as _;
 
-const MODE_APPLICATION_KEYPAD: u8 = 0b0000_0001;
-const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
-const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
-const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
-const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
-const MODE_NO_AUTOWRAP: u8 = 0b0100_0000;
-const MODE_INSERT: u8 = 0b1000_0000;
+const MODE_APPLICATION_KEYPAD: u16 = 0b0000_0001;
+const MODE_APPLICATION_CURSOR: u16 = 0b0000_0010;
+const MODE_HIDE_CURSOR: u16 = 0b0000_0100;
+const MODE_ALTERNATE_SCREEN: u16 = 0b0000_1000;
+const MODE_BRACKETED_PASTE: u16 = 0b0001_0000;
+const MODE_NO_AUTOWRAP: u16 = 0b0100_0000;
+const MODE_INSERT: u16 = 0b1000_0000;
+const MODE_NEWLINE: u16 = 0b1_0000_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -61,7 +62,7 @@ pub struct Screen {
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
 
-    modes: u8,
+    modes: u16,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
 }
@@ -660,6 +661,12 @@ impl Screen {
         self.mode(MODE_INSERT)
     }
 
+    /// Returns whether line-feed controls also return the cursor to column zero.
+    #[must_use]
+    pub fn newline_mode(&self) -> bool {
+        self.mode(MODE_NEWLINE)
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -755,15 +762,15 @@ impl Screen {
         self.attrs = self.saved_attrs;
     }
 
-    fn set_mode(&mut self, mode: u8) {
+    fn set_mode(&mut self, mode: u16) {
         self.modes |= mode;
     }
 
-    fn clear_mode(&mut self, mode: u8) {
+    fn clear_mode(&mut self, mode: u16) {
         self.modes &= !mode;
     }
 
-    fn mode(&self, mode: u8) -> bool {
+    fn mode(&self, mode: u16) -> bool {
         self.modes & mode != 0
     }
 
@@ -1188,6 +1195,9 @@ impl Screen {
 
     pub(crate) fn lf(&mut self) {
         self.grid_mut().row_inc_scroll(1);
+        if self.newline_mode() {
+            self.grid_mut().col_set(0);
+        }
     }
 
     pub(crate) fn vt(&mut self) {
@@ -1379,6 +1389,7 @@ impl Screen {
         for param in params {
             match param {
                 [4] => self.set_mode(MODE_INSERT),
+                [20] => self.set_mode(MODE_NEWLINE),
                 _ => unhandled(self),
             }
         }
@@ -1393,6 +1404,7 @@ impl Screen {
         for param in params {
             match param {
                 [4] => self.clear_mode(MODE_INSERT),
+                [20] => self.clear_mode(MODE_NEWLINE),
                 _ => unhandled(self),
             }
         }
