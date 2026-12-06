@@ -247,14 +247,18 @@ pub fn send_text_ssh(
     )?;
     command.stdin(Stdio::piped());
     let mut child = command.spawn().map_err(|error| error.to_string())?;
-    child
+    let mut stdin = child
         .stdin
-        .as_mut()
-        .ok_or_else(|| "could not open ssh input".to_owned())?
-        .write_all(text.as_bytes())
-        .map_err(|error| error.to_string())?;
+        .take()
+        .ok_or_else(|| "could not open ssh input".to_owned())?;
+    let bytes = text.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
     let output = child
         .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    writer
+        .join()
+        .map_err(|_| "clipboard input writer panicked".to_owned())?
         .map_err(|error| error.to_string())?;
     if output.status.success() {
         Ok(())
@@ -271,8 +275,12 @@ pub fn receive_text_ssh(
     port: Option<u16>,
     identity: Option<&Path>,
 ) -> Result<String, String> {
-    let mut command =
-        ssh_clipboard_command(destination, port, identity, "hyperlattice clipboard paste")?;
+    let mut command = ssh_clipboard_command(
+        destination,
+        port,
+        identity,
+        &remote_hyperlattice_command("clipboard paste"),
+    )?;
     let output = command.output().map_err(|error| error.to_string())?;
     if output.status.success() {
         let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;

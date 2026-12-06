@@ -362,4 +362,9 @@ esac
     assert!(ssh_log.contains("-p 2222"), "{ssh_log}");
     assert!(ssh_log.contains("clipboard copy --no-system"), "{ssh_log}");
     assert!(ssh_log.contains("clipboard paste"), "{ssh_log}");
+    assert_eq!(
+        ssh_log.matches(".local/bin/hyperlattice").count(),
+        4,
+        "{ssh_log}"
+    );
 }
