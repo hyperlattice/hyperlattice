@@ -498,7 +498,12 @@ enum RemoteCommand {
     #[command(about = "Start another copy of a detached remote job")]
     JobRerun { name: String, job: String },
     #[command(about = "Stop a detached remote job")]
-    JobStop { name: String, job: String },
+    JobStop {
+        name: String,
+        job: String,
+        #[arg(long, help = "Send SIGKILL instead of requesting graceful termination")]
+        force: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -1090,9 +1095,9 @@ async fn run_cli(args: Args) -> Result<()> {
                     }
                     std::process::exit(code);
                 }
-                RemoteCommand::JobStop { name, job } => {
+                RemoteCommand::JobStop { name, job, force } => {
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::job_stop(&item, &job)?;
+                    let code = remote::job_stop(&item, &job, force)?;
                     std::process::exit(code);
                 }
             }

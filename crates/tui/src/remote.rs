@@ -819,12 +819,13 @@ pub fn job_rerun(remote: &Remote, job: &str) -> Result<(i32, String)> {
     Ok((output.status.code().unwrap_or(1), new_job))
 }
 
-pub fn job_stop(remote: &Remote, job: &str) -> Result<i32> {
+pub fn job_stop(remote: &Remote, job: &str, force: bool) -> Result<i32> {
     validate_job_id(job)?;
     let pid = job_remote_path(remote, job, "pid");
+    let signal = if force { "KILL" } else { "TERM" };
     let mut command = ssh_command(remote);
     command.arg(format!(
-        "test -f {pid} || exit 1\njob_pid=$(cat {pid})\nkill -TERM -\"$job_pid\" 2>/dev/null || kill -TERM \"$job_pid\" 2>/dev/null"
+        "test -f {pid} || exit 1\njob_pid=$(cat {pid})\nkill -{signal} -\"$job_pid\" 2>/dev/null || kill -{signal} \"$job_pid\" 2>/dev/null"
     ));
     run_status(&mut command, "ssh")
 }

@@ -1229,6 +1229,10 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
             .contains("Started remote job")
     );
     assert_eq!(run(&["job-stop", "builder", &job]).status.code(), Some(0));
+    assert_eq!(
+        run(&["job-stop", "builder", &job, "--force"]).status.code(),
+        Some(0)
+    );
 
     let ssh_log = std::fs::read_to_string(&log).unwrap();
     assert!(ssh_log.contains("nohup setsid sh"), "{ssh_log}");
@@ -1242,6 +1246,7 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
     assert!(ssh_log.contains("tail -n 12 -f"), "{ssh_log}");
     assert!(ssh_log.contains("kill -0"), "{ssh_log}");
     assert!(ssh_log.contains("kill -TERM -"), "{ssh_log}");
+    assert!(ssh_log.contains("kill -KILL -"), "{ssh_log}");
     assert!(ssh_log.contains("test 7 -gt 0"), "{ssh_log}");
     assert!(ssh_log.contains("exit 124"), "{ssh_log}");
     assert!(ssh_log.contains("code=$?"), "{ssh_log}");
