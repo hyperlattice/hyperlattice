@@ -218,11 +218,17 @@ pub struct DoctorReport {
     pub connect: bool,
     pub workspace: bool,
     pub remote_rsync: bool,
+    pub remote_hyperlattice: bool,
 }
 
 impl DoctorReport {
     pub fn healthy(&self) -> bool {
-        self.local_ssh && self.local_rsync && self.connect && self.workspace && self.remote_rsync
+        self.local_ssh
+            && self.local_rsync
+            && self.connect
+            && self.workspace
+            && self.remote_rsync
+            && self.remote_hyperlattice
     }
 }
 
@@ -267,12 +273,23 @@ pub fn doctor(remote: &Remote) -> Result<DoctorReport> {
     } else {
         false
     };
+    let remote_hyperlattice = if connect {
+        let binary = remote_path("~/.local/bin/hyperlattice");
+        let mut command = ssh_command(remote);
+        command.arg(format!(
+            "test -x {binary} || command -v hyperlattice >/dev/null 2>&1"
+        ));
+        quiet_status(&mut command, "ssh")? == 0
+    } else {
+        false
+    };
     Ok(DoctorReport {
         local_ssh,
         local_rsync,
         connect,
         workspace,
         remote_rsync,
+        remote_hyperlattice,
     })
 }
 

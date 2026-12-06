@@ -214,6 +214,7 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     assert_eq!(report["connect"], true);
     assert_eq!(report["workspace"], true);
     assert_eq!(report["remote_rsync"], true);
+    assert_eq!(report["remote_hyperlattice"], true);
 
     let access_log = std::fs::read_to_string(&log).unwrap();
     assert!(
