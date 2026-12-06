@@ -205,3 +205,63 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn break_pane_moves_it_to_a_full_size_window() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let Response::CreatedPane(split) = client
+        .request(Request::CreatePane {
+            session: Some(session.clone()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 25,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = split.pane_ids[0].to_string();
+    client
+        .request(Request::BreakPane {
+            pane: Some(pane.clone()),
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap();
+    let Response::Pane(info) = client
+        .request(Request::InspectPane {
+            target: pane,
+            session: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(info.cols, hl_mux::model::DEFAULT_COLS);
+    let Response::Session(inspection) = client
+        .request(Request::InspectSession { target: session })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(inspection.windows.len(), 2);
+}

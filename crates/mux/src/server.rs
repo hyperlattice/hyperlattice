@@ -542,6 +542,10 @@ async fn handle_request(
             trim,
             unwrap,
         } => capture(&state, pane, session, window, format, trim, unwrap).map(Response::Capture),
+        Request::BreakPane { pane, session } => {
+            break_pane(&state, pane, session)?;
+            Ok(Response::Done)
+        }
         Request::ResizePane {
             pane,
             session,
@@ -1001,6 +1005,61 @@ fn resolve_pane(
         1 => Ok(matches[0].clone()),
         _ => Err(eyre!("pane target is ambiguous: {target}")),
     }
+}
+
+fn break_pane(
+    state: &Arc<ServerState>,
+    pane_target: Option<String>,
+    session_target: Option<String>,
+) -> Result<()> {
+    let pane = resolve_pane(state, pane_target.as_deref(), session_target.as_deref())?;
+    let (source_window, new_window) = {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&pane.session)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let source_index = session
+            .windows
+            .iter()
+            .position(|window| window.layout.contains(&pane.id))
+            .ok_or_else(|| eyre!("pane is not present in a window layout"))?;
+        if matches!(&session.windows[source_index].layout, Layout::Pane(id) if id == &pane.id) {
+            bail!("pane is already alone in its window");
+        }
+        let source = &mut session.windows[source_index];
+        let source_window = source.id.clone();
+        source.layout.remove(&pane.id);
+        if source.focused == pane.id
+            && let Some(focused) = source.layout.first_pane()
+        {
+            source.focused = focused;
+        }
+        if source.zoomed.as_ref() == Some(&pane.id) {
+            source.zoomed = None;
+        }
+        let new_window = WindowId::new();
+        session.windows.push(Window {
+            id: new_window.clone(),
+            label: None,
+            layout: Layout::Pane(pane.id.clone()),
+            focused: pane.id.clone(),
+            zoomed: None,
+        });
+        session.active_window = session.windows.len() - 1;
+        session.revision += 1;
+        (source_window, new_window)
+    };
+    resize_window_panes(state, &pane.session, &source_window);
+    resize_window_panes(state, &pane.session, &new_window);
+    state.event_for(
+        "pane_broken",
+        Some(&pane.session),
+        Some(&new_window),
+        Some(&pane.id),
+        serde_json::json!({"source_window": source_window}),
+    );
+    Ok(())
 }
 
 fn inspect_session(state: &Arc<ServerState>, target: &str) -> Result<SessionInspection> {

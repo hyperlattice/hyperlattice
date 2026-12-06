@@ -68,6 +68,12 @@ pub enum MuxCommand {
         #[arg(long, short)]
         window: Option<String>,
     },
+    #[command(about = "Move a pane into its own window")]
+    BreakPane {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
     #[command(about = "Send key presses to a multiplexor pane")]
     SendKey {
         keys: Vec<String>,
@@ -455,6 +461,14 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                 }
             };
             input(&client, block, session, &bytes).await?;
+        }
+        MuxCommand::BreakPane { target, session } => {
+            client
+                .request(Request::BreakPane {
+                    pane: target,
+                    session,
+                })
+                .await?;
         }
         MuxCommand::SendKey {
             keys,
