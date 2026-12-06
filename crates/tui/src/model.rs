@@ -1,13 +1,14 @@
 use crate::prefs::Prefs;
 use crate::transcript::Transcript;
 use chrono::{DateTime, Utc};
+use hashbrown::{HashMap, HashSet};
 use hl_core::{
     Account, AccountId, AgentEvent, Capabilities, EngineEvent, McpServerStatus, Project, ProjectId,
     PromptCommand, SessionConfig, SessionGoal, SessionId, SessionMeta, SessionStatus, TokenSpend,
     TokenUsage, UsageState,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 const MAX_TAG_LEN: usize = 24;
@@ -66,12 +67,72 @@ pub enum Attention {
     Unread,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StatusMap {
+    values: HashMap<SessionId, SessionStatus>,
+    waiting_or_failed: HashSet<SessionId>,
+}
+
+impl StatusMap {
+    fn indexed(status: SessionStatus) -> bool {
+        matches!(
+            status,
+            SessionStatus::WaitingPermission | SessionStatus::Failed
+        )
+    }
+
+    pub fn insert(&mut self, session: SessionId, status: SessionStatus) -> Option<SessionStatus> {
+        if Self::indexed(status) {
+            self.waiting_or_failed.insert(session);
+        } else {
+            self.waiting_or_failed.remove(&session);
+        }
+        self.values.insert(session, status)
+    }
+
+    pub fn get(&self, session: &SessionId) -> Option<&SessionStatus> {
+        self.values.get(session)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &SessionStatus> {
+        self.values.values()
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&SessionId, &mut SessionStatus) -> bool) {
+        self.values.retain(|session, status| keep(session, status));
+        self.waiting_or_failed = self
+            .values
+            .iter()
+            .filter_map(|(session, status)| Self::indexed(*status).then_some(*session))
+            .collect();
+    }
+
+    pub fn set_all(&mut self, status: SessionStatus) {
+        for value in self.values.values_mut() {
+            *value = status;
+        }
+        self.waiting_or_failed = if Self::indexed(status) {
+            self.values.keys().copied().collect()
+        } else {
+            HashSet::new()
+        };
+    }
+
+    fn attentional(&self) -> impl Iterator<Item = &SessionId> {
+        self.waiting_or_failed.iter()
+    }
+
+    fn is_attentional(&self, session: &SessionId) -> bool {
+        self.waiting_or_failed.contains(session)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub accounts: Vec<Account>,
     pub(crate) projects: Vec<Project>,
     pub(crate) sessions: Vec<SessionMeta>,
-    pub status: HashMap<SessionId, SessionStatus>,
+    pub status: StatusMap,
     pub unread: HashSet<SessionId>,
     pub attention_pending: HashSet<SessionId>,
     pub acknowledged_failures: HashSet<SessionId>,
@@ -145,7 +206,7 @@ impl Model {
             accounts: Vec::new(),
             projects: Vec::new(),
             sessions: Vec::new(),
-            status: HashMap::new(),
+            status: StatusMap::default(),
             unread: HashSet::new(),
             attention_pending: HashSet::new(),
             acknowledged_failures: HashSet::new(),
@@ -631,26 +692,31 @@ impl Model {
     }
 
     pub fn attention_count(&self) -> usize {
-        let mut candidates = HashSet::new();
-        candidates.extend(self.attention_pending.iter().copied());
-        candidates.extend(self.unread.iter().copied());
-        candidates.extend(self.status.iter().filter_map(|(&session, status)| {
-            matches!(
-                status,
-                SessionStatus::WaitingPermission | SessionStatus::Failed
-            )
-            .then_some(session)
-        }));
-        candidates
-            .into_iter()
-            .filter(|&session| {
-                self.session(session).is_some_and(|meta| {
-                    !meta.archived
-                        && Some(session) != self.active
-                        && self.attention(session).is_some()
-                })
+        let counts = |session| {
+            self.session(session).is_some_and(|meta| {
+                !meta.archived && Some(session) != self.active && self.attention(session).is_some()
             })
-            .count()
+        };
+        let mut count = self
+            .status
+            .attentional()
+            .filter(|&&session| counts(session))
+            .count();
+        count += self
+            .unread
+            .iter()
+            .filter(|session| !self.status.is_attentional(session))
+            .filter(|&&session| counts(session))
+            .count();
+        count += self
+            .attention_pending
+            .iter()
+            .filter(|session| {
+                !self.unread.contains(*session) && !self.status.is_attentional(session)
+            })
+            .filter(|&&session| counts(session))
+            .count();
+        count
     }
 
     pub fn attention_inbox(&self) -> Vec<(Attention, &SessionMeta)> {
@@ -1143,6 +1209,32 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, crate::transcript::Item::User(text) if text == "fresh"))
         );
+    }
+
+    #[test]
+    fn attention_count_deduplicates_overlapping_states() {
+        let proj = project(1, "app");
+        let waiting = session(2, proj.id, 5, false);
+        let unread = session(3, proj.id, 4, false);
+        let mut model = Model::new(Utc::now());
+        model.apply(EngineEvent::Snapshot(Snapshot {
+            accounts: Vec::new(),
+            projects: vec![proj],
+            sessions: vec![waiting.clone(), unread.clone()],
+            usage: Vec::new(),
+            capabilities: Vec::new(),
+            workspace: None,
+        }));
+
+        model
+            .status
+            .insert(waiting.id, SessionStatus::WaitingPermission);
+        model.unread.insert(waiting.id);
+        model.attention_pending.insert(waiting.id);
+        model.unread.insert(unread.id);
+        model.attention_pending.insert(unread.id);
+
+        assert_eq!(model.attention_count(), 2);
     }
 
     #[test]
