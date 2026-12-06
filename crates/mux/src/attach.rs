@@ -18,6 +18,7 @@ impl TerminalGuard {
             std::io::stdout(),
             terminal::EnterAlternateScreen,
             event::EnableBracketedPaste,
+            event::EnableFocusChange,
             terminal::Clear(terminal::ClearType::All),
             cursor::Hide
         )?;
@@ -31,6 +32,7 @@ impl Drop for TerminalGuard {
             std::io::stdout(),
             cursor::Show,
             event::DisableBracketedPaste,
+            event::DisableFocusChange,
             terminal::LeaveAlternateScreen
         );
         let _ = terminal::disable_raw_mode();
@@ -59,6 +61,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     let mut snapshots = client.snapshots();
     let mut latest: Option<Snapshot> = None;
     let mut mouse_capture = false;
+    let mut host_focused = true;
     // A fast server can publish the first frame before this receiver is
     // created. Consume any already-current frame explicitly; otherwise an idle
     // session would never produce a later version for changed() to observe.
@@ -66,6 +69,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         && let Some(snapshot) = decode_snapshot(&payload)
     {
         sync_mouse_capture(&snapshot, &mut mouse_capture)?;
+        sync_focus_change(&client, latest.as_ref(), &snapshot, host_focused).await?;
         draw(&snapshot)?;
         latest = Some(snapshot);
     }
@@ -82,6 +86,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
                         sync_mouse_capture(&snapshot, &mut mouse_capture)?;
+                        sync_focus_change(&client, latest.as_ref(), &snapshot, host_focused).await?;
                         draw(&snapshot)?;
                         latest = Some(snapshot);
                     }
@@ -139,6 +144,23 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             }
                         }
                     }
+                    Some(Ok(Event::FocusGained)) => {
+                        host_focused = true;
+                        if let Some(pane) = latest.as_ref().and_then(focused_pane)
+                            && pane.focus_events
+                        {
+                            client.input(&pane.id, focus_event_sequence(true)).await?;
+                        }
+                    }
+                    Some(Ok(Event::FocusLost)) => {
+                        if host_focused
+                            && let Some(pane) = latest.as_ref().and_then(focused_pane)
+                            && pane.focus_events
+                        {
+                            client.input(&pane.id, focus_event_sequence(false)).await?;
+                        }
+                        host_focused = false;
+                    }
                     Some(Ok(Event::Paste(text))) => {
                         if let Some(pane) = latest.as_ref().and_then(focused_pane) {
                             let bytes = paste_bytes(&text, pane.bracketed_paste);
@@ -146,12 +168,56 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         }
                     }
                     Some(Err(_)) | None => break,
-                    _ => {}
                 }
             }
         }
     }
+    if host_focused
+        && let Some(pane) = latest.as_ref().and_then(focused_pane)
+        && pane.focus_events
+    {
+        let _ = client.input(&pane.id, focus_event_sequence(false)).await;
+    }
     let _ = client.detach().await;
+    Ok(())
+}
+
+fn focus_event_sequence(gained: bool) -> &'static [u8] {
+    if gained { b"\x1b[I" } else { b"\x1b[O" }
+}
+
+async fn sync_focus_change(
+    client: &Arc<MuxClient>,
+    previous: Option<&Snapshot>,
+    current: &Snapshot,
+    host_focused: bool,
+) -> Result<()> {
+    if !host_focused {
+        return Ok(());
+    }
+    let previous_pane = previous.and_then(focused_pane);
+    let current_pane = focused_pane(current);
+    if previous_pane.map(|pane| &pane.id) == current_pane.map(|pane| &pane.id) {
+        if let (Some(previous), Some(current)) = (previous_pane, current_pane)
+            && current.focus_events
+            && !previous.focus_events
+        {
+            client
+                .input(&current.id, focus_event_sequence(true))
+                .await?;
+        }
+        return Ok(());
+    }
+    if let Some(pane) = previous_pane
+        && pane.focus_events
+    {
+        client.input(&pane.id, focus_event_sequence(false)).await?;
+    }
+    if let Some(pane) = current_pane
+        && pane.focus_events
+    {
+        client.input(&pane.id, focus_event_sequence(true)).await?;
+    }
     Ok(())
 }
 
@@ -500,6 +566,7 @@ mod tests {
             cursor_col: 0,
             cursor_visible: true,
             bracketed_paste: false,
+            focus_events: false,
             mouse_mode: mode,
             mouse_encoding: encoding,
             rows: Vec::new(),
@@ -519,6 +586,12 @@ mod tests {
     fn paste_is_wrapped_only_when_the_pane_requests_it() {
         assert_eq!(paste_bytes("abc", false), b"abc");
         assert_eq!(paste_bytes("abc", true), b"\x1b[200~abc\x1b[201~");
+    }
+
+    #[test]
+    fn focus_event_sequences_match_xterm() {
+        assert_eq!(focus_event_sequence(true), b"\x1b[I");
+        assert_eq!(focus_event_sequence(false), b"\x1b[O");
     }
 
     #[test]
