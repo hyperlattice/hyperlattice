@@ -494,3 +494,18 @@ fn export_all_compresses_files_and_reports_actual_bytes() {
     let bytes = std::fs::metadata(path).unwrap().len();
     assert_eq!(row["bytes"].as_u64().unwrap(), bytes);
 }
+
+#[test]
+fn export_all_filters_bounded_time_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("window-backups");
+    let output = export_all(
+        dir.path(),
+        &output_dir,
+        &["--json", "--since", "2h", "--before", "30m"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("refactor-db"), "{stdout}");
+}
