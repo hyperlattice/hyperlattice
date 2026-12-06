@@ -33,7 +33,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
+pub async fn attach(client: Arc<MuxClient>, session: &str, create: bool) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdin())
         || !std::io::IsTerminal::is_terminal(&std::io::stdout())
     {
@@ -46,6 +46,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
             session: session.to_owned(),
             rows: workspace_rows,
             cols,
+            create,
         })
         .await?;
     let Response::Attach(_) = response else {

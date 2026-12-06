@@ -57,7 +57,11 @@ pub enum MuxCommand {
         wait: bool,
     },
     #[command(about = "Attach this terminal to a multiplexor session")]
-    Attach { session: String },
+    Attach {
+        session: String,
+        #[arg(long, help = "Create the session with a shell when it does not exist")]
+        create: bool,
+    },
     #[command(about = "Type exact bytes into a multiplexor pane")]
     Send {
         text: Option<String>,
@@ -438,7 +442,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
         } => {
             run_or_split(&client, pane, Some(split), false, json, wait).await?;
         }
-        MuxCommand::Attach { session } => attach::attach(client, &session).await?,
+        MuxCommand::Attach { session, create } => attach::attach(client, &session, create).await?,
         MuxCommand::Send {
             text,
             block,

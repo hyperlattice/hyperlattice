@@ -205,3 +205,48 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn attach_can_create_a_missing_session_once() {
+    let (_temp, client) = server_client().await;
+    assert!(
+        client
+            .request(Request::Attach {
+                session: "attach-create".into(),
+                rows: 24,
+                cols: 80,
+                create: false,
+            })
+            .await
+            .is_err()
+    );
+
+    let mut attached = Vec::new();
+    for _ in 0..2 {
+        let Response::Attach(accepted) = client
+            .request(Request::Attach {
+                session: "attach-create".into(),
+                rows: 24,
+                cols: 80,
+                create: true,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        attached.push(accepted.session);
+    }
+    assert_eq!(attached[0], attached[1]);
+
+    let Response::Sessions(sessions) = client.request(Request::ListSessions).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|session| session.label.as_deref() == Some("attach-create"))
+            .count(),
+        1
+    );
+}

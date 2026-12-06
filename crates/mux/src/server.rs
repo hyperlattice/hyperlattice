@@ -318,6 +318,7 @@ pub struct ServerState {
     token: String,
     scrollback: usize,
     started: chrono::DateTime<chrono::Utc>,
+    session_creation: Mutex<()>,
 }
 
 impl ServerState {
@@ -340,6 +341,7 @@ impl ServerState {
             token,
             scrollback,
             started,
+            session_creation: Mutex::new(()),
         }
     }
 
@@ -489,7 +491,10 @@ async fn handle_request(
             label,
             window_label,
             spawn,
-        } => new_session(&state, label, window_label, spawn).map(Response::CreatedSession),
+        } => {
+            let _creation = state.session_creation.lock().unwrap();
+            new_session(&state, label, window_label, spawn).map(Response::CreatedSession)
+        }
         Request::ListSessions => Ok(Response::Sessions(list_sessions(&state))),
         Request::InspectSession { target } => {
             inspect_session(&state, &target).map(Response::Session)
@@ -572,8 +577,9 @@ async fn handle_request(
             session,
             rows,
             cols,
+            create,
         } => {
-            let accepted = attach(&state, &session, rows, cols)?;
+            let accepted = attach_or_create(&state, &session, rows, cols, create)?;
             tokio::spawn(render_attached(
                 Arc::clone(&state),
                 accepted.session.clone(),
@@ -898,23 +904,28 @@ fn matches_id(id: &str, target: &str) -> bool {
             .is_some_and(|(_, suffix)| suffix.replace('-', "").starts_with(target))
 }
 
+fn resolve_named_session(inner: &Inner, target: &str) -> Result<Option<SessionId>> {
+    let matches: Vec<_> = inner
+        .sessions
+        .values()
+        .filter(|session| {
+            session.id.as_str() == target
+                || session.label.as_deref() == Some(target)
+                || matches_id(session.id.as_str(), target)
+        })
+        .collect();
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches[0].id.clone())),
+        _ => Err(eyre!("session target is ambiguous: {target}")),
+    }
+}
+
 fn resolve_session(state: &Arc<ServerState>, target: Option<&str>) -> Result<SessionId> {
     let inner = state.inner.read().unwrap();
     if let Some(target) = target {
-        let matches: Vec<_> = inner
-            .sessions
-            .values()
-            .filter(|session| {
-                session.id.as_str() == target
-                    || session.label.as_deref() == Some(target)
-                    || matches_id(session.id.as_str(), target)
-            })
-            .collect();
-        return match matches.len() {
-            0 => Err(eyre!("session not found: {target}")),
-            1 => Ok(matches[0].id.clone()),
-            _ => Err(eyre!("session target is ambiguous: {target}")),
-        };
+        return resolve_named_session(&inner, target)?
+            .ok_or_else(|| eyre!("session not found: {target}"));
     }
     if inner.sessions.len() == 1 {
         return Ok(inner.sessions.values().next().unwrap().id.clone());
@@ -1553,6 +1564,31 @@ fn resize_window_panes(state: &Arc<ServerState>, session_id: &SessionId, window_
             let _ = handle.resize(rows, cols);
         }
     }
+}
+
+fn attach_or_create(
+    state: &Arc<ServerState>,
+    target: &str,
+    rows: u16,
+    cols: u16,
+    create: bool,
+) -> Result<AttachAccept> {
+    if create {
+        let _creation = state.session_creation.lock().unwrap();
+        let exists = {
+            let inner = state.inner.read().unwrap();
+            resolve_named_session(&inner, target)?
+        };
+        if exists.is_none() {
+            new_session(
+                state,
+                Some(target.to_owned()),
+                None,
+                crate::wire::SpawnRequest::default(),
+            )?;
+        }
+    }
+    attach(state, target, rows, cols)
 }
 
 fn attach(state: &Arc<ServerState>, target: &str, rows: u16, cols: u16) -> Result<AttachAccept> {

@@ -143,6 +143,8 @@ pub enum Request {
         session: String,
         rows: u16,
         cols: u16,
+        #[serde(default)]
+        create: bool,
     },
     AttachResize {
         session: String,
@@ -160,7 +162,7 @@ pub enum Request {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SpawnRequest {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
