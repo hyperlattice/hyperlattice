@@ -229,6 +229,12 @@ enum CliCommand {
         session: Vec<String>,
         #[arg(
             long,
+            default_value_t = 1,
+            help = "Run repeated --session targets concurrently, up to N at a time"
+        )]
+        jobs: usize,
+        #[arg(
+            long,
             conflicts_with = "session",
             help = "Continue the most recent session"
         )]
@@ -1327,6 +1333,7 @@ async fn run_cli(args: Args) -> Result<()> {
         Some(CliCommand::Exec {
             prompt,
             session,
+            jobs,
             last,
             fork,
             worktree,
@@ -1362,6 +1369,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     .map(parse_session)
                     .collect::<Result<Vec<_>, _>>()?;
                 let fork = fork.map(parse_session).transpose()?;
+                if jobs == 0 {
+                    bail!("--jobs must be at least 1");
+                }
+                if jobs > 1 && sessions.len() > 1 && !json {
+                    bail!("--jobs requires --json so concurrent events remain machine-readable");
+                }
                 if sessions.len() > 1 && output_last_message.is_some() {
                     bail!("--output-last-message cannot be shared by multiple --session targets");
                 }
@@ -1432,15 +1445,39 @@ async fn run_cli(args: Args) -> Result<()> {
                 std::process::exit(code);
             }
             let mut worst_code = 0;
-            for session in sessions {
-                if !json {
-                    println!("==> {session} <==");
+            if jobs == 1 {
+                for session in sessions {
+                    if !json {
+                        println!("==> {session} <==");
+                    }
+                    match headless::run(spawn_engine(), options_for(Some(session))).await {
+                        Ok(code) => worst_code = worst_code.max(code),
+                        Err(error) => {
+                            worst_code = worst_code.max(1);
+                            eprintln!("{session}: {error}");
+                        }
+                    }
                 }
-                match headless::run(spawn_engine(), options_for(Some(session))).await {
-                    Ok(code) => worst_code = worst_code.max(code),
-                    Err(error) => {
-                        worst_code = worst_code.max(1);
-                        eprintln!("{session}: {error}");
+            } else {
+                let mut runs = Vec::new();
+                for chunk in sessions.chunks(jobs) {
+                    runs.extend(
+                        futures_util::future::join_all(chunk.iter().map(|session| async {
+                            (
+                                *session,
+                                headless::run(spawn_engine(), options_for(Some(*session))).await,
+                            )
+                        }))
+                        .await,
+                    );
+                }
+                for (session, result) in runs {
+                    match result {
+                        Ok(code) => worst_code = worst_code.max(code),
+                        Err(error) => {
+                            worst_code = worst_code.max(1);
+                            eprintln!("{session}: {error}");
+                        }
                     }
                 }
             }

@@ -152,6 +152,66 @@ fn repeated_session_options_run_the_prompt_in_each_session() {
 }
 
 #[test]
+fn jobs_runs_repeated_session_targets_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = "00000000-0000-0000-0000-000000000c03";
+    let second = "00000000-0000-0000-0000-000000000c02";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--session",
+            first,
+            "--session",
+            second,
+            "--jobs",
+            "2",
+            "explain the token refresh",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = lines(&output);
+    let mut started: Vec<_> = lines
+        .iter()
+        .filter(|line| line["type"] == "turn_started")
+        .map(|line| line["session"].as_str().unwrap())
+        .collect();
+    started.sort();
+    let mut wanted = vec![first, second];
+    wanted.sort();
+    assert_eq!(started, wanted);
+    let results: Vec<_> = lines
+        .iter()
+        .filter(|line| line["type"] == "result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|line| line["success"] == true));
+}
+
+#[test]
+fn jobs_requires_json_when_sessions_run_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = exec(
+        dir.path(),
+        &[
+            "--session",
+            "00000000-0000-0000-0000-000000000c03",
+            "--session",
+            "00000000-0000-0000-0000-000000000c02",
+            "--jobs",
+            "2",
+            "hello",
+        ],
+    );
+    assert_ne!(output.status.code(), Some(0));
+}
+
+#[test]
 fn last_option_continues_the_latest_matching_session() {
     let dir = tempfile::tempdir().unwrap();
     let latest = "00000000-0000-0000-0000-000000000c06";
