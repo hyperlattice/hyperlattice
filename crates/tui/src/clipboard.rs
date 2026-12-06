@@ -186,11 +186,15 @@ pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), Strin
     }
     let mut entries: Vec<_> = by_id.into_values().collect();
     entries.sort_by_key(|entry| entry.created_at);
-    while entries.len() > HISTORY_LIMIT
-        || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
+    let mut total_bytes = entries.iter().map(|entry| entry.text.len()).sum::<usize>();
+    let mut remove = 0;
+    while remove < entries.len()
+        && (entries.len() - remove > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES)
     {
-        entries.remove(0);
+        total_bytes -= entries[remove].text.len();
+        remove += 1;
     }
+    entries.drain(..remove);
     replace_history(data, &entries)?;
     Ok((added, imported_count.saturating_sub(added)))
 }
