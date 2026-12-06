@@ -395,6 +395,10 @@ pub fn agent_ephemeral(
         if prepare_code != 0 {
             return Ok(prepare_code);
         }
+        let install_code = remote::install_agents(remote)?;
+        if install_code != 0 {
+            return Ok(install_code);
+        }
         remote::agent(remote, run_options, prompt, exec_args)
     })
 }
@@ -581,6 +585,10 @@ pub fn agent_ephemeral_fleet(
     let operation = |remote: &remote::Remote, name: &str, index: usize, fleet_size: usize| {
         if let Some(code) = prepare_ephemeral_remote(remote)? {
             return Ok(code);
+        }
+        let install_code = remote::install_agents(remote)?;
+        if install_code != 0 {
+            return Ok(install_code);
         }
         let env = fleet_environment(run_options.env, name, index, fleet_size);
         let mut item_options = run_options;

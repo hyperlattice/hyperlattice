@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 const SSH: &str = "ssh";
 const RSYNC: &str = "rsync";
+const INSTALL_SCRIPT: &str = include_str!("../../../scripts/install.sh");
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RemoteConfig {
@@ -256,6 +257,9 @@ fn run_script_status_with_timeout(
     timeout_seconds: Option<u64>,
     script: &str,
 ) -> Result<i32> {
+    if script.len() > 32 * 1024 {
+        bail!("remote environment script exceeds 32 KiB");
+    }
     #[cfg(unix)]
     if timeout_seconds.is_some() {
         use std::os::unix::process::CommandExt as _;
@@ -595,9 +599,6 @@ fn compatible_platform(system: &str, arch: &str) -> bool {
 }
 
 pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
-    if !local_tool(RSYNC, "--version") {
-        bail!("bootstrap needs rsync installed locally");
-    }
     let executable = std::env::current_exe()?.canonicalize()?;
     if !executable.is_file() {
         bail!("the current Hyperlattice executable is not available");
@@ -609,27 +610,33 @@ pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
     let mut lines = uname.lines();
     let system = lines.next().unwrap_or_default().trim();
     let arch = lines.next().unwrap_or_default().trim();
-    if !compatible_platform(system, arch) {
-        bail!(
-            "remote platform {system}/{arch} does not match this executable ({}/{})",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
-    }
     let install_dir = remote_path("~/.local/bin");
     let target = format!("{}/hyperlattice", install_dir);
-    let mut mkdir = ssh_command(remote);
-    mkdir.arg(format!("mkdir -p {install_dir}"));
-    let code = run_status(&mut mkdir, "ssh")?;
-    if code != 0 {
-        return Ok(code);
-    }
-    let mut copy = rsync_command(remote);
-    copy.arg(&executable)
-        .arg(format!("{}:.local/bin/hyperlattice", remote.destination()));
-    let code = run_status(&mut copy, "rsync")?;
-    if code != 0 {
-        return Ok(code);
+    if compatible_platform(system, arch) {
+        let mut mkdir = ssh_command(remote);
+        mkdir.arg(format!("mkdir -p {install_dir}"));
+        let code = run_status(&mut mkdir, "ssh")?;
+        if code != 0 {
+            return Ok(code);
+        }
+        let input = std::fs::File::open(&executable)?;
+        let mut copy = ssh_command_with_options(remote, &["-T"]);
+        copy.arg(format!("cat > {target}"));
+        copy.stdin(std::process::Stdio::from(input));
+        let code = run_status(&mut copy, "ssh")?;
+        if code != 0 {
+            return Ok(code);
+        }
+    } else {
+        eprintln!(
+            "remote platform {system}/{arch} differs from this executable; installing a matching release"
+        );
+        let mut install = ssh_command(remote);
+        install.arg("HYPERLATTICE_NO_PATH=1 sh -s");
+        let code = run_script_status_with_timeout(&mut install, "ssh", None, INSTALL_SCRIPT)?;
+        if code != 0 {
+            return Ok(code);
+        }
     }
     let mut chmod = ssh_command(remote);
     chmod.arg(format!(
@@ -650,6 +657,13 @@ pub fn bootstrap(remote: &Remote, script: Option<&Path>) -> Result<i32> {
         return run_status(&mut setup, "ssh");
     }
     Ok(code)
+}
+
+pub fn install_agents(remote: &Remote) -> Result<i32> {
+    let binary = remote_path("~/.local/bin/hyperlattice");
+    let mut command = ssh_command(remote);
+    command.arg(format!("{binary} setup --install --check --json"));
+    run_status(&mut command, "ssh")
 }
 
 pub fn snapshot(remote: &Remote, output: &Path, force: bool, excludes: &[String]) -> Result<i32> {
@@ -809,7 +823,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
         .join(" ");
     let remote_command = format!("cd {} && {joined}", remote_path(&remote.path));
     let script = environment_script(remote, options.env, &joined)?;
-    let mut command = ssh_command(remote);
+    let mut command = ssh_command_with_options(remote, &["-T"]);
     let code = if let Some(script) = script {
         command.arg("sh -s");
         run_script_status_with_timeout(&mut command, "ssh", options.timeout_seconds, &script)?
@@ -875,7 +889,7 @@ pub fn agent(
     let joined = parts.join(" ");
     let remote_command = format!("cd {} && {joined}", remote_path(&remote.path));
     let script = environment_script(remote, options.env, &joined)?;
-    let mut command = ssh_command(remote);
+    let mut command = ssh_command_with_options(remote, &["-T"]);
     let code = if let Some(script) = script {
         command.arg("sh -s");
         run_script_status_with_timeout(&mut command, "ssh", options.timeout_seconds, &script)?

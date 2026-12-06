@@ -407,7 +407,7 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     let log = dir.path().join("bootstrap-log");
     let capture = dir.path().join("setup-capture");
     let ssh_script = format!(
-        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"sh -s\"*) cat > {} ;;\nesac\n",
+        "#!/bin/sh\necho ssh \"$@\" >> {}\ncase \"$*\" in\n  *\"uname -s && uname -m\"*) uname -s; uname -m ;;\n  *\"sh -s\"*) cat > {} ;;\n  *\"cat > \"*) cat >/dev/null ;;\nesac\n",
         log.display(),
         capture.display()
     );
@@ -460,8 +460,11 @@ fn bootstrap_checks_the_remote_platform_and_installs_the_executable() {
     let log = std::fs::read_to_string(&log).unwrap();
     assert!(log.contains("uname -s && uname -m"), "{log}");
     assert!(log.contains("mkdir -p $HOME/'.local/bin'"), "{log}");
-    assert!(log.contains("rsync -az"), "{log}");
-    assert!(log.contains("example.com:.local/bin/hyperlattice"), "{log}");
+    assert!(
+        log.contains("cat > $HOME/'.local/bin'/hyperlattice"),
+        "{log}"
+    );
+    assert!(!log.contains("rsync -az"), "{log}");
     assert!(
         log.contains("chmod 755 $HOME/'.local/bin'/hyperlattice"),
         "{log}"
