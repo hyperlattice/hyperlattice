@@ -358,3 +358,68 @@ async fn closing_last_pane_emits_window_closed() {
         );
     }
 }
+
+#[tokio::test]
+async fn session_and_window_waits_preserve_final_exit_status() {
+    let (_temp, client) = server_client().await;
+    let client = std::sync::Arc::new(client);
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let window = created.window_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+
+    let wait_client = std::sync::Arc::clone(&client);
+    let wait_window = window.clone();
+    let wait_session = session.clone();
+    let window_task = tokio::spawn(async move {
+        wait_client
+            .request(Request::Wait {
+                target: wait_window,
+                session: Some(wait_session),
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+    let wait_client = std::sync::Arc::clone(&client);
+    let wait_session = session.clone();
+    let session_task = tokio::spawn(async move {
+        wait_client
+            .request(Request::Wait {
+                target: wait_session,
+                session: None,
+                timeout_ms: Some(5_000),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client
+        .request(Request::Input {
+            pane,
+            session: Some(session),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"sleep 0.2; exit 0\n",
+            ),
+        })
+        .await
+        .unwrap();
+
+    let Response::Wait(window_wait) = window_task.await.unwrap().unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(window_wait.exit_status, Some(0));
+    let Response::Wait(session_wait) = session_task.await.unwrap().unwrap() else {
+        panic!("unexpected response");
+    };
+    assert_eq!(session_wait.exit_status, Some(0));
+}

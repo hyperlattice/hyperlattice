@@ -1292,6 +1292,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         inner.panes.get(pane_id).cloned()
     };
     let Some(handle) = handle else { return };
+    let mut exit_status = None;
     let (session_id, window_id, window_closed) = {
         let mut inner = state.inner.write().unwrap();
         let session_id = handle.session.clone();
@@ -1339,6 +1340,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 PaneStatus::Exited(code) => Some(code),
                 _ => None,
             };
+            exit_status = code;
             inner
                 .tombstones
                 .insert(pane_id.as_str().to_owned(), ("pane".into(), code));
@@ -1355,7 +1357,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
                 Some(&session_id),
                 None,
                 None,
-                serde_json::Value::Null,
+                serde_json::json!({"exit_status": exit_status}),
             );
         }
         (session_id, window_id, window_closed)
@@ -1373,7 +1375,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         Some(&session_id),
         window_id.as_ref(),
         Some(pane_id),
-        serde_json::Value::Null,
+        serde_json::json!({"exit_status": exit_status}),
     );
     if window_closed {
         state.event_for(
@@ -1381,7 +1383,7 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
             Some(&session_id),
             window_id.as_ref(),
             None,
-            serde_json::Value::Null,
+            serde_json::json!({"exit_status": exit_status}),
         );
     }
 }
