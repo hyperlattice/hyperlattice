@@ -201,6 +201,18 @@ impl vt100::Callbacks for PaneCallbacks {
                 }
                 _ => {}
             }
+        } else if first.is_none()
+            && second.is_none()
+            && final_char == 'c'
+            && matches!(params, [] | [[]] | [[0]])
+        {
+            self.replies.extend_from_slice(b"\x1b[?1;2c");
+        } else if first == Some(b'>')
+            && second.is_none()
+            && final_char == 'c'
+            && matches!(params, [] | [[]] | [[0]])
+        {
+            self.replies.extend_from_slice(b"\x1b[>0;0;0c");
         }
     }
 
@@ -1901,4 +1913,20 @@ pub async fn connect_stream(endpoint: &str) -> Result<TcpStream> {
         .unwrap_or(endpoint)
         .parse::<SocketAddr>()?;
     Ok(TcpStream::connect(address).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PaneCallbacks;
+
+    #[test]
+    fn device_attribute_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[c");
+        parser.process(b"\x1b[>c");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[?1;2c\x1b[>0;0;0c".to_vec()
+        );
+    }
 }
