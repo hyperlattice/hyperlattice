@@ -234,6 +234,27 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
         self.flush_printable();
+        if params.len() > 2 && params[0] == b"8" {
+            let mut uri = Vec::new();
+            for (index, part) in params[2..].iter().enumerate() {
+                if index != 0 {
+                    uri.push(b';');
+                }
+                uri.extend_from_slice(part);
+            }
+            if uri.is_empty() {
+                self.screen.set_hyperlink(None);
+            } else if let Ok(uri) = std::str::from_utf8(&uri) {
+                if uri.chars().any(char::is_control) {
+                    self.callbacks.unhandled_osc(&mut self.screen, params);
+                } else {
+                    self.screen.set_hyperlink(Some(uri));
+                }
+            } else {
+                self.callbacks.unhandled_osc(&mut self.screen, params);
+            }
+            return;
+        }
         match params {
             [b"0", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);

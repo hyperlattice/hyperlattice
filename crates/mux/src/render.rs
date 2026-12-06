@@ -492,11 +492,29 @@ pub fn capture_html(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
     html
 }
 
+fn hyperlink_open(row: &[u8]) -> bool {
+    let mut open = false;
+    let mut at = 0;
+    while let Some(index) = row[at..]
+        .windows(5)
+        .position(|window| window == b"\x1b]8;;")
+        .map(|index| index + at)
+    {
+        let uri = index + 5;
+        open = !(uri < row.len() && row[uri] == 0x1b);
+        at = uri;
+    }
+    open
+}
+
 pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
     screen
         .rows_formatted(0, cols)
         .take(usize::from(rows))
         .map(|mut row| {
+            if hyperlink_open(&row) {
+                row.extend_from_slice(b"\x1b]8;;\x1b\\");
+            }
             row.extend_from_slice(b"\x1b[m");
             Bytes::from(row)
         })
@@ -506,6 +524,34 @@ pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_open_hyperlink_sequences() {
+        assert!(hyperlink_open(b"\x1b]8;;https://example.com\x1b\\text"));
+        assert!(!hyperlink_open(
+            b"\x1b]8;;https://example.com\x1b\\text\x1b]8;;\x1b\\plain"
+        ));
+        assert!(!hyperlink_open(b"plain"));
+    }
+
+    #[test]
+    fn pane_rows_preserve_and_close_hyperlinks() {
+        let mut parser = vt100::Parser::new(2, 80, 0);
+        parser.process(b"\x1b]8;;https://example.com/a;b\x07link\x1b]8;;\x07plain");
+        let rows = pane_rows(parser.screen(), 80, 1);
+        let opening = b"\x1b]8;;https://example.com/a;b\x1b\\";
+        assert!(
+            rows[0]
+                .windows(opening.len())
+                .any(|window| window == opening),
+            "missing opening hyperlink in {rows:?}"
+        );
+        assert!(
+            rows[0].windows(7).any(|window| window == b"\x1b]8;;\x1b\\"),
+            "missing closing hyperlink in {rows:?}"
+        );
+        assert!(!hyperlink_open(&rows[0]));
+    }
 
     #[test]
     fn snapshot_roundtrip() {

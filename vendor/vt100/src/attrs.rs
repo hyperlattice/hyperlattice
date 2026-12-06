@@ -26,6 +26,8 @@ pub struct Attrs {
     pub fgcolor: Color,
     pub bgcolor: Color,
     pub mode: u8,
+    hyperlink_low: u8,
+    hyperlink_high: u8,
 }
 
 impl Attrs {
@@ -34,6 +36,8 @@ impl Attrs {
             fgcolor: Color::Default,
             bgcolor: Color::Default,
             mode: 0,
+            hyperlink_low: 0,
+            hyperlink_high: 0,
         }
     }
 
@@ -87,6 +91,30 @@ impl Attrs {
         }
     }
 
+    fn without_hyperlink(&self) -> Self {
+        Self {
+            fgcolor: self.fgcolor,
+            bgcolor: self.bgcolor,
+            mode: self.mode,
+            hyperlink_low: 0,
+            hyperlink_high: 0,
+        }
+    }
+
+    pub(crate) fn set_hyperlink(&mut self, hyperlink: u16) {
+        self.hyperlink_low = u8::try_from(hyperlink & 0xff).unwrap();
+        self.hyperlink_high = u8::try_from(hyperlink >> 8).unwrap();
+    }
+
+    fn hyperlink_id(&self) -> u16 {
+        u16::from(self.hyperlink_low) | (u16::from(self.hyperlink_high) << 8)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hyperlink(&self) -> Option<String> {
+        crate::hyperlinks::uri(self.hyperlink_id())
+    }
+
     pub fn inverse(&self) -> bool {
         self.mode & TEXT_MODE_INVERSE != 0
     }
@@ -100,7 +128,16 @@ impl Attrs {
     }
 
     pub fn write_escape_code_diff(&self, contents: &mut Vec<u8>, other: &Self) {
-        if self != other && self == &Self::default() {
+        if self.hyperlink_id() != other.hyperlink_id() {
+            if self.hyperlink_id() == 0 {
+                contents.extend_from_slice(b"\x1b]8;;\x1b\\");
+            } else {
+                crate::hyperlinks::write_escape(contents, self.hyperlink_id());
+            }
+        }
+        if self.without_hyperlink() != other.without_hyperlink()
+            && self.without_hyperlink() == Self::default()
+        {
             crate::term::ClearAttrs.write_buf(contents);
             return;
         }

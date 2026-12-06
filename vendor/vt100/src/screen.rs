@@ -1479,6 +1479,10 @@ impl Screen {
     }
 
     // CSI r
+    pub(crate) fn set_hyperlink(&mut self, uri: Option<&str>) {
+        self.attrs.set_hyperlink(uri.map_or(0, crate::hyperlinks::intern));
+    }
+
     pub(crate) fn decstbm(&mut self, (top, bottom): (u16, u16)) {
         self.grid_mut().set_scroll_region(top - 1, bottom - 1);
     }
