@@ -72,7 +72,6 @@ async fn session_split_input_capture_resize_and_close() {
                 &base64::engine::general_purpose::STANDARD,
                 b"echo mux-integration-ok\n",
             ),
-            paste: false,
         })
         .await
         .unwrap();
@@ -273,14 +272,13 @@ async fn paste_input_uses_bracketed_paste_when_enabled() {
     }
 
     client
-        .request(Request::Input {
+        .request(Request::PasteInput {
             pane,
             session: Some(session),
             data_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
                 b"alpha\nbeta",
             ),
-            paste: true,
         })
         .await
         .unwrap();
@@ -296,4 +294,33 @@ async fn paste_input_uses_bracketed_paste_when_enabled() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn paste_input_rejects_embedded_paste_controls() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(
+        client
+            .request(Request::PasteInput {
+                pane: created.pane_ids[0].to_string(),
+                session: Some(created.session_id.to_string()),
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b"safe\x1b[201~echo escaped",
+                ),
+            })
+            .await
+            .is_err()
+    );
 }

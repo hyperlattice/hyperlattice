@@ -670,14 +670,21 @@ async fn input(
         Some(block) => block,
         None => focused_pane(client, session.clone()).await?,
     };
-    client
-        .request(Request::Input {
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let request = if paste {
+        Request::PasteInput {
             pane,
             session,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-            paste,
-        })
-        .await?;
+            data_base64,
+        }
+    } else {
+        Request::Input {
+            pane,
+            session,
+            data_base64,
+        }
+    };
+    client.request(request).await?;
     Ok(())
 }
 

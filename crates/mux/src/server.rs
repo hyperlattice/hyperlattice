@@ -528,19 +528,28 @@ async fn handle_request(
             pane,
             session,
             data_base64,
-            paste,
+        } => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
+            let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
+            pane.write_input(&bytes)?;
+            Ok(Response::Done)
+        }
+        Request::PasteInput {
+            pane,
+            session,
+            data_base64,
         } => {
             let mut bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
+            if contains_bytes(&bytes, b"\x1b[200~") || contains_bytes(&bytes, b"\x1b[201~") {
+                bail!("paste input contains a bracketed paste control sequence");
+            }
             let pane = resolve_pane(&state, Some(&pane), session.as_deref())?;
-            if paste {
-                let bracketed = pane.core.lock().unwrap().parser.screen().bracketed_paste();
-                if bracketed {
-                    let mut wrapped = Vec::with_capacity(bytes.len() + 12);
-                    wrapped.extend_from_slice(b"\x1b[200~");
-                    wrapped.extend_from_slice(&bytes);
-                    wrapped.extend_from_slice(b"\x1b[201~");
-                    bytes = wrapped;
-                }
+            if pane.core.lock().unwrap().parser.screen().bracketed_paste() {
+                let mut wrapped = Vec::with_capacity(bytes.len() + 12);
+                wrapped.extend_from_slice(b"\x1b[200~");
+                wrapped.extend_from_slice(&bytes);
+                wrapped.extend_from_slice(b"\x1b[201~");
+                bytes = wrapped;
             }
             pane.write_input(&bytes)?;
             Ok(Response::Done)
@@ -1382,6 +1391,10 @@ fn close_pane_by_id(state: &Arc<ServerState>, pane_id: &PaneId, explicit: bool) 
         Some(pane_id),
         serde_json::Value::Null,
     );
+}
+
+fn contains_bytes(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
 }
 
 fn capture(
