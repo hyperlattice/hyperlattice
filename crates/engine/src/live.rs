@@ -26,6 +26,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const DRAFT_TITLE: &str = "New chat";
 const OWNERS_FILE: &str = "session-owners.toml";
 const CLEARED_DIR: &str = "cleared-native";
+const TITLE_DIR: &str = "session-titles";
 const OPTIONS_FILE: &str = "agent-options.json";
 const ARCHIVED_FILE: &str = "archived-sessions.json";
 const MAX_PROJECT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -174,6 +175,8 @@ struct Live {
     agents: HashMap<SessionId, AgentHandle>,
     history_generation: HashMap<SessionId, u64>,
     cleared_native: HashSet<String>,
+    titles: HashMap<String, String>,
+    renamed: HashSet<SessionId>,
     steered: HashSet<SessionId>,
     reverting: HashMap<SessionId, PendingRevert>,
     superseded: HashMap<(AccountId, String), SessionId>,
@@ -227,6 +230,33 @@ fn load_cleared_native(data: &Path) -> HashSet<String> {
         .flatten()
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .collect()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedTitle {
+    native: String,
+    title: String,
+}
+
+fn session_title_path(data: &Path, native: &str) -> PathBuf {
+    let digest = Sha256::digest(native.as_bytes());
+    let name = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    data.join(TITLE_DIR).join(name)
+}
+
+fn load_session_titles(data: &Path) -> HashMap<String, String> {
+    std::fs::read_dir(data.join(TITLE_DIR))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .filter_map(|text| serde_json::from_str::<SavedTitle>(&text).ok())
+        .map(|saved| (saved.native, saved.title))
         .collect()
 }
 
@@ -472,6 +502,8 @@ async fn run(
         agents: HashMap::new(),
         history_generation: HashMap::new(),
         cleared_native: load_cleared_native(&options.data),
+        titles: load_session_titles(&options.data),
+        renamed: HashSet::new(),
         steered: HashSet::new(),
         reverting: HashMap::new(),
         superseded: HashMap::new(),
@@ -675,6 +707,9 @@ impl Live {
     }
 
     fn insert(&mut self, mut found: Found, honor_superseded: bool) -> (SessionMeta, bool, bool) {
+        if let Some(title) = self.titles.get(&found.native_id) {
+            found.title = title.clone();
+        }
         if let Some(owner) = self
             .owners
             .get(&found.native_id)
@@ -758,6 +793,36 @@ impl Live {
             change(&mut entry.meta);
             let meta = entry.meta.clone();
             self.emit(EngineEvent::SessionUpserted(meta));
+        }
+    }
+
+    fn rename_session(&mut self, session: SessionId, title: String) {
+        if let Some(native) = self
+            .sessions
+            .get(&session)
+            .and_then(|entry| entry.native.clone())
+        {
+            self.remember_title(native, title.clone());
+        } else {
+            self.renamed.insert(session);
+        }
+        self.update(session, |meta| meta.title = title);
+    }
+
+    fn remember_title(&mut self, native: String, title: String) {
+        self.titles.insert(native.clone(), title.clone());
+        let saved = SavedTitle {
+            native: native.clone(),
+            title,
+        };
+        let saved = serde_json::to_string(&saved).ok().is_some_and(|text| {
+            write_atomic(&session_title_path(&self.profiles.data, &native), &text).is_ok()
+        });
+        if !saved {
+            self.notice(
+                NoticeLevel::Warning,
+                "Couldn't save the chat title; it will reset after a restart",
+            );
         }
     }
 
@@ -1177,7 +1242,7 @@ impl Live {
                 self.dispatch(session, SessionControl::Review(target));
             }
             EngineCommand::RenameSession { session, title } => {
-                self.update(session, |meta| meta.title = title);
+                self.rename_session(session, title);
             }
             EngineCommand::ArchiveSession { session } => self.set_archived(session, true),
             EngineCommand::UnarchiveSession { session } => self.set_archived(session, false),
@@ -1911,19 +1976,26 @@ impl Live {
         match notice {
             SessionNotice::Bound { session, native_id } => {
                 let mut archived = None;
+                let mut renamed_title = None;
                 if let Some(entry) = self.sessions.get_mut(&session) {
                     entry.native = Some(native_id.clone());
                     entry.fork = None;
                     let account = entry.account;
                     archived = entry.meta.archived.then(|| native_id.clone());
+                    if self.renamed.remove(&session) {
+                        renamed_title = Some(entry.meta.title.clone());
+                    }
                     if account != AccountSlot::DevinMain.id()
                         && let Some(record) = self.profiles.get(account)
                     {
-                        self.owners.insert(native_id, record.slug.clone());
+                        self.owners.insert(native_id.clone(), record.slug.clone());
                         if let Ok(text) = toml::to_string(&self.owners) {
                             let _ = write_atomic(&self.profiles.data.join(OWNERS_FILE), &text);
                         }
                     }
+                }
+                if let Some(title) = renamed_title {
+                    self.remember_title(native_id, title);
                 }
                 if let Some(native) = archived {
                     self.remember_archived(native, true);
@@ -3052,6 +3124,8 @@ mod tests {
             agents: HashMap::new(),
             history_generation: HashMap::new(),
             cleared_native: HashSet::new(),
+            titles: HashMap::new(),
+            renamed: HashSet::new(),
             steered: HashSet::new(),
             reverting: HashMap::new(),
             superseded: HashMap::new(),
@@ -3511,6 +3585,51 @@ mod tests {
                 None => panic!("the engine stopped"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn renamed_imported_chats_keep_custom_titles_across_restarts() {
+        let data = tempfile::tempdir().unwrap();
+        let profiles = Profiles::load(data.path().to_owned(), false);
+        let home = profiles.directory(AccountSlot::CodexMain.id()).unwrap();
+        let slug = profiles
+            .get(AccountSlot::CodexMain.id())
+            .unwrap()
+            .slug
+            .clone();
+        let day = home.join("sessions/2026/11/29");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-11-29T10-00-00-only.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"only","cwd":"/code/api"}}"#,
+        )
+        .unwrap();
+        let session = history::session_id(&slug, "only");
+
+        let (mut engine, _) = snapshot_after_start(data.path()).await;
+        engine
+            .commands
+            .send(EngineCommand::RenameSession {
+                session,
+                title: "Release investigation".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            upserted(&mut engine, session).await.title,
+            "Release investigation"
+        );
+        engine.commands.send(EngineCommand::Shutdown).unwrap();
+        drop(engine);
+
+        let (_engine, snapshot) = snapshot_after_start(data.path()).await;
+        assert_eq!(
+            snapshot
+                .sessions
+                .iter()
+                .find(|meta| meta.id == session)
+                .map(|meta| meta.title.as_str()),
+            Some("Release investigation")
+        );
     }
 
     #[tokio::test]
