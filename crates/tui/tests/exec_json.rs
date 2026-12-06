@@ -113,6 +113,45 @@ fn session_option_continues_the_existing_session() {
 }
 
 #[test]
+fn repeated_session_options_run_the_prompt_in_each_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = "00000000-0000-0000-0000-000000000c03";
+    let second = "00000000-0000-0000-0000-000000000c02";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--session",
+            first,
+            "--session",
+            second,
+            "explain the token refresh",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = lines(&output);
+    let started: Vec<_> = lines
+        .iter()
+        .filter(|line| line["type"] == "turn_started")
+        .map(|line| line["session"].as_str().unwrap())
+        .collect();
+    assert_eq!(started, vec![first, second]);
+    let results: Vec<_> = lines
+        .iter()
+        .filter(|line| line["type"] == "result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|line| line["success"] == true));
+    assert_eq!(results[0]["session"], first);
+    assert_eq!(results[1]["session"], second);
+}
+
+#[test]
 fn last_option_continues_the_latest_matching_session() {
     let dir = tempfile::tempdir().unwrap();
     let latest = "00000000-0000-0000-0000-000000000c06";
