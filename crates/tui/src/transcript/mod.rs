@@ -327,7 +327,7 @@ impl From<&ToolCall> for StoredToolCall {
     fn from(call: &ToolCall) -> Self {
         Self {
             id: call.id.clone(),
-            kind: call.kind.clone(),
+            kind: call.kind,
             title: call.title.clone(),
             status: call.status,
             content: call.content.iter().map(Into::into).collect(),
