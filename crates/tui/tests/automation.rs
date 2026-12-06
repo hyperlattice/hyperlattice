@@ -891,3 +891,27 @@ STEP_TOKEN = "{{token}}-inner"
         "outer-inner\n"
     );
 }
+
+#[test]
+fn reports_can_filter_to_failed_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("data/automation-runs");
+    std::fs::create_dir_all(&reports).unwrap();
+    for (name, success) in [
+        ("20261206T100000.000Z-ok.json", true),
+        ("20261206T100001.000Z-fail.json", false),
+    ] {
+        std::fs::write(
+            reports.join(name),
+            format!(
+                r#"{{"automation":"nightly","success":{success},"duration_ms":2,"steps":[{{"status":"failed"}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let output = automation(dir.path(), &["reports", "--failed", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let rows = json_lines(&output);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["success"], false);
+}
