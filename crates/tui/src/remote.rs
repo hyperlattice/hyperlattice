@@ -261,6 +261,7 @@ pub fn sync(
     partial: bool,
     stats: bool,
     files_from: &[PathBuf],
+    exclude_files: &[PathBuf],
 ) -> Result<i32> {
     if download {
         std::fs::create_dir_all(local)?;
@@ -295,6 +296,18 @@ pub fn sync(
             bail!("sync exclude patterns cannot be empty");
         }
         command.arg("--exclude").arg(exclude);
+    }
+    for exclude_file in exclude_files {
+        if exclude_file.as_os_str().is_empty() {
+            bail!("sync exclude file paths cannot be empty");
+        }
+        if !exclude_file.is_file() {
+            bail!(
+                "sync exclude file {} does not exist",
+                exclude_file.display()
+            );
+        }
+        command.arg(format!("--exclude-from={}", exclude_file.display()));
     }
     if delete {
         command.arg("--delete");
@@ -850,6 +863,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             false,
             false,
             &[],
+            &[],
         )?;
         if code != 0 {
             return Ok(code);
@@ -926,6 +940,7 @@ pub fn run(remote: &Remote, options: RunOptions<'_>, args: &[String]) -> Result<
             false,
             false,
             &[],
+            &[],
         )?;
         if code == 0 && sync_code != 0 {
             return Ok(sync_code);
@@ -958,6 +973,7 @@ pub fn agent(
             false,
             false,
             false,
+            &[],
             &[],
         )?;
         if code != 0 {
@@ -1001,6 +1017,7 @@ pub fn agent(
             false,
             false,
             false,
+            &[],
             &[],
         )?;
         if code == 0 && sync_code != 0 {

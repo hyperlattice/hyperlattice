@@ -306,6 +306,11 @@ enum RemoteCommand {
         delete: bool,
         #[arg(long, help = "Additional rsync exclude pattern")]
         exclude: Vec<String>,
+        #[arg(
+            long = "exclude-from",
+            help = "Read additional rsync exclude patterns from this file"
+        )]
+        exclude_file: Vec<PathBuf>,
         #[arg(long, help = "Show what rsync would transfer without writing files")]
         dry_run: bool,
         #[arg(long, help = "Sync the remote workspace back into the local folder")]
@@ -667,6 +672,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     local,
                     delete,
                     exclude,
+                    exclude_file,
                     dry_run,
                     download,
                     bwlimit,
@@ -680,6 +686,12 @@ async fn run_cli(args: Args) -> Result<()> {
                         .any(|path| path.as_os_str().is_empty() || !path.is_file())
                     {
                         bail!("--files-from paths must be existing files");
+                    }
+                    if exclude_file
+                        .iter()
+                        .any(|path| path.as_os_str().is_empty() || !path.is_file())
+                    {
+                        bail!("--exclude-from paths must be existing files");
                     }
                     if bwlimit == Some(0) {
                         bail!("--bwlimit must be at least 1 KiB/s");
@@ -697,6 +709,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         partial,
                         stats,
                         &files_from,
+                        &exclude_file,
                     )?;
                     std::process::exit(code);
                 }

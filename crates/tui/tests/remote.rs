@@ -78,6 +78,8 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     }
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
+    let exclude_file = dir.path().join("rsync-excludes");
+    std::fs::write(&exclude_file, "target\n").unwrap();
     assert_eq!(
         remote(
             dir.path(),
@@ -101,7 +103,10 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
         .arg(dir.path().join("data"))
         .args(["remote", "sync", "builder", "--local"])
         .arg(&workspace)
-        .args(["--exclude", ".git/", "--exclude", "*.log", "--dry-run"])
+        .args(["--exclude", ".git/", "--exclude", "*.log"])
+        .arg("--exclude-from")
+        .arg(&exclude_file)
+        .args(["--dry-run"])
         .output()
         .unwrap();
     assert_eq!(
@@ -167,6 +172,10 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     assert!(sync_log.contains("rsync -az"), "{sync_log}");
     assert!(sync_log.contains("--exclude .git/"), "{sync_log}");
     assert!(sync_log.contains("--exclude *.log"), "{sync_log}");
+    assert!(
+        sync_log.contains(&format!("--exclude-from={}", exclude_file.display())),
+        "{sync_log}"
+    );
     assert!(sync_log.contains("--dry-run"), "{sync_log}");
     assert!(sync_log.contains("--itemize-changes"), "{sync_log}");
     assert!(
