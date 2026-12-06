@@ -205,3 +205,90 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn shared_clipboard_copy_paste_and_clear() {
+    let (_temp, client) = server_client().await;
+    client
+        .request(Request::SetClipboard {
+            selection: "c".into(),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"shared across sessions",
+            ),
+        })
+        .await
+        .unwrap();
+    let Response::Clipboard(contents) = client
+        .request(Request::GetClipboard {
+            selection: Some("p".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(contents.selection, "c");
+    assert_eq!(contents.byte_len, b"shared across sessions".len());
+    let bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &contents.bytes_base64,
+    )
+    .unwrap();
+    assert_eq!(bytes, b"shared across sessions");
+
+    client.request(Request::ClearClipboard).await.unwrap();
+    assert!(
+        client
+            .request(Request::GetClipboard { selection: None })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn osc52_copies_into_the_shared_clipboard() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("clipboard".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(created.session_id.to_string()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"printf '\\033]52;c;b3NjNTItY29weQ==\\007'\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Response::Clipboard(contents)) = client
+            .request(Request::GetClipboard {
+                selection: Some("c".into()),
+            })
+            .await
+        {
+            let bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                &contents.bytes_base64,
+            )
+            .unwrap();
+            assert_eq!(bytes, b"osc52-copy");
+            break;
+        }
+        assert!(Instant::now() < deadline, "OSC 52 copy did not arrive");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

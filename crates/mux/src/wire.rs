@@ -158,6 +158,14 @@ pub enum Request {
         session: Option<String>,
         all: bool,
     },
+    SetClipboard {
+        selection: String,
+        data_base64: String,
+    },
+    GetClipboard {
+        selection: Option<String>,
+    },
+    ClearClipboard,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,6 +215,14 @@ pub struct CaptureResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipboardContents {
+    pub selection: String,
+    pub bytes_base64: String,
+    pub byte_len: usize,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     pub pid: u32,
@@ -244,6 +260,7 @@ pub enum Response {
     Panes(Vec<PaneInfo>),
     Pane(PaneInfo),
     Capture(CaptureResult),
+    Clipboard(ClipboardContents),
     Attach(AttachAccept),
     Wait(WaitResult),
     EventsSubscribed,
