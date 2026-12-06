@@ -808,15 +808,23 @@ impl Grid {
     }
 
     pub fn col_tab(&mut self) {
-        self.pos.col -= self.pos.col % 8;
-        self.pos.col += 8;
+        self.col_tabs(1);
+    }
+
+    pub fn col_tabs(&mut self, count: u16) {
+        if count == 0 {
+            return;
+        }
+        self.pos.col = ((u32::from(self.pos.col) / 8 + u32::from(count)) * 8) as u16;
         self.col_clamp();
     }
 
-    pub fn col_backtab(&mut self) {
-        if self.pos.col > 0 {
-            self.pos.col = (self.pos.col - 1) / 8 * 8;
+    pub fn col_backtabs(&mut self, count: u16) {
+        if count == 0 || self.pos.col == 0 {
+            return;
         }
+        let first = u32::from(self.pos.col - 1) / 8 * 8;
+        self.pos.col = first.saturating_sub(u32::from(count - 1) * 8) as u16;
     }
 
     pub fn col_set(&mut self, i: u16) {

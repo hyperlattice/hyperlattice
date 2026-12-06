@@ -1180,16 +1180,12 @@ impl Screen {
 
     // CSI I
     pub(crate) fn cht(&mut self, count: u16) {
-        for _ in 0..count {
-            self.grid_mut().col_tab();
-        }
+        self.grid_mut().col_tabs(count);
     }
 
     // CSI Z
     pub(crate) fn cbt(&mut self, count: u16) {
-        for _ in 0..count {
-            self.grid_mut().col_backtab();
-        }
+        self.grid_mut().col_backtabs(count);
     }
 
     // CSI G
