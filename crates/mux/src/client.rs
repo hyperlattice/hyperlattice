@@ -139,10 +139,7 @@ impl MuxClient {
                 Ok(result)
             }
         });
-        futures_util::future::join_all(waits)
-            .await
-            .into_iter()
-            .collect()
+        futures_util::future::try_join_all(waits).await
     }
 
     pub async fn input(&self, pane: &PaneId, bytes: &[u8]) -> Result<()> {

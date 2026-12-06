@@ -418,6 +418,33 @@ async fn wait_all_collects_every_target_in_input_order() {
 }
 
 #[tokio::test]
+async fn wait_all_returns_unknown_target_errors_without_waiting() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("long".into()),
+            window_label: None,
+            spawn: command_spawn("sleep 5"),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let started = Instant::now();
+    let error = client
+        .wait_all(
+            vec![created.pane_ids[0].to_string(), "missing-target".into()],
+            None,
+            Some(2_000),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("missing-target"));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
 async fn wait_reports_command_exit_status() {
     let (_temp, client) = server_client().await;
     let spawn = SpawnRequest {
