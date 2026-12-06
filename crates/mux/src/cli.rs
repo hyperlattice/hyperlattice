@@ -93,6 +93,21 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    #[command(about = "Restart a pane command without changing the window layout")]
+    Respawn {
+        target: String,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND",
+            help = "Replacement command; omit to rerun the original command"
+        )]
+        command: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
@@ -492,6 +507,31 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::Respawn {
+            target,
+            session,
+            mut command,
+            json,
+        } => {
+            if command.first().is_some_and(|arg| arg == "--") {
+                command.remove(0);
+            }
+            let Response::Pane(info) = client
+                .request(Request::RespawnPane {
+                    target,
+                    session,
+                    command: (!command.is_empty()).then_some(command),
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("{}", info.id);
+            }
         }
         MuxCommand::Kill { sessions } => {
             client

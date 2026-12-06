@@ -106,6 +106,11 @@ pub enum Request {
         target: String,
         session: Option<String>,
     },
+    RespawnPane {
+        target: String,
+        session: Option<String>,
+        command: Option<Vec<String>>,
+    },
     Input {
         pane: String,
         session: Option<String>,

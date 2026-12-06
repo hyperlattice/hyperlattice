@@ -191,6 +191,19 @@ impl Layout {
         }
     }
 
+    pub fn replace(&mut self, target: &PaneId, replacement: PaneId) -> bool {
+        match self {
+            Self::Pane(id) if id == target => {
+                *id = replacement;
+                true
+            }
+            Self::Pane(_) => false,
+            Self::Split { first, second, .. } => {
+                first.replace(target, replacement.clone()) || second.replace(target, replacement)
+            }
+        }
+    }
+
     pub fn remove(&mut self, target: &PaneId) -> bool {
         if matches!(self, Self::Pane(id) if id == target) {
             return true;

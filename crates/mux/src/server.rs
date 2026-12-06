@@ -228,6 +228,7 @@ struct PaneHandle {
     label: RwLock<Option<String>>,
     cwd: Option<String>,
     argv: Vec<String>,
+    spawn: RwLock<crate::wire::SpawnRequest>,
     core: Arc<Mutex<PaneCore>>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -524,6 +525,11 @@ async fn handle_request(
             close_window(&state, &target, session)?;
             Ok(Response::Done)
         }
+        Request::RespawnPane {
+            target,
+            session,
+            command,
+        } => respawn_pane(&state, &target, session, command).map(Response::Pane),
         Request::Input {
             pane,
             session,
@@ -663,6 +669,7 @@ fn spawn_process(
         label: RwLock::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
         argv: spawn.argv.clone(),
+        spawn: RwLock::new(spawn.clone()),
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
@@ -1244,6 +1251,72 @@ fn inspect_pane(
         })
         .map(|window| window.id.clone());
     Ok(pane.info(window))
+}
+
+fn respawn_pane(
+    state: &Arc<ServerState>,
+    target: &str,
+    session_target: Option<String>,
+    command: Option<Vec<String>>,
+) -> Result<PaneInfo> {
+    let old = resolve_pane(state, Some(target), session_target.as_deref())?;
+    let session_id = old.session.clone();
+    let mut spawn = old.spawn.read().unwrap().clone();
+    if let Some(command) = command {
+        spawn.argv = command;
+    }
+    let (rows, cols) = {
+        let core = old.core.lock().unwrap();
+        (core.rows, core.cols)
+    };
+    let replacement = spawn_process(state, &session_id, &spawn, rows, cols)?;
+    let replacement_id = replacement.id.clone();
+    let window_id = {
+        let mut inner = state.inner.write().unwrap();
+        let window_id = {
+            let session = inner
+                .sessions
+                .get_mut(&session_id)
+                .ok_or_else(|| eyre!("session not found"))?;
+            let mut window_id = None;
+            for window in &mut session.windows {
+                if window.layout.replace(&old.id, replacement_id.clone()) {
+                    if window.focused == old.id {
+                        window.focused = replacement_id.clone();
+                    }
+                    if window.zoomed.as_ref() == Some(&old.id) {
+                        window.zoomed = Some(replacement_id.clone());
+                    }
+                    window_id = Some(window.id.clone());
+                    break;
+                }
+            }
+            if window_id.is_some() {
+                session.revision += 1;
+            }
+            window_id
+        };
+        if window_id.is_some() {
+            inner
+                .panes
+                .insert(replacement_id.clone(), Arc::clone(&replacement));
+        }
+        window_id
+    };
+    let Some(window_id) = window_id else {
+        replacement.close();
+        bail!("pane {target} is no longer in a window");
+    };
+    close_pane_by_id(state, &old.id, true);
+    resize_window_panes(state, &session_id, &window_id);
+    state.event_for(
+        "pane_respawned",
+        Some(&session_id),
+        Some(&window_id),
+        Some(&replacement_id),
+        serde_json::json!({"previous_pane": old.id.as_str()}),
+    );
+    Ok(replacement.info(Some(window_id)))
 }
 
 fn close_panes(

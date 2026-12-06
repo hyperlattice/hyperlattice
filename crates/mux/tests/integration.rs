@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use hl_mux::client::MuxClient;
 use hl_mux::server::run_server;
 use hl_mux::wire::{Request, Response, SpawnRequest};
@@ -204,4 +205,80 @@ async fn wait_reports_command_exit_status() {
     };
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
+}
+
+#[tokio::test]
+async fn respawn_replaces_pane_process_in_the_same_layout() {
+    let (_temp, client) = server_client().await;
+    let mut spawn = shell_spawn();
+    spawn.argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "printf before-respawn; sleep 30".into(),
+    ];
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let old_pane = created.pane_ids[0].to_string();
+    let Response::Pane(info) = client
+        .request(Request::RespawnPane {
+            target: old_pane.clone(),
+            session: None,
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf after-respawn; sleep 30".into(),
+            ]),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_ne!(info.id.as_str(), old_pane);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(info.id.to_string()),
+                session: None,
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: false,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(capture.bytes_base64)
+            .unwrap();
+        if String::from_utf8_lossy(&bytes).contains("after-respawn") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement output did not appear"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let Response::Panes(panes) = client
+        .request(Request::ListPanes { session: None })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert!(panes.iter().any(|pane| pane.id == info.id));
+    assert!(!panes.iter().any(|pane| pane.id.as_str() == old_pane));
 }
