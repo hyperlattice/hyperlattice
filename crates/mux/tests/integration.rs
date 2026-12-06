@@ -845,6 +845,62 @@ async fn automation_uses_configured_cwd_and_environment() {
 }
 
 #[tokio::test]
+async fn automation_templates_render_event_context() {
+    let (temp, client) = server_client().await;
+    let output = temp.path().join("template.out");
+    let script = format!(
+        "printf '%s|%s|%s' \"$1\" \"$2\" \"$3\" > '{}'",
+        output.display()
+    );
+    client
+        .request(Request::AutomationAdd {
+            name: "template".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script,
+                "sh".into(),
+                "{{data.automation_name}}".into(),
+                "{{kind}}".into(),
+                "{{missing}}".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["template".into()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&output).ok().as_deref()
+            == Some("template|automation_triggered|{{missing}}")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation did not render its templates"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
 async fn automation_cooldown_skips_rapid_restarts() {
     let (temp, client) = server_client().await;
     let output = temp.path().join("cooldown.out");
@@ -879,4 +935,318 @@ async fn automation_cooldown_skips_rapid_restarts() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let text = std::fs::read_to_string(&output).unwrap_or_default();
     assert_eq!(text, "run");
+}
+
+#[tokio::test]
+async fn automation_completion_events_chain_automations() {
+    let (temp, client) = server_client().await;
+    let output = temp.path().join("automation-chain.out");
+    client
+        .request(Request::AutomationAdd {
+            name: "first".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+        })
+        .await
+        .unwrap();
+    let script = format!(
+        "printf '%s' '{{{{event}}}}|{{{{data.automation_name}}}}' > '{}'",
+        output.display()
+    );
+    client
+        .request(Request::AutomationAdd {
+            name: "chained".into(),
+            event: "automation_completed".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["first".into()],
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&output).ok().as_deref() == Some("automation_completed|first") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "completion event did not chain automation"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn automation_completion_chains_are_depth_limited() {
+    let (_temp, client) = server_client().await;
+    for name in ["left", "right"] {
+        client
+            .request(Request::AutomationAdd {
+                name: name.into(),
+                event: "automation_completed".into(),
+                session: None,
+                once: false,
+                no_overlap: false,
+                every_secs: None,
+                timeout_secs: None,
+                retries: 0,
+                retry_delay_secs: None,
+                capture_output: false,
+                cooldown_secs: None,
+                cwd: None,
+                env: Vec::new(),
+                command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["left".into()],
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let left = automations
+            .iter()
+            .find(|automation| automation.name == "left")
+            .unwrap();
+        let right = automations
+            .iter()
+            .find(|automation| automation.name == "right")
+            .unwrap();
+        if left.runs == 4 && right.runs == 4 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let Response::Automations(automations) =
+                client.request(Request::AutomationList).await.unwrap()
+            else {
+                panic!("unexpected response");
+            };
+            assert_eq!(
+                automations
+                    .iter()
+                    .find(|automation| automation.name == "left")
+                    .unwrap()
+                    .runs,
+                4
+            );
+            assert_eq!(
+                automations
+                    .iter()
+                    .find(|automation| automation.name == "right")
+                    .unwrap()
+                    .runs,
+                4
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation chain did not stop at the depth limit: {automations:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_events_reach_subscribers_and_trigger_automations() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("custom-event-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    let output = temp.path().join("custom-event.out");
+    client
+        .request(Request::AutomationAdd {
+            name: "custom-event".into(),
+            event: "custom.integration_test".into(),
+            session: Some(session.clone()),
+            once: true,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: Some(2),
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("printf custom-fired > '{}'", output.display()),
+            ],
+        })
+        .await
+        .unwrap();
+    let Response::Event(emitted) = client
+        .request(Request::EmitEvent {
+            kind: "custom.integration_test".into(),
+            session: Some(session.clone()),
+            pane: None,
+            data: serde_json::json!({"source": "test"}),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected emit response");
+    };
+    assert_eq!(emitted.kind, "custom.integration_test");
+    assert_eq!(
+        emitted.session.as_ref().map(|id| id.to_string()),
+        Some(session)
+    );
+    assert_eq!(emitted.data["source"], "test");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "custom event was not broadcast");
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.kind == "custom.integration_test" {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_to_string(&output).ok().as_deref() != Some("custom-fired") {
+        assert!(
+            Instant::now() < deadline,
+            "custom event did not trigger automation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_event_chain_depth_is_server_controlled() {
+    let (temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("custom-chain-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let first_output = temp.path().join("custom-chain-first.out");
+    let second_output = temp.path().join("custom-chain-second.out");
+    for (name, event, output, text) in [
+        (
+            "chain-first",
+            "custom.chain_test",
+            &first_output,
+            "first-fired",
+        ),
+        (
+            "chain-second",
+            "automation_completed",
+            &second_output,
+            "second-fired",
+        ),
+    ] {
+        client
+            .request(Request::AutomationAdd {
+                name: name.into(),
+                event: event.into(),
+                session: Some(session.clone()),
+                once: true,
+                no_overlap: false,
+                every_secs: None,
+                timeout_secs: Some(2),
+                retries: 0,
+                retry_delay_secs: None,
+                capture_output: false,
+                cooldown_secs: None,
+                cwd: None,
+                env: Vec::new(),
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("printf {text} > '{}'", output.display()),
+                ],
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::EmitEvent {
+            kind: "custom.chain_test".into(),
+            session: Some(session),
+            pane: None,
+            data: serde_json::json!({"automation_chain_depth": u64::MAX}),
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while std::fs::read_to_string(&second_output).ok().as_deref() != Some("second-fired") {
+        assert!(
+            Instant::now() < deadline,
+            "custom payload suppressed the completion automation chain"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&first_output).unwrap(),
+        "first-fired"
+    );
 }
