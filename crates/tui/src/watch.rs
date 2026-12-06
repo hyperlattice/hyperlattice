@@ -1,0 +1,250 @@
+use eyre::{Result, eyre};
+use notify::{EventKind, RecursiveMode, Watcher as _};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+const GENERATED_DIRS: &[&str] = &[".git", ".hg", ".svn", "target", "node_modules"];
+
+pub struct FsWatcher {
+    root: PathBuf,
+    include_generated: bool,
+    events: mpsc::Receiver<notify::Result<notify::Event>>,
+    overflow: Arc<AtomicBool>,
+    _watcher: notify::RecommendedWatcher,
+}
+
+fn generated_path(path: &Path, root: &Path, include_generated: bool) -> bool {
+    if include_generated {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    relative
+        .components()
+        .any(|component| GENERATED_DIRS.contains(&component.as_os_str().to_string_lossy().as_ref()))
+}
+
+fn relevant_event(event: &notify::Event, root: &Path, include_generated: bool) -> bool {
+    !matches!(event.kind, EventKind::Access(_) | EventKind::Other)
+        && event
+            .paths
+            .iter()
+            .any(|path| !generated_path(path, root, include_generated))
+}
+
+fn collect_relevant(
+    event: &notify::Event,
+    root: &Path,
+    include_generated: bool,
+    changed: &mut BTreeSet<PathBuf>,
+) -> bool {
+    if !relevant_event(event, root, include_generated) {
+        return false;
+    }
+    changed.extend(
+        event
+            .paths
+            .iter()
+            .filter(|path| !generated_path(path, root, include_generated))
+            .cloned(),
+    );
+    true
+}
+
+impl FsWatcher {
+    pub fn watch(path: &Path, include_generated: bool) -> Result<Self> {
+        let root = path.canonicalize()?;
+        let mode = if root.is_dir() {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        let (events_tx, events) = mpsc::channel(1024);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let callback_overflow = overflow.clone();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            if events_tx.try_send(event).is_err() {
+                callback_overflow.store(true, Ordering::SeqCst);
+            }
+        })?;
+        watcher.watch(&root, mode)?;
+        Ok(Self {
+            root,
+            include_generated,
+            events,
+            overflow,
+            _watcher: watcher,
+        })
+    }
+
+    fn note_overflow(&self, changed: &mut BTreeSet<PathBuf>) -> bool {
+        if self.overflow.swap(false, Ordering::SeqCst) {
+            changed.insert(self.root.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn wait_for_change(&mut self, debounce: Duration) -> Result<Vec<PathBuf>> {
+        let mut changed = BTreeSet::new();
+        loop {
+            match self.events.recv().await {
+                Some(Ok(event)) => {
+                    collect_relevant(&event, &self.root, self.include_generated, &mut changed);
+                    self.note_overflow(&mut changed);
+                    if !changed.is_empty() {
+                        break;
+                    }
+                }
+                Some(Err(error)) => return Err(error.into()),
+                None => return Err(eyre!("filesystem watcher disconnected")),
+            }
+        }
+
+        let mut quiet_until = Instant::now() + debounce;
+        loop {
+            let wait = quiet_until.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(wait, self.events.recv()).await {
+                Ok(Some(Ok(event))) => {
+                    if collect_relevant(&event, &self.root, self.include_generated, &mut changed)
+                        || self.note_overflow(&mut changed)
+                    {
+                        quiet_until = Instant::now() + debounce;
+                    }
+                }
+                Ok(Some(Err(error))) => return Err(error.into()),
+                Ok(None) => return Err(eyre!("filesystem watcher disconnected")),
+                Err(_) => {
+                    self.note_overflow(&mut changed);
+                    break;
+                }
+            }
+        }
+        Ok(changed.into_iter().collect())
+    }
+}
+
+pub fn prompt_with_paths(template: &str, paths: &[PathBuf]) -> String {
+    const PATH_LIMIT: usize = 50;
+    let mut listed = paths
+        .iter()
+        .take(PATH_LIMIT)
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    if paths.len() > PATH_LIMIT {
+        listed.push(format!("… {} more", paths.len() - PATH_LIMIT));
+    }
+    let paths = listed.join("\n");
+    if template.contains("{paths}") {
+        template.replace("{paths}", &paths)
+    } else if paths.is_empty() {
+        template.to_owned()
+    } else {
+        format!("{template}\n\nChanged files:\n{paths}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FsWatcher, prompt_with_paths};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn waits_for_a_settled_file_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watched.txt");
+        std::fs::write(&file, "one").unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&file, "two").unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![file.canonicalize().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn repeated_writes_extend_the_debounce_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watched.txt");
+        std::fs::write(&file, "one").unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(120)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for value in ["two", "three"] {
+            std::fs::write(&file, value).unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![file.canonicalize().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn ignores_generated_directories_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let generated = target.join("generated.txt");
+        let source = dir.path().join("source.txt");
+        std::fs::write(&source, "one").unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false).unwrap();
+        let wait =
+            tokio::spawn(async move { watcher.wait_for_change(Duration::from_millis(20)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&generated, "ignored").unwrap();
+        std::fs::write(&source, "two").unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, vec![source.canonicalize().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn events_while_a_prompt_runs_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watched.txt");
+        std::fs::write(&file, "one").unwrap();
+        let mut watcher = FsWatcher::watch(dir.path(), false).unwrap();
+        std::fs::write(&file, "two").unwrap();
+        let first = watcher
+            .wait_for_change(Duration::from_millis(20))
+            .await
+            .unwrap();
+        assert_eq!(first, vec![file.canonicalize().unwrap()]);
+        std::fs::write(&file, "three").unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = watcher
+            .wait_for_change(Duration::from_millis(20))
+            .await
+            .unwrap();
+        assert_eq!(second, vec![file.canonicalize().unwrap()]);
+    }
+
+    #[test]
+    fn prompt_templates_receive_changed_paths() {
+        let paths = vec![PathBuf::from("/code/a.rs")];
+        assert_eq!(
+            prompt_with_paths("inspect {paths}", &paths),
+            "inspect /code/a.rs"
+        );
+        assert!(prompt_with_paths("inspect", &paths).contains("Changed files:\n/code/a.rs"));
+    }
+}
