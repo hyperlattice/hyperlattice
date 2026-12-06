@@ -261,3 +261,44 @@ fn session_tags_filter_and_appear_in_session_json() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("tags must be at most 24"), "{stderr}");
 }
+
+#[test]
+fn session_pins_filter_and_appear_in_session_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = sessions(dir.path(), &["--json", "--limit", "1"]);
+    let first: serde_json::Value =
+        serde_json::from_slice(output.stdout.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    let session = first["session"].as_str().unwrap();
+    assert_eq!(first["pinned"], false);
+
+    let output = command(dir.path(), &["pin", session]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = command(dir.path(), &["pin", session]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("already pinned")
+    );
+
+    let output = sessions(dir.path(), &["--json", "--pinned"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(session), "{stdout}");
+    assert!(stdout.contains("\"pinned\":true"), "{stdout}");
+
+    let output = command(dir.path(), &["unpin", session]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = sessions(dir.path(), &["--json", "--pinned"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+
+    let output = command(dir.path(), &["unpin", session]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("not pinned")
+    );
+}

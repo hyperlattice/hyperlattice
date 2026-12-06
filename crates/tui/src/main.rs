@@ -10,6 +10,7 @@ use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
+use hyperlattice::session_pins;
 use hyperlattice::session_tags;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
@@ -144,6 +145,18 @@ enum CliCommand {
         limit: Option<usize>,
         #[arg(long = "tag", help = "Only list sessions with this tag (repeatable)")]
         tag: Vec<String>,
+        #[arg(long, help = "Only list pinned sessions")]
+        pinned: bool,
+    },
+    #[command(about = "Pin a session to the top of session lists")]
+    Pin {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
+    },
+    #[command(about = "Remove a session pin")]
+    Unpin {
+        #[arg(help = "Session id, or @last for the most recently updated session")]
+        session: String,
     },
     #[command(about = "Tag a session for later filtering")]
     Tag {
@@ -424,6 +437,26 @@ async fn run_cli(args: Args) -> Result<()> {
             )
             .await;
         }
+        Some(CliCommand::Pin { session }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let meta = resolve_session_meta(&paths, args.engine, adopt_defaults, &session).await?;
+            if session_pins::pin(&paths.data, meta.id)? {
+                println!("Pinned {}", meta.id);
+            } else {
+                println!("Session {} is already pinned", meta.id);
+            }
+            return Ok(());
+        }
+        Some(CliCommand::Unpin { session }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let meta = resolve_session_meta(&paths, args.engine, adopt_defaults, &session).await?;
+            if session_pins::unpin(&paths.data, meta.id)? {
+                println!("Unpinned {}", meta.id);
+            } else {
+                println!("Session {} is not pinned", meta.id);
+            }
+            return Ok(());
+        }
         Some(CliCommand::Tag { session, tag }) => {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let meta = resolve_session_meta(&paths, args.engine, adopt_defaults, &session).await?;
@@ -454,6 +487,7 @@ async fn run_cli(args: Args) -> Result<()> {
             since,
             limit,
             tag,
+            pinned,
         }) => {
             for (flag, value) in [("--account", &account), ("--project", &project)] {
                 if value
@@ -547,6 +581,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 bail!("no project matches {}", project.as_deref().unwrap());
             }
             let tags_by_session = session_tags::load(&paths.data);
+            let pinned_sessions = session_pins::load(&paths.data);
             let mut sessions: Vec<_> = snapshot
                 .sessions
                 .iter()
@@ -586,6 +621,9 @@ async fn run_cli(args: Args) -> Result<()> {
                             .is_some_and(|tags| tags.iter().any(|existing| existing == wanted))
                     })
                 });
+            }
+            if pinned {
+                sessions.retain(|session| pinned_sessions.contains(&session.id));
             }
             let search_arg_empty = search
                 .as_deref()
@@ -663,6 +701,7 @@ async fn run_cli(args: Args) -> Result<()> {
                         "worktree": session.worktree,
                         "parent": session.parent,
                         "tags": tags_by_session.get(&session.id).cloned().unwrap_or_default(),
+                        "pinned": pinned_sessions.contains(&session.id),
                         "matches": match_counts.get(&session.id),
                     });
                     serde_json::to_writer(&mut out, &row)?;
