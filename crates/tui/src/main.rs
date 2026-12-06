@@ -1204,7 +1204,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     workspace,
                     scan_history: true,
                     startup_usage: true,
-                    startup_spend: include_spend,
+                    startup_spend: false,
                 }),
                 EngineKind::Fake => fake::spawn(FakeOptions {
                     fixture_root: workspace,
@@ -1256,6 +1256,12 @@ async fn run_cli(args: Args) -> Result<()> {
             let spend_deadline = Instant::now() + Duration::from_secs(10);
             let mut spend_complete = !collect_spend;
             let mut token_spend = std::collections::HashMap::new();
+            if collect_spend {
+                let target = (accounts.len() == 1).then_some(accounts[0].id);
+                engine
+                    .commands
+                    .send(EngineCommand::RefreshTokenSpend { account: target })?;
+            }
             loop {
                 let now = Instant::now();
                 let waiting_for_spend = !spend_complete && now < spend_deadline;

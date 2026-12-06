@@ -263,6 +263,15 @@ impl Ledger {
         stores: &Stores,
         now: DateTime<Utc>,
     ) -> (Vec<(AccountId, TokenSpend)>, bool) {
+        self.tally_scoped(stores, now, true)
+    }
+
+    pub fn tally_scoped(
+        &mut self,
+        stores: &Stores,
+        now: DateTime<Utc>,
+        prune_unvisited: bool,
+    ) -> (Vec<(AccountId, TokenSpend)>, bool) {
         let now = now.timestamp();
         let since = now - WEEK_SECONDS;
         let codex = stores
@@ -275,8 +284,10 @@ impl Ledger {
             .map(|(account, home)| (account.id, home.join("projects"), Format::Claude));
         let mut out = Vec::new();
         let mut visited = HashSet::new();
+        let mut scan_roots = Vec::new();
         let mut any_changed = false;
         for (account, root, format) in codex.chain(claude) {
+            scan_roots.push(root.clone());
             let mut files = Vec::new();
             collect(&root, 0, since, &mut files);
             let mut work = Vec::new();
@@ -305,7 +316,13 @@ impl Ledger {
             any_changed |= changed;
             out.push((account, spend));
         }
-        self.files.retain(|path, _| visited.contains(path));
+        if prune_unvisited {
+            self.files.retain(|path, _| visited.contains(path));
+        } else {
+            self.files.retain(|path, _| {
+                visited.contains(path) || !scan_roots.iter().any(|root| path.starts_with(root))
+            });
+        }
         (out, any_changed)
     }
 }
@@ -539,6 +556,33 @@ mod tests {
         ledger.files.insert(stale.clone(), Tally::default());
         ledger.tally(&stores, now);
         assert!(!ledger.files.contains_key(&stale));
+    }
+
+    #[test]
+    fn scoped_tallies_preserve_cache_entries_outside_their_roots() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join("codex");
+        let day = codex_home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let now = Utc::now();
+        std::fs::write(day.join("rollout-a.jsonl"), codex_line(now, 1_000)).unwrap();
+        let stores = Stores {
+            codex: vec![(account(AccountSlot::CodexMain), codex_home.clone())],
+            claude: Vec::new(),
+            devin: None,
+        };
+        let mut ledger = Ledger::default();
+        let outside = home
+            .path()
+            .join("other/sessions/2026/01/01/rollout-b.jsonl");
+        let stale_in_scope = day.join("rollout-stale.jsonl");
+        ledger.files.insert(outside.clone(), Tally::default());
+        ledger
+            .files
+            .insert(stale_in_scope.clone(), Tally::default());
+        ledger.tally_scoped(&stores, now, false);
+        assert!(ledger.files.contains_key(&outside));
+        assert!(!ledger.files.contains_key(&stale_in_scope));
     }
 
     #[test]
