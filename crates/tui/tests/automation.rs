@@ -1315,3 +1315,34 @@ parallel = true
             .contains("parallel_limit")
     );
 }
+
+#[test]
+fn shell_output_capture_still_reports_bounded_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("large-output.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "large-output"
+[[step]]
+name = "emit"
+command = "yes abcdefghijklmnopqrstuvwxyz | head -c 27000"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let events = json_lines(&run);
+    let finished = events
+        .iter()
+        .find(|event| event["type"] == "step_finished")
+        .unwrap();
+    let tail = finished["step"]["stdout_tail"].as_str().unwrap();
+    assert!(tail.len() <= 8192, "{}", tail.len());
+    assert!(tail.ends_with("abcdefghijklmnopqrstuvwxyz"), "{tail}");
+}

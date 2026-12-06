@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -677,18 +678,85 @@ fn human_step_finished(result: &StepResult) {
     );
 }
 
-async fn command_output(
-    mut command: Command,
+async fn wait_with_timeout(
+    output: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
     timeout_seconds: Option<u64>,
-) -> Result<std::process::Output> {
-    let output = command.output();
+) -> Result<std::process::ExitStatus> {
     match timeout_seconds {
         Some(seconds) => match tokio::time::timeout(Duration::from_secs(seconds), output).await {
-            Ok(output) => Ok(output?),
+            Ok(status) => Ok(status?),
             Err(_) => bail!("step timed out after {seconds}s"),
         },
         None => Ok(output.await?),
     }
+}
+
+fn tail_reader<R>(mut reader: R) -> tokio::task::JoinHandle<std::io::Result<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut tail = Vec::with_capacity(OUTPUT_TAIL_BYTES);
+        let mut buffer = [0u8; 8192];
+        loop {
+            let count = reader.read(&mut buffer).await?;
+            if count == 0 {
+                return Ok(tail);
+            }
+            if count >= OUTPUT_TAIL_BYTES {
+                tail.clear();
+                tail.extend_from_slice(&buffer[count - OUTPUT_TAIL_BYTES..count]);
+                continue;
+            }
+            let overflow = (tail.len() + count).saturating_sub(OUTPUT_TAIL_BYTES);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(&buffer[..count]);
+        }
+    })
+}
+
+async fn command_output(
+    mut command: Command,
+    timeout_seconds: Option<u64>,
+    bounded: bool,
+) -> Result<std::process::Output> {
+    if !bounded {
+        let output = command.output();
+        return match timeout_seconds {
+            Some(seconds) => {
+                match tokio::time::timeout(Duration::from_secs(seconds), output).await {
+                    Ok(output) => Ok(output?),
+                    Err(_) => bail!("step timed out after {seconds}s"),
+                }
+            }
+            None => Ok(output.await?),
+        };
+    }
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = tail_reader(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| eyre!("could not capture step stdout"))?,
+    );
+    let stderr = tail_reader(
+        child
+            .stderr
+            .take()
+            .ok_or_else(|| eyre!("could not capture step stderr"))?,
+    );
+    let status = wait_with_timeout(child.wait(), timeout_seconds).await?;
+    let stdout = stdout.await??;
+    let stderr = stderr.await??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -798,7 +866,12 @@ async fn execute_step_once(
         }
         command.current_dir(&cwd);
         command.kill_on_drop(true);
-        let output = command_output(command, merged.timeout).await?;
+        let output = command_output(
+            command,
+            merged.timeout,
+            step.command.is_some() && artifact_dir.is_none(),
+        )
+        .await?;
         Ok::<_, eyre::Report>((output, step.command.is_none()))
     }
     .await;
