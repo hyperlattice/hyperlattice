@@ -274,6 +274,13 @@ pub enum WindowCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Move a window to a one-based position in its session")]
+    Move {
+        target: String,
+        position: usize,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -833,6 +840,19 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
         WindowCommand::Close { target, session } => {
             client
                 .request(Request::CloseWindow { target, session })
+                .await?;
+        }
+        WindowCommand::Move {
+            target,
+            position,
+            session,
+        } => {
+            client
+                .request(Request::MoveWindow {
+                    target,
+                    session,
+                    position,
+                })
                 .await?;
         }
     }
