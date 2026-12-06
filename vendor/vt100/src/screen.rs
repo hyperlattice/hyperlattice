@@ -576,15 +576,28 @@ impl Screen {
         // straightforward.
     }
 
-    /// Writes a visible row as inline terminal contents into `contents`.
+    /// Writes visible rows as inline terminal contents into one shared buffer.
     ///
-    /// The caller is responsible for positioning the cursor and clearing the
+    /// The caller is responsible for positioning the cursor and clearing each
     /// row first. Cursor movement and erasure are intentionally omitted, while
     /// styling is emitted inline and trailing default empty cells are omitted.
-    pub fn write_inline_row(&self, row: u16, width: u16, contents: &mut Vec<u8>) {
-        if let Some(row) = self.grid().visible_row(row) {
+    /// `suffix` is appended after every row. The returned ranges refer to
+    /// `contents` and include each row's suffix.
+    pub fn write_inline_rows(
+        &self,
+        width: u16,
+        rows: u16,
+        suffix: &[u8],
+        contents: &mut Vec<u8>,
+    ) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = Vec::with_capacity(usize::from(rows));
+        for row in self.grid().visible_rows().take(usize::from(rows)) {
+            let start = contents.len();
             row.write_inline_contents(contents, width);
+            contents.extend_from_slice(suffix);
+            ranges.push(start..contents.len());
         }
+        ranges
     }
 
     /// Returns the [`Cell`](crate::Cell) object at the given location in the
