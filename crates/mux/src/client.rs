@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
 
 pub struct MuxClient {
+    client_id: String,
     writer: tokio::sync::Mutex<tokio::io::WriteHalf<tokio::net::TcpStream>>,
     pending: PendingRequests,
     next: AtomicU64,
@@ -22,14 +23,22 @@ pub struct MuxClient {
 
 impl MuxClient {
     pub async fn connect_root(root: &Path, autostart: bool) -> Result<Self> {
+        Self::connect_root_as(root, autostart, "hyperlattice-cli").await
+    }
+
+    pub async fn connect_root_as(root: &Path, autostart: bool, client: &str) -> Result<Self> {
         if autostart {
             ensure_server(root).await?;
         }
         let file = read_server_file(root).ok_or_else(|| eyre!("mux server is not running"))?;
-        Self::connect(&file.endpoint, &file.token).await
+        Self::connect_as(&file.endpoint, &file.token, client).await
     }
 
     pub async fn connect(endpoint: &str, token: &str) -> Result<Self> {
+        Self::connect_as(endpoint, token, "hyperlattice-cli").await
+    }
+
+    pub async fn connect_as(endpoint: &str, token: &str, client: &str) -> Result<Self> {
         let stream = connect_stream(endpoint).await?;
         stream.set_nodelay(true)?;
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -40,7 +49,7 @@ impl MuxClient {
                 &wire::Hello {
                     token: token.to_owned(),
                     protocol: crate::model::PROTOCOL_VERSION,
-                    client: "hyperlattice-cli".into(),
+                    client: client.into(),
                 },
             )?,
         )
@@ -51,6 +60,7 @@ impl MuxClient {
         if hello.kind != wire::FRAME_HELLO_OK {
             bail!("mux server rejected the handshake");
         }
+        let hello: wire::HelloOk = hello.parse_json()?;
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
         let (snapshots, _) = watch::channel(None);
@@ -93,6 +103,7 @@ impl MuxClient {
             }
         });
         Ok(Self {
+            client_id: hello.client_id,
             writer: tokio::sync::Mutex::new(writer),
             pending,
             next: AtomicU64::new(1),
@@ -100,6 +111,10 @@ impl MuxClient {
             snapshots,
             _read_task: read_task,
         })
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
     }
 
     pub async fn request(&self, op: Request) -> Result<Response> {

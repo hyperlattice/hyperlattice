@@ -146,6 +146,11 @@ pub enum MuxCommand {
         #[arg(long, help = "Target pane size as a percentage of its split")]
         ratio: Option<u8>,
     },
+    #[command(about = "Inspect and disconnect mux clients")]
+    Client {
+        #[command(subcommand)]
+        command: ClientCommand,
+    },
     #[command(about = "Manage multiplexor windows")]
     Window {
         #[command(subcommand)]
@@ -243,6 +248,18 @@ impl From<CliCaptureFormat> for CaptureFormat {
             CliCaptureFormat::Vt => Self::Vt,
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClientCommand {
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    Close {
+        target: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -353,7 +370,12 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             command: ServerCommand::Status { .. } | ServerCommand::Stop
         }
     );
-    let client = Arc::new(MuxClient::connect_root(&root, autostart).await?);
+    let client_name = if matches!(command, MuxCommand::Attach { .. }) {
+        "hyperlattice-attach"
+    } else {
+        "hyperlattice-cli"
+    };
+    let client = Arc::new(MuxClient::connect_root_as(&root, autostart, client_name).await?);
     match command {
         MuxCommand::New {
             label,
@@ -592,6 +614,7 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
                     .await?;
             }
         }
+        MuxCommand::Client { command } => client_command(&client, command).await?,
         MuxCommand::Window { command } => window_command(&client, command).await?,
         MuxCommand::Pane { command } => pane_command(&client, command).await?,
         MuxCommand::Server { command } => server_command(&client, &root, command).await?,
@@ -739,6 +762,38 @@ fn parse_duration_ms(value: &str) -> Result<u64> {
         (value, 1_000)
     };
     Ok(number.parse::<u64>()? * scale)
+}
+
+async fn client_command(client: &Arc<MuxClient>, command: ClientCommand) -> Result<()> {
+    match command {
+        ClientCommand::Ls { json } => {
+            let Response::Clients(mut clients) = client.request(Request::ListClients).await? else {
+                bail!("unexpected mux response");
+            };
+            clients.sort_by(|a, b| a.connected.cmp(&b.connected).then(a.id.cmp(&b.id)));
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"clients": clients}))?
+                );
+            } else {
+                println!("ID	CLIENT	ADDRESS	CONNECTED");
+                for client in clients {
+                    println!(
+                        "{}	{}	{}	{}",
+                        client.id,
+                        client.client,
+                        client.address,
+                        client.connected.to_rfc3339()
+                    );
+                }
+            }
+        }
+        ClientCommand::Close { target } => {
+            client.request(Request::CloseClient { target }).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Result<()> {

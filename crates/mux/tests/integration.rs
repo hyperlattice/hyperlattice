@@ -205,3 +205,38 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn clients_can_be_listed_and_closed() {
+    let (temp, client) = server_client().await;
+    let other = MuxClient::connect_root(temp.path(), false).await.unwrap();
+    let Response::Clients(clients) = client.request(Request::ListClients).await.unwrap() else {
+        panic!("unexpected response");
+    };
+    assert!(clients.len() >= 2);
+    assert!(
+        clients
+            .iter()
+            .all(|client| client.client == "hyperlattice-cli")
+    );
+    let target = other.client_id().to_string();
+    assert!(clients.iter().any(|client| client.id == target));
+    client
+        .request(Request::CloseClient {
+            target: target.clone(),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Clients(clients) = client.request(Request::ListClients).await.unwrap() else {
+            panic!("unexpected response");
+        };
+        if !clients.iter().any(|client| client.id == target) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "client did not disconnect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(other);
+}

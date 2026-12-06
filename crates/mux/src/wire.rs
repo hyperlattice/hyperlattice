@@ -28,6 +28,8 @@ pub struct Hello {
 pub struct HelloOk {
     pub protocol: u16,
     pub server: String,
+    #[serde(default)]
+    pub client_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,6 +68,10 @@ pub enum Request {
     Ping,
     ServerStatus,
     ServerStop,
+    ListClients,
+    CloseClient {
+        target: String,
+    },
     NewSession {
         label: Option<String>,
         window_label: Option<String>,
@@ -207,6 +213,14 @@ pub struct CaptureResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub id: String,
+    pub client: String,
+    pub address: String,
+    pub connected: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub version: String,
     pub pid: u32,
@@ -235,6 +249,7 @@ pub struct WaitResult {
 pub enum Response {
     Pong,
     ServerStatus(ServerStatus),
+    Clients(Vec<ClientInfo>),
     ServerStopped,
     CreatedSession(CreatedSession),
     Sessions(Vec<SessionInfo>),

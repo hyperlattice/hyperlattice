@@ -304,6 +304,11 @@ impl PaneHandle {
     }
 }
 
+struct ClientHandle {
+    info: wire::ClientInfo,
+    close: Arc<Notify>,
+}
+
 struct Inner {
     sessions: HashMap<SessionId, Session>,
     panes: HashMap<PaneId, Arc<PaneHandle>>,
@@ -312,6 +317,7 @@ struct Inner {
 
 pub struct ServerState {
     inner: RwLock<Inner>,
+    clients: RwLock<HashMap<String, ClientHandle>>,
     events: broadcast::Sender<Event>,
     shutdown: Arc<Notify>,
     endpoint: String,
@@ -334,6 +340,7 @@ impl ServerState {
                 panes: HashMap::new(),
                 tombstones: HashMap::new(),
             }),
+            clients: RwLock::new(HashMap::new()),
             events,
             shutdown: Arc::new(Notify::new()),
             endpoint,
@@ -374,6 +381,10 @@ impl ServerState {
 
 async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     stream.set_nodelay(true)?;
+    let address = stream
+        .peer_addr()
+        .map(|address| address.to_string())
+        .unwrap_or_else(|_| "unknown".into());
     let (mut reader, mut writer) = tokio::io::split(stream);
     let hello_frame = wire::read_frame(&mut reader)
         .await?
@@ -389,21 +400,38 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         bail!("unsupported mux protocol {}", hello.protocol);
     }
     let client_id = uuid::Uuid::new_v4().to_string();
+    let close = Arc::new(Notify::new());
+    state.clients.write().unwrap().insert(
+        client_id.clone(),
+        ClientHandle {
+            info: wire::ClientInfo {
+                id: client_id.clone(),
+                client: hello.client.clone(),
+                address: address.clone(),
+                connected: chrono::Utc::now(),
+            },
+            close: Arc::clone(&close),
+        },
+    );
     state.event_for(
         "client_connected",
         None,
         None,
         None,
-        serde_json::json!({"client": client_id}),
+        serde_json::json!({"client": client_id, "kind": hello.client, "address": address}),
     );
     let ok = Frame::json(
         wire::FRAME_HELLO_OK,
         &wire::HelloOk {
             protocol: crate::model::PROTOCOL_VERSION,
             server: env!("CARGO_PKG_VERSION").into(),
+            client_id: client_id.clone(),
         },
     )?;
-    wire::write_frame(&mut writer, &ok).await?;
+    if let Err(error) = wire::write_frame(&mut writer, &ok).await {
+        state.clients.write().unwrap().remove(&client_id);
+        return Err(error.into());
+    }
 
     let (outgoing, mut outgoing_rx) = mpsc::channel::<Frame>(256);
     let writer_task = tokio::spawn(async move {
@@ -414,7 +442,12 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
         }
     });
 
-    while let Some(frame) = wire::read_frame(&mut reader).await? {
+    loop {
+        let frame = tokio::select! {
+            _ = close.notified() => None,
+            frame = wire::read_frame(&mut reader) => frame.unwrap_or_default(),
+        };
+        let Some(frame) = frame else { break };
         match frame.kind {
             wire::FRAME_REQUEST => {
                 let envelope: RequestEnvelope = frame.parse_json()?;
@@ -452,6 +485,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<ServerState>) -> Result
     drop(outgoing);
     writer_task.abort();
     let _ = writer_task.await;
+    state.clients.write().unwrap().remove(&client_id);
     state.event_for(
         "client_disconnected",
         None,
@@ -472,6 +506,37 @@ impl FromStrLenient for PaneId {
     }
 }
 
+fn list_clients(state: &Arc<ServerState>) -> Vec<wire::ClientInfo> {
+    let mut clients: Vec<_> = state
+        .clients
+        .read()
+        .unwrap()
+        .values()
+        .map(|client| client.info.clone())
+        .collect();
+    clients.sort_by(|a, b| a.connected.cmp(&b.connected).then(a.id.cmp(&b.id)));
+    clients
+}
+
+fn close_client(state: &Arc<ServerState>, target: &str) -> Result<()> {
+    let close = {
+        let clients = state.clients.read().unwrap();
+        let matches: Vec<_> = clients
+            .iter()
+            .filter(|(id, client)| {
+                id.as_str() == target || id.starts_with(target) || client.info.client == target
+            })
+            .map(|(id, client)| (id.clone(), Arc::clone(&client.close)))
+            .collect();
+        if matches.len() != 1 {
+            bail!("client target {target:?} matched {} clients", matches.len());
+        }
+        matches[0].1.clone()
+    };
+    close.notify_one();
+    Ok(())
+}
+
 async fn handle_request(
     state: Arc<ServerState>,
     op: Request,
@@ -480,6 +545,11 @@ async fn handle_request(
     match op {
         Request::Ping => Ok(Response::Pong),
         Request::ServerStatus => Ok(Response::ServerStatus(state.status())),
+        Request::ListClients => Ok(Response::Clients(list_clients(&state))),
+        Request::CloseClient { target } => {
+            close_client(&state, &target)?;
+            Ok(Response::Done)
+        }
         Request::ServerStop => {
             let shutdown = &state.shutdown;
             shutdown.notify_waiters();
