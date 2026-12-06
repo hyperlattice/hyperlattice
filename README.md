@@ -160,6 +160,7 @@ The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates 
 | `Ctrl+Alt+D` | Split with a shell |
 | `/terminal` | Open a regular shell terminal tab |
 | `/research <topic>` | Ask for a research brief using LaTeX and diagrams where useful |
+| `/recall <text>` | Search other chats, choose a match, and insert bounded relevant context into the current prompt |
 | `Alt+G` or `/diff` | Review Git changes in the active session's workspace |
 | `F6` and `Shift+F6` | Move focus between the chats list, the main chat and each split pane |
 | `Esc` in the chats list or history | Go back to the prompt |
