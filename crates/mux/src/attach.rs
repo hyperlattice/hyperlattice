@@ -45,6 +45,8 @@ struct MouseTarget {
     focused: bool,
     mode: vt100::MouseProtocolMode,
     encoding: vt100::MouseProtocolEncoding,
+    terminal_cols: u16,
+    terminal_rows: u16,
 }
 
 fn pane_at(snapshot: &Snapshot, column: u16, row: u16) -> Option<MouseTarget> {
@@ -64,6 +66,8 @@ fn pane_at(snapshot: &Snapshot, column: u16, row: u16) -> Option<MouseTarget> {
             focused: pane.focused,
             mode: pane.mouse_mode,
             encoding: pane.mouse_encoding,
+            terminal_cols: pane.terminal_cols,
+            terminal_rows: pane.terminal_rows,
         })
 }
 
@@ -164,6 +168,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
         latest = Some(snapshot);
     }
     let mut prefix = false;
+    let mut mouse_drag = None::<MouseTarget>;
     let mut events = event::EventStream::new();
     use futures_util::StreamExt as _;
     loop {
@@ -199,15 +204,42 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                         }
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        if let Some(target) = latest
+                        let direct = latest
                             .as_ref()
-                            .and_then(|snapshot| pane_at(snapshot, mouse.column, mouse.row))
-                        {
+                            .and_then(|snapshot| pane_at(snapshot, mouse.column, mouse.row));
+                        let dragging = matches!(
+                            mouse.kind,
+                            MouseEventKind::Drag(_) | MouseEventKind::Up(_)
+                        );
+                        let target = if dragging {
+                            mouse_drag.clone().or(direct)
+                        } else {
+                            direct
+                        };
+                        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                            mouse_drag = None;
+                        }
+                        if let Some(target) = target {
                             if mouse.kind == MouseEventKind::Down(MouseButton::Left) && !target.focused {
                                 focus(&client, session, target.id.as_str()).await?;
                             }
-                            if let Some(bytes) = encode_mouse(&target, mouse) {
+                            let captured = dragging
+                                && mouse_drag
+                                    .as_ref()
+                                    .is_some_and(|active| active.id == target.id);
+                            let bytes = if captured {
+                                encode_captured_mouse(&target, mouse)
+                            } else {
+                                encode_mouse(&target, mouse)
+                            };
+                            if let Some(bytes) = bytes {
+                                if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                                    mouse_drag = Some(target.clone());
+                                }
                                 client.input(&target.id, &bytes).await?;
+                            }
+                            if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                                mouse_drag = None;
                             }
                         }
                     }
@@ -456,18 +488,37 @@ fn push_encoded_mouse_value(out: &mut Vec<u8>, value: u16, utf8: bool) -> Option
 }
 
 fn encode_mouse(target: &MouseTarget, mouse: MouseEvent) -> Option<Vec<u8>> {
-    if !mouse_kind_reported(target.mode, mouse.kind) {
-        return None;
-    }
-    if mouse.column < target.rect.x
-        || u32::from(mouse.column) >= u32::from(target.rect.x) + u32::from(target.rect.cols)
-        || mouse.row < target.rect.y
-        || u32::from(mouse.row) >= u32::from(target.rect.y) + u32::from(target.rect.rows)
+    encode_mouse_bounded(target, mouse, false)
+}
+
+fn encode_captured_mouse(target: &MouseTarget, mouse: MouseEvent) -> Option<Vec<u8>> {
+    encode_mouse_bounded(target, mouse, true)
+}
+
+fn encode_mouse_bounded(
+    target: &MouseTarget,
+    mouse: MouseEvent,
+    clamp_to_terminal: bool,
+) -> Option<Vec<u8>> {
+    if !mouse_kind_reported(target.mode, mouse.kind)
+        || target.terminal_cols == 0
+        || target.terminal_rows == 0
     {
         return None;
     }
-    let column = mouse.column - target.rect.x + 1;
-    let row = mouse.row - target.rect.y + 1;
+    let mut column = i32::from(mouse.column) - i32::from(target.rect.x) + 1;
+    let mut row = i32::from(mouse.row) - i32::from(target.rect.y) + 1;
+    let column_in_bounds = column >= 1 && column <= i32::from(target.terminal_cols);
+    let row_in_bounds = row >= 1 && row <= i32::from(target.terminal_rows);
+    if !column_in_bounds || !row_in_bounds {
+        if !clamp_to_terminal {
+            return None;
+        }
+        column = column.clamp(1, i32::from(target.terminal_cols));
+        row = row.clamp(1, i32::from(target.terminal_rows));
+    }
+    let column = u16::try_from(column).ok()?;
+    let row = u16::try_from(row).ok()?;
     let button = match mouse.kind {
         MouseEventKind::Down(button)
         | MouseEventKind::Up(button)
@@ -575,6 +626,8 @@ mod tests {
             focused: true,
             mode,
             encoding,
+            terminal_cols: 20,
+            terminal_rows: 10,
         }
     }
 
@@ -630,6 +683,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes, b"\x1b[M #$");
+    }
+
+    #[test]
+    fn clicks_outside_the_terminal_grid_are_not_forwarded() {
+        let mut target = target(
+            vt100::MouseProtocolMode::PressRelease,
+            vt100::MouseProtocolEncoding::Sgr,
+        );
+        target.terminal_cols = 5;
+        assert!(
+            encode_mouse(
+                &target,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 18,
+                    row: 8,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn captured_drags_clamp_to_the_terminal_edge() {
+        let target = target(
+            vt100::MouseProtocolMode::ButtonMotion,
+            vt100::MouseProtocolEncoding::Sgr,
+        );
+        let bytes = encode_captured_mouse(
+            &target,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 35,
+                row: 20,
+                modifiers: KeyModifiers::NONE,
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, b"\x1b[<32;20;10M");
     }
 
     #[test]
