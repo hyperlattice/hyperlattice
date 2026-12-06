@@ -99,7 +99,7 @@ fn line_cost(line: &Line<'static>) -> usize {
         + 32
 }
 
-fn rows_cost(rows: &[Row]) -> usize {
+pub(super) fn rows_cost(rows: &[Row]) -> usize {
     rows.iter()
         .map(|row| line_cost(&row.line) + row.copy.as_ref().map_or(0, |copy| copy.len()) + 48)
         .sum()
@@ -2378,7 +2378,7 @@ mod tests {
     #[test]
     fn markdown_cache_evicts_by_source_bytes() {
         let mut cache = crate::transcript::MarkdownCache::default();
-        for index in 0..20 {
+        for index in 0..60 {
             cache.insert(
                 (0, index),
                 crate::transcript::MarkdownEntry {
@@ -2391,7 +2391,32 @@ mod tests {
                 },
             );
         }
-        assert!(cache.bytes <= crate::transcript::MarkdownCache::BYTE_LIMIT);
+        assert!(cache.bytes <= crate::transcript::MarkdownCache::MEMORY_LIMIT);
+        assert!(cache.entries.len() < 60);
+    }
+
+    #[test]
+    fn markdown_cache_evicts_by_rendered_row_bytes() {
+        let mut cache = crate::transcript::MarkdownCache::default();
+        for index in 0..20 {
+            cache.insert(
+                (0, index),
+                crate::transcript::MarkdownEntry {
+                    theme: Theme::dark(),
+                    width: 80,
+                    source: Arc::from("x"),
+                    rows: Arc::new(vec![Row {
+                        line: Arc::new(Line::raw("x".repeat(1024 * 1024))),
+                        fold: None,
+                        user_marker: false,
+                        copy: None,
+                    }]),
+                    stable_len: 0,
+                    stable_rows: 0,
+                },
+            );
+        }
+        assert!(cache.bytes <= crate::transcript::MarkdownCache::MEMORY_LIMIT);
         assert!(cache.entries.len() < 20);
     }
 
