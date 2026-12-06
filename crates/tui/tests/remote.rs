@@ -959,3 +959,43 @@ fn run_all_executes_across_multiple_workspaces() {
     assert_eq!(log.matches("'cargo' 'test'").count(), 2, "{log}");
     assert!(log.contains("example.com"), "{log}");
 }
+
+#[test]
+fn vm_delete_purges_only_the_named_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.path().join("multipass-log");
+    std::fs::write(
+        bin.join("multipass"),
+        format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            bin.join("multipass"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args(["remote", "vm", "delete", "builder", "--purge"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("delete --purge builder"), "{log}");
+    assert!(!log.lines().any(|line| line.trim() == "purge"), "{log}");
+}

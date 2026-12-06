@@ -133,7 +133,7 @@ fn ssh_command(remote: &Remote) -> Command {
     ssh_command_with_options(remote, &[])
 }
 
-fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
+pub(crate) fn ssh_command_with_options(remote: &Remote, options: &[&str]) -> Command {
     let mut command = Command::new(SSH);
     if let Some(port) = remote.port {
         command.arg("-p").arg(port.to_string());
