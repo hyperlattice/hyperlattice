@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 #[tokio::main(flavor = "current_thread")]
@@ -21,7 +20,7 @@ async fn main() -> eyre::Result<()> {
             if let Some(value) = args.next() {
                 listen.host = value
                     .to_string_lossy()
-                    .parse::<IpAddr>()
+                    .parse()
                     .map_err(|_| eyre::eyre!("invalid --host"))?;
             }
         } else if arg == "--port" {
