@@ -196,6 +196,36 @@ pub fn capture_text(screen: &vt100::Screen, trim: bool, unwrap: bool) -> String 
     capture_text_scoped(screen, trim, unwrap, true, None)
 }
 
+fn write_row_contents<'a>(
+    out: &mut String,
+    cells: impl Iterator<Item = &'a vt100::Cell>,
+    start: u16,
+    width: u16,
+) {
+    let mut prev_was_wide = false;
+    let mut prev_col = start;
+    for (col, cell) in cells
+        .enumerate()
+        .skip(usize::from(start))
+        .take(usize::from(width))
+    {
+        if prev_was_wide {
+            prev_was_wide = false;
+            continue;
+        }
+        prev_was_wide = cell.is_wide();
+        let col: u16 = col.try_into().unwrap();
+        if cell.has_contents() {
+            for _ in 0..(col - prev_col) {
+                out.push(' ');
+            }
+            prev_col += col - prev_col;
+            out.push_str(cell.contents());
+            prev_col += if cell.is_wide() { 2 } else { 1 };
+        }
+    }
+}
+
 pub fn capture_text_scoped(
     screen: &vt100::Screen,
     trim: bool,
@@ -205,19 +235,28 @@ pub fn capture_text_scoped(
 ) -> String {
     let (rows, cols) = screen.size();
     let window = capture_window(screen, include_scrollback, tail);
-    let mut all = Vec::with_capacity(
-        window.scrollback_end - window.scrollback_start + usize::from(rows) - window.screen_start,
-    );
+    let mut text = String::new();
     if include_scrollback {
-        all.extend(
-            screen
-                .scrollback_rows_detailed(0, cols)
-                .skip(window.scrollback_start)
-                .take(window.scrollback_end - window.scrollback_start),
-        );
+        for row in window.scrollback_start..window.scrollback_end {
+            if let Some(cells) = screen.scrollback_row_cells(row) {
+                write_row_contents(&mut text, cells, 0, cols);
+            }
+            if !(unwrap && screen.scrollback_row_wrapped(row)) {
+                text.push('\n');
+            }
+        }
     }
-    all.extend(screen.rows_detailed(0, cols).skip(window.screen_start));
-    let mut text = rows_to_text(&all, unwrap);
+    for row in window.screen_start as u16..rows {
+        if let Some(cells) = screen.row_cells(row) {
+            write_row_contents(&mut text, cells, 0, cols);
+        }
+        if !(unwrap && screen.row_wrapped(row)) {
+            text.push('\n');
+        }
+    }
+    while text.ends_with('\n') {
+        text.pop();
+    }
     if trim {
         while text.ends_with(['\n', ' ']) {
             text.pop();
