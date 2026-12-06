@@ -106,9 +106,10 @@ hyperlattice automation add nightly-review "review the repository for regression
 hyperlattice automation start
 hyperlattice automation ls
 hyperlattice automation run nightly-review
+hyperlattice automation log nightly-review --lines 50
 ```
 
-`automation add` accepts the same execution controls as one-shot runs, including `--cwd`, `--account`, `--model`, `--effort`, `--permission`, `--timeout`, `--worktree`, and `--branch`; use `-` as the prompt to read it from standard input. The scheduler stores automation definitions and run state in `automations.toml` under the Hyperlattice data directory, writes newline-delimited run logs under `automation-logs`, and avoids overlapping runs of the same automation. `automation enable`, `disable`, `remove`, `status`, `stop`, and foreground `daemon` cover lifecycle management.
+`automation add` accepts the same execution controls as one-shot runs, including `--cwd`, `--account`, `--model`, `--effort`, `--permission`, `--timeout`, `--worktree`, and `--branch`; use `-` as the prompt to read it from standard input. The scheduler stores automation definitions and run state in `automations.toml` under the Hyperlattice data directory, writes newline-delimited run logs under `automation-logs`, and avoids overlapping runs of the same automation. `automation enable`, `disable`, `remove`, `status`, `stop`, `log`, and foreground `daemon` cover lifecycle management.
 
 In assistant replies, wrap inline math in `$...$` or `\(...\)` and a standalone equation in `$$...$$` or
 `\[...\]`. A standalone equation may span several lines. For example,
