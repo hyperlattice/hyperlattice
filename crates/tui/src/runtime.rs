@@ -1532,11 +1532,17 @@ async fn hand_off(
 }
 
 fn attention_alert_bytes() -> &'static [u8] {
-    // Keep the terminal bell for every terminal, then emit the common OSC 9
-    // desktop notification form. Emitting multiple notification formats can
-    // produce duplicate desktop alerts in terminals that recognize more than
-    // one of them, so this intentionally uses the broadest single form.
-    b"\x07\x1b]9;Hyperlattice needs attention\x07"
+    attention_alert_bytes_for(std::env::var_os("KONSOLE_VERSION").is_some())
+}
+
+fn attention_alert_bytes_for(konsole: bool) -> &'static [u8] {
+    const OSC9_ALERT: &[u8] = b"\x07\x1b]9;Hyperlattice needs attention\x07";
+    const OSC777_ALERT: &[u8] = b"\x07\x1b]777;notify;Hyperlattice;Attention needed\x07";
+    // Keep the terminal bell for every terminal, then emit exactly one
+    // terminal-native desktop notification form. Konsole recognizes OSC 777,
+    // while OSC 9 is the broader default for other supporting terminals.
+    // Sending both formats creates duplicate alerts in terminals that know both.
+    if konsole { OSC777_ALERT } else { OSC9_ALERT }
 }
 
 fn merge_engine_event(current: &mut EngineEvent, next: EngineEvent) -> Option<EngineEvent> {
@@ -3167,10 +3173,18 @@ mod tests {
 #[cfg(test)]
 mod attention_alert_tests {
     #[test]
-    fn attention_alerts_include_bell_and_desktop_notification_sequences() {
-        let bytes = super::attention_alert_bytes();
+    fn standard_attention_alerts_use_bell_and_osc9() {
+        let bytes = super::attention_alert_bytes_for(false);
         assert!(bytes.starts_with(b"\x07"));
         assert!(bytes.windows(4).any(|window| window == b"\x1b]9;"));
         assert!(!bytes.windows(5).any(|window| window == b"\x1b]777"));
+    }
+
+    #[test]
+    fn konsole_attention_alerts_use_bell_and_osc777() {
+        let bytes = super::attention_alert_bytes_for(true);
+        assert!(bytes.starts_with(b"\x07"));
+        assert!(bytes.windows(5).any(|window| window == b"\x1b]777"));
+        assert!(!bytes.windows(4).any(|window| window == b"\x1b]9;"));
     }
 }
