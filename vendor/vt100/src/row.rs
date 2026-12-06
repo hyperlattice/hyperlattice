@@ -986,9 +986,16 @@ impl Row {
     }
 
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
+        self.insert_cells(i, 1, cell);
+    }
+
+    pub fn insert_cells(&mut self, i: u16, count: u16, cell: crate::Cell) {
         self.materialize();
         self.plain &= cell.is_plain();
-        self.cells_vec_mut().insert(usize::from(i), cell);
+        let index = usize::from(i);
+        let count = usize::from(count).min(self.cells_vec().len().saturating_sub(index));
+        self.cells_vec_mut()
+            .splice(index..index, std::iter::repeat(cell).take(count));
         self.wrapped = false;
     }
 

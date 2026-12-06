@@ -1,11 +1,14 @@
 use crate::term::BufWrite as _;
 use unicode_width::UnicodeWidthChar as _;
 
-const MODE_APPLICATION_KEYPAD: u8 = 0b0000_0001;
-const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
-const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
-const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
-const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+const MODE_APPLICATION_KEYPAD: u16 = 0b0000_0001;
+const MODE_APPLICATION_CURSOR: u16 = 0b0000_0010;
+const MODE_HIDE_CURSOR: u16 = 0b0000_0100;
+const MODE_ALTERNATE_SCREEN: u16 = 0b0000_1000;
+const MODE_BRACKETED_PASTE: u16 = 0b0001_0000;
+const MODE_NO_AUTOWRAP: u16 = 0b0100_0000;
+const MODE_INSERT: u16 = 0b1000_0000;
+const MODE_NEWLINE: u16 = 0b1_0000_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -80,7 +83,7 @@ pub struct Screen {
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
 
-    modes: u8,
+    modes: u16,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
 }
@@ -753,6 +756,24 @@ impl Screen {
         self.mode(MODE_BRACKETED_PASTE)
     }
 
+    /// Returns whether printable output wraps at the right margin.
+    #[must_use]
+    pub fn autowrap(&self) -> bool {
+        !self.mode(MODE_NO_AUTOWRAP)
+    }
+
+    /// Returns whether printable output inserts cells instead of replacing them.
+    #[must_use]
+    pub fn insert_mode(&self) -> bool {
+        self.mode(MODE_INSERT)
+    }
+
+    /// Returns whether line-feed controls also return the cursor to column zero.
+    #[must_use]
+    pub fn newline_mode(&self) -> bool {
+        self.mode(MODE_NEWLINE)
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -848,15 +869,15 @@ impl Screen {
         self.attrs = self.saved_attrs;
     }
 
-    fn set_mode(&mut self, mode: u8) {
+    fn set_mode(&mut self, mode: u16) {
         self.modes |= mode;
     }
 
-    fn clear_mode(&mut self, mode: u8) {
+    fn clear_mode(&mut self, mode: u16) {
         self.modes &= !mode;
     }
 
-    fn mode(&self, mode: u8) -> bool {
+    fn mode(&self, mode: u16) -> bool {
         self.modes & mode != 0
     }
 
@@ -883,31 +904,59 @@ impl Screen {
 
 impl Screen {
     pub(crate) fn text_ascii_batch(&mut self, bytes: &[u8]) {
+        let insert_mode = self.insert_mode();
+        if insert_mode {
+            let pos = self.grid().pos();
+            let split_wide = pos.col < self.grid().size().cols
+                && self
+                    .grid()
+                    .drawing_cell(pos)
+                    .is_some_and(|cell| cell.is_wide() || cell.is_wide_continuation());
+            if split_wide {
+                for &byte in bytes {
+                    self.text(char::from(byte));
+                }
+                return;
+            }
+        }
         let mut index = 0;
         while index < bytes.len() {
             let pos = self.grid().pos();
             let size = self.grid().size();
             if pos.col >= size.cols {
-                let last_cell = self
-                    .grid()
-                    .drawing_cell(crate::grid::Pos {
-                        row: pos.row,
-                        col: size.cols - 1,
-                    })
-                    .unwrap();
-                let wrap = last_cell.has_contents() || last_cell.is_wide_continuation();
-                self.grid_mut().col_wrap(1, wrap);
+                if self.autowrap() {
+                    let last_cell = self
+                        .grid()
+                        .drawing_cell(crate::grid::Pos {
+                            row: pos.row,
+                            col: size.cols - 1,
+                        })
+                        .unwrap();
+                    let wrap =
+                        last_cell.has_contents() || last_cell.is_wide_continuation();
+                    self.grid_mut().col_wrap(1, wrap);
+                } else {
+                    self.grid_mut().col_set(size.cols - 1);
+                }
                 continue;
             }
             let attrs = self.attrs;
+            let autowrap = self.autowrap();
             let available = usize::from(size.cols - pos.col).min(bytes.len() - index);
             let written;
             {
                 let grid = self.grid_mut();
+                if insert_mode {
+                    grid.insert_cells(available as u16);
+                }
                 let row = grid.drawing_row_mut(pos.row).unwrap();
                 written = row.write_ascii_run(pos.col, &bytes[index..index + available], attrs);
                 if written > 0 {
-                    grid.col_inc(written as u16);
+                    if autowrap {
+                        grid.col_inc(written as u16);
+                    } else {
+                        grid.col_inc_clamp(written as u16);
+                    }
                 }
             }
             index += written;
@@ -919,7 +968,6 @@ impl Screen {
     }
 
     pub(crate) fn text(&mut self, c: char) {
-        let pos = self.grid().pos();
         let size = self.grid().size();
         let attrs = self.attrs;
 
@@ -933,6 +981,13 @@ impl Screen {
             .try_into()
             // width() can only return 0, 1, or 2
             .unwrap();
+        if width != 0 && self.grid().pos().col >= size.cols && !self.autowrap() {
+            self.grid_mut().col_set(size.cols - 1);
+        }
+        let pos = self.grid().pos();
+        if width > 1 && !self.autowrap() && pos.col > size.cols - width {
+            return;
+        }
         if width > size.cols {
             // A wide character cannot be represented in a narrower terminal:
             // there is no column available for its continuation cell.
@@ -940,15 +995,26 @@ impl Screen {
         }
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && pos.col < size.cols {
-            let grid = self.grid_mut();
-            let row = grid.drawing_row_mut(pos.row).unwrap();
-            if row
-                .get(pos.col)
-                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
-                && row.write_ascii(pos.col, c as u8, attrs)
-            {
-                grid.col_inc(1);
-                return;
+            let autowrap = self.autowrap();
+            let can_write_ascii = self
+                .grid()
+                .drawing_row(pos.row)
+                .and_then(|row| row.get(pos.col))
+                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation());
+            if can_write_ascii {
+                if self.insert_mode() {
+                    self.grid_mut().insert_cells(1);
+                }
+                let grid = self.grid_mut();
+                let row = grid.drawing_row_mut(pos.row).unwrap();
+                if row.write_ascii(pos.col, c as u8, attrs) {
+                    if autowrap {
+                        grid.col_inc(1);
+                    } else {
+                        grid.col_inc_clamp(1);
+                    }
+                    return;
+                }
             }
         }
 
@@ -980,46 +1046,51 @@ impl Screen {
         let pos = self.grid().pos();
 
         if c.is_ascii() && c >= ' ' && c != '\x7f' && width == 1 {
-            let grid = self.grid_mut();
-            let row = grid.drawing_row_mut(pos.row).unwrap();
-            if row
-                .get(pos.col)
-                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation())
-                && row.write_ascii(pos.col, c as u8, attrs)
-            {
-                grid.col_inc(1);
-                return;
+            let autowrap = self.autowrap();
+            let can_write_ascii = self
+                .grid()
+                .drawing_row(pos.row)
+                .and_then(|row| row.get(pos.col))
+                .is_some_and(|cell| !cell.is_wide() && !cell.is_wide_continuation());
+            if can_write_ascii {
+                if self.insert_mode() {
+                    self.grid_mut().insert_cells(1);
+                }
+                let grid = self.grid_mut();
+                let row = grid.drawing_row_mut(pos.row).unwrap();
+                if row.write_ascii(pos.col, c as u8, attrs) {
+                    if autowrap {
+                        grid.col_inc(1);
+                    } else {
+                        grid.col_inc_clamp(1);
+                    }
+                    return;
+                }
             }
         }
 
         if width == 0 {
-            if pos.col > 0 {
-                let mut prev_cell = self
+            let nowrap_margin = !self.autowrap() && pos.col == size.cols - 1;
+            if pos.col > 0 || nowrap_margin {
+                let mut col = if nowrap_margin { pos.col } else { pos.col - 1 };
+                let wide_continuation = self
+                    .grid()
+                    .drawing_cell(crate::grid::Pos {
+                        row: pos.row,
+                        col,
+                    })
+                    .unwrap()
+                    .is_wide_continuation();
+                if wide_continuation {
+                    col = col.saturating_sub(1);
+                }
+                let prev_cell = self
                     .grid_mut()
                     .drawing_cell_mut(crate::grid::Pos {
                         row: pos.row,
-                        col: pos.col - 1,
+                        col,
                     })
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a
-                    // valid row value. pos.col - 1 is valid because we just
-                    // checked for pos.col > 0.
                     .unwrap();
-                if prev_cell.is_wide_continuation() {
-                    prev_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(crate::grid::Pos {
-                            row: pos.row,
-                            col: pos.col - 2,
-                        })
-                        // pos.row is valid, since it comes directly from
-                        // self.grid().pos() which we assume to always have a
-                        // valid row value. we know pos.col - 2 is valid
-                        // because the cell at pos.col - 1 is a wide
-                        // continuation character, which means there must be
-                        // the first half of the wide character before it.
-                        .unwrap();
-                }
                 prev_cell.append(c);
             } else if pos.row > 0 {
                 let prev_row = self
@@ -1064,6 +1135,29 @@ impl Screen {
                 }
             }
         } else {
+            if self.insert_mode()
+                && self
+                    .grid()
+                    .drawing_cell(pos)
+                    .unwrap()
+                    .is_wide_continuation()
+            {
+                let prev_cell = self
+                    .grid_mut()
+                    .drawing_cell_mut(crate::grid::Pos {
+                        row: pos.row,
+                        col: pos.col - 1,
+                    })
+                    .unwrap();
+                prev_cell.clear(attrs);
+                self.grid_mut()
+                    .drawing_cell_mut(pos)
+                    .unwrap()
+                    .set_wide_continuation(false);
+            }
+            if self.insert_mode() {
+                self.grid_mut().insert_cells(width);
+            }
             if self
                 .grid()
                 .drawing_cell(pos)
@@ -1127,7 +1221,11 @@ impl Screen {
                 // that self.grid().pos().col has a valid value.
                 .unwrap();
             cell.set(c, attrs);
-            self.grid_mut().col_inc(1);
+            if width == 1 && !self.autowrap() {
+                self.grid_mut().col_inc_clamp(1);
+            } else {
+                self.grid_mut().col_inc(1);
+            }
             if width > 1 {
                 let pos = self.grid().pos();
                 if self
@@ -1183,7 +1281,11 @@ impl Screen {
                     .unwrap();
                 next_cell.clear(crate::attrs::Attrs::default());
                 next_cell.set_wide_continuation(true);
-                self.grid_mut().col_inc(1);
+                if self.autowrap() {
+                    self.grid_mut().col_inc(1);
+                } else {
+                    self.grid_mut().col_inc_clamp(1);
+                }
             }
         }
     }
@@ -1200,6 +1302,9 @@ impl Screen {
 
     pub(crate) fn lf(&mut self) {
         self.grid_mut().row_inc_scroll(1);
+        if self.newline_mode() {
+            self.grid_mut().col_set(0);
+        }
     }
 
     pub(crate) fn vt(&mut self) {
@@ -1382,6 +1487,36 @@ impl Screen {
         self.grid_mut().row_set(row - 1);
     }
 
+    // CSI h
+    pub(crate) fn sm(
+        &mut self,
+        params: &vte::Params,
+        mut unhandled: impl FnMut(&mut Self),
+    ) {
+        for param in params {
+            match param {
+                [4] => self.set_mode(MODE_INSERT),
+                [20] => self.set_mode(MODE_NEWLINE),
+                _ => unhandled(self),
+            }
+        }
+    }
+
+    // CSI l
+    pub(crate) fn rm(
+        &mut self,
+        params: &vte::Params,
+        mut unhandled: impl FnMut(&mut Self),
+    ) {
+        for param in params {
+            match param {
+                [4] => self.clear_mode(MODE_INSERT),
+                [20] => self.clear_mode(MODE_NEWLINE),
+                _ => unhandled(self),
+            }
+        }
+    }
+
     // CSI ? h
     pub(crate) fn decset(
         &mut self,
@@ -1392,6 +1527,7 @@ impl Screen {
             match param {
                 [1] => self.set_mode(MODE_APPLICATION_CURSOR),
                 [6] => self.grid_mut().set_origin_mode(true),
+                [7] => self.clear_mode(MODE_NO_AUTOWRAP),
                 [9] => self.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.clear_mode(MODE_HIDE_CURSOR),
                 [47] => self.enter_alternate_grid(),
@@ -1429,6 +1565,7 @@ impl Screen {
             match param {
                 [1] => self.clear_mode(MODE_APPLICATION_CURSOR),
                 [6] => self.grid_mut().set_origin_mode(false),
+                [7] => self.set_mode(MODE_NO_AUTOWRAP),
                 [9] => self.clear_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.set_mode(MODE_HIDE_CURSOR),
                 [47] => {

@@ -551,14 +551,14 @@ impl Grid {
                 .unwrap()
                 .is_wide_continuation();
         let row = self.current_row_mut();
-        for _ in 0..count {
-            if wide {
+        if wide {
+            for _ in 0..count {
                 row.get_mut(pos.col).unwrap().set_wide_continuation(false);
-            }
-            row.insert(pos.col, crate::Cell::new());
-            if wide {
+                row.insert(pos.col, crate::Cell::new());
                 row.get_mut(pos.col).unwrap().set_wide_continuation(true);
             }
+        } else {
+            row.insert_cells(pos.col, count, crate::Cell::new());
         }
         row.truncate(size.cols);
     }
