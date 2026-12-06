@@ -113,6 +113,38 @@ impl clap::ValueEnum for SplitDirection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowLayoutPreset {
+    Columns,
+    Rows,
+    MainLeft,
+    MainTop,
+    Tiled,
+}
+
+impl clap::ValueEnum for WindowLayoutPreset {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[
+            Self::Columns,
+            Self::Rows,
+            Self::MainLeft,
+            Self::MainTop,
+            Self::Tiled,
+        ]
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(match self {
+            Self::Columns => clap::builder::PossibleValue::new("columns"),
+            Self::Rows => clap::builder::PossibleValue::new("rows"),
+            Self::MainLeft => clap::builder::PossibleValue::new("main-left"),
+            Self::MainTop => clap::builder::PossibleValue::new("main-top"),
+            Self::Tiled => clap::builder::PossibleValue::new("tiled"),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitAxis {
     Horizontal,
     Vertical,
