@@ -519,34 +519,38 @@ pub fn capture_vt_scoped(
 ) -> Vec<u8> {
     let (rows, cols) = screen.size();
     let window = capture_window(screen, include_scrollback, tail);
-    let mut rendered = Vec::new();
+    let mut out = Vec::new();
+    let mut trim_len = 0;
     if include_scrollback {
         for row in window.scrollback_start..window.scrollback_end {
-            let mut bytes = Vec::new();
+            let row_start = out.len();
             if let Some(cells) = screen.scrollback_row_cells(row) {
-                render_vt_row(&mut bytes, cells, cols);
+                render_vt_row(&mut out, cells, cols);
             }
-            rendered.push((bytes, screen.scrollback_row_wrapped(row)));
+            let row_end = out.len();
+            if !(unwrap && screen.scrollback_row_wrapped(row)) {
+                out.extend_from_slice(b"\r\n");
+            }
+            if row_end != row_start {
+                trim_len = out.len();
+            }
         }
     }
     for row in window.screen_start as u16..rows {
-        let mut bytes = Vec::new();
+        let row_start = out.len();
         if let Some(cells) = screen.row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
+            render_vt_row(&mut out, cells, cols);
         }
-        rendered.push((bytes, screen.row_wrapped(row)));
-    }
-    if trim {
-        while rendered.last().is_some_and(|(row, _)| row.is_empty()) {
-            rendered.pop();
-        }
-    }
-    let mut out = Vec::new();
-    for (row, wrapped) in rendered {
-        out.extend_from_slice(&row);
-        if !(unwrap && wrapped) {
+        let row_end = out.len();
+        if !(unwrap && screen.row_wrapped(row)) {
             out.extend_from_slice(b"\r\n");
         }
+        if row_end != row_start {
+            trim_len = out.len();
+        }
+    }
+    if trim {
+        out.truncate(trim_len);
     }
     if !out.ends_with(b"\n") {
         out.extend_from_slice(b"\r\n");
