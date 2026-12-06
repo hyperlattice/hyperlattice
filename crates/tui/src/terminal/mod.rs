@@ -31,7 +31,7 @@ impl PaneId {
         self.0
     }
 
-    fn from_number(number: u64) -> Self {
+    pub(crate) fn from_number(number: u64) -> Self {
         Self(number)
     }
 }
