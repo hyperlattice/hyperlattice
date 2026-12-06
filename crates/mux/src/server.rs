@@ -175,12 +175,18 @@ struct Window {
     zoomed: Option<PaneId>,
 }
 
+enum PaneUpdate {
+    Title(Vec<u8>),
+    Cwd(Vec<u8>),
+    Shell(Vec<u8>, Vec<Vec<u8>>),
+}
+
 #[derive(Default)]
 struct PaneCallbacks {
     replies: Vec<u8>,
-    title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
-    cwd: Option<Vec<u8>>,
+    updates: Vec<PaneUpdate>,
+    shell_command_active: bool,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
@@ -206,7 +212,7 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        self.title = Some(title.to_vec());
+        self.updates.push(PaneUpdate::Title(title.to_vec()));
     }
 
     fn resize(&mut self, _: &mut vt100::Screen, request: (u16, u16)) {
@@ -214,7 +220,32 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 
     fn set_current_working_directory(&mut self, _: &mut vt100::Screen, uri: &[u8]) {
-        self.cwd = Some(uri.to_vec());
+        self.updates.push(PaneUpdate::Cwd(uri.to_vec()));
+    }
+
+    fn shell_integration(&mut self, _: &mut vt100::Screen, mark: &[u8], args: &[&[u8]]) {
+        let emit = match mark {
+            b"C" => {
+                self.shell_command_active = true;
+                true
+            }
+            b"D" => {
+                let has_explicit_status = args
+                    .first()
+                    .and_then(|status| std::str::from_utf8(status).ok())
+                    .is_some_and(|status| status.parse::<i32>().is_ok());
+                let emit = self.shell_command_active || has_explicit_status;
+                self.shell_command_active = false;
+                emit
+            }
+            _ => true,
+        };
+        if emit {
+            self.updates.push(PaneUpdate::Shell(
+                mark.to_vec(),
+                args.iter().map(|arg| arg.to_vec()).collect(),
+            ));
+        }
     }
 }
 
@@ -786,19 +817,15 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize, cwd) = {
+            let (replies, resize, updates) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
                 let callbacks = core.parser.callbacks_mut();
                 let replies = std::mem::take(&mut callbacks.replies);
-                let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
-                let cwd = callbacks.cwd.take();
-                if let Some(title_bytes) = &title {
-                    core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
-                }
-                (replies, title, resize, cwd)
+                let updates = std::mem::take(&mut callbacks.updates);
+                (replies, resize, updates)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -809,33 +836,68 @@ fn spawn_process(
                 core.cols = cols;
                 core.parser.screen_mut().set_size(rows, cols);
             }
-            let cwd_changed = cwd.as_deref().and_then(file_uri_path).is_some_and(|path| {
-                let mut cwd = read_cwd.write().unwrap();
-                if cwd.as_deref() == Some(path.as_str()) {
-                    false
-                } else {
-                    *cwd = Some(path);
-                    true
-                }
-            });
             dirty.fetch_add(1, Ordering::Relaxed);
-            if cwd_changed && let Some(path) = read_cwd.read().unwrap().clone() {
-                state_for_read.event_for(
-                    "pane_cwd_changed",
-                    Some(&session_for_read),
-                    None,
-                    Some(&pane_for_read),
-                    serde_json::json!({"cwd": path}),
-                );
-            }
-            if let Some(title) = title {
-                state_for_read.event_for(
-                    "pane_title_changed",
-                    Some(&session_for_read),
-                    None,
-                    Some(&pane_for_read),
-                    serde_json::json!({"title": String::from_utf8_lossy(&title)}),
-                );
+            for update in updates {
+                match update {
+                    PaneUpdate::Cwd(uri) => {
+                        if let Some(path) = file_uri_path(&uri) {
+                            let changed = {
+                                let mut cwd = read_cwd.write().unwrap();
+                                if cwd.as_deref() == Some(path.as_str()) {
+                                    false
+                                } else {
+                                    *cwd = Some(path.clone());
+                                    true
+                                }
+                            };
+                            if changed {
+                                state_for_read.event_for(
+                                    "pane_cwd_changed",
+                                    Some(&session_for_read),
+                                    None,
+                                    Some(&pane_for_read),
+                                    serde_json::json!({"cwd": path}),
+                                );
+                            }
+                        }
+                    }
+                    PaneUpdate::Shell(mark, args) => {
+                        let (kind, data) = match (mark.as_slice(), args.first().map(Vec::as_slice))
+                        {
+                            (b"A", _) => ("pane_shell_prompt_started", serde_json::json!({})),
+                            (b"B", _) => ("pane_shell_input_started", serde_json::json!({})),
+                            (b"C", _) => ("pane_shell_command_started", serde_json::json!({})),
+                            (b"D", status) => {
+                                let status = status
+                                    .and_then(|status| std::str::from_utf8(status).ok())
+                                    .and_then(|status| status.parse::<i32>().ok());
+                                (
+                                    "pane_shell_command_finished",
+                                    serde_json::json!({"exit_status": status}),
+                                )
+                            }
+                            _ => continue,
+                        };
+                        state_for_read.event_for(
+                            kind,
+                            Some(&session_for_read),
+                            None,
+                            Some(&pane_for_read),
+                            data,
+                        );
+                    }
+                    PaneUpdate::Title(title) => {
+                        let title = String::from_utf8_lossy(&title).into_owned();
+                        read_core.lock().unwrap().title = Some(title.clone());
+                        state_for_read.event_for(
+                            "pane_title_changed",
+                            Some(&session_for_read),
+                            None,
+                            Some(&pane_for_read),
+                            serde_json::json!({"title": title}),
+                        );
+                    }
+                }
             }
         }
     });

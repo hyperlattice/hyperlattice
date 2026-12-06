@@ -23,6 +23,9 @@ pub trait Callbacks {
     /// This callback is called when the terminal reports its current working
     /// directory (typically with `\e]7;file://<host>/<path>\a`).
     fn set_current_working_directory(&mut self, _: &mut crate::Screen, _uri: &[u8]) {}
+    /// This callback is called for shell integration semantic prompt marks
+    /// (typically with `\e]133;<mark>\a`).
+    fn shell_integration(&mut self, _: &mut crate::Screen, _mark: &[u8], _args: &[&[u8]]) {}
     /// This callback is called when the terminal requests data to be pasted
     /// from the system clipboard (typically with `\e]52;<ty>;?\a`).
     fn paste_from_clipboard(&mut self, _: &mut crate::Screen, _ty: &[u8]) {}

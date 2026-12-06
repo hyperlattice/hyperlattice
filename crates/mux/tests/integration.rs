@@ -426,3 +426,180 @@ async fn splitting_an_inactive_window_inherits_that_windows_cwd() {
     };
     assert_eq!(info.cwd.as_deref(), Some(first_cwd.as_str()));
 }
+
+#[tokio::test]
+async fn osc133_shell_integration_marks_emit_command_events() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("osc133-it".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    client
+        .input(
+            &pane,
+            b"printf '\\e]133;A\\a\\e]133;B\\a\\e]133;C\\a\\e]133;D;23\\a'\n",
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while seen.len() < 4 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "missing shell events: {seen:?}");
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.pane.as_ref() == Some(&pane) && event.kind.starts_with("pane_shell_") {
+            if event.kind == "pane_shell_command_finished" {
+                assert_eq!(event.data["exit_status"], serde_json::json!(23));
+            }
+            seen.push(event.kind);
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            "pane_shell_prompt_started",
+            "pane_shell_input_started",
+            "pane_shell_command_started",
+            "pane_shell_command_finished"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn bare_osc133_completion_is_suppressed_as_canceled_input() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("osc133-cancel".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    client
+        .input(&pane, b"printf '\\e]133;D\\a\\e]133;A\\a\\e]133;D;7\\a'\n")
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while !seen
+        .iter()
+        .any(|kind| kind == "pane_shell_command_finished")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "missing explicit completion: {seen:?}"
+        );
+        let event = tokio::time::timeout(Duration::from_millis(500), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.pane.as_ref() == Some(&pane) && event.kind.starts_with("pane_shell_") {
+            if event.kind == "pane_shell_command_finished" {
+                assert_eq!(event.data["exit_status"], serde_json::json!(7));
+            }
+            seen.push(event.kind);
+        }
+    }
+    assert_eq!(
+        seen,
+        vec!["pane_shell_prompt_started", "pane_shell_command_finished"]
+    );
+}
+
+#[tokio::test]
+async fn osc_events_publish_in_parser_order() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("osc-order".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].clone();
+    let mut events = client.events();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    client
+        .input(
+            &pane,
+            b"printf '\\e]133;C\\a\\e]7;file:///tmp\\a\\e]133;D;0\\a'\n",
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "missing ordered events: {seen:?}"
+        );
+        let event = tokio::time::timeout(Duration::from_millis(500), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.pane.as_ref() == Some(&pane)
+            && matches!(
+                event.kind.as_str(),
+                "pane_shell_command_started" | "pane_cwd_changed" | "pane_shell_command_finished"
+            )
+        {
+            seen.push(event.kind);
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            "pane_shell_command_started",
+            "pane_cwd_changed",
+            "pane_shell_command_finished"
+        ]
+    );
+}
