@@ -274,6 +274,16 @@ pub enum WindowCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Transfer a live window into another session")]
+    Transfer {
+        target: String,
+        #[arg(long, short, help = "Source session")]
+        session: Option<String>,
+        #[arg(long, help = "Destination session")]
+        to: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -844,6 +854,29 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
             client
                 .request(Request::CloseWindow { target, session })
                 .await?;
+        }
+        WindowCommand::Transfer {
+            target,
+            session,
+            to,
+            json,
+        } => {
+            require_capability(client, "transfer_window").await?;
+            let Response::TransferredWindow(transferred) = client
+                .request(Request::TransferWindow {
+                    window: target,
+                    session,
+                    target_session: to,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&transferred)?);
+            } else {
+                println!("{}", transferred.window_id);
+            }
         }
     }
     Ok(())
