@@ -222,6 +222,7 @@ async fn server_automation_runs_for_matching_events() {
             once: false,
             no_overlap: false,
             every_secs: None,
+            timeout_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -300,6 +301,7 @@ async fn automations_survive_server_restart() {
             once: false,
             no_overlap: false,
             every_secs: None,
+            timeout_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), ":".into()],
         })
         .await
@@ -348,6 +350,7 @@ async fn scheduled_automation_runs_without_an_event() {
             once: false,
             no_overlap: false,
             every_secs: Some(1),
+            timeout_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -408,6 +411,7 @@ async fn automation_can_be_triggered_manually() {
             once: false,
             no_overlap: false,
             every_secs: None,
+            timeout_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -441,6 +445,7 @@ async fn no_overlap_automation_skips_concurrent_runs() {
             once: false,
             no_overlap: true,
             every_secs: None,
+            timeout_secs: None,
             command: vec!["/bin/sh".into(), "-c".into(), script],
         })
         .await
@@ -456,4 +461,116 @@ async fn no_overlap_automation_skips_concurrent_runs() {
     tokio::time::sleep(Duration::from_millis(1400)).await;
     let text = std::fs::read_to_string(&output).unwrap_or_default();
     assert_eq!(text.lines().count(), 1, "unexpected runs: {text}");
+}
+
+#[tokio::test]
+async fn automation_timeout_stops_runaway_command() {
+    let (_temp, client) = server_client().await;
+    client
+        .request(Request::AutomationAdd {
+            name: "timeout".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: Some(1),
+            command: vec!["sleep".into(), "30".into()],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["timeout".into()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected automation list response");
+        };
+        let automation = automations
+            .iter()
+            .find(|automation| automation.name == "timeout")
+            .expect("timeout automation");
+        if automation
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("timed out after 1s"))
+        {
+            assert_eq!(automation.last_exit_status, None);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation did not time out: {automation:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn automation_timeout_kills_process_group_children() {
+    let (temp, client) = server_client().await;
+    let pid_file = temp.path().join("automation-child.pid");
+    let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+    client
+        .request(Request::AutomationAdd {
+            name: "timeout-group".into(),
+            event: "never_matches".into(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: Some(1),
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap();
+    client
+        .request(Request::AutomationTrigger {
+            targets: vec!["timeout-group".into()],
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Automations(automations) =
+            client.request(Request::AutomationList).await.unwrap()
+        else {
+            panic!("unexpected automation list response");
+        };
+        if automations
+            .iter()
+            .any(|automation| automation.name == "timeout-group" && automation.last_error.is_some())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "process-group automation did not time out"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&status.stdout);
+        if !status.status.success() || state.trim().is_empty() || state.trim().starts_with('Z') {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "automation child process is still alive: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

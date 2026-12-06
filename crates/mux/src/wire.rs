@@ -167,6 +167,8 @@ pub enum Request {
         no_overlap: bool,
         #[serde(default)]
         every_secs: Option<u64>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
         command: Vec<String>,
     },
     AutomationList,
@@ -235,6 +237,8 @@ pub struct AutomationInfo {
     pub no_overlap: bool,
     #[serde(default)]
     pub every_secs: Option<u64>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
     pub command: Vec<String>,
     pub runs: u64,
     pub last_exit_status: Option<i32>,

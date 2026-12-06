@@ -320,6 +320,42 @@ impl PaneHandle {
 
 const MAX_AUTOMATION_PROCESSES: usize = 16;
 
+enum AutomationWait {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+}
+
+fn kill_automation_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = i32::try_from(child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+fn wait_automation_child(
+    child: &mut std::process::Child,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<AutomationWait> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(AutomationWait::Exited(status));
+        }
+        if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
+            kill_automation_child(child);
+            let _ = child.wait();
+            return Ok(AutomationWait::TimedOut);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 struct AutomationInflightGuard(Arc<AtomicUsize>);
 
 struct AutomationRunningGuard {
@@ -562,6 +598,7 @@ impl ServerState {
         let event_session = event.session.as_ref().map(ToString::to_string);
         let event_window = event.window.as_ref().map(ToString::to_string);
         let event_pane = event.pane.as_ref().map(ToString::to_string);
+        let timeout = automation.timeout_secs.map(std::time::Duration::from_secs);
         std::thread::spawn(move || {
             let _guard = guard;
             let _running_guard = running_guard;
@@ -570,6 +607,11 @@ impl ServerState {
             };
             let mut command = std::process::Command::new(program);
             command.args(args);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                command.process_group(0);
+            }
             command.env("HL_MUX_EVENT_JSON", event_json);
             command.env("HL_MUX_EVENT_KIND", event_kind);
             command.env("HL_MUX_AUTOMATION_ID", &automation_id);
@@ -582,12 +624,20 @@ impl ServerState {
             if let Some(pane) = event_pane {
                 command.env("HL_MUX_PANE", pane);
             }
-            let result = command.spawn().and_then(|mut child| child.wait());
+            let result = command
+                .spawn()
+                .and_then(|mut child| wait_automation_child(&mut child, timeout));
             if let Some(stored) = automations.write().unwrap().get_mut(&automation_id) {
                 match result {
-                    Ok(status) => {
+                    Ok(AutomationWait::Exited(status)) => {
                         stored.last_exit_status = status.code();
                         stored.last_error = None;
+                    }
+                    Ok(AutomationWait::TimedOut) => {
+                        stored.last_exit_status = None;
+                        stored.last_error = automation
+                            .timeout_secs
+                            .map(|seconds| format!("timed out after {seconds}s"));
                     }
                     Err(error) => {
                         stored.last_error = Some(error.to_string());
@@ -850,6 +900,7 @@ async fn handle_request(
             once,
             no_overlap,
             every_secs,
+            timeout_secs,
             command,
         } => {
             if name.trim().is_empty() {
@@ -864,6 +915,9 @@ async fn handle_request(
             if every_secs == Some(0) {
                 bail!("automation interval must be positive");
             }
+            if timeout_secs == Some(0) {
+                bail!("automation timeout must be positive");
+            }
             let session = session
                 .map(|target| {
                     resolve_session(&state, Some(&target)).map(|session| session.to_string())
@@ -877,6 +931,7 @@ async fn handle_request(
                 once,
                 no_overlap,
                 every_secs,
+                timeout_secs,
                 command,
                 runs: 0,
                 last_exit_status: None,
