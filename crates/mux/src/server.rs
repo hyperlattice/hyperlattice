@@ -1307,49 +1307,9 @@ async fn handle_request(
             state.persist_automations();
             Ok(Response::Automation(info))
         }
-        Request::AutomationList => {
-            let mut automations: Vec<_> = state
-                .automations
-                .read()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect();
-            automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-            Ok(Response::Automations(automations))
-        }
+        Request::AutomationList => Ok(Response::Automations(list_automations(&state))),
         Request::AutomationTrigger { targets } => {
-            if targets.is_empty() {
-                bail!("pass at least one automation id or name");
-            }
-            let automations = state.automations.read().unwrap();
-            let mut selected = Vec::new();
-            for target in targets {
-                let matches: Vec<_> = automations
-                    .values()
-                    .filter(|automation| {
-                        automation.id == target
-                            || automation.name == target
-                            || automation.id.ends_with(&target)
-                    })
-                    .cloned()
-                    .collect();
-                match matches.len() {
-                    0 => bail!("automation not found: {target}"),
-                    1 => selected.push(matches[0].clone()),
-                    _ => bail!("automation target is ambiguous: {target}"),
-                }
-            }
-            drop(automations);
-            for automation in selected {
-                let mut event = Event::new("automation_triggered");
-                event.data = serde_json::json!({
-                    "automation_id": automation.id,
-                    "automation_name": automation.name,
-                });
-                state.start_automation(automation, &event);
-            }
-            Ok(Response::Done)
+            trigger_automations(&state, targets).map(|_| Response::Done)
         }
         Request::AutomationRemove { targets } => {
             if targets.is_empty() {
@@ -1751,6 +1711,63 @@ struct WebhookEventRequest {
     data: serde_json::Value,
 }
 
+#[derive(Debug, Deserialize)]
+struct WebhookAutomationTriggerRequest {
+    targets: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookEventBatchRequest {
+    events: Vec<WebhookEventRequest>,
+}
+
+fn list_automations(state: &Arc<ServerState>) -> Vec<crate::wire::AutomationInfo> {
+    let mut automations: Vec<_> = state
+        .automations
+        .read()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    automations.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    automations
+}
+
+fn trigger_automations(state: &Arc<ServerState>, targets: Vec<String>) -> Result<usize> {
+    if targets.is_empty() {
+        bail!("pass at least one automation id or name");
+    }
+    let automations = state.automations.read().unwrap();
+    let mut selected = Vec::new();
+    for target in targets {
+        let matches: Vec<_> = automations
+            .values()
+            .filter(|automation| {
+                automation.id == target
+                    || automation.name == target
+                    || automation.id.ends_with(&target)
+            })
+            .cloned()
+            .collect();
+        match matches.len() {
+            0 => bail!("automation not found: {target}"),
+            1 => selected.push(matches[0].clone()),
+            _ => bail!("automation target is ambiguous: {target}"),
+        }
+    }
+    drop(automations);
+    let count = selected.len();
+    for automation in selected {
+        let mut event = Event::new("automation_triggered");
+        event.data = serde_json::json!({
+            "automation_id": automation.id,
+            "automation_name": automation.name,
+        });
+        state.start_automation(automation, &event);
+    }
+    Ok(count)
+}
+
 fn emit_custom_event(
     state: &Arc<ServerState>,
     kind: &str,
@@ -1929,6 +1946,82 @@ async fn answer_webhook_request(
     if request.method == "GET" && request.path == "/health" {
         return (200, "OK", serde_json::json!({"ok": true}));
     }
+    if request.method == "GET" && request.path == "/automations" {
+        return (
+            200,
+            "OK",
+            serde_json::json!({"automations": list_automations(state)}),
+        );
+    }
+    if request.method == "POST" && request.path == "/automations/trigger" {
+        let trigger_request: WebhookAutomationTriggerRequest =
+            match serde_json::from_slice(&request.body) {
+                Ok(request) => request,
+                Err(error) => {
+                    return (
+                        400,
+                        "Bad Request",
+                        serde_json::json!({"error": format!("invalid trigger JSON: {error}")}),
+                    );
+                }
+            };
+        return match trigger_automations(state, trigger_request.targets) {
+            Ok(triggered) => (200, "OK", serde_json::json!({"triggered": triggered})),
+            Err(error) => (
+                400,
+                "Bad Request",
+                serde_json::json!({"error": error.to_string()}),
+            ),
+        };
+    }
+    if request.method == "POST" && request.path == "/events/batch" {
+        let batch_request: WebhookEventBatchRequest = match serde_json::from_slice(&request.body) {
+            Ok(request) => request,
+            Err(error) => {
+                return (
+                    400,
+                    "Bad Request",
+                    serde_json::json!({"error": format!("invalid event batch JSON: {error}")}),
+                );
+            }
+        };
+        if batch_request.events.is_empty() {
+            return (
+                400,
+                "Bad Request",
+                serde_json::json!({"error": "event batch cannot be empty"}),
+            );
+        }
+        if batch_request.events.len() > 100 {
+            return (
+                400,
+                "Bad Request",
+                serde_json::json!({"error": "event batches are limited to 100 events"}),
+            );
+        }
+        let results: Vec<_> = batch_request
+            .events
+            .into_iter()
+            .enumerate()
+            .map(|(index, event_request)| {
+                match emit_custom_event(
+                    state,
+                    &event_request.kind,
+                    event_request.session,
+                    event_request.pane,
+                    event_request.data,
+                ) {
+                    Ok(event) => serde_json::json!({"index": index, "ok": true, "event": event}),
+                    Err(error) => serde_json::json!({
+                        "index": index,
+                        "ok": false,
+                        "error": error.to_string(),
+                    }),
+                }
+            })
+            .collect();
+        return (200, "OK", serde_json::json!({"results": results}));
+    }
     if request.method == "POST" && request.path == "/events" {
         let event_request: WebhookEventRequest = match serde_json::from_slice(&request.body) {
             Ok(request) => request,
@@ -1962,6 +2055,121 @@ async fn answer_webhook_request(
     )
 }
 
+#[derive(Default)]
+struct EventStreamFilter {
+    kinds: Vec<String>,
+    sessions: Vec<String>,
+    windows: Vec<String>,
+    panes: Vec<String>,
+}
+
+impl EventStreamFilter {
+    fn matches(&self, event: &Event) -> bool {
+        (self.kinds.is_empty()
+            || self
+                .kinds
+                .iter()
+                .any(|pattern| event_pattern_matches(pattern, &event.kind)))
+            && (self.sessions.is_empty()
+                || event.session.as_ref().is_some_and(|id| {
+                    self.sessions
+                        .iter()
+                        .any(|target| matches_id(id.as_str(), target))
+                }))
+            && (self.windows.is_empty()
+                || event.window.as_ref().is_some_and(|id| {
+                    self.windows
+                        .iter()
+                        .any(|target| matches_id(id.as_str(), target))
+                }))
+            && (self.panes.is_empty()
+                || event.pane.as_ref().is_some_and(|id| {
+                    self.panes
+                        .iter()
+                        .any(|target| matches_id(id.as_str(), target))
+                }))
+    }
+}
+
+fn is_event_stream_path(path: &str) -> bool {
+    path == "/events/stream" || path.starts_with("/events/stream?")
+}
+
+fn event_stream_filter(path: &str) -> Result<EventStreamFilter> {
+    let mut filter = EventStreamFilter::default();
+    let Some((_, query)) = path.split_once('?') else {
+        return Ok(filter);
+    };
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        if value.is_empty() {
+            bail!("event stream filter values cannot be empty");
+        }
+        match key.as_ref() {
+            "kind" => filter.kinds.push(value.into_owned()),
+            "session" => filter.sessions.push(value.into_owned()),
+            "window" => filter.windows.push(value.into_owned()),
+            "pane" => filter.panes.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    Ok(filter)
+}
+
+async fn write_sse(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.write_all(bytes))
+        .await
+        .map_err(|_| eyre!("webhook event stream write timed out"))??;
+    Ok(())
+}
+
+async fn stream_webhook_events(
+    mut stream: TcpStream,
+    state: Arc<ServerState>,
+    filter: EventStreamFilter,
+) -> Result<()> {
+    let mut events = state.events.subscribe();
+    write_sse(
+        &mut stream,
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n: connected\n\n",
+    )
+    .await?;
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
+    let mut frame = Vec::with_capacity(256);
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                match event {
+                    Ok(event) => {
+                        if !filter.matches(&event) {
+                            continue;
+                        }
+                        frame.clear();
+                        frame.extend_from_slice(b"event: ");
+                        frame.extend_from_slice(event.kind.as_bytes());
+                        frame.extend_from_slice(b"\ndata: ");
+                        serde_json::to_writer(&mut frame, &event)?;
+                        frame.extend_from_slice(b"\n\n");
+                        write_sse(&mut stream, &frame).await?;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        write_sse(
+                            &mut stream,
+                            format!(": skipped {skipped} events\n\n").as_bytes(),
+                        )
+                        .await?;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                write_sse(&mut stream, b": heartbeat\n\n").await?;
+            }
+            () = state.shutdown.notified() => break,
+        }
+    }
+    Ok(())
+}
+
 async fn handle_webhook_connection(mut stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
     let request = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -1992,6 +2200,25 @@ async fn handle_webhook_connection(mut stream: TcpStream, state: Arc<ServerState
             return Ok(());
         }
     };
+    if webhook_authorized(&request, &state.token)
+        && request.method == "GET"
+        && is_event_stream_path(&request.path)
+    {
+        let filter = match event_stream_filter(&request.path) {
+            Ok(filter) => filter,
+            Err(error) => {
+                write_webhook_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    serde_json::json!({"error": error.to_string()}),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        return stream_webhook_events(stream, state, filter).await;
+    }
     let (status, reason, body) = answer_webhook_request(request, &state).await;
     write_webhook_response(&mut stream, status, reason, body).await
 }

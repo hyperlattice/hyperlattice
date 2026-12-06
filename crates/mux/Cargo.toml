@@ -15,6 +15,7 @@ chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 eyre.workspace = true
+form_urlencoded.workspace = true
 futures-util.workspace = true
 portable-pty.workspace = true
 serde.workspace = true

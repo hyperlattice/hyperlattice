@@ -1348,14 +1348,24 @@ async fn automation_payload_filters_gate_custom_events() {
     }
 }
 
-async fn webhook_post(address: &str, token: Option<&str>, body: &serde_json::Value) -> String {
-    let body = serde_json::to_vec(body).unwrap();
+async fn webhook_request(
+    method: &str,
+    path: &str,
+    address: &str,
+    token: Option<&str>,
+    body: &serde_json::Value,
+) -> String {
+    let body = if method == "GET" {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
     let authorization = token
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
     let request = format!(
-        "POST /events HTTP/1.1\r\nhost: {address}\r\n{authorization}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nhost: {address}\r\n{authorization}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -1418,9 +1428,10 @@ async fn webhooks_emit_authenticated_custom_events() {
         "session": session,
         "data": {"source": "webhook", "deploy": {"version": 42}}
     });
-    let unauthorized = webhook_post(&address, None, &payload).await;
+    let unauthorized = webhook_request("POST", "/events", &address, None, &payload).await;
     assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
-    let authorized = webhook_post(&address, Some(&file.token), &payload).await;
+    let authorized =
+        webhook_request("POST", "/events", &address, Some(&file.token), &payload).await;
     assert!(authorized.starts_with("HTTP/1.1 200"), "{authorized}");
     assert!(authorized.contains("custom.webhook_test"), "{authorized}");
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1436,4 +1447,144 @@ async fn webhooks_emit_authenticated_custom_events() {
             break;
         }
     }
+
+    let output = temp.path().join("webhook-trigger-output");
+    let script = format!("printf webhook-triggered > '{}'", output.display());
+    client
+        .request(Request::AutomationAdd {
+            name: "webhook-trigger".into(),
+            event: "manual_never".into(),
+            event_match: Vec::new(),
+            session: None,
+            once: false,
+            no_overlap: false,
+            every_secs: None,
+            timeout_secs: None,
+            retries: 0,
+            retry_delay_secs: None,
+            capture_output: false,
+            cooldown_secs: None,
+            cwd: None,
+            env: Vec::new(),
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+        })
+        .await
+        .unwrap();
+    let list = webhook_request(
+        "GET",
+        "/automations",
+        &address,
+        Some(&file.token),
+        &serde_json::Value::Null,
+    )
+    .await;
+    assert!(list.starts_with("HTTP/1.1 200"), "{list}");
+    assert!(list.contains("webhook-trigger"), "{list}");
+    let trigger = webhook_request(
+        "POST",
+        "/automations/trigger",
+        &address,
+        Some(&file.token),
+        &serde_json::json!({"targets": ["webhook-trigger"]}),
+    )
+    .await;
+    assert!(trigger.starts_with("HTTP/1.1 200"), "{trigger}");
+    assert!(trigger.contains("\"triggered\":1"), "{trigger}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_to_string(&output).ok().as_deref() != Some("webhook-triggered") {
+        assert!(Instant::now() < deadline, "automation did not trigger");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let batch = webhook_request(
+        "POST",
+        "/events/batch",
+        &address,
+        Some(&file.token),
+        &serde_json::json!({"events": [
+            {"kind": "custom.batch_ok", "data": {"index": 0}},
+            {"kind": "not-custom", "data": {"index": 1}}
+        ]}),
+    )
+    .await;
+    assert!(batch.starts_with("HTTP/1.1 200"), "{batch}");
+    assert!(batch.contains("\"ok\":true"), "{batch}");
+    assert!(batch.contains("\"ok\":false"), "{batch}");
+    assert!(batch.contains("custom.batch_ok"), "{batch}");
+
+    let unauthorized_stream = webhook_request(
+        "GET",
+        "/events/stream",
+        &address,
+        None,
+        &serde_json::Value::Null,
+    )
+    .await;
+    assert!(
+        unauthorized_stream.starts_with("HTTP/1.1 401"),
+        "{unauthorized_stream}"
+    );
+    let mut event_stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let invalid_filter = webhook_request(
+        "GET",
+        "/events/stream?kind=",
+        &address,
+        Some(&file.token),
+        &serde_json::Value::Null,
+    )
+    .await;
+    assert!(
+        invalid_filter.starts_with("HTTP/1.1 400"),
+        "{invalid_filter}"
+    );
+    let request = format!(
+        "GET /events/stream?kind=custom.stream_test HTTP/1.1\r\nhost: {address}\r\nAuthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        file.token
+    );
+    event_stream.write_all(request.as_bytes()).await.unwrap();
+    let mut streamed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !streamed.windows(4).any(|window| window == b"\r\n\r\n") {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "event stream headers did not arrive");
+        let mut chunk = [0_u8; 1024];
+        let read = tokio::time::timeout(remaining, event_stream.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(read > 0, "event stream closed before headers");
+        streamed.extend_from_slice(&chunk[..read]);
+    }
+    webhook_request(
+        "POST",
+        "/events",
+        &address,
+        Some(&file.token),
+        &serde_json::json!({"kind": "custom.ignored_stream", "data": {"streamed": false}}),
+    )
+    .await;
+    webhook_request(
+        "POST",
+        "/events",
+        &address,
+        Some(&file.token),
+        &serde_json::json!({"kind": "custom.stream_test", "data": {"streamed": true}}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !String::from_utf8_lossy(&streamed).contains("custom.stream_test") {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "event was not streamed");
+        let mut chunk = [0_u8; 1024];
+        let read = tokio::time::timeout(remaining, event_stream.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(read > 0, "event stream closed before event");
+        streamed.extend_from_slice(&chunk[..read]);
+    }
+    let streamed = String::from_utf8_lossy(&streamed);
+    assert!(streamed.contains("event: custom.stream_test"), "{streamed}");
+    assert!(streamed.contains("\"streamed\":true"), "{streamed}");
+    assert!(!streamed.contains("custom.ignored_stream"), "{streamed}");
 }
