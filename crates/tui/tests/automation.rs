@@ -852,3 +852,42 @@ command = "printf ran > bounded-output.txt"
             .exists()
     );
 }
+
+#[test]
+fn step_environment_overrides_run_environment_and_renders_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("step-env.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "step-env"
+[[step]]
+name = "write"
+command = "printenv STEP_TOKEN > token.txt"
+[step.env]
+STEP_TOKEN = "{{token}}-inner"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--var",
+            "token=outer",
+            "--env",
+            "STEP_TOKEN=global",
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("token.txt")).unwrap(),
+        "outer-inner\n"
+    );
+}

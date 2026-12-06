@@ -54,6 +54,7 @@ pub struct Step {
     pub permission: Option<String>,
     pub timeout: Option<u64>,
     pub retries: Option<u32>,
+    pub env: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -655,6 +656,17 @@ async fn execute_step_once(
         };
         for (name, value) in env {
             command.env(name, value);
+        }
+        if let Some(step_env) = &step.env {
+            for (name, value) in step_env {
+                if name.is_empty() || name.contains('=') {
+                    bail!(
+                        "step {} has invalid environment variable name {name:?}",
+                        step.name
+                    );
+                }
+                command.env(name, render_text_inner(value, variables, true)?);
+            }
         }
         command.current_dir(&cwd);
         command.kill_on_drop(true);
