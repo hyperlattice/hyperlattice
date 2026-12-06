@@ -689,17 +689,6 @@ async fn broadcast(
             bail!("pass --session or --all when multiple sessions are present");
         }
     }
-    let mut bytes = match text {
-        Some(text) => text.into_bytes(),
-        None => {
-            let mut bytes = Vec::new();
-            std::io::stdin().read_to_end(&mut bytes)?;
-            bytes
-        }
-    };
-    if !no_enter && !bytes.ends_with(b"\n") {
-        bytes.push(b'\n');
-    }
     let Response::Panes(panes) = client
         .request(Request::ListPanes {
             session: session.clone(),
@@ -712,8 +701,35 @@ async fn broadcast(
         .into_iter()
         .filter(|pane| matches!(pane.status, PaneStatus::Running))
         .collect();
-    for pane in &panes {
-        client.input(&pane.id, &bytes).await?;
+    if let Some(text) = text {
+        let mut bytes = text.into_bytes();
+        if !no_enter && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        for pane in &panes {
+            client.input(&pane.id, &bytes).await?;
+        }
+    } else {
+        let mut input = std::io::stdin().lock();
+        let mut chunk = [0; 16 * 1024];
+        let mut saw_bytes = false;
+        let mut ended_with_newline = false;
+        loop {
+            let count = input.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            saw_bytes = true;
+            ended_with_newline = chunk[count - 1] == b'\n';
+            for pane in &panes {
+                client.input(&pane.id, &chunk[..count]).await?;
+            }
+        }
+        if !no_enter && (!saw_bytes || !ended_with_newline) {
+            for pane in &panes {
+                client.input(&pane.id, b"\n").await?;
+            }
+        }
     }
     println!("broadcast to {} panes", panes.len());
     Ok(())
