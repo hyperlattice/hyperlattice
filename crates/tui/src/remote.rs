@@ -815,11 +815,13 @@ exit 1"
     run_status(&mut command, "ssh")
 }
 
-pub fn job_rerun(remote: &Remote, job: &str) -> Result<(i32, String)> {
+pub fn job_rerun(remote: &Remote, job: &str, job_name: Option<&str>) -> Result<(i32, String)> {
     validate_job_id(job)?;
-    let new_job = new_job_id();
+    let new_job = job_name.map(str::to_owned).unwrap_or_else(new_job_id);
+    validate_job_id(&new_job)?;
     let workspace = remote_path(&remote.path);
     let source = shell_quote(&job_relative_path(job, "run.sh"));
+    let jobs_root = shell_quote(".hyperlattice/jobs");
     let job_dir = shell_quote(&format!(".hyperlattice/jobs/{new_job}"));
     let runner = shell_quote(&job_relative_path(&new_job, "run.sh"));
     let source_command = shell_quote(&job_relative_path(job, "command"));
@@ -828,7 +830,7 @@ pub fn job_rerun(remote: &Remote, job: &str) -> Result<(i32, String)> {
     let status = shell_quote(&job_relative_path(&new_job, "status"));
     let pid_file = shell_quote(&job_relative_path(&new_job, "pid"));
     let script = format!(
-        "cd {workspace} || exit 1\ntest -f {source} || {{ echo 'remote job has no reusable command' >&2; exit 1; }}\nmkdir -p {job_dir} || exit 1\nchmod 700 {job_dir} || exit 1\ncp {source} {runner} || exit 1\ncp {source_command} {command_file} 2>/dev/null || true\nchmod 600 {runner} {command_file} 2>/dev/null || true\nrm -f {log} {status} {pid_file}\nif command -v setsid >/dev/null 2>&1; then\n  nohup setsid sh {runner} > {log} 2>&1 < /dev/null &\nelse\n  nohup sh {runner} > {log} 2>&1 < /dev/null &\nfi\npid=$!\nprintf '%s\\n' \"$pid\" > {pid_file}\n"
+        "cd {workspace} || exit 1\ntest -f {source} || {{ echo 'remote job has no reusable command' >&2; exit 1; }}\nmkdir -p {jobs_root} || exit 1\ntest ! -e {job_dir} || {{ echo 'remote job already exists' >&2; exit 1; }}\nmkdir {job_dir} || exit 1\nchmod 700 {job_dir} || exit 1\ncp {source} {runner} || exit 1\ncp {source_command} {command_file} 2>/dev/null || true\nchmod 600 {runner} {command_file} 2>/dev/null || true\nrm -f {log} {status} {pid_file}\nif command -v setsid >/dev/null 2>&1; then\n  nohup setsid sh {runner} > {log} 2>&1 < /dev/null &\nelse\n  nohup sh {runner} > {log} 2>&1 < /dev/null &\nfi\npid=$!\nprintf '%s\\n' \"$pid\" > {pid_file}\n"
     );
     let mut command = ssh_command(remote);
     command.arg(script);

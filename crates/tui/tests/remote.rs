@@ -1273,6 +1273,19 @@ fn remote_background_jobs_start_report_logs_status_and_stop() {
             .unwrap()
             .contains("Started remote job")
     );
+    let named_rerun = run(&[
+        "job-rerun",
+        "builder",
+        &job,
+        "--job-name",
+        "nightly-build-again",
+    ]);
+    assert_eq!(named_rerun.status.code(), Some(0));
+    assert!(
+        String::from_utf8(named_rerun.stdout)
+            .unwrap()
+            .contains("Started remote job nightly-build-again")
+    );
     assert_eq!(run(&["job-stop", "builder", &job]).status.code(), Some(0));
     assert_eq!(
         run(&["job-stop", "builder", &job, "--force"]).status.code(),
