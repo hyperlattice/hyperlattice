@@ -290,7 +290,11 @@ impl vt100::Callbacks for PaneCallbacks {
         params: &[&[u16]],
         final_char: char,
     ) {
-        if first == Some(b'>')
+        if first.is_none() && second.is_none() && final_char == 'x' && matches!(params, [[0 | 1]]) {
+            let response_mode = params[0][0] + 2;
+            self.replies
+                .extend_from_slice(format!("\x1b[{response_mode};1;1;112;112;1;0x").as_bytes());
+        } else if first == Some(b'>')
             && second.is_none()
             && final_char == 'q'
             && matches!(params, [] | [[0]])
@@ -2143,6 +2147,16 @@ mod tests {
         let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
         parser.process(b"\x1b[2;3r\x1b[?6h\x1b[1;1H\x1b[?6n");
         assert_eq!(parser.callbacks().replies, b"\x1b[?1;1R".to_vec());
+    }
+
+    #[test]
+    fn terminal_parameter_queries_receive_replies() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 8, 0, PaneCallbacks::default());
+        parser.process(b"\x1b[0x\x1b[1x");
+        assert_eq!(
+            parser.callbacks().replies,
+            b"\x1b[2;1;1;112;112;1;0x\x1b[3;1;1;112;112;1;0x".to_vec()
+        );
     }
 
     #[test]
