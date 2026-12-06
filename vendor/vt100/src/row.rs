@@ -802,6 +802,52 @@ impl Row {
     }
 
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
+        let compressed_bytes = match &self.storage {
+            RowStorage::Plain(bytes) => Some((bytes.as_slice(), usize::MAX)),
+            RowStorage::StyledPlain { bytes, .. } => {
+                let valid = if self.dirty {
+                    usize::from(self.fresh_len)
+                } else {
+                    usize::MAX
+                };
+                Some((&bytes[..], valid))
+            }
+            _ => None,
+        };
+        if let Some((bytes, valid)) = compressed_bytes {
+            let valid = valid.min(bytes.len());
+            let start = usize::from(start).min(valid);
+            let end = (start + usize::from(width)).min(valid);
+            let mut last = end;
+            while last > start && bytes[last - 1] == 0 {
+                last -= 1;
+            }
+            if last > start {
+                for &byte in &bytes[start..last] {
+                    contents.push(if byte == 0 { ' ' } else { char::from(byte) });
+                }
+            } else if wrapping {
+                contents.push('\n');
+            }
+            return;
+        }
+        if let RowStorage::RepeatedPlain(byte, cols) = &self.storage {
+            let start = usize::from(start).min(usize::from(*cols));
+            let end = (start + usize::from(width)).min(usize::from(*cols));
+            for _ in start..end {
+                contents.push(char::from(*byte));
+            }
+            if start == end && wrapping {
+                contents.push('\n');
+            }
+            return;
+        }
+        if matches!(self.storage, RowStorage::Fresh(_)) {
+            if wrapping {
+                contents.push('\n');
+            }
+            return;
+        }
         let mut prev_was_wide = false;
 
         let mut prev_col = start;
