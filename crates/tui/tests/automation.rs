@@ -1260,3 +1260,58 @@ command = "printf 'full stdout'; printf 'full stderr' >&2"
         "full stderr"
     );
 }
+
+#[test]
+fn parallel_limit_serializes_parallel_step_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("parallel-limit.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "parallel-limit-flow"
+parallel_limit = 1
+[[step]]
+name = "one"
+command = "sleep 1"
+parallel = true
+[[step]]
+name = "two"
+command = "sleep 1"
+parallel = true
+[[step]]
+name = "three"
+command = "sleep 1"
+parallel = true
+"##,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(0));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= std::time::Duration::from_secs(3), "{elapsed:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(4500),
+        "{elapsed:?}"
+    );
+
+    std::fs::write(
+        &spec,
+        r##"
+name = "invalid-parallel-limit"
+parallel_limit = 0
+[[step]]
+name = "one"
+command = "true"
+parallel = true
+"##,
+    )
+    .unwrap();
+    let invalid = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("parallel_limit")
+    );
+}

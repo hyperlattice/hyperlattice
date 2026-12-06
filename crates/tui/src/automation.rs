@@ -21,6 +21,7 @@ pub struct Runner {
 pub struct Automation {
     pub name: Option<String>,
     pub every: Option<String>,
+    pub parallel_limit: Option<usize>,
     #[serde(default)]
     pub defaults: StepDefaults,
     #[serde(rename = "step")]
@@ -262,6 +263,12 @@ pub fn validate(automation: &Automation) -> Result<()> {
     }
     if let Some(every) = &automation.every {
         parse_interval(every)?;
+    }
+    if automation
+        .parallel_limit
+        .is_some_and(|limit| !(1..=32).contains(&limit))
+    {
+        bail!("parallel_limit must be between 1 and 32");
     }
     if let Some(permission) = &automation.defaults.permission {
         validate_permission(permission)?;
@@ -1239,29 +1246,32 @@ pub async fn run_file_with_variables(
         let defaults = &automation.defaults;
         let runtime_variables = &runtime_variables;
         let artifact_dir = artifact_dir.as_deref();
-        let tasks = rendered_steps.iter().map(|(offset, rendered)| {
-            let offset = *offset;
-            async move {
-                (
-                    offset,
-                    execute_step(
-                        StepExecution {
-                            runner,
-                            base,
-                            defaults,
-                            env,
-                            variables: runtime_variables,
-                            artifact_dir,
-                        },
-                        rendered,
-                        group_start + offset,
+        let parallel_limit = automation.parallel_limit.unwrap_or(usize::MAX);
+        for chunk in rendered_steps.chunks(parallel_limit) {
+            let tasks = chunk.iter().map(|(offset, rendered)| {
+                let offset = *offset;
+                async move {
+                    (
+                        offset,
+                        execute_step(
+                            StepExecution {
+                                runner,
+                                base,
+                                defaults,
+                                env,
+                                variables: runtime_variables,
+                                artifact_dir,
+                            },
+                            rendered,
+                            group_start + offset,
+                        )
+                        .await,
                     )
-                    .await,
-                )
+                }
+            });
+            for (offset, result) in futures_util::future::join_all(tasks).await {
+                group_results[offset] = Some(result);
             }
-        });
-        for (offset, result) in futures_util::future::join_all(tasks).await {
-            group_results[offset] = Some(result);
         }
         for result in group_results {
             let result = result.expect("every parallel step produced a result");
