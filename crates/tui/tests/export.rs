@@ -42,6 +42,18 @@ fn write_long_codex_transcript(dir: &Path) {
     std::fs::write(day.join("rollout-2026-01-01T00-00-00.jsonl"), text).unwrap();
 }
 
+fn write_secret_codex_transcript(dir: &Path) {
+    let day = dir.join("data/accounts/codex-main/sessions/2026/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::write(
+        day.join("rollout-2026-01-01T00-00-01.jsonl"),
+        r#"{"type":"session_meta","payload":{"id":"secret-session","cwd":"/code/api"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"use sk-ant-abcdefghijklmnopqrstuvwxyz"}]}}
+"#,
+    )
+    .unwrap();
+}
+
 fn assert_complete_jsonl_transcript(content: &str) {
     for needle in ["user-turn-0005", "user-turn-0600", "user-turn-1299"] {
         assert_eq!(content.matches(needle).count(), 1, "{needle}: {content}");
@@ -357,4 +369,74 @@ fn exports_and_search_include_early_turns_from_long_live_transcripts() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
+
+#[test]
+fn export_redacts_secrets_without_poisoning_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    write_secret_codex_transcript(dir.path());
+    let output = live(dir.path(), &["sessions", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let row: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    let session = row["session"].as_str().unwrap().to_owned();
+    let secret = "sk-ant-abcdefghijklmnopqrstuvwxyz";
+
+    let plain_path = dir.path().join("plain.md");
+    let output = live(
+        dir.path(),
+        &["export", &session, plain_path.to_str().unwrap()],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&plain_path)
+            .unwrap()
+            .contains(secret)
+    );
+
+    let redacted_path = dir.path().join("redacted.md");
+    let output = live(
+        dir.path(),
+        &[
+            "export",
+            &session,
+            redacted_path.to_str().unwrap(),
+            "--redact",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let redacted = std::fs::read_to_string(&redacted_path).unwrap();
+    assert!(!redacted.contains(secret), "{redacted}");
+    assert!(redacted.contains("[redacted]"), "{redacted}");
+
+    let backup = dir.path().join("backup");
+    let output = live(
+        dir.path(),
+        &["export-all", backup.to_str().unwrap(), &session, "--redact"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let file = std::fs::read_dir(&backup)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let redacted = std::fs::read_to_string(file).unwrap();
+    assert!(!redacted.contains(secret), "{redacted}");
+    assert!(redacted.contains("[redacted]"), "{redacted}");
 }

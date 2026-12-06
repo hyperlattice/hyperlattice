@@ -63,6 +63,33 @@ pub fn filename(title: &str, session: SessionId, format: ExportFormat) -> String
     format!("{slug}-{session}.{}", format.extension())
 }
 
+fn secret_token_regex() -> &'static regex::Regex {
+    static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    REGEX.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"#,
+        )
+        .expect("secret token regex compiles")
+    })
+}
+
+fn secret_assignment_regex() -> &'static regex::Regex {
+    static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    REGEX.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\b(\s*[:=]\s*)(["']?)([A-Za-z0-9][A-Za-z0-9._/+=-]{11,})(["']?)"#,
+        )
+        .expect("secret assignment regex compiles")
+    })
+}
+
+pub fn redact_secrets(content: &str) -> String {
+    let content = secret_token_regex().replace_all(content, "[redacted]");
+    secret_assignment_regex()
+        .replace_all(&content, "$1$2$3[redacted]$5")
+        .into_owned()
+}
+
 pub(crate) fn transcript_content_as(
     transcript: &Transcript,
     title: &str,
@@ -160,5 +187,20 @@ mod tests {
         assert!(name.len() <= 100, "{name}");
         assert!(name.starts_with('\u{4E2D}'), "{name}");
         assert!(name.ends_with(".md"), "{name}");
+    }
+    #[test]
+    fn redaction_masks_common_tokens_and_secret_assignments() {
+        let input = "token=sk-ant-abcdefghijklmnopqrstuvwxyz password: \"hunter2hunter2\" AKIA1234567890ABCDEF";
+        let redacted = super::redact_secrets(input);
+        assert!(!redacted.contains("sk-ant-abcdefghijklmnopqrstuvwxyz"));
+        assert!(!redacted.contains("hunter2hunter2"));
+        assert!(!redacted.contains("AKIA1234567890ABCDEF"));
+        assert_eq!(redacted.matches("[redacted]").count(), 3, "{redacted}");
+    }
+
+    #[test]
+    fn redaction_preserves_ordinary_text() {
+        let input = "ordinary output with short password values";
+        assert_eq!(super::redact_secrets(input), input);
     }
 }

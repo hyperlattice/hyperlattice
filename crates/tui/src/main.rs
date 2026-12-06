@@ -188,6 +188,8 @@ enum CliCommand {
             help = "Override the format inferred from the output extension"
         )]
         format: Option<export::ExportFormat>,
+        #[arg(long, help = "Mask common API keys, tokens, and passwords")]
+        redact: bool,
     },
     #[command(about = "Export imported session transcripts to a folder")]
     ExportAll {
@@ -217,6 +219,8 @@ enum CliCommand {
         since: Option<String>,
         #[arg(long, help = "Maximum number of sessions to export")]
         limit: Option<usize>,
+        #[arg(long, help = "Mask common API keys, tokens, and passwords")]
+        redact: bool,
     },
     #[command(about = "Run one prompt without the interactive UI")]
     Exec {
@@ -958,6 +962,7 @@ async fn run_cli(args: Args) -> Result<()> {
             jobs,
             since,
             limit,
+            redact,
         }) => {
             if !(1..=32).contains(&jobs) {
                 bail!("--jobs must be between 1 and 32");
@@ -1074,12 +1079,17 @@ async fn run_cli(args: Args) -> Result<()> {
             }
             std::fs::create_dir_all(&output_dir)?;
             let format = format.unwrap_or(export::ExportFormat::Markdown);
+            let cache_format = if redact {
+                format!("{}-redacted", format.name())
+            } else {
+                format.name().to_owned()
+            };
             let mut results = std::collections::HashMap::new();
             let mut queue = std::collections::VecDeque::new();
             let cached: Vec<_> = selected
                 .par_iter()
                 .map(|meta| {
-                    let key = export_cache_key(meta, format.name());
+                    let key = export_cache_key(meta, &cache_format);
                     let Some(content) = read_export_cache(&paths.data, &key) else {
                         return (meta.clone(), None);
                     };
@@ -1141,16 +1151,20 @@ async fn run_cli(args: Args) -> Result<()> {
                         let rendered_tx = rendered_tx.clone();
                         let data = paths.data.clone();
                         let output_dir = output_dir.clone();
+                        let cache_format = cache_format.clone();
                         rayon::spawn(move || {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let content = export::content_as_owned(
+                                    let mut content = export::content_as_owned(
                                         events,
                                         &meta.title,
                                         Some(&meta.cwd),
                                         format,
                                     );
-                                    let key = export_cache_key(&meta, format.name());
+                                    if redact {
+                                        content = export::redact_secrets(&content);
+                                    }
+                                    let key = export_cache_key(&meta, &cache_format);
                                     write_export_cache(&data, &key, &content);
                                     let bytes = content.len();
                                     let path = output_dir.join(export::filename(
@@ -1227,6 +1241,7 @@ async fn run_cli(args: Args) -> Result<()> {
             session,
             output,
             format,
+            redact,
         }) => {
             let last = session == "@last";
             let session = (!last)
@@ -1275,7 +1290,12 @@ async fn run_cli(args: Args) -> Result<()> {
             };
             let meta = meta.clone();
             let format = format.unwrap_or_else(|| export::ExportFormat::from_path(&output));
-            let key = export_cache_key(&meta, format.name());
+            let cache_format = if redact {
+                format!("{}-redacted", format.name())
+            } else {
+                format.name().to_owned()
+            };
+            let key = export_cache_key(&meta, &cache_format);
             let content = if let Some(content) = read_export_cache(&paths.data, &key) {
                 content
             } else {
@@ -1300,8 +1320,11 @@ async fn run_cli(args: Args) -> Result<()> {
                         Err(_) => bail!("loading the session timed out"),
                     }
                 };
-                let content =
+                let mut content =
                     export::content_as_owned(events, &meta.title, Some(&meta.cwd), format);
+                if redact {
+                    content = export::redact_secrets(&content);
+                }
                 write_export_cache(&paths.data, &key, &content);
                 prune_cache_files(&paths.data.join("export-cache"), 256);
                 content
