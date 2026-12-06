@@ -60,7 +60,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
     if let Some(payload) = snapshots.borrow_and_update().clone()
         && let Some(snapshot) = decode_snapshot(&payload)
     {
-        draw(&snapshot)?;
+        draw(&snapshot, None)?;
         latest = Some(snapshot);
     }
     let mut prefix = false;
@@ -75,7 +75,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                 let payload = snapshots.borrow_and_update().clone();
                 if let Some(payload) = payload
                     && let Some(snapshot) = decode_snapshot(&payload) {
-                        draw(&snapshot)?;
+                        draw(&snapshot, latest.as_ref())?;
                         latest = Some(snapshot);
                     }
             }
@@ -204,25 +204,47 @@ async fn focus(client: &Arc<MuxClient>, session: &str, target: &str) -> Result<(
     Ok(())
 }
 
-fn draw(snapshot: &Snapshot) -> Result<()> {
+fn draw(snapshot: &Snapshot, previous: Option<&Snapshot>) -> Result<()> {
     let mut out = std::io::stdout().lock();
+    draw_to(&mut out, snapshot, previous)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn draw_to(
+    out: &mut impl std::io::Write,
+    snapshot: &Snapshot,
+    previous: Option<&Snapshot>,
+) -> Result<()> {
     out.write_all(b"\x1b[?25l")?;
     for pane in &snapshot.panes {
         if pane.rect.is_empty() {
             continue;
         }
+        let previous_pane = previous.and_then(|previous| {
+            previous
+                .panes
+                .iter()
+                .find(|candidate| candidate.id == pane.id && candidate.rect == pane.rect)
+        });
         for row in 0..pane.rect.rows {
+            let row_index = usize::from(row);
+            if previous_pane
+                .is_some_and(|previous| previous.rows.get(row_index) == pane.rows.get(row_index))
+            {
+                continue;
+            }
             let y = pane.rect.y + row;
-            write_move(&mut out, pane.rect.x, y)?;
+            write_move(out, pane.rect.x, y)?;
             out.write_all(b"\x1b[K")?;
-            if let Some(bytes) = pane.rows.get(usize::from(row)) {
+            if let Some(bytes) = pane.rows.get(row_index) {
                 out.write_all(bytes)?;
             }
         }
     }
-    draw_dividers(&mut out, snapshot)?;
+    draw_dividers(out, snapshot)?;
     let status_y = snapshot.rows;
-    write_move(&mut out, 0, status_y)?;
+    write_move(out, 0, status_y)?;
     out.write_all(b"\x1b[7m\x1b[2K")?;
     let status = format!(
         " {} / {}  |  Ctrl-B d detach  c window  n/p pane  z zoom  x close ",
@@ -239,7 +261,7 @@ fn draw(snapshot: &Snapshot) -> Result<()> {
         && pane.cursor_col < pane.rect.cols
     {
         write_move(
-            &mut out,
+            out,
             pane.rect.x + pane.cursor_col,
             pane.rect.y + pane.cursor_row,
         )?;
@@ -337,4 +359,62 @@ pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw_to;
+    use crate::model::{PaneStatus, Rect};
+    use crate::render::{Snapshot, SnapshotPane};
+    use bytes::Bytes;
+
+    fn snapshot_with_row(row: &[u8]) -> Snapshot {
+        Snapshot {
+            revision: 1,
+            cols: 20,
+            rows: 2,
+            session_label: "session".into(),
+            window_label: "window".into(),
+            panes: vec![SnapshotPane {
+                id: "pane:test".parse().unwrap(),
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 20,
+                    rows: 2,
+                },
+                focused: true,
+                status: PaneStatus::Running,
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_visible: false,
+                rows: vec![Bytes::copy_from_slice(row), Bytes::from_static(b"static")],
+            }],
+        }
+    }
+
+    #[test]
+    fn redraw_skips_unchanged_rows() {
+        let previous = snapshot_with_row(b"alpha");
+        let next = snapshot_with_row(b"alpha");
+        let mut out = Vec::new();
+
+        draw_to(&mut out, &next, Some(&previous)).unwrap();
+
+        assert!(!out.windows(5).any(|window| window == b"alpha"));
+        assert!(!out.windows(6).any(|window| window == b"static"));
+    }
+
+    #[test]
+    fn redraw_writes_changed_rows_only() {
+        let previous = snapshot_with_row(b"alpha");
+        let next = snapshot_with_row(b"beta");
+        let mut out = Vec::new();
+
+        draw_to(&mut out, &next, Some(&previous)).unwrap();
+
+        assert!(out.windows(4).any(|window| window == b"beta"));
+        assert!(!out.windows(5).any(|window| window == b"alpha"));
+        assert!(!out.windows(6).any(|window| window == b"static"));
+    }
 }
