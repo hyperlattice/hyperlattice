@@ -1177,6 +1177,39 @@ impl Row {
                     contents.push(if *byte == 0 { b' ' } else { *byte });
                 }
             }
+            RowStorage::SpannedPlain {
+                bytes,
+                cells,
+                start,
+                end: styled_end,
+            } => {
+                let end = if self.dirty {
+                    usize::from(self.fresh_len).min(bytes.len()).min(width)
+                } else {
+                    bytes.len().min(width)
+                };
+                if end == 0 {
+                    return;
+                }
+                let default_attrs = crate::attrs::Attrs::default();
+                let styled = styled_attrs(cells);
+                let mut attrs = default_attrs;
+                for (index, byte) in bytes[..end].iter().enumerate() {
+                    let needed = if index >= usize::from(*start) && index < usize::from(*styled_end) {
+                        styled
+                    } else {
+                        default_attrs
+                    };
+                    if needed != attrs {
+                        needed.write_escape_code_diff(contents, &attrs);
+                        attrs = needed;
+                    }
+                    contents.push(if *byte == 0 { b' ' } else { *byte });
+                }
+                if attrs != default_attrs {
+                    default_attrs.write_escape_code_diff(contents, &attrs);
+                }
+            }
             RowStorage::RepeatedPlain(byte, cols) => {
                 contents.resize(contents.len() + usize::from(*cols).min(width), *byte);
             }
