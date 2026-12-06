@@ -1080,12 +1080,11 @@ async fn run_cli(args: Args) -> Result<()> {
                 .par_iter()
                 .map(|meta| {
                     let key = export_cache_key(meta, format.name());
-                    let Some(content) = read_export_cache(&paths.data, &key) else {
+                    let path = output_dir.join(export::filename(&meta.title, meta.id, format));
+                    let Some(result) = copy_export_cache(&paths.data, &key, &path) else {
                         return (meta.clone(), None);
                     };
-                    let bytes = content.len();
-                    let path = output_dir.join(export::filename(&meta.title, meta.id, format));
-                    let result = std::fs::write(&path, content).map(|()| (path, bytes));
+                    let result = result.map(|bytes| (path, bytes as usize));
                     (meta.clone(), Some(result))
                 })
                 .collect();
@@ -1144,23 +1143,45 @@ async fn run_cli(args: Args) -> Result<()> {
                         rayon::spawn(move || {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let content = export::content_as_owned(
-                                        events,
-                                        &meta.title,
-                                        Some(&meta.cwd),
-                                        format,
-                                    );
                                     let key = export_cache_key(&meta, format.name());
-                                    write_export_cache(&data, &key, &content);
-                                    let bytes = content.len();
                                     let path = output_dir.join(export::filename(
                                         &meta.title,
                                         session,
                                         format,
                                     ));
-                                    std::fs::write(&path, content)
-                                        .map(|()| (path, bytes))
-                                        .map_err(|error| error.to_string())
+                                    if matches!(format, export::ExportFormat::Jsonl) {
+                                        let file = std::fs::File::create(&path)
+                                            .map_err(|error| error.to_string())?;
+                                        let mut writer = std::io::BufWriter::new(file);
+                                        export::write_jsonl_as_owned(
+                                            events,
+                                            &meta.title,
+                                            Some(&meta.cwd),
+                                            &mut writer,
+                                        )
+                                        .map_err(|error| error.to_string())?;
+                                        use std::io::Write;
+                                        writer.flush().map_err(|error| error.to_string())?;
+                                        drop(writer);
+                                        write_export_cache_file(&data, &key, &path);
+                                        let bytes = std::fs::metadata(&path)
+                                            .map_err(|error| error.to_string())?
+                                            .len()
+                                            as usize;
+                                        Ok((path, bytes))
+                                    } else {
+                                        let content = export::content_as_owned(
+                                            events,
+                                            &meta.title,
+                                            Some(&meta.cwd),
+                                            format,
+                                        );
+                                        write_export_cache(&data, &key, &content);
+                                        let bytes = content.len();
+                                        std::fs::write(&path, content)
+                                            .map(|()| (path, bytes))
+                                            .map_err(|error| error.to_string())
+                                    }
                                 }))
                                 .unwrap_or_else(|_| Err("export rendering panicked".into()));
                             let _ = rendered_tx.send((session, result));
@@ -1592,6 +1613,27 @@ fn export_cache_key(meta: &SessionMeta, format: &str) -> String {
 
 fn export_cache_path(data: &Path, key: &str) -> PathBuf {
     data.join("export-cache").join(key)
+}
+
+fn copy_export_cache(data: &Path, key: &str, output: &Path) -> Option<std::io::Result<u64>> {
+    let source = export_cache_path(data, key);
+    source.is_file().then(|| std::fs::copy(source, output))
+}
+
+fn write_export_cache_file(data: &Path, key: &str, source: &Path) {
+    let dir = data.join("export-cache");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(mut input) = std::fs::File::open(source) else {
+        return;
+    };
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) else {
+        return;
+    };
+    if std::io::copy(&mut input, file.as_file_mut()).is_ok() {
+        let _ = file.persist(export_cache_path(data, key));
+    }
 }
 
 fn read_export_cache(data: &Path, key: &str) -> Option<String> {
