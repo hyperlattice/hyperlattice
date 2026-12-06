@@ -41,3 +41,10 @@ fn insert_mode_at_a_wide_continuation_removes_the_split_glyph() {
     parser.process(b"\x1b[3G\x1b[4hX");
     assert_eq!(parser.screen().rows(0, 6).next().unwrap(), "a X bc");
 }
+
+#[test]
+fn insert_mode_batches_contiguous_ascii() {
+    let mut parser = vt100::Parser::new(2, 8, 0);
+    parser.process(b"abc\x1b[2G\x1b[4hXYZ");
+    assert_eq!(parser.screen().rows(0, 8).next().unwrap(), "aXYZbc");
+}

@@ -790,11 +790,20 @@ impl Screen {
 
 impl Screen {
     pub(crate) fn text_ascii_batch(&mut self, bytes: &[u8]) {
-        if self.insert_mode() {
-            for &byte in bytes {
-                self.text(char::from(byte));
+        let insert_mode = self.insert_mode();
+        if insert_mode {
+            let pos = self.grid().pos();
+            let split_wide = pos.col < self.grid().size().cols
+                && self
+                    .grid()
+                    .drawing_cell(pos)
+                    .is_some_and(|cell| cell.is_wide() || cell.is_wide_continuation());
+            if split_wide {
+                for &byte in bytes {
+                    self.text(char::from(byte));
+                }
+                return;
             }
-            return;
         }
         let mut index = 0;
         while index < bytes.len() {
@@ -823,6 +832,9 @@ impl Screen {
             let written;
             {
                 let grid = self.grid_mut();
+                if insert_mode {
+                    grid.insert_cells(available as u16);
+                }
                 let row = grid.drawing_row_mut(pos.row).unwrap();
                 written = row.write_ascii_run(pos.col, &bytes[index..index + available], attrs);
                 if written > 0 {
