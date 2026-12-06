@@ -48,3 +48,11 @@ fn mux_vt_captures_include_hyperlinks() {
             .any(|window| window == b"\x1b]8;;https://example.com\x1b\\")
     );
 }
+
+#[test]
+fn mux_pane_rows_close_hyperlinks() {
+    let mut parser = vt100::Parser::new(1, 20, 0);
+    parser.process(b"\x1b]8;;https://example.com\x1b\\x");
+    let rows = hl_mux::render::pane_rows(parser.screen(), 20, 1);
+    assert!(rows[0].ends_with(b"\x1b[m\x1b]8;;\x1b\\"));
+}

@@ -540,7 +540,7 @@ pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
         .rows_formatted(0, cols)
         .take(usize::from(rows))
         .map(|mut row| {
-            row.extend_from_slice(b"\x1b[m");
+            row.extend_from_slice(b"\x1b[m\x1b]8;;\x1b\\");
             Bytes::from(row)
         })
         .collect()
