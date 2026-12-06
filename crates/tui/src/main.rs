@@ -559,6 +559,17 @@ enum RemoteVmCommand {
     Unmount { name: String, target: PathBuf },
     #[command(about = "Copy files between the host and Multipass VMs")]
     Copy { source: String, destination: String },
+    #[command(about = "List available Multipass VM images")]
+    Images {
+        filter: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "List Multipass networks available to VMs")]
+    Networks {
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "List Multipass VMs and cloud workspace registration")]
     List {
         #[arg(long)]
@@ -834,6 +845,18 @@ async fn run_cli(args: Args) -> Result<()> {
                         } => {
                             remote_vm::copy(&source, &destination)?;
                             println!("Copied {source} to {destination}.");
+                        }
+                        RemoteVmCommand::Images { filter, json } => {
+                            print!(
+                                "{}",
+                                String::from_utf8_lossy(&remote_vm::images(
+                                    filter.as_deref(),
+                                    json,
+                                )?)
+                            );
+                        }
+                        RemoteVmCommand::Networks { json } => {
+                            print!("{}", String::from_utf8_lossy(&remote_vm::networks(json)?));
                         }
                         RemoteVmCommand::List { json } => {
                             let entries = remote_vm::list(&paths.config)?;

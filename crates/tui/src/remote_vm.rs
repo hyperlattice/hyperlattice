@@ -403,6 +403,29 @@ pub fn wait(config: &Path, name: &str, timeout_seconds: u64, cloud_init: bool) -
     wait_ready(name, identity, user, timeout_seconds, cloud_init)
 }
 
+pub fn images(filter: Option<&str>, json: bool) -> Result<Vec<u8>> {
+    if filter.is_some_and(|value| value.trim().is_empty()) {
+        bail!("image filter cannot be empty");
+    }
+    let mut args = vec!["find"];
+    if json {
+        args.push("--format");
+        args.push("json");
+    }
+    if let Some(filter) = filter {
+        args.push(filter);
+    }
+    multipass_output(&args, "list VM images")
+}
+
+pub fn networks(json: bool) -> Result<Vec<u8>> {
+    if json {
+        multipass_output(&["networks", "--format", "json"], "list VM networks")
+    } else {
+        multipass_output(&["networks"], "list VM networks")
+    }
+}
+
 pub fn mount(name: &str, source: &Path, target: Option<&Path>) -> Result<()> {
     let args = mount_args(name, source, target)?;
     multipass_status(
@@ -997,6 +1020,12 @@ forward_agent = true
         assert!(resolve_forward_agent(true, Some(true)).unwrap());
         assert!(resolve_forward_agent(false, Some(true)).is_err());
         assert!(!resolve_forward_agent(false, Some(false)).unwrap());
+    }
+
+    #[test]
+    fn image_discovery_rejects_empty_filters() {
+        assert!(images(Some(""), false).is_err());
+        assert!(images(Some("  "), true).is_err());
     }
 
     #[test]
