@@ -205,3 +205,43 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn output_subscription_streams_live_pane_bytes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let mut outputs = client.outputs();
+    let Response::OutputSubscription(subscription) = client
+        .request(Request::SubscribeOutput {
+            pane: Some(created.pane_ids[0].to_string()),
+            session: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .input(&created.pane_ids[0], b"echo mux-follow-integration\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut received = Vec::new();
+    while !String::from_utf8_lossy(&received).contains("mux-follow-integration") {
+        assert!(Instant::now() < deadline, "output did not arrive");
+        let (pane, bytes) = outputs.recv().await.unwrap();
+        if pane == subscription.pane {
+            received.extend_from_slice(&bytes);
+        }
+    }
+}

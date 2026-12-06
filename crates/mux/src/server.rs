@@ -229,6 +229,7 @@ struct PaneHandle {
     cwd: Option<String>,
     argv: Vec<String>,
     core: Arc<Mutex<PaneCore>>,
+    output: broadcast::Sender<bytes::Bytes>,
     input: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
@@ -601,6 +602,35 @@ async fn handle_request(
         } => wait_target(state, target, session, timeout_ms)
             .await
             .map(Response::Wait),
+        Request::SubscribeOutput { pane, session } => {
+            let pane = resolve_pane(&state, pane.as_deref(), session.as_deref())?;
+            let mut output = pane.output.subscribe();
+            let pane_id = pane.id.clone();
+            tokio::spawn(async move {
+                loop {
+                    let bytes = match output.recv().await {
+                        Ok(bytes) => bytes,
+                        Err(broadcast::error::RecvError::Lagged(_)) => bytes::Bytes::new(),
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    let payload = if bytes.is_empty() {
+                        wire::encode_input(&pane_id, &bytes)
+                    } else {
+                        bytes
+                    };
+                    let frame = Frame {
+                        kind: wire::FRAME_OUTPUT,
+                        payload,
+                    };
+                    if outgoing.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(Response::OutputSubscription(wire::OutputSubscription {
+                pane: pane.id.clone(),
+            }))
+        }
         Request::SubscribeEvents { session, all } => {
             subscribe_events(state, session, all, outgoing);
             Ok(Response::EventsSubscribed)
@@ -646,6 +676,7 @@ fn spawn_process(
     drop(pty.slave);
     let killer = child.clone_killer();
     let (input, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (output, _) = broadcast::channel(64);
     std::thread::spawn(move || {
         for bytes in input_rx {
             if writer
@@ -663,6 +694,7 @@ fn spawn_process(
         label: RwLock::new(spawn.label.clone()),
         cwd: spawn.cwd.clone(),
         argv: spawn.argv.clone(),
+        output,
         core: Arc::new(Mutex::new(PaneCore {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
@@ -682,6 +714,7 @@ fn spawn_process(
         dirty: Arc::new(AtomicU64::new(1)),
     });
     let read_core = Arc::clone(&handle.core);
+    let read_output = handle.output.clone();
     let read_input = input.clone();
     let read_dirty = Arc::clone(&handle.dirty);
     let pane_for_read = id.clone();
@@ -708,6 +741,9 @@ fn spawn_process(
                 }
                 (replies, title, resize)
             };
+            if read_output.receiver_count() != 0 {
+                let _ = read_output.send(wire::encode_input(&pane_for_read, &bytes[..count]));
+            }
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
             }

@@ -14,6 +14,7 @@ pub const FRAME_INPUT: u8 = 5;
 pub const FRAME_SNAPSHOT: u8 = 7;
 pub const FRAME_EVENT: u8 = 8;
 pub const FRAME_DETACH: u8 = 9;
+pub const FRAME_OUTPUT: u8 = 10;
 
 pub const MAX_FRAME: usize = 96 * 1024 * 1024;
 
@@ -154,6 +155,10 @@ pub enum Request {
         session: Option<String>,
         timeout_ms: Option<u64>,
     },
+    SubscribeOutput {
+        pane: Option<String>,
+        session: Option<String>,
+    },
     SubscribeEvents {
         session: Option<String>,
         all: bool,
@@ -224,6 +229,11 @@ pub struct AttachAccept {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OutputSubscription {
+    pub pane: PaneId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaitResult {
     pub target: String,
     pub kind: String,
@@ -246,6 +256,7 @@ pub enum Response {
     Capture(CaptureResult),
     Attach(AttachAccept),
     Wait(WaitResult),
+    OutputSubscription(OutputSubscription),
     EventsSubscribed,
     Done,
 }
@@ -329,6 +340,18 @@ pub fn decode_input(payload: &[u8]) -> Option<(String, &[u8])> {
     }
     let id = std::str::from_utf8(&payload[2..2 + len]).ok()?.to_owned();
     Some((id, &payload[2 + len..]))
+}
+
+pub fn decode_input_owned(payload: Bytes) -> Option<(String, Bytes)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let len = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    if payload.len() < 2 + len {
+        return None;
+    }
+    let id = std::str::from_utf8(&payload[2..2 + len]).ok()?.to_owned();
+    Some((id, payload.slice(2 + len..)))
 }
 
 pub fn encode_event(event: &Event) -> std::io::Result<Frame> {

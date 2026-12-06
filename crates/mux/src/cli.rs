@@ -93,6 +93,12 @@ pub enum MuxCommand {
         #[arg(long)]
         unwrap: bool,
     },
+    #[command(about = "Stream new raw pane output until interrupted")]
+    Follow {
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+    },
     #[command(about = "Kill multiplexor sessions and their programs")]
     Kill { sessions: Vec<String> },
     #[command(about = "Wait for a pane, window, or session to end")]
@@ -492,6 +498,36 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             let bytes = base64::engine::general_purpose::STANDARD.decode(capture.bytes_base64)?;
             std::io::stdout().write_all(&bytes)?;
             std::io::stdout().flush()?;
+        }
+        MuxCommand::Follow { target, session } => {
+            let mut outputs = client.outputs();
+            let Response::OutputSubscription(subscription) = client
+                .request(Request::SubscribeOutput {
+                    pane: target,
+                    session,
+                })
+                .await?
+            else {
+                bail!("unexpected mux response");
+            };
+            let mut stdout = std::io::stdout();
+            loop {
+                match outputs.recv().await {
+                    Ok((pane, bytes)) if pane == subscription.pane => {
+                        if bytes.is_empty() {
+                            eprintln!("mux output follower skipped a server-side output gap");
+                        } else {
+                            stdout.write_all(&bytes)?;
+                            stdout.flush()?;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        eprintln!("mux output follower skipped a client-side output gap");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
         MuxCommand::Kill { sessions } => {
             client

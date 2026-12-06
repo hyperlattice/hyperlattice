@@ -16,6 +16,7 @@ pub struct MuxClient {
     pending: PendingRequests,
     next: AtomicU64,
     events: broadcast::Sender<Event>,
+    outputs: broadcast::Sender<(PaneId, Bytes)>,
     snapshots: watch::Sender<Option<Bytes>>,
     _read_task: tokio::task::JoinHandle<()>,
 }
@@ -53,9 +54,11 @@ impl MuxClient {
         }
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
+        let (outputs, _) = broadcast::channel(256);
         let (snapshots, _) = watch::channel(None);
         let read_pending = Arc::clone(&pending);
         let read_events = events.clone();
+        let read_outputs = outputs.clone();
         let read_snapshots = snapshots.clone();
         let read_task = tokio::spawn(async move {
             loop {
@@ -82,6 +85,11 @@ impl MuxClient {
                             let _ = read_events.send(event);
                         }
                     }
+                    wire::FRAME_OUTPUT => {
+                        if let Some((pane, bytes)) = wire::decode_input_owned(frame.payload) {
+                            let _ = read_outputs.send((pane.parse().unwrap(), bytes));
+                        }
+                    }
                     wire::FRAME_SNAPSHOT => {
                         read_snapshots.send_replace(Some(frame.payload));
                     }
@@ -97,6 +105,7 @@ impl MuxClient {
             pending,
             next: AtomicU64::new(1),
             events,
+            outputs,
             snapshots,
             _read_task: read_task,
         })
@@ -139,6 +148,10 @@ impl MuxClient {
 
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
+    }
+
+    pub fn outputs(&self) -> broadcast::Receiver<(PaneId, Bytes)> {
+        self.outputs.subscribe()
     }
 
     pub fn snapshots(&self) -> watch::Receiver<Option<Bytes>> {
