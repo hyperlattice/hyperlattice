@@ -1029,3 +1029,56 @@ command = "printf ran > delayed-output.txt"
             .exists()
     );
 }
+
+#[test]
+fn resume_restarts_from_the_first_failed_step_with_prior_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("resume.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "resume-flow"
+[[step]]
+name = "first"
+command = "printf first-output"
+[[step]]
+name = "gate"
+command = "test -f fixed"
+[[step]]
+name = "copy"
+command = "printf '{{steps.first.stdout_tail}}' > copied.txt"
+"##,
+    )
+    .unwrap();
+    let first = automation(dir.path(), &["run", spec.to_str().unwrap(), "--json"]);
+    assert_eq!(first.status.code(), Some(1));
+    let events = json_lines(&first);
+    let report = events.last().unwrap()["report"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    std::fs::write(dir.path().join("fixed"), "").unwrap();
+    let resumed = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--json", "--resume", &report],
+    );
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("copied.txt")).unwrap(),
+        "first-output"
+    );
+    let events = json_lines(&resumed);
+    let final_report = events.last().unwrap()["report"].as_str().unwrap();
+    let final_report: Value =
+        serde_json::from_slice(&std::fs::read(final_report).unwrap()).unwrap();
+    assert_eq!(final_report["success"], true);
+    assert_eq!(final_report["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(final_report["steps"][0]["name"], "first");
+    assert_eq!(final_report["steps"][1]["status"], "success");
+}

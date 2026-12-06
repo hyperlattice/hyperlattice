@@ -66,7 +66,7 @@ pub enum When {
     Always,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     Success,
@@ -74,10 +74,10 @@ pub enum StepStatus {
     Skipped,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StepResult {
     pub name: String,
-    pub kind: &'static str,
+    pub kind: String,
     pub status: StepStatus,
     pub exit_code: Option<i32>,
     pub duration_ms: u128,
@@ -89,7 +89,7 @@ pub struct StepResult {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RunReport {
     pub automation: String,
     pub path: PathBuf,
@@ -731,7 +731,7 @@ async fn execute_step_once(
             });
             StepResult {
                 name: step.name.clone(),
-                kind,
+                kind: kind.to_owned(),
                 status: if error.is_none() {
                     StepStatus::Success
                 } else {
@@ -749,7 +749,7 @@ async fn execute_step_once(
         }
         Err(error) => StepResult {
             name: step.name.clone(),
-            kind,
+            kind: kind.to_owned(),
             status: StepStatus::Failed,
             exit_code: None,
             duration_ms: started.elapsed().as_millis(),
@@ -840,7 +840,7 @@ fn render_runtime_step(step: &Step, variables: &[(String, String)]) -> Result<St
 fn configuration_error_step(step: &Step, error: eyre::Report) -> StepResult {
     StepResult {
         name: step.name.clone(),
-        kind: step_kind(step),
+        kind: step_kind(step).to_owned(),
         status: StepStatus::Failed,
         exit_code: None,
         duration_ms: 0,
@@ -856,7 +856,7 @@ fn configuration_error_step(step: &Step, error: eyre::Report) -> StepResult {
 fn skipped_step(step: &Step) -> StepResult {
     StepResult {
         name: step.name.clone(),
-        kind: step_kind(step),
+        kind: step_kind(step).to_owned(),
         status: StepStatus::Skipped,
         exit_code: None,
         duration_ms: 0,
@@ -902,7 +902,17 @@ fn save_report(data: &Path, report: &RunReport, output: Option<&Path>) -> Result
 }
 
 pub async fn run_file(runner: &Runner, path: &Path, json: bool) -> Result<i32> {
-    run_file_with_variables(runner, path, json, &[], &[], StepRange::default(), None).await
+    run_file_with_variables(
+        runner,
+        path,
+        json,
+        &[],
+        &[],
+        StepRange::default(),
+        None,
+        None,
+    )
+    .await
 }
 
 pub fn plan_file(path: &Path, variables: &[(String, String)]) -> Result<(Automation, String)> {
@@ -911,6 +921,7 @@ pub fn plan_file(path: &Path, variables: &[(String, String)]) -> Result<(Automat
     Ok((automation, name))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_file_with_variables(
     runner: &Runner,
     path: &Path,
@@ -919,11 +930,52 @@ pub async fn run_file_with_variables(
     env: &[(String, String)],
     step_range: StepRange<'_>,
     report_output: Option<&Path>,
+    resume_report: Option<&Path>,
 ) -> Result<i32> {
     let started = Instant::now();
     let (automation, name) = plan_file(path, variables)?;
-    let (step_start, step_end) = selected_step_range(&automation.steps, step_range)?;
+    let (mut step_start, step_end) = selected_step_range(&automation.steps, step_range)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut results = Vec::new();
+    if let Some(resume_report) = resume_report {
+        let bytes = std::fs::read(resume_report)
+            .with_context(|| format!("could not read resume report {}", resume_report.display()))?;
+        let prior: RunReport = serde_json::from_slice(&bytes).with_context(|| {
+            format!("could not parse resume report {}", resume_report.display())
+        })?;
+        if prior.automation != name {
+            bail!(
+                "resume report is for automation {}, not {}",
+                prior.automation,
+                name
+            );
+        }
+        let Some(failed_index) = prior
+            .steps
+            .iter()
+            .position(|step| step.status == StepStatus::Failed)
+        else {
+            bail!("resume report has no failed step to resume from");
+        };
+        let failed_name = &prior.steps[failed_index].name;
+        let Some(resume_index) = automation
+            .steps
+            .iter()
+            .position(|step| step.name == *failed_name)
+        else {
+            bail!("resume report step {failed_name} is not in this automation");
+        };
+        if prior.steps.len() < resume_index
+            || !prior.steps[..resume_index]
+                .iter()
+                .zip(&automation.steps[..resume_index])
+                .all(|(prior, current)| prior.name == current.name)
+        {
+            bail!("resume report does not match the automation step order");
+        }
+        results.extend(prior.steps[..resume_index].iter().cloned());
+        step_start = resume_index;
+    }
     if json {
         json_event(&serde_json::json!({
             "type": "automation_started",
@@ -934,7 +986,6 @@ pub async fn run_file_with_variables(
         println!("automation\t{name}");
     }
     let mut failed_before = false;
-    let mut results = Vec::new();
     for (index, step) in automation.steps.iter().enumerate() {
         if index < step_start || index >= step_end {
             continue;
