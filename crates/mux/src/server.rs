@@ -180,9 +180,19 @@ struct PaneCallbacks {
     replies: Vec<u8>,
     title: Option<Vec<u8>>,
     resize: Option<(u16, u16)>,
+    audible_bells: u64,
+    visual_bells: u64,
 }
 
 impl vt100::Callbacks for PaneCallbacks {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.audible_bells += 1;
+    }
+
+    fn visual_bell(&mut self, _: &mut vt100::Screen) {
+        self.visual_bells += 1;
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -220,6 +230,7 @@ struct PaneCore {
     cols: u16,
     output_bytes: u64,
     title: Option<String>,
+    bell_count: u64,
 }
 
 struct PaneHandle {
@@ -247,6 +258,7 @@ impl PaneHandle {
             rows: core.rows,
             cols: core.cols,
             output_bytes: core.output_bytes,
+            bell_count: core.bell_count,
             cwd: self.cwd.clone(),
             command: self.argv.clone(),
             title: core.title.clone(),
@@ -675,6 +687,7 @@ fn spawn_process(
             cols,
             output_bytes: 0,
             title: None,
+            bell_count: 0,
         })),
         input: Mutex::new(Some(input.clone())),
         master: Mutex::new(Some(pty.master)),
@@ -695,7 +708,7 @@ fn spawn_process(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let (replies, title, resize) = {
+            let (replies, title, resize, bells, visual_bells, bell_total) = {
                 let mut core = read_core.lock().unwrap();
                 core.parser.process(&bytes[..count]);
                 core.output_bytes += count as u64;
@@ -703,10 +716,14 @@ fn spawn_process(
                 let replies = std::mem::take(&mut callbacks.replies);
                 let title = callbacks.title.take();
                 let resize = callbacks.resize.take();
+                let bells = std::mem::take(&mut callbacks.audible_bells);
+                let visual_bells = std::mem::take(&mut callbacks.visual_bells);
+                core.bell_count += bells + visual_bells;
+                let bell_total = core.bell_count;
                 if let Some(title_bytes) = &title {
                     core.title = Some(String::from_utf8_lossy(title_bytes).into_owned());
                 }
-                (replies, title, resize)
+                (replies, title, resize, bells, visual_bells, bell_total)
             };
             if !replies.is_empty() {
                 let _ = read_input.send(replies);
@@ -718,6 +735,20 @@ fn spawn_process(
                 core.parser.screen_mut().set_size(rows, cols);
             }
             dirty.fetch_add(1, Ordering::Relaxed);
+            if bells + visual_bells > 0 {
+                state_for_read.event_for(
+                    "pane_bell",
+                    Some(&session_for_read),
+                    None,
+                    Some(&pane_for_read),
+                    serde_json::json!({
+                        "count": bells + visual_bells,
+                        "audible": bells,
+                        "visual": visual_bells,
+                        "total": bell_total,
+                    }),
+                );
+            }
             if let Some(title) = title {
                 state_for_read.event_for(
                     "pane_title_changed",

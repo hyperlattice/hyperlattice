@@ -205,3 +205,72 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn pane_bells_are_counted_and_emitted() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::SubscribeEvents {
+            session: Some(session.clone()),
+            all: true,
+        })
+        .await
+        .unwrap();
+    let mut events = client.events();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: Some(session.clone()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"printf '\\007'\n",
+            ),
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+        if let Ok(Ok(event)) = event
+            && event.kind == "pane_bell"
+        {
+            assert_eq!(event.data["count"], serde_json::json!(1));
+            assert_eq!(event.data["audible"], serde_json::json!(1));
+            break;
+        }
+        assert!(Instant::now() < deadline, "pane bell event was not emitted");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Pane(info) = client
+            .request(Request::InspectPane {
+                target: pane.clone(),
+                session: Some(session.clone()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        if info.bell_count == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pane bell was not counted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
