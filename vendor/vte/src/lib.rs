@@ -125,6 +125,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         while i != bytes.len() {
             match self.state {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
+                State::DcsPassthrough => {
+                    let consumed = self.advance_simple_dcs(performer, &bytes[i..]);
+                    if consumed == 0 {
+                        // Inlining it results in worse codegen.
+                        let byte = bytes[i];
+                        self.change_state(performer, byte);
+                        i += 1;
+                    } else {
+                        i += consumed;
+                    }
+                },
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -319,6 +330,27 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             0x7F => (),
             _ => self.anywhere(performer, byte),
         }
+    }
+
+    /// Consume contiguous DCS payload bytes without re-entering the state
+    /// machine for every byte.
+    ///
+    /// Terminators and ignored bytes retain their byte-at-a-time behavior.
+    /// This batching is used only by [`Parser::advance`], since
+    /// [`Parser::advance_until_terminated`] must preserve byte-granular
+    /// termination for handlers which terminate during `put`.
+    #[inline(always)]
+    fn advance_simple_dcs<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
+        let mut index = 0;
+        while index < bytes.len()
+            && matches!(bytes[index], 0x00..=0x17 | 0x19 | 0x1C..=0x7E)
+        {
+            index += 1;
+        }
+        if index != 0 {
+            performer.put_slice(&bytes[..index]);
+        }
+        index
     }
 
     #[inline(always)]
@@ -828,6 +860,15 @@ pub trait Perform {
     /// Pass bytes as part of a device control string to the handle chosen in
     /// `hook`. C0 controls will also be passed to the handler.
     fn put(&mut self, _byte: u8) {}
+
+    /// Pass a contiguous run of device control string bytes to the handler.
+    ///
+    /// Implementations may override this to consume bulk payloads directly.
+    fn put_slice(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.put(*byte);
+        }
+    }
 
     /// Called when a device control string is terminated.
     ///
