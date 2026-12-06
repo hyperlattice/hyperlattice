@@ -161,6 +161,13 @@ enum CliCommand {
         #[arg(long, help = "Print newline-delimited JSON")]
         json: bool,
     },
+    #[command(about = "List connected agent accounts")]
+    Accounts {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Only list an account or provider")]
+        account: Option<String>,
+    },
     #[command(about = "List agent models and efforts available to each account")]
     Models {
         #[arg(long, help = "Print newline-delimited JSON")]
@@ -647,6 +654,103 @@ async fn run_cli(args: Args) -> Result<()> {
                         project.name,
                         project.root.display(),
                         sessions
+                    )?;
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
+        Some(CliCommand::Accounts { json, account }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let workspace = std::env::current_dir().ok();
+            let mut engine = match args.engine {
+                EngineKind::Live => live::spawn(LiveOptions {
+                    data: paths.data.clone(),
+                    adopt: adopt_defaults,
+                    workspace,
+                    scan_history: false,
+                    startup_usage: false,
+                    startup_spend: false,
+                }),
+                EngineKind::Fake => fake::spawn(FakeOptions {
+                    fixture_root: workspace,
+                    ..FakeOptions::default()
+                }),
+            };
+            let snapshot = match timeout(Duration::from_secs(30), engine.events.recv()).await {
+                Ok(Some(EngineEvent::Snapshot(snapshot))) => snapshot,
+                Ok(Some(_)) => bail!("engine sent an unexpected startup event"),
+                Ok(None) => bail!("engine stopped before startup completed"),
+                Err(_) => bail!("engine startup timed out"),
+            };
+            let _ = engine.commands.send(EngineCommand::Shutdown);
+            let wanted = account
+                .as_deref()
+                .map(str::trim)
+                .filter(|requested| !requested.is_empty())
+                .map(str::to_ascii_lowercase);
+            let matches = |account: &hl_core::Account, wanted: &str| {
+                account.slug() == wanted
+                    || account.display_name().eq_ignore_ascii_case(wanted)
+                    || account.provider.slug() == wanted
+            };
+            if let Some(wanted) = &wanted
+                && !snapshot
+                    .accounts
+                    .iter()
+                    .any(|account| matches(account, wanted))
+            {
+                bail!("no account matches {}", account.as_deref().unwrap());
+            }
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            use std::io::Write;
+            for account in snapshot.accounts.iter().filter(|account| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|wanted| matches(account, wanted))
+            }) {
+                let login: Vec<_> = if account.login.is_empty() {
+                    account.provider.login_methods()
+                } else {
+                    &account.login
+                }
+                .iter()
+                .map(|method| method.id())
+                .collect();
+                let (profile, profile_path) = match &account.profile {
+                    hl_core::Profile::Adopted => ("adopted", None),
+                    hl_core::Profile::Isolated(path) => ("isolated", Some(path)),
+                    hl_core::Profile::ApiKey { .. } => ("api-key", None),
+                };
+                if json {
+                    let row = serde_json::json!({
+                        "id": account.id,
+                        "account": account.slug(),
+                        "provider": account.provider.slug(),
+                        "label": account.label,
+                        "display_name": account.display_name(),
+                        "email": account.identity.as_ref().map(|identity| identity.email.clone()),
+                        "plan": account.identity.as_ref().and_then(|identity| identity.plan.clone()),
+                        "profile": profile,
+                        "profile_path": profile_path,
+                        "login": login,
+                        "removable": account.removable,
+                    });
+                    serde_json::to_writer(&mut out, &row)?;
+                    out.write_all(b"\n")?;
+                } else {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}\t{}",
+                        account.slug(),
+                        account.provider.slug(),
+                        account.label,
+                        account
+                            .identity
+                            .as_ref()
+                            .map_or("-", |identity| identity.email.as_str()),
+                        profile
                     )?;
                 }
             }
