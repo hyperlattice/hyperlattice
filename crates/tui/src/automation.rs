@@ -1,5 +1,6 @@
 use chrono::Utc;
 use eyre::{Context as _, Result, bail, eyre};
+use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -1247,8 +1248,9 @@ pub async fn run_file_with_variables(
         let runtime_variables = &runtime_variables;
         let artifact_dir = artifact_dir.as_deref();
         let parallel_limit = automation.parallel_limit.unwrap_or(usize::MAX);
-        for chunk in rendered_steps.chunks(parallel_limit) {
-            let tasks = chunk.iter().map(|(offset, rendered)| {
+        let tasks: Vec<_> = rendered_steps
+            .iter()
+            .map(|(offset, rendered)| {
                 let offset = *offset;
                 async move {
                     (
@@ -1268,10 +1270,12 @@ pub async fn run_file_with_variables(
                         .await,
                     )
                 }
-            });
-            for (offset, result) in futures_util::future::join_all(tasks).await {
-                group_results[offset] = Some(result);
-            }
+            })
+            .collect();
+        let tasks = futures_util::stream::iter(tasks).buffer_unordered(parallel_limit);
+        futures_util::pin_mut!(tasks);
+        while let Some((offset, result)) = tasks.next().await {
+            group_results[offset] = Some(result);
         }
         for result in group_results {
             let result = result.expect("every parallel step produced a result");
