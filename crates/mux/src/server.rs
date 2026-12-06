@@ -1714,7 +1714,31 @@ async fn wait_targets(
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err(eyre!("server event stream closed"));
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    for (kind, status, canonical_target) in &pending {
+                        match target_state(&state, canonical_target, None) {
+                            Some((current_kind, current_status, true, _))
+                                if current_kind == *kind =>
+                            {
+                                return Ok(WaitResult {
+                                    target: canonical_target.clone(),
+                                    kind: kind.clone(),
+                                    exit_status: current_status.or(*status),
+                                    timed_out: false,
+                                });
+                            }
+                            Some(_) => {}
+                            None => {
+                                return Ok(WaitResult {
+                                    target: canonical_target.clone(),
+                                    kind: kind.clone(),
+                                    exit_status: *status,
+                                    timed_out: false,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     };
