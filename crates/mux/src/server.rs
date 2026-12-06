@@ -1283,19 +1283,35 @@ fn swap_panes(
     let (Some(source_window), Some(target_window)) = (source_window, target_window) else {
         bail!("both panes must belong to the selected session");
     };
-    let mut resized_windows = vec![session.windows[source_window].id.clone()];
+    let mut swapped_sizes = Vec::new();
+    let area = Rect {
+        x: 0,
+        y: 0,
+        cols: session.cols,
+        rows: session.rows,
+    };
     if source_window == target_window {
         session.windows[source_window]
             .layout
             .swap(&source.id, &target.id);
     } else {
-        resized_windows.push(session.windows[target_window].id.clone());
         session.windows[source_window]
             .layout
             .replace(&source.id, &target.id);
         session.windows[target_window]
             .layout
             .replace(&target.id, &source.id);
+    }
+    let mut resize_windows = vec![source_window];
+    if target_window != source_window {
+        resize_windows.push(target_window);
+    }
+    for window_index in resize_windows {
+        for (pane, rect) in layout_rects(&session.windows[window_index].layout, area) {
+            if pane == source.id || pane == target.id {
+                swapped_sizes.push((pane, rect.rows.max(1), rect.cols.max(1)));
+            }
+        }
     }
     for window in &mut session.windows {
         if !window.layout.contains(&window.focused)
@@ -1313,8 +1329,11 @@ fn swap_panes(
     }
     session.revision += 1;
     drop(inner);
-    for window in resized_windows {
-        resize_window_panes(state, &session_id, &window);
+    for (pane, rows, cols) in swapped_sizes {
+        let handle = state.inner.read().unwrap().panes.get(&pane).cloned();
+        if let Some(handle) = handle {
+            let _ = handle.resize(rows, cols);
+        }
     }
     state.event_for(
         "panes_swapped",
