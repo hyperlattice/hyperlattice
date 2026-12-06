@@ -468,7 +468,7 @@ fn history(state: &mut State, cx: &UpdateCx, older: bool) {
                 .rev()
                 .map(|text| Cow::Borrowed(text.as_str())),
         )
-        .filter(|text| seen.insert((*text).clone()))
+        .filter(|text| seen.insert(text.as_ref()))
         .nth(next)
         .map(Cow::into_owned);
     if let Some(text) = text {
@@ -940,7 +940,7 @@ fn update_inner(state: &mut State, msg: Msg, cx: &UpdateCx) -> Vec<Action> {
                             .values()
                             .flat_map(|transcript| transcript.user_messages()),
                     )
-                    .filter(|text| unique.insert((*text).clone()))
+                    .filter(|text| unique.insert(text.as_ref()))
                     .map(Cow::into_owned)
                     .collect();
                 if seen.is_empty() {
