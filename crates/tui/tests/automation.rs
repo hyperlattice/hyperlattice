@@ -877,3 +877,104 @@ command = "printf ran > bounded-output.txt"
             .exists()
     );
 }
+
+#[test]
+fn step_environment_overrides_run_environment_and_renders_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("step-env.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "step-env"
+[[step]]
+name = "write"
+command = "printenv STEP_TOKEN > token.txt"
+[step.env]
+STEP_TOKEN = "{{token}}-inner"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--var",
+            "token=outer",
+            "--env",
+            "STEP_TOKEN=global",
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("token.txt")).unwrap(),
+        "outer-inner\n"
+    );
+}
+
+#[test]
+fn missing_step_environment_input_fails_before_any_step_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("missing-env.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "missing-env"
+[[step]]
+name = "artifact"
+command = "printf partial > partial.txt"
+[[step]]
+name = "publish"
+command = "true"
+[step.env]
+DESTINATION = "{{destination}}"
+"##,
+    )
+    .unwrap();
+    let run = automation(dir.path(), &["run", spec.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(!dir.path().join("partial.txt").exists());
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("missing automation variable destination")
+    );
+}
+
+#[test]
+fn skipped_step_output_environment_reference_fails_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("missing-step-output-env.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "missing-step-output-env"
+[[step]]
+name = "produce"
+command = "printf artifact"
+[[step]]
+name = "consume"
+command = "printenv VALUE > value.txt"
+[step.env]
+VALUE = "{{steps.produce.stdout_tail}}"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &["run", spec.to_str().unwrap(), "--start-at", "consume"],
+    );
+    assert_eq!(run.status.code(), Some(1));
+    assert!(!dir.path().join("value.txt").exists());
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(output.contains("missing automation variable steps.produce.stdout_tail"));
+}
