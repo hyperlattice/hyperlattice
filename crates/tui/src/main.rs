@@ -13,6 +13,7 @@ use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::prefs::Prefs;
 use hyperlattice::settings_transfer;
 use hyperlattice::setup;
+use hyperlattice::theme::Theme;
 use hyperlattice::{export, runtime};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -1712,6 +1713,7 @@ fn config_keys() -> &'static [&'static str] {
 fn set_config_value(
     prefs: &mut Prefs,
     profiles: &accounts::Profiles,
+    themes: &[String],
     key: &str,
     value: &str,
 ) -> Result<()> {
@@ -1720,6 +1722,12 @@ fn set_config_value(
             let value = value.trim();
             if value.is_empty() || value.chars().any(char::is_control) {
                 bail!("theme must be a single non-empty line");
+            }
+            if !themes.iter().any(|theme| theme == value) {
+                bail!(
+                    "unknown theme {value}; available themes: {}",
+                    themes.join(", ")
+                );
             }
             prefs.theme = Some(value.to_owned());
         }
@@ -1758,7 +1766,12 @@ fn unset_config_value(prefs: &mut Prefs, key: &str) -> Result<()> {
 
 fn run_cli_config(paths: Paths, adopt: bool, command: ConfigCommand) -> Result<()> {
     let path = paths.prefs();
-    let mut prefs = Prefs::load(&path);
+    let mut prefs = Prefs::try_load(&path).map_err(|error| {
+        eyre!(
+            "could not load preferences from {}: {error}",
+            path.display()
+        )
+    })?;
     let profiles = accounts::Profiles::load(paths.data, adopt);
     match command {
         ConfigCommand::List { json } => {
@@ -1789,7 +1802,8 @@ fn run_cli_config(paths: Paths, adopt: bool, command: ConfigCommand) -> Result<(
         }
         ConfigCommand::Set { key, value } => {
             let key = config_key(&key);
-            set_config_value(&mut prefs, &profiles, &key, &value)?;
+            let themes = Theme::available(&paths.config);
+            set_config_value(&mut prefs, &profiles, &themes, &key, &value)?;
             prefs.save(&path)?;
             println!("{key}={}", config_value(&prefs, &profiles, &key)?);
         }
