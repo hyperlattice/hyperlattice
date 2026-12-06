@@ -755,7 +755,6 @@ fn spawn_process(
             }
         }
         exit_dirty.fetch_add(1, Ordering::Relaxed);
-        exit_state.mark_dirty();
         exit_state.event_for(
             "pane_exited",
             Some(&exit_session),
@@ -765,8 +764,8 @@ fn spawn_process(
         );
         if !keep_open {
             close_pane_by_id(&exit_state, &exit_pane, false);
-            exit_state.mark_dirty();
         }
+        exit_state.mark_dirty();
     });
     Ok(handle)
 }
