@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use hl_core::Attachment;
 use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -11,6 +12,7 @@ const SSH: &str = "ssh";
 pub const HISTORY_LIMIT: usize = 200;
 pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HISTORY_ENTRY_BYTES: usize = 1024 * 1024;
+pub const MAX_HISTORY_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Clip {
@@ -25,6 +27,10 @@ pub struct ClipboardEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingested_at: Option<DateTime<Utc>>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 pub fn history_path(data: &Path) -> PathBuf {
@@ -42,36 +48,134 @@ pub fn load_history(path: &Path) -> Vec<ClipboardEntry> {
         .collect()
 }
 
-pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, String> {
-    if text.is_empty() || text.len() > MAX_HISTORY_ENTRY_BYTES {
-        return Ok(None);
-    }
+fn entry_size(entry: &ClipboardEntry) -> usize {
+    entry.text.len() + entry.data.as_deref().map_or(0, str::len)
+}
+
+fn store_entry(data: &Path, entry: ClipboardEntry) -> Result<Option<ClipboardEntry>, String> {
     let path = history_path(data);
     let mut entries = load_history(&path);
-    if entries.last().is_some_and(|entry| entry.text == text) {
+    if entries.last().is_some_and(|last| {
+        last.text == entry.text && last.mime == entry.mime && last.data == entry.data
+    }) {
         return Ok(None);
     }
-    let now = Utc::now();
-    let entry = ClipboardEntry {
-        id: uuid::Uuid::new_v4().to_string(),
-        created_at: now,
-        ingested_at: Some(now),
-        text: text.to_owned(),
-    };
     entries.push(entry.clone());
-    if entries.len() > HISTORY_LIMIT
-        || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
-    {
-        while entries.len() > HISTORY_LIMIT
-            || entries.iter().map(|entry| entry.text.len()).sum::<usize>() > MAX_HISTORY_BYTES
-        {
-            entries.remove(0);
+    let mut total_bytes: usize = entries.iter().map(entry_size).sum();
+    if entries.len() > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+        let mut remove = 0usize;
+        while entries.len() - remove > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
+            total_bytes = total_bytes.saturating_sub(entry_size(&entries[remove]));
+            remove += 1;
         }
+        entries.drain(..remove);
         write_history(&path, &entries)?;
     } else {
         append_history(&path, &entry)?;
     }
     Ok(Some(entry))
+}
+
+pub fn record_text(data: &Path, text: &str) -> Result<Option<ClipboardEntry>, String> {
+    if text.is_empty() || text.len() > MAX_HISTORY_ENTRY_BYTES {
+        return Ok(None);
+    }
+    let now = Utc::now();
+    store_entry(
+        data,
+        ClipboardEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            created_at: now,
+            ingested_at: Some(now),
+            text: text.to_owned(),
+            mime: None,
+            data: None,
+        },
+    )
+}
+
+pub fn record_image(
+    data: &Path,
+    bytes: &[u8],
+    mime: &str,
+) -> Result<Option<ClipboardEntry>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len().div_ceil(3) * 4 > MAX_HISTORY_IMAGE_BYTES {
+        return Ok(None);
+    }
+    let encoded = STANDARD.encode(bytes);
+    let now = Utc::now();
+    store_entry(
+        data,
+        ClipboardEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            created_at: now,
+            ingested_at: Some(now),
+            text: format!("[{mime} image, {} bytes]", bytes.len()),
+            mime: Some(mime.to_owned()),
+            data: Some(encoded),
+        },
+    )
+}
+
+pub fn record_file(
+    data: &Path,
+    bytes: &[u8],
+    mime: &str,
+    name: &str,
+) -> Result<Option<ClipboardEntry>, String> {
+    let encoded_len = bytes.len().div_ceil(3) * 4;
+    if encoded_len > MAX_HISTORY_IMAGE_BYTES {
+        return Err(format!(
+            "file is too large for clipboard history ({encoded_len} encoded bytes, limit {MAX_HISTORY_IMAGE_BYTES})"
+        ));
+    }
+    let encoded = STANDARD.encode(bytes);
+    let now = Utc::now();
+    store_entry(
+        data,
+        ClipboardEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            created_at: now,
+            ingested_at: Some(now),
+            text: format!("[{mime} file {name}, {} bytes]", bytes.len()),
+            mime: Some(mime.to_owned()),
+            data: Some(encoded),
+        },
+    )
+}
+
+pub fn entry_data_bytes(entry: &ClipboardEntry) -> Result<Option<Vec<u8>>, String> {
+    let Some(data) = &entry.data else {
+        return Ok(None);
+    };
+    STANDARD
+        .decode(data)
+        .map(Some)
+        .map_err(|error| format!("clipboard image data is invalid: {error}"))
+}
+
+pub fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?
+        .to_rgba8();
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    Ok((width, height, image.into_raw()))
+}
+
+pub fn copy_image(bytes: &[u8]) -> Result<(), String> {
+    let (width, height, rgba) = decode_png(bytes)?;
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    clipboard
+        .set_image(arboard::ImageData {
+            width,
+            height,
+            bytes: std::borrow::Cow::Owned(rgba),
+        })
+        .map_err(|error| error.to_string())
 }
 
 fn append_history(path: &Path, entry: &ClipboardEntry) -> Result<(), String> {
@@ -311,7 +415,10 @@ fn merge_imported_entries(
             }),
         );
         let unchanged = by_id.get(&entry.id).is_some_and(|existing| {
-            existing.created_at == entry.created_at && existing.text == entry.text
+            existing.created_at == entry.created_at
+                && existing.text == entry.text
+                && existing.mime == entry.mime
+                && existing.data == entry.data
         });
         if unchanged {
             entry.ingested_at = by_id[&entry.id].ingested_at;
@@ -326,10 +433,10 @@ fn merge_imported_entries(
     })?;
     let mut entries: Vec<_> = by_id.into_values().collect();
     entries.sort_by_key(|entry| entry.created_at);
-    let mut total_bytes: usize = entries.iter().map(|entry| entry.text.len()).sum();
+    let mut total_bytes: usize = entries.iter().map(entry_size).sum();
     let mut remove = 0usize;
     while entries.len() - remove > HISTORY_LIMIT || total_bytes > MAX_HISTORY_BYTES {
-        total_bytes = total_bytes.saturating_sub(entries[remove].text.len());
+        total_bytes = total_bytes.saturating_sub(entry_size(&entries[remove]));
         remove += 1;
     }
     if remove > 0 {
@@ -452,10 +559,19 @@ pub struct WatchReport {
 }
 
 pub fn clipboard_text_excluded(text: &str, exclusions: &[String]) -> bool {
-    let text = text.to_lowercase();
-    exclusions
+    let exclusions = exclusions
         .iter()
-        .any(|exclusion| text.contains(&exclusion.to_lowercase()))
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect::<Vec<_>>();
+    clipboard_text_excluded_lowercase(text, &exclusions)
+}
+
+fn clipboard_text_excluded_lowercase(text: &str, exclusions: &[String]) -> bool {
+    if exclusions.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    exclusions.iter().any(|exclusion| text.contains(exclusion))
 }
 
 pub fn parse_age(value: &str) -> Result<chrono::Duration, String> {
@@ -489,19 +605,30 @@ pub fn clear_history_before(
     cutoff: DateTime<Utc>,
     keep: usize,
 ) -> Result<usize, String> {
-    let entries = load_history(&history_path(data));
-    let mut retained: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.created_at >= cutoff)
-        .cloned()
-        .collect();
-    let keep = keep.min(retained.len());
-    if retained.len() > keep {
-        retained.drain(..retained.len() - keep);
+    let mut entries = load_history(&history_path(data));
+    let before = entries.len();
+    entries.retain(|entry| entry.created_at >= cutoff);
+    let keep = keep.min(entries.len());
+    if entries.len() > keep {
+        entries.drain(..entries.len() - keep);
     }
-    let removed = entries.len() - retained.len();
-    replace_history(data, &retained)?;
+    let removed = before - entries.len();
+    replace_history(data, &entries)?;
     Ok(removed)
+}
+
+fn image_fingerprint(width: u32, height: u32, bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in width
+        .to_le_bytes()
+        .into_iter()
+        .chain(height.to_le_bytes())
+        .chain(bytes.iter().copied())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 pub fn watch_system_text(
@@ -514,10 +641,16 @@ pub fn watch_system_text(
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     let mut report = WatchReport::default();
     let mut last_excluded: Option<String> = None;
+    let mut last_image = None;
+    let exclusions = exclusions
+        .iter()
+        .map(|exclusion| exclusion.to_lowercase())
+        .collect::<Vec<_>>();
     loop {
         match clipboard.get_text() {
             Ok(text) => {
-                if clipboard_text_excluded(&text, exclusions) {
+                last_image = None;
+                if clipboard_text_excluded_lowercase(&text, &exclusions) {
                     if last_excluded.as_deref() != Some(text.as_str()) {
                         report.skipped += 1;
                     }
@@ -530,7 +663,27 @@ pub fn watch_system_text(
                     }
                 }
             }
-            Err(arboard::Error::ContentNotAvailable) => {}
+            Err(arboard::Error::ContentNotAvailable) => match clipboard.get_image() {
+                Ok(image) => {
+                    last_excluded = None;
+                    let width = u32::try_from(image.width).map_err(|error| error.to_string())?;
+                    let height = u32::try_from(image.height).map_err(|error| error.to_string())?;
+                    let fingerprint = image_fingerprint(width, height, &image.bytes);
+                    if last_image != Some(fingerprint) {
+                        last_image = Some(fingerprint);
+                        let mut png = Vec::new();
+                        PngEncoder::new(&mut png)
+                            .write_image(&image.bytes, width, height, ColorType::Rgba8.into())
+                            .map_err(|error| error.to_string())?;
+                        if let Some(entry) = record_image(data, &png, "image/png")? {
+                            report.recorded += 1;
+                            recorded(&entry);
+                        }
+                    }
+                }
+                Err(arboard::Error::ContentNotAvailable) => {}
+                Err(error) => return Err(error.to_string()),
+            },
             Err(error) => return Err(error.to_string()),
         }
         if once {
@@ -846,18 +999,24 @@ mod tests {
                 created_at: now - chrono::Duration::days(8),
                 ingested_at: None,
                 text: "old".into(),
+                mime: None,
+                data: None,
             },
             ClipboardEntry {
                 id: "middle".into(),
                 created_at: now - chrono::Duration::days(2),
                 ingested_at: None,
                 text: "middle".into(),
+                mime: None,
+                data: None,
             },
             ClipboardEntry {
                 id: "new".into(),
                 created_at: now,
                 ingested_at: None,
                 text: "new".into(),
+                mime: None,
+                data: None,
             },
         ];
         write_history(&history_path(data), &entries).unwrap();
@@ -881,12 +1040,16 @@ mod tests {
                 created_at: now - chrono::Duration::days(8),
                 ingested_at: None,
                 text: "old".into(),
+                mime: None,
+                data: None,
             },
             ClipboardEntry {
                 id: "new".into(),
                 created_at: now,
                 ingested_at: None,
                 text: "new".into(),
+                mime: None,
+                data: None,
             },
         ];
         write_history(&history_path(data), &entries).unwrap();

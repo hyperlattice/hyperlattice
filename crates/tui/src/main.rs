@@ -269,6 +269,18 @@ enum ClipboardCommand {
     #[command(about = "Copy text or standard input into shared clipboard history")]
     Copy {
         text: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["text", "image"],
+            help = "Copy exact file bytes into clipboard history"
+        )]
+        file: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "text",
+            help = "Copy a PNG image into clipboard history"
+        )]
+        image: Option<PathBuf>,
         #[arg(long, help = "Record history without writing the system clipboard")]
         no_system: bool,
         #[arg(
@@ -2149,13 +2161,117 @@ fn sync_clipboard_once(
     Ok((sent, added, skipped))
 }
 
+fn clipboard_file_label(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let cleaned: String = name
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(80)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "file".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
 fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
     match command {
         ClipboardCommand::Copy {
             text,
+            file,
+            image,
             no_system,
             no_history,
         } => {
+            if let Some(path) = file {
+                if !no_history {
+                    let size = std::fs::metadata(&path)
+                        .map_err(|error| eyre!("could not read {}: {error}", path.display()))?
+                        .len();
+                    let encoded_len = size.div_ceil(3) * 4;
+                    if encoded_len > clipboard::MAX_HISTORY_IMAGE_BYTES as u64 {
+                        bail!(
+                            "file is too large for clipboard history ({encoded_len} encoded bytes, limit {})",
+                            clipboard::MAX_HISTORY_IMAGE_BYTES
+                        );
+                    }
+                }
+                let bytes = std::fs::read(&path)
+                    .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
+                let entry = if no_history {
+                    None
+                } else {
+                    Some(
+                        clipboard::record_file(
+                            &data,
+                            &bytes,
+                            "application/octet-stream",
+                            &clipboard_file_label(&path),
+                        )
+                        .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+                        .ok_or_else(|| eyre!("could not record file in clipboard history"))?,
+                    )
+                };
+                let utf8 = std::str::from_utf8(&bytes).ok();
+                if no_history && utf8.is_none() {
+                    bail!("binary files cannot be written to the system clipboard without history");
+                }
+                if !no_system {
+                    match utf8 {
+                        Some(text) => {
+                            if let Err(error) = clipboard::copy_text(text) {
+                                eprintln!("warning: system clipboard unavailable: {error}");
+                            }
+                        }
+                        None => eprintln!(
+                            "warning: binary files cannot be represented in the system clipboard"
+                        ),
+                    }
+                }
+                if no_history {
+                    println!("Copied file bytes without recording history.");
+                } else if entry.is_some() {
+                    println!("Copied file bytes to shared clipboard history.");
+                } else {
+                    println!("Copied file bytes to the system clipboard.");
+                }
+                return Ok(());
+            }
+            if let Some(path) = image {
+                let bytes = std::fs::read(&path)
+                    .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
+                clipboard::decode_png(&bytes).map_err(|error| {
+                    eyre!("{} is not a supported PNG image: {error}", path.display())
+                })?;
+                let entry = if no_history {
+                    None
+                } else {
+                    clipboard::record_image(&data, &bytes, "image/png")
+                        .map_err(|error| eyre!("could not update clipboard history: {error}"))?
+                };
+                if !no_system && let Err(error) = clipboard::copy_image(&bytes) {
+                    eprintln!("warning: system clipboard unavailable: {error}");
+                }
+                if no_history {
+                    println!("Copied image to the system clipboard without recording history.");
+                } else if entry.is_some() {
+                    println!("Copied image to shared clipboard history.");
+                } else {
+                    println!("Copied image to the system clipboard.");
+                }
+                return Ok(());
+            }
             let text = match text {
                 Some(text) => text,
                 None => {
@@ -2208,10 +2324,33 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                     .get(index - 1)
                     .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))
             }?;
-            print!("{}", entry.text);
-            stdout().flush()?;
-            if system && let Err(error) = clipboard::copy_text(&entry.text) {
-                eprintln!("warning: system clipboard unavailable: {error}");
+            if let Some(bytes) = clipboard::entry_data_bytes(entry)
+                .map_err(|error| eyre!("could not decode clipboard image: {error}"))?
+            {
+                use std::io::Write as _;
+                stdout().lock().write_all(&bytes)?;
+                stdout().flush()?;
+                if system {
+                    if entry.mime.as_deref() == Some("image/png") {
+                        if let Err(error) = clipboard::copy_image(&bytes) {
+                            eprintln!("warning: system clipboard unavailable: {error}");
+                        }
+                    } else if let Ok(text) = std::str::from_utf8(&bytes) {
+                        if let Err(error) = clipboard::copy_text(text) {
+                            eprintln!("warning: system clipboard unavailable: {error}");
+                        }
+                    } else {
+                        eprintln!(
+                            "warning: binary clipboard data has no system clipboard representation"
+                        );
+                    }
+                }
+            } else {
+                print!("{}", entry.text);
+                stdout().flush()?;
+                if system && let Err(error) = clipboard::copy_text(&entry.text) {
+                    eprintln!("warning: system clipboard unavailable: {error}");
+                }
             }
         }
         ClipboardCommand::List {
