@@ -52,6 +52,11 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
         self.printable.extend_from_slice(text.as_bytes());
     }
 
+    fn print_ascii_large(&mut self, text: &str) {
+        self.flush_printable();
+        self.screen.text_ascii_batch(text.as_bytes());
+    }
+
     fn print(&mut self, c: char) {
         if c.is_ascii() && c >= ' ' && c != '\x7f' {
             if self.printable.len() == self.printable.capacity() {

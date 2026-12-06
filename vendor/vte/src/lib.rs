@@ -90,6 +90,14 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         Default::default()
     }
 
+    /// Returns whether the parser is in ground state with no partial UTF-8
+    /// codepoint pending. Callers can use this to fast-path printable ASCII
+    /// input without changing the meaning of the byte stream.
+    #[inline]
+    pub fn can_fast_path_ground(&self) -> bool {
+        self.state == State::Ground && self.partial_utf8_len == 0
+    }
+
     #[inline]
     fn params(&self) -> &Params {
         &self.params
@@ -731,7 +739,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             }
 
             if start < index {
-                performer.print_ascii(&text[start..index]);
+                if index - start >= 256 {
+                    performer.print_ascii_large(&text[start..index]);
+                } else {
+                    performer.print_ascii(&text[start..index]);
+                }
             }
 
             let c = text[index..].chars().next().unwrap();
@@ -743,7 +755,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             start = index;
         }
         if start < bytes.len() {
-            performer.print_ascii(&text[start..]);
+            if bytes.len() - start >= 256 {
+                performer.print_ascii_large(&text[start..]);
+            } else {
+                performer.print_ascii(&text[start..]);
+            }
         }
     }
 }
@@ -785,6 +801,12 @@ pub trait Perform {
         for c in text.chars() {
             self.print(c);
         }
+    }
+
+    /// Draw a long contiguous printable ASCII string. Implementations can
+    /// override this to avoid intermediate buffering for bulk output.
+    fn print_ascii_large(&mut self, text: &str) {
+        self.print_ascii(text);
     }
 
     /// Execute a C0 or C1 control function.

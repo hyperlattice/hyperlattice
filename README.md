@@ -121,6 +121,23 @@ Markdown tables in assistant replies render as aligned terminal grids. Wide cell
 the pane, alignment markers are respected, inline math inside cells renders as math, and copying a grid copies the
 original Markdown table.
 
+## Terminal multiplexor
+
+Hyperlattice includes a persistent terminal multiplexor server. It keeps terminal programs running after the client exits, and normal CLI commands can create sessions, windows and panes, send input, resize terminals, inspect output, and attach or detach interactively.
+
+```sh
+hyperlattice mux new build
+hyperlattice mux run -s build --split=right -- make
+hyperlattice mux run -s build --split=below --shell=none -- /opt/tool/bin/x
+hyperlattice mux send -s build --block <pane> "printf hello\n"
+hyperlattice mux capture -s build --block <pane>
+hyperlattice mux attach build
+```
+
+Sessions are independent groups of windows. Windows contain one or more terminal panes arranged with horizontal or vertical splits. `mux split` splits an existing pane, while `mux run` starts in a new window unless `--split` is given. Commands run through the login shell environment by default; use `--interactive` for interactive shell startup files, `--shell <shell>` to choose a shell, or `--shell=none` to exec the command directly. `--wait` returns the terminal child's exit status. `mux ls`, `mux window ls`, `mux pane ls`, `mux focus`, `mux zoom`, `mux resize`, `mux window close`/`mux pane close`, `mux kill`, `mux wait`, and `mux events` cover scripted control; `mux events --all` includes client connect/disconnect diagnostics. `mux capture --format html` preserves terminal styling, while `--format vt` preserves terminal control sequences. Add `--json` where shown by `--help` for machine-readable output.
+
+The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates a window, `Ctrl-B n`/`Ctrl-B p` or Right/Left switch pane focus, digits select windows, `Ctrl-B z` zooms the focused pane, and `Ctrl-B x` closes it. `Ctrl-\` also detaches. Terminal resizing is sent to the server and the pane layout is resized to fit. The server starts automatically when needed; `hyperlattice mux server status`, `run`, and `stop` manage it explicitly. Use `--scrollback` on `server run` to choose the retained scrollback rows per pane.
+
 ## Controls
 
 | Input | Action |

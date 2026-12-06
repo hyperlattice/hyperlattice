@@ -1,3 +1,26 @@
+fn printable_ascii_len(bytes: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGHS: u64 = ONES * 0x80;
+    const SPACES: u64 = ONES * 0x20;
+    let mut index = 0;
+    while index + 8 <= bytes.len() {
+        let word = u64::from_ne_bytes(bytes[index..index + 8].try_into().unwrap());
+        // Standard packed-byte range tests: nonzero high bits here mean a
+        // byte is below 0x20 or above 0x7e. Falls back to the exact scalar
+        // loop so chunking never changes where the printable prefix ends.
+        let below_space = word.wrapping_sub(SPACES) & !word & HIGHS;
+        let above_tilde = (word.wrapping_add(ONES) | word) & HIGHS;
+        if (below_space | above_tilde) != 0 {
+            break;
+        }
+        index += 8;
+    }
+    while index < bytes.len() && (0x20..0x7f).contains(&bytes[index]) {
+        index += 1;
+    }
+    index
+}
+
 /// A parser for terminal output which produces an in-memory representation of
 /// the terminal contents.
 pub struct Parser<CB: crate::callbacks::Callbacks = ()> {
@@ -46,7 +69,16 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
     /// Processes the contents of the given byte string, and updates the
     /// in-memory terminal state.
     pub fn process(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.screen, bytes);
+        let mut remaining = bytes;
+        if self.parser.can_fast_path_ground() {
+            let printable = printable_ascii_len(bytes);
+            if printable >= 256 {
+                self.screen.flush_printable();
+                self.screen.screen.text_ascii_batch(&bytes[..printable]);
+                remaining = &bytes[printable..];
+            }
+        }
+        self.parser.advance(&mut self.screen, remaining);
         self.screen.flush_printable();
     }
 

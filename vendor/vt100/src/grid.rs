@@ -5,12 +5,13 @@ pub struct Grid {
     size: Size,
     pos: Pos,
     saved_pos: Pos,
-    rows: Vec<crate::row::Row>,
+    rows: std::collections::VecDeque<crate::row::Row>,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool,
     saved_origin_mode: bool,
     scrollback: std::collections::VecDeque<crate::row::Row>,
+    scrollback_row_count: usize,
     scrollback_len: usize,
     scrollback_offset: usize,
 }
@@ -21,12 +22,13 @@ impl Grid {
             size,
             pos: Pos::default(),
             saved_pos: Pos::default(),
-            rows: vec![],
+            rows: std::collections::VecDeque::new(),
             scroll_top: 0,
             scroll_bottom: size.rows - 1,
             origin_mode: false,
             saved_origin_mode: false,
             scrollback: std::collections::VecDeque::new(),
+            scrollback_row_count: 0,
             scrollback_len,
             scrollback_offset: 0,
         }
@@ -124,10 +126,9 @@ impl Grid {
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
-        let scrollback_len = self.scrollback.len();
+        let scrollback_len = self.scrollback_row_count;
         let rows_len = self.rows.len();
-        self.scrollback
-            .iter()
+        self.scrollback_row_iter()
             .skip(scrollback_len - self.scrollback_offset)
             // when scrollback_offset > rows_len (e.g. rows = 3,
             // scrollback_len = 10, offset = 9) the skip(10 - 9)
@@ -187,12 +188,26 @@ impl Grid {
         self.scrollback_len
     }
 
-    pub fn set_scrollback_len(&mut self, rows: usize) {
-        self.scrollback_len = rows;
-        while self.scrollback.len() > rows {
-            self.scrollback.pop_front();
+    pub fn scrollback_rows(&self) -> usize {
+        self.scrollback_row_count
+    }
+
+    pub fn scrollback_row_iter(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.scrollback.iter().flat_map(|row| {
+            std::iter::repeat(row).take(row.scrollback_run_len())
+        })
+    }
+
+    pub fn scrollback_row(&self, index: usize) -> Option<&crate::row::Row> {
+        let mut remaining = index;
+        for row in &self.scrollback {
+            let count = row.scrollback_run_len();
+            if remaining < count {
+                return Some(row);
+            }
+            remaining -= count;
         }
-        self.scrollback_offset = self.scrollback_offset.min(rows);
+        None
     }
 
     pub fn scrollback(&self) -> usize {
@@ -200,7 +215,7 @@ impl Grid {
     }
 
     pub fn set_scrollback(&mut self, rows: usize) {
-        self.scrollback_offset = rows.min(self.scrollback.len());
+        self.scrollback_offset = rows.min(self.scrollback_row_count);
     }
 
     pub fn write_contents(&self, contents: &mut String) {
@@ -562,6 +577,33 @@ impl Grid {
         }
     }
 
+    fn push_compressed_scrollback(&mut self, archived: crate::row::Row) {
+        let mut push_entry = true;
+        if let Some(previous) = self.scrollback.back_mut() {
+            if previous.scrollback_run_len() < usize::from(u16::MAX)
+                && previous.same_contents(&archived)
+            {
+                previous.extend_scrollback_run();
+                push_entry = false;
+            }
+        }
+        if push_entry {
+            self.scrollback.push_back(archived);
+        }
+        self.scrollback_row_count += 1;
+        if self.scrollback_row_count > self.scrollback_len {
+            self.scrollback_row_count -= 1;
+            let evict_entry = {
+                let front = self.scrollback.front_mut().unwrap();
+                front.shrink_scrollback_run();
+                front.scrollback_run_len() == 0
+            };
+            if evict_entry {
+                self.scrollback.pop_front();
+            }
+        }
+    }
+
     pub fn scroll_up(&mut self, count: u16) {
         let top = usize::from(self.scroll_top);
         let bottom = usize::from(self.scroll_bottom);
@@ -574,24 +616,72 @@ impl Grid {
             return;
         }
         let keep_scrollback = self.scrollback_len > 0 && !self.scroll_region_active();
-        self.rows[top..=bottom].rotate_left(count);
+        rotate_rows_left(&mut self.rows, top, bottom, count);
         let first_removed = bottom + 1 - count;
         if keep_scrollback {
             for index in first_removed..=bottom {
-                let mut blank = if self.scrollback.len() == self.scrollback_len {
-                    self.scrollback.pop_front().unwrap_or_else(|| self.new_row())
-                } else {
-                    self.new_row()
+                let fast_archived = {
+                    let row = &mut self.rows[index];
+                    row.compress();
+                    row.repeated_plain_archive()
                 };
-                blank.resize(self.size.cols, crate::Cell::new());
+                if let Some(archived) = fast_archived {
+                    self.push_compressed_scrollback(archived);
+                    let row = &mut self.rows[index];
+                    row.clear(crate::attrs::Attrs::default());
+                    row.resize(self.size.cols, crate::Cell::new());
+                    continue;
+                }
+                let placeholder = self.new_row();
+                let removed = std::mem::replace(&mut self.rows[index], placeholder);
+                let archived = crate::row::Row::archive_uncompressed(removed);
+                let mut reused = None;
+                let mut push_entry = None;
+                if let Some(previous) = self.scrollback.back_mut() {
+                    if previous.scrollback_run_len() < usize::from(u16::MAX)
+                        && previous.same_contents(&archived)
+                    {
+                        previous.extend_scrollback_run();
+                        if reused.is_none() {
+                            reused = Some(archived);
+                        }
+                    } else {
+                        push_entry = Some(archived);
+                    }
+                } else {
+                    push_entry = Some(archived);
+                }
+                if let Some(entry) = push_entry {
+                    self.scrollback.push_back(entry);
+                }
+                self.scrollback_row_count += 1;
+                let evicted = if self.scrollback_row_count > self.scrollback_len {
+                    self.scrollback_row_count -= 1;
+                    let evict_entry = {
+                        let front = self.scrollback.front_mut().unwrap();
+                        front.shrink_scrollback_run();
+                        front.scrollback_run_len() == 0
+                    };
+                    if evict_entry {
+                        self.scrollback.pop_front()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut blank = if let Some(reusable) = reused {
+                    reusable
+                } else {
+                    evicted.unwrap_or_else(|| self.new_row())
+                };
                 blank.clear(crate::attrs::Attrs::default());
-                let removed = std::mem::replace(&mut self.rows[index], blank);
-                self.scrollback.push_back(removed);
+                blank.resize(self.size.cols, crate::Cell::new());
+                self.rows[index] = blank;
             }
             if self.scrollback_offset > 0 {
                 self.scrollback_offset = self
-                    .scrollback
-                    .len()
+                    .scrollback_row_count
                     .min(self.scrollback_offset + count);
             }
         } else {
@@ -614,7 +704,7 @@ impl Grid {
         if count == 0 {
             return;
         }
-        self.rows[top..=bottom].rotate_right(count);
+        rotate_rows_right(&mut self.rows, top, bottom, count);
         for index in top..top + count {
             self.rows[index].clear(crate::attrs::Attrs::default());
         }
@@ -714,7 +804,21 @@ impl Grid {
         if self.pos.col > self.size.cols - width {
             let mut prev_pos = self.pos;
             self.pos.col = 0;
+            // A one-row-high scroll region moves the wrapped row directly into
+            // scrollback. Mark it before scrolling in that case; otherwise keep
+            // the historical position-adjusted semantics exactly.
+            let scrolls_offscreen = prev_pos.row == 0
+                && self.in_scroll_region()
+                && self.scroll_bottom == 0;
+            if scrolls_offscreen {
+                if let Some(row) = self.drawing_row_mut(prev_pos.row) {
+                    row.wrap(wrap);
+                }
+            }
             let scrolled = self.row_inc_scroll(1);
+            if scrolls_offscreen {
+                return;
+            }
             prev_pos.row -= scrolled;
             let new_pos = self.pos;
             self.drawing_row_mut(prev_pos.row)
@@ -761,6 +865,55 @@ impl Grid {
         if self.pos.col > self.size.cols - 1 {
             self.pos.col = self.size.cols - 1;
         }
+    }
+}
+
+fn reverse_rows(
+    rows: &mut std::collections::VecDeque<crate::row::Row>,
+    mut first: usize,
+    mut last: usize,
+) {
+    while first < last {
+        rows.swap(first, last);
+        first += 1;
+        last -= 1;
+    }
+}
+
+fn rotate_rows_left(
+    rows: &mut std::collections::VecDeque<crate::row::Row>,
+    first: usize,
+    last: usize,
+    count: usize,
+) {
+    if first == 0 && last + 1 == rows.len() {
+        rows.rotate_left(count);
+        return;
+    }
+    let len = last + 1 - first;
+    let count = count % len;
+    if count == 0 {
+        return;
+    }
+    reverse_rows(rows, first, first + count - 1);
+    reverse_rows(rows, first + count, last);
+    reverse_rows(rows, first, last);
+}
+
+fn rotate_rows_right(
+    rows: &mut std::collections::VecDeque<crate::row::Row>,
+    first: usize,
+    last: usize,
+    count: usize,
+) {
+    if first == 0 && last + 1 == rows.len() {
+        rows.rotate_right(count);
+        return;
+    }
+    let len = last + 1 - first;
+    let count = count % len;
+    if count != 0 {
+        rotate_rows_left(rows, first, last, len - count);
     }
 }
 
