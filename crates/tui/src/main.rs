@@ -1325,7 +1325,7 @@ async fn run_cli(args: Args) -> Result<()> {
                 println!(
                     "Exported {} to {}",
                     terminal_safe(&meta.title),
-                    output.display()
+                    terminal_safe(&output.display().to_string())
                 );
             }
             return Ok(());
