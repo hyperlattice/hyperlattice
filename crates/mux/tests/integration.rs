@@ -205,3 +205,128 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn live_panes_move_across_sessions_without_restarting() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(source) = client
+        .request(Request::NewSession {
+            label: Some("move-source".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::CreatedSession(target) = client
+        .request(Request::NewSession {
+            label: Some("move-target".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    client
+        .request(Request::CreatePane {
+            session: Some(source.session_id.to_string()),
+            window: None,
+            anchor: None,
+            direction: Some(hl_mux::model::SplitDirection::Right),
+            ratio: 50,
+            new_window: false,
+            focus: true,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap();
+    let moved = source.pane_ids[0].to_string();
+    let Response::CreatedPane(moved_response) = client
+        .request(Request::MovePane {
+            pane: moved.clone(),
+            session: Some(target.session_id.to_string()),
+            window: None,
+            direction: Some(hl_mux::model::SplitDirection::Below),
+            ratio: 40,
+            new_window: false,
+            focus: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(moved_response.session_id, target.session_id);
+    assert_eq!(moved_response.pane_ids, source.pane_ids);
+
+    let Response::Panes(source_panes) = client
+        .request(Request::ListPanes {
+            session: Some(source.session_id.to_string()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let Response::Panes(target_panes) = client
+        .request(Request::ListPanes {
+            session: Some(target.session_id.to_string()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(source_panes.len(), 1);
+    assert_eq!(target_panes.len(), 2);
+    let moved_info = target_panes
+        .iter()
+        .find(|pane| pane.id == source.pane_ids[0])
+        .expect("moved pane is not in the target session");
+    assert_eq!(moved_info.session, target.session_id);
+    assert_eq!(moved_info.window, Some(moved_response.window_id.clone()));
+
+    client
+        .request(Request::Input {
+            pane: moved,
+            session: Some(target.session_id.to_string()),
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo mux-move-still-live\n",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(source.pane_ids[0].to_string()),
+                session: Some(target.session_id.to_string()),
+                window: None,
+                format: hl_mux::model::CaptureFormat::Text,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("mux-move-still-live") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "moved pane did not stay live");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

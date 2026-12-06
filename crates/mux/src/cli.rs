@@ -297,6 +297,24 @@ pub enum PaneCommand {
         #[arg(long, short)]
         session: Option<String>,
     },
+    #[command(about = "Move a live pane to another window or session")]
+    Move {
+        target: String,
+        #[arg(long, help = "Target session; defaults to the pane's current session")]
+        to_session: Option<String>,
+        #[arg(long, help = "Target window in the target session")]
+        to_window: Option<String>,
+        #[arg(long, default_value = "right")]
+        split: SplitDirection,
+        #[arg(long, default_value_t = 50)]
+        ratio: u8,
+        #[arg(long, help = "Place the pane in a new window instead of splitting")]
+        new_window: bool,
+        #[arg(long, default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        focus: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -900,6 +918,29 @@ async fn pane_command(client: &Arc<MuxClient>, command: PaneCommand) -> Result<(
             client
                 .request(Request::ClosePanes { targets, session })
                 .await?;
+        }
+        PaneCommand::Move {
+            target,
+            to_session,
+            to_window,
+            split,
+            ratio,
+            new_window,
+            focus,
+            json,
+        } => {
+            let response = client
+                .request(Request::MovePane {
+                    pane: target,
+                    session: to_session,
+                    window: to_window,
+                    direction: Some(split),
+                    ratio,
+                    new_window,
+                    focus,
+                })
+                .await?;
+            print_created(response, json)?;
         }
     }
     Ok(())
