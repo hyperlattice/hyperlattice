@@ -341,12 +341,28 @@ pub fn shell(remote: &Remote) -> Result<i32> {
     run_status(&mut command, "ssh")
 }
 
+fn env_assignment(value: &str) -> Result<String> {
+    let Some((name, text)) = value.split_once('=') else {
+        bail!("remote environment variables use NAME=value");
+    };
+    let mut chars = name.chars();
+    if !chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        || !chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    {
+        bail!("invalid remote environment variable name {name}");
+    }
+    Ok(format!("{name}={}", shell_quote(text)))
+}
+
 pub fn run(
     remote: &Remote,
     local: Option<&Path>,
     sync_first: bool,
     delete: bool,
     excludes: &[String],
+    env: &[String],
     args: &[String],
 ) -> Result<i32> {
     if args.is_empty() {
@@ -364,7 +380,17 @@ pub fn run(
         .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ");
-    let remote_command = format!("cd {} && {joined}", remote_path(&remote.path));
+    let env = env
+        .iter()
+        .map(|value| env_assignment(value))
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
+    let env = if env.is_empty() {
+        env
+    } else {
+        format!("{env} ")
+    };
+    let remote_command = format!("cd {} && {env}{joined}", remote_path(&remote.path));
     let mut command = ssh_command(remote);
     command.arg(remote_command);
     run_status(&mut command, "ssh")
@@ -398,5 +424,14 @@ mod tests {
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(remote_path("cloud/project"), "'cloud/project'");
         assert_eq!(remote_path("~/work/project"), "$HOME/'work/project'");
+    }
+    #[test]
+    fn remote_environment_assignments_validate_names_and_quote_values() {
+        assert_eq!(
+            env_assignment("GREETING=it's here").unwrap(),
+            r#"GREETING='it'\''s here'"#
+        );
+        assert!(env_assignment("BAD-NAME=x").is_err());
+        assert!(env_assignment("MISSING").is_err());
     }
 }

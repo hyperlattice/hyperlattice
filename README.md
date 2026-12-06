@@ -140,13 +140,13 @@ The attach view uses a `Ctrl-B` prefix: `Ctrl-B d` detaches, `Ctrl-B c` creates 
 
 ## SSH cloud workspaces
 
-`hyperlattice remote` (alias `cloud`) keeps named SSH workspace profiles in `remotes.toml` under the config directory. A profile stores the host, optional user/port/identity file, and remote workspace folder. Sync uses `rsync` and excludes common build/dependency folders; repeatable `--exclude` options on `remote sync` or a syncing `remote run` add project-specific patterns, `--delete` makes the remote folder an exact mirror, and `--dry-run` uses rsync itemization to preview the same operation without writing workspace files. Commands run in batch mode through SSH and return the remote exit status. `shell` opens an interactive login shell in the workspace, and `doctor` checks the local tools, SSH connection, workspace permissions, and remote `rsync` installation.
+`hyperlattice remote` (alias `cloud`) keeps named SSH workspace profiles in `remotes.toml` under the config directory. A profile stores the host, optional user/port/identity file, and remote workspace folder. Sync uses `rsync` and excludes common build/dependency folders; repeatable `--exclude` options on `remote sync` or a syncing `remote run` add project-specific patterns, `--delete` makes the remote folder an exact mirror, and `--dry-run` uses rsync itemization to preview the same operation without writing workspace files. Commands run in batch mode through SSH and return the remote exit status; repeatable `--env NAME=value` options set remote command environment variables with shell-safe quoting. `shell` opens an interactive login shell in the workspace, and `doctor` checks the local tools, SSH connection, workspace permissions, and remote `rsync` installation.
 
 ```sh
 hyperlattice remote add builder build.example.com --user ubuntu --path work/project
 hyperlattice remote sync builder --delete --exclude ".large-cache/"
 hyperlattice remote sync builder --dry-run
-hyperlattice remote run builder --sync -- cargo test --workspace
+hyperlattice remote run builder --sync --env CARGO_TERM_COLOR=always -- cargo test --workspace
 hyperlattice remote push builder ./result.tar.gz artifacts/result.tar.gz
 hyperlattice remote pull builder artifacts/result.tar.gz ./result.tar.gz
 hyperlattice remote tunnel builder --local 3000:localhost:3000

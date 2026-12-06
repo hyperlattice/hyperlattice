@@ -344,6 +344,8 @@ enum RemoteCommand {
         delete: bool,
         #[arg(long, help = "Additional rsync exclude pattern when syncing")]
         exclude: Vec<String>,
+        #[arg(long, help = "Set a remote environment variable as NAME=value")]
+        env: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -540,10 +542,12 @@ async fn run_cli(args: Args) -> Result<()> {
                     sync,
                     delete,
                     exclude,
+                    env,
                     command,
                 } => {
                     let item = remote::get(&paths.config, &name)?;
-                    let code = remote::run(&item, Some(&local), sync, delete, &exclude, &command)?;
+                    let code =
+                        remote::run(&item, Some(&local), sync, delete, &exclude, &env, &command)?;
                     std::process::exit(code);
                 }
             }

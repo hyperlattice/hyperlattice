@@ -116,6 +116,10 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
             "remote",
             "run",
             "builder",
+            "--env",
+            "CARGO_TERM_COLOR=always",
+            "--env",
+            "GREETING=it's here",
             "--",
             "cargo",
             "test",
@@ -132,7 +136,9 @@ fn sync_and_run_use_ssh_and_rsync_with_the_configured_workspace() {
     assert!(sync_log.contains("--dry-run"), "{sync_log}");
     assert!(sync_log.contains("--itemize-changes"), "{sync_log}");
     assert!(
-        sync_log.contains("cd 'cloud/project' && 'cargo' 'test' '--workspace'"),
+        sync_log.contains(
+            r#"cd 'cloud/project' && CARGO_TERM_COLOR='always' GREETING='it'\''s here' 'cargo' 'test' '--workspace'"#
+        ),
         "{sync_log}"
     );
 
