@@ -1060,27 +1060,6 @@ async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result
     Ok(())
 }
 
-async fn require_capability(client: &Arc<MuxClient>, capability: &str) -> Result<()> {
-    let supported = client
-        .request(Request::ServerStatus)
-        .await
-        .ok()
-        .and_then(|response| match response {
-            Response::ServerStatus(status) => Some(status),
-            _ => None,
-        })
-        .is_some_and(|status| {
-            status
-                .capabilities
-                .iter()
-                .any(|available| available == capability)
-        });
-    if !supported {
-        bail!("mux server does not support {capability}; restart the mux server");
-    }
-    Ok(())
-}
-
 fn status_text(status: &PaneStatus) -> String {
     match status {
         PaneStatus::Running => "running".into(),
