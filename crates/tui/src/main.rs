@@ -101,6 +101,11 @@ enum CliCommand {
         force: bool,
     },
 
+    #[command(about = "Remove an added custom account")]
+    RemoveAccount {
+        #[arg(help = "Account slug or id")]
+        account: String,
+    },
     #[command(about = "Add or connect an account (provider name or account slug)")]
     Login {
         target: String,
@@ -333,6 +338,32 @@ async fn run_cli(args: Args) -> Result<()> {
             let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
             let count = settings_transfer::import(&paths, &input, force)?;
             println!("Imported {count} settings files. Restart Hyperlattice to use them.");
+            return Ok(());
+        }
+        Some(CliCommand::RemoveAccount { account }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            let mut profiles = accounts::Profiles::load(paths.data.clone(), adopt_defaults);
+            let record = profiles.by_slug(&account).or_else(|| {
+                account
+                    .parse::<AccountId>()
+                    .ok()
+                    .and_then(|id| profiles.get(id))
+            });
+            let Some(record) = record else {
+                bail!("no account matches {account}");
+            };
+            if !record.custom {
+                bail!(
+                    "{} is a built-in account slot and cannot be removed",
+                    record.slug
+                );
+            }
+            let slug = record.slug.clone();
+            match profiles.remove(record.id) {
+                Ok(Some(_)) => println!("Removed {slug}"),
+                Ok(None) => bail!("{slug} is not a removable custom account"),
+                Err(error) => bail!("could not remove {slug}: {error}"),
+            }
             return Ok(());
         }
         Some(CliCommand::Login {

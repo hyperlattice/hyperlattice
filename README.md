@@ -195,7 +195,7 @@ Type `/accounts`, press `Ctrl+U`, or click the usage meter to open **Accounts & 
 
 For Devin Alt, the CLI method moves your Devin Main login aside while `devin auth login` runs. When it finishes, Hyperlattice moves the new login into the Alt profile and restores Main. If Hyperlattice stops in the middle, it restores Main the next time it starts.
 
-You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt` from your shell. That command prints the sign-in link. Run `hyperlattice usage` to print every account's quota windows without opening the UI; add `--json` for newline-delimited JSON, `--account <name>` to filter by account or provider, or `--spend` to include tokens used in the last 5 hours and 7 days.
+You can also run `hyperlattice login codex-alt` or `hyperlattice login devin-alt` from your shell. Remove an added custom account with `hyperlattice remove-account <account-slug>`; built-in slots cannot be removed. That command prints the sign-in link. Run `hyperlattice usage` to print every account's quota windows without opening the UI; add `--json` for newline-delimited JSON, `--account <name>` to filter by account or provider, or `--spend` to include tokens used in the last 5 hours and 7 days.
 
 List imported projects and their session counts with `hyperlattice projects`; add `--json` for newline-delimited JSON with project id, name, root, total, active, and archived session counts.
 
