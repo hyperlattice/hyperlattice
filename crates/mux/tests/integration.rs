@@ -205,3 +205,73 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn json_capture_returns_structured_rows_and_cursor() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: None,
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let pane = created.pane_ids[0].to_string();
+    client
+        .request(Request::Input {
+            pane: pane.clone(),
+            session: None,
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"echo json-capture-ok
+",
+            ),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Capture(capture) = client
+            .request(Request::Capture {
+                pane: Some(pane.clone()),
+                session: None,
+                window: None,
+                format: hl_mux::model::CaptureFormat::Json,
+                trim: true,
+                unwrap: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected response");
+        };
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &capture.bytes_base64,
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let found = value["rows"].as_array().unwrap().iter().any(|row| {
+            row["text"].as_str().unwrap().contains("json-capture-ok")
+                && row["scrollback"].is_boolean()
+                && row["wrapped"].is_boolean()
+        });
+        if found {
+            assert_eq!(value["size"]["rows"], 24);
+            assert_eq!(value["size"]["cols"], 80);
+            assert!(value["cursor"]["row"].is_number());
+            assert!(value["cursor"]["visible"].is_boolean());
+            assert_eq!(value["pane"], pane);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "json capture missing output: {value}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

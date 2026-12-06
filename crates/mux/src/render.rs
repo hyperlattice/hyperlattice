@@ -503,6 +503,64 @@ pub fn pane_rows(screen: &vt100::Screen, cols: u16, rows: u16) -> Vec<Bytes> {
         .collect()
 }
 
+pub fn capture_json(screen: &vt100::Screen, trim: bool, unwrap: bool) -> serde_json::Value {
+    let (screen_rows, cols) = screen.size();
+    let scrollback_rows = screen.scrollback_rows();
+    let mut all = Vec::with_capacity(scrollback_rows + usize::from(screen_rows));
+    all.extend(
+        screen
+            .scrollback_rows_detailed(0, cols)
+            .map(|row| (row, true)),
+    );
+    all.extend(screen.rows_detailed(0, cols).map(|row| (row, false)));
+    if trim {
+        while all
+            .last()
+            .is_some_and(|((text, _), _)| text.trim_end().is_empty())
+        {
+            all.pop();
+        }
+        if let Some(((text, _), _)) = all.last_mut() {
+            let trimmed = text.trim_end().len();
+            text.truncate(trimmed);
+        }
+    }
+
+    let mut logical = Vec::<(String, bool, bool)>::new();
+    for ((text, wrapped), scrollback) in all {
+        let append = unwrap && logical.last().is_some_and(|(_, wrapped, _)| *wrapped);
+        if append {
+            let (current, current_wrapped, _) = logical.last_mut().unwrap();
+            current.push_str(&text);
+            *current_wrapped = wrapped;
+        } else {
+            logical.push((text, wrapped, scrollback));
+        }
+    }
+
+    let rows: Vec<_> = logical
+        .into_iter()
+        .map(|(text, wrapped, scrollback)| {
+            serde_json::json!({
+                "text": text,
+                "wrapped": wrapped,
+                "scrollback": scrollback,
+            })
+        })
+        .collect();
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    serde_json::json!({
+        "rows": rows,
+        "size": {"rows": screen_rows, "cols": cols},
+        "cursor": {
+            "row": cursor_row,
+            "col": cursor_col,
+            "visible": !screen.hide_cursor(),
+        },
+        "scrollback_rows": scrollback_rows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

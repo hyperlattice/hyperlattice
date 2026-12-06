@@ -233,6 +233,7 @@ pub enum CliCaptureFormat {
     Text,
     Html,
     Vt,
+    Json,
 }
 
 impl From<CliCaptureFormat> for CaptureFormat {
@@ -241,6 +242,7 @@ impl From<CliCaptureFormat> for CaptureFormat {
             CliCaptureFormat::Text => Self::Text,
             CliCaptureFormat::Html => Self::Html,
             CliCaptureFormat::Vt => Self::Vt,
+            CliCaptureFormat::Json => Self::Json,
         }
     }
 }
@@ -476,6 +478,21 @@ pub async fn run_mux(root: PathBuf, command: MuxCommand) -> Result<()> {
             trim,
             unwrap,
         } => {
+            if matches!(format, CliCaptureFormat::Json) {
+                let Response::ServerStatus(status) = client.request(Request::ServerStatus).await?
+                else {
+                    bail!("unexpected mux response");
+                };
+                if !status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "json_capture")
+                {
+                    bail!(
+                        "mux server is too old for JSON captures; restart it when no sessions are needed"
+                    );
+                }
+            }
             let Response::Capture(capture) = client
                 .request(Request::Capture {
                     pane: block,

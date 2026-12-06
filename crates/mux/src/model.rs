@@ -462,6 +462,7 @@ pub enum CaptureFormat {
     Text,
     Vt,
     Html,
+    Json,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

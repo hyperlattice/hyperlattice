@@ -3,7 +3,8 @@ use crate::model::{
     SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
 };
 use crate::render::{
-    Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
+    Snapshot, SnapshotPane, capture_html, capture_json, capture_text, capture_vt, encode_snapshot,
+    pane_rows,
 };
 use crate::wire::{
     self, AttachAccept, CreatedPane, CreatedSession, Frame, Request, RequestEnvelope, Response,
@@ -363,6 +364,7 @@ impl ServerState {
         let inner = self.inner.read().unwrap();
         ServerStatus {
             version: env!("CARGO_PKG_VERSION").into(),
+            capabilities: vec!["json_capture".into()],
             pid: std::process::id(),
             endpoint: self.endpoint.clone(),
             sessions: inner.sessions.len(),
@@ -1388,6 +1390,14 @@ fn capture(
         CaptureFormat::Text => capture_text(core.parser.screen(), trim, unwrap).into_bytes(),
         CaptureFormat::Vt => capture_vt(core.parser.screen(), trim, unwrap),
         CaptureFormat::Html => capture_html(core.parser.screen(), trim, unwrap).into_bytes(),
+        CaptureFormat::Json => {
+            let mut value = capture_json(core.parser.screen(), trim, unwrap);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("pane".into(), serde_json::json!(pane.id));
+                object.insert("status".into(), serde_json::json!(core.status));
+            }
+            serde_json::to_vec_pretty(&value)?
+        }
     };
     Ok(wire::CaptureResult {
         pane: pane.id.clone(),
