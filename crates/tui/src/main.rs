@@ -8,6 +8,7 @@ use hl_core::{
 use hl_engine::accounts;
 use hl_engine::fake::{self, FakeOptions};
 use hl_engine::live::{self, LiveOptions};
+use hyperlattice::clipboard::{self, ClipboardEntry};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
@@ -87,6 +88,11 @@ enum CliCommand {
         shell: clap_complete::Shell,
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
+    },
+    #[command(about = "Manage shared clipboard history", visible_alias = "clip")]
+    Clipboard {
+        #[command(subcommand)]
+        command: ClipboardCommand,
     },
     #[command(about = "Export machine-independent settings without credentials")]
     ExportSettings {
@@ -258,6 +264,28 @@ enum CliCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ClipboardCommand {
+    #[command(about = "Copy text or standard input into shared clipboard history")]
+    Copy { text: Option<String> },
+    #[command(about = "Print an entry from shared clipboard history")]
+    Paste {
+        #[arg(long, default_value_t = 1, help = "1-based entry number, newest first")]
+        index: usize,
+        #[arg(long, help = "Also copy the entry to the system clipboard")]
+        system: bool,
+    },
+    #[command(about = "List shared clipboard history, newest first")]
+    List {
+        #[arg(long, help = "Print newline-delimited JSON")]
+        json: bool,
+        #[arg(long, help = "Maximum number of entries to print")]
+        limit: Option<usize>,
+    },
+    #[command(about = "Clear shared clipboard history")]
+    Clear,
+}
+
 fn main() -> Result<()> {
     clap_complete::CompleteEnv::with_factory(Args::command).complete();
     let args = Args::parse();
@@ -321,6 +349,10 @@ async fn run_cli(args: Args) -> Result<()> {
                 )?;
             }
             return Ok(());
+        }
+        Some(CliCommand::Clipboard { command }) => {
+            let paths = Paths::resolve(args.config_dir, args.data_dir, args.home)?;
+            return run_clipboard(paths.data, command);
         }
         Some(CliCommand::ExportSettings { output, force }) => {
             let output = output.unwrap_or_else(|| PathBuf::from("hyperlattice-settings.json"));
@@ -1942,6 +1974,114 @@ fn cli_api_key(argument: Option<String>) -> Result<String> {
         return Ok(key);
     }
     bail!("Run interactively to enter the key, or set {API_KEY_ENV} when using --method api-key")
+}
+
+fn clipboard_entries(data: &Path) -> Vec<ClipboardEntry> {
+    let mut entries = clipboard::load_history(&clipboard::history_path(data));
+    entries.reverse();
+    entries
+}
+
+fn clipboard_preview(text: &str) -> String {
+    let single_line = clipboard::single_line(text);
+    const MAX_PREVIEW_CHARS: usize = 72;
+    if single_line.chars().count() <= MAX_PREVIEW_CHARS {
+        return single_line;
+    }
+    let mut preview = single_line
+        .chars()
+        .take(MAX_PREVIEW_CHARS.saturating_sub(1))
+        .collect::<String>();
+    preview.push('…');
+    preview
+}
+
+fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
+    match command {
+        ClipboardCommand::Copy { text } => {
+            let text = match text {
+                Some(text) => text,
+                None => {
+                    let mut input = Vec::new();
+                    stdin()
+                        .take((clipboard::MAX_HISTORY_ENTRY_BYTES + 1) as u64)
+                        .read_to_end(&mut input)?;
+                    if input.len() > clipboard::MAX_HISTORY_ENTRY_BYTES {
+                        bail!(
+                            "clipboard text exceeds {} bytes",
+                            clipboard::MAX_HISTORY_ENTRY_BYTES
+                        );
+                    }
+                    String::from_utf8(input)?
+                }
+            };
+            if text.is_empty() {
+                bail!("clipboard text cannot be empty");
+            }
+            let entry = clipboard::record_text(&data, &text)
+                .map_err(|error| eyre!("could not update clipboard history: {error}"))?;
+            if let Err(error) = clipboard::copy_text(&text) {
+                eprintln!("warning: system clipboard unavailable: {error}");
+            }
+            if entry.is_some() {
+                println!("Copied to shared clipboard history.");
+            } else {
+                println!("Copied to the system clipboard.");
+            }
+        }
+        ClipboardCommand::Paste { index, system } => {
+            if index == 0 {
+                bail!("--index must be at least 1");
+            }
+            let entries = clipboard_entries(&data);
+            let entry = entries
+                .get(index - 1)
+                .ok_or_else(|| eyre!("clipboard history entry {index} does not exist"))?;
+            print!("{}", entry.text);
+            stdout().flush()?;
+            if system && let Err(error) = clipboard::copy_text(&entry.text) {
+                eprintln!("warning: system clipboard unavailable: {error}");
+            }
+        }
+        ClipboardCommand::List { json, limit } => {
+            if limit == Some(0) {
+                bail!("--limit must be at least 1");
+            }
+            let entries = clipboard_entries(&data);
+            let entries = entries
+                .iter()
+                .take(limit.unwrap_or(entries.len()))
+                .collect::<Vec<_>>();
+            let stdout = stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            if json {
+                for entry in entries {
+                    serde_json::to_writer(&mut out, entry)?;
+                    out.write_all(b"\n")?;
+                }
+            } else {
+                for entry in entries {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}",
+                        entry.id,
+                        entry.created_at.to_rfc3339(),
+                        clipboard_preview(&entry.text)
+                    )?;
+                }
+            }
+            out.flush()?;
+        }
+        ClipboardCommand::Clear => {
+            let path = clipboard::history_path(&data);
+            let count = clipboard::load_history(&path).len();
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+            println!("Cleared {count} clipboard history entries.");
+        }
+    }
+    Ok(())
 }
 
 async fn run_cli_login(

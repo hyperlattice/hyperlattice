@@ -1,4 +1,4 @@
-use crate::clipboard::Clip;
+use crate::clipboard::{self, Clip, ClipboardEntry};
 use crate::commands::{Command, CommandSpec, Registry};
 use crate::keymap::{Binding, KeyCombo, Keymap, When, WhenContext};
 use crate::layout::{self, Layout, LayoutInput};
@@ -111,6 +111,7 @@ pub enum Action {
     },
     Notify(Notice),
     Clipboard(Clip),
+    ClipboardHistoryLoaded(Vec<ClipboardEntry>),
     ThemeLoaded {
         name: String,
         theme: Theme,
@@ -170,6 +171,7 @@ pub enum Effect {
     Quit,
     CopyText(String),
     ReadClipboard,
+    LoadClipboardHistory,
     SavePrefs,
     LoadPromptHistory,
     AppendPromptHistory(String),
@@ -592,6 +594,10 @@ pub fn commands() -> Vec<CommandSpec> {
     let mut commands = [
         ("app.quit", "Quit Hyperlattice"),
         ("app.reload", "Reload keybindings, theme, and preferences"),
+        (
+            "app.clipboardHistory",
+            "Clipboard: paste from shared history",
+        ),
         (
             "app.changelog",
             "Show Hyperlattice version and feature summary",
@@ -1099,6 +1105,7 @@ fn step(state: &mut AppState, action: Action, effects: &mut Vec<Effect>) -> Vec<
         Action::Clipboard(Clip::Image(attachment)) => {
             vec![Action::Composer(composer::Msg::Attach(attachment))]
         }
+        Action::ClipboardHistoryLoaded(entries) => open_clipboard_history(entries),
         Action::ThemeLoaded { name, theme } => {
             state.theme = theme;
             state.theme_pref = Some(name);
@@ -1334,6 +1341,51 @@ fn on_mouse(state: &mut AppState, mouse: MouseEvent) -> Vec<Action> {
     }
     actions.push(action);
     actions
+}
+
+fn clipboard_line(text: &str) -> String {
+    clipboard::single_line(text)
+}
+
+fn clipboard_preview(text: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 56;
+    let line = clipboard_line(text);
+    if line.chars().count() <= MAX_PREVIEW_CHARS {
+        return line;
+    }
+    let mut preview = line
+        .chars()
+        .take(MAX_PREVIEW_CHARS.saturating_sub(1))
+        .collect::<String>();
+    preview.push('…');
+    preview
+}
+
+fn open_clipboard_history(entries: Vec<ClipboardEntry>) -> Vec<Action> {
+    if entries.is_empty() {
+        return vec![notice(
+            NoticeLevel::Info,
+            "Shared clipboard history is empty. Copy something first.",
+        )];
+    }
+    let items = entries
+        .into_iter()
+        .rev()
+        .map(|entry| {
+            let searchable = clipboard_line(&entry.text);
+            picker::Item::new(entry.text, clipboard_preview(&searchable))
+                .detail(entry.created_at.format("%Y-%m-%d %H:%M").to_string())
+                .search(&searchable)
+        })
+        .collect::<Vec<_>>();
+    vec![Action::OpenPicker(picker::Spec {
+        title: "Paste from shared clipboard history".into(),
+        kind: picker::Kind::Search {
+            items: items.into(),
+            initial: String::new(),
+        },
+        purpose: Purpose::ClipboardHistory,
+    })]
 }
 
 fn on_paste(state: &mut AppState, text: String) -> Vec<Action> {
@@ -2113,6 +2165,7 @@ fn app_command(state: &mut AppState, command: Command) -> Vec<Action> {
     let actions: Option<Vec<Action>> = match command.id.as_str() {
         "app.quit" => Some(vec![Action::Effect(Effect::Quit)]),
         "app.reload" => Some(vec![Action::Effect(Effect::ReloadConfig)]),
+        "app.clipboardHistory" => Some(vec![Action::Effect(Effect::LoadClipboardHistory)]),
         "chat.toggle" => {
             state.chat_open = !state.chat_open;
             let mut out = vec![Action::Effect(Effect::SavePrefs)];
@@ -3365,6 +3418,7 @@ fn on_picked(state: &mut AppState, purpose: Purpose, value: String) -> Vec<Actio
             Action::Effect(Effect::CopyText(value)),
             notice(NoticeLevel::Success, "Copied to clipboard."),
         ],
+        Purpose::ClipboardHistory => on_paste(state, value),
         Purpose::RebindKey { command, arg, when } if !value.is_empty() => {
             let combo = match KeyCombo::parse(&value) {
                 Ok(combo) => combo,
@@ -4131,6 +4185,41 @@ mod tests {
         assert_eq!(active.title, "Workspace");
         assert_eq!(state.focus, Focus::Composer);
         assert!(!state.when_context().get("permissionPending"));
+    }
+
+    #[test]
+    fn clipboard_history_opens_a_searchable_picker_and_pastes_the_choice() {
+        let mut state = booted(120, 30);
+        let entries = vec![
+            ClipboardEntry {
+                id: "old".into(),
+                created_at: Utc::now(),
+                text: "older clipboard text".into(),
+            },
+            ClipboardEntry {
+                id: "new".into(),
+                created_at: Utc::now(),
+                text: "newest clipboard text".into(),
+            },
+        ];
+        update(&mut state, Action::ClipboardHistoryLoaded(entries));
+        let screen = render(&state);
+        assert!(
+            screen.contains("Paste from shared clipboard history"),
+            "{screen}"
+        );
+        assert!(screen.contains("newest clipboard text"), "{screen}");
+
+        press(&mut state, "enter");
+        assert!(render(&state).contains("newest clipboard text"));
+        assert!(!picker::captures_input(&state.picker));
+    }
+
+    #[test]
+    fn empty_clipboard_history_reports_how_to_populate_it() {
+        let mut state = booted(120, 30);
+        update(&mut state, Action::ClipboardHistoryLoaded(Vec::new()));
+        assert!(render(&state).contains("Shared clipboard history is empty"));
     }
 
     #[test]

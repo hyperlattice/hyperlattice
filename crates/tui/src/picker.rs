@@ -107,6 +107,7 @@ pub enum Purpose {
         session: SessionId,
     },
     CopyChoice,
+    ClipboardHistory,
     RebindKey {
         command: String,
         arg: Option<String>,

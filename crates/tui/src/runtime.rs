@@ -536,7 +536,27 @@ async fn event_loop(
                     });
                     None
                 }
-                Effect::CopyText(text) => clipboard::copy_text(&text).err(),
+                Effect::CopyText(text) => {
+                    let actions = actions.clone();
+                    let data = paths.data.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let history_error = clipboard::record_text(&data, &text)
+                            .err()
+                            .map(|error| format!("Could not save clipboard history: {error}"));
+                        let clipboard_error = clipboard::copy_text(&text).err();
+                        if let Some(text) = [history_error, clipboard_error]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|all, next| format!("{all} {next}"))
+                        {
+                            let _ = actions.send(Action::Notify(Notice {
+                                level: NoticeLevel::Error,
+                                text,
+                            }));
+                        }
+                    });
+                    None
+                }
                 Effect::ReadClipboard => match clipboard::read() {
                     Ok(clip) => {
                         let _ = actions.send(Action::Clipboard(clip));
@@ -574,6 +594,15 @@ async fn event_loop(
                         };
                         let _ =
                             actions.send(Action::Composer(composer::Msg::Files { session, paths }));
+                    });
+                    None
+                }
+                Effect::LoadClipboardHistory => {
+                    let actions = actions.clone();
+                    let path = clipboard::history_path(&paths.data);
+                    tokio::task::spawn_blocking(move || {
+                        let entries = clipboard::load_history(&path);
+                        let _ = actions.send(Action::ClipboardHistoryLoaded(entries));
                     });
                     None
                 }
