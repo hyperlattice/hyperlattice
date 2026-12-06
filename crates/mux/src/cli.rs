@@ -810,7 +810,7 @@ fn key_bytes(key: &str) -> Option<Vec<u8>> {
                 vec![rest.as_bytes()[0] - b'a' + 1]
             } else if ctrl {
                 match rest.as_bytes()[0] {
-                    b'@' => vec![0],
+                    b' ' | b'@' => vec![0],
                     b'[' => vec![0x1b],
                     b'\\' => vec![0x1c],
                     b']' => vec![0x1d],
@@ -1083,6 +1083,7 @@ mod tests {
         assert_eq!(key_bytes("ctrl+a").unwrap(), vec![1]);
         assert_eq!(key_bytes("shift+tab").unwrap(), b"\x1b[Z");
         assert_eq!(key_bytes("ctrl+space").unwrap(), vec![0]);
+        assert_eq!(key_bytes("ctrl+ ").unwrap(), vec![0]);
         assert_eq!(key_bytes("ctrl+[").unwrap(), vec![0x1b]);
         assert_eq!(key_bytes("left").unwrap(), b"\x1b[D");
     }
