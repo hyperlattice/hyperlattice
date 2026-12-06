@@ -118,7 +118,7 @@ pub async fn attach(client: Arc<MuxClient>, session: &str) -> Result<()> {
                             client
                                 .request(Request::PasteInput {
                                     pane: pane.to_string(),
-                                    session: Some(session.to_owned()),
+                                    session: None,
                                     data_base64: base64::engine::general_purpose::STANDARD
                                         .encode(text.as_bytes()),
                                 })
