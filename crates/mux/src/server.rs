@@ -1,6 +1,7 @@
 use crate::model::{
     CaptureFormat, DEFAULT_COLS, DEFAULT_ROWS, Event, Layout, PaneId, PaneInfo, PaneStatus, Rect,
-    SessionId, SessionInfo, SessionInspection, SplitDirection, WindowId, WindowInfo, layout_rects,
+    SessionId, SessionInfo, SessionInspection, SplitAxis, SplitDirection, WindowId, WindowInfo,
+    WindowLayoutPreset, layout_rects,
 };
 use crate::render::{
     Snapshot, SnapshotPane, capture_html, capture_text, capture_vt, encode_snapshot, pane_rows,
@@ -522,6 +523,15 @@ async fn handle_request(
         }
         Request::CloseWindow { target, session } => {
             close_window(&state, &target, session)?;
+            Ok(Response::Done)
+        }
+        Request::SetWindowLayout {
+            target,
+            session,
+            layout,
+            main_ratio,
+        } => {
+            set_window_layout(&state, target.as_deref(), session, layout, main_ratio)?;
             Ok(Response::Done)
         }
         Request::Input {
@@ -1281,6 +1291,107 @@ fn close_window(
     for pane in panes {
         close_pane_by_id(state, &pane, true);
     }
+    Ok(())
+}
+
+fn even_layout(panes: &[PaneId], axis: SplitAxis) -> Layout {
+    if panes.len() == 1 {
+        return Layout::Pane(panes[0].clone());
+    }
+    let ratio = (100 / panes.len()).clamp(1, 99) as u8;
+    Layout::Split {
+        axis,
+        ratio,
+        first: Box::new(Layout::Pane(panes[0].clone())),
+        second: Box::new(even_layout(&panes[1..], axis)),
+    }
+}
+
+fn tiled_layout(panes: &[PaneId], axis: SplitAxis) -> Layout {
+    if panes.len() == 1 {
+        return Layout::Pane(panes[0].clone());
+    }
+    let first_count = panes.len().div_ceil(2);
+    let ratio = ((first_count * 100) / panes.len()).clamp(1, 99) as u8;
+    let next_axis = match axis {
+        SplitAxis::Horizontal => SplitAxis::Vertical,
+        SplitAxis::Vertical => SplitAxis::Horizontal,
+    };
+    Layout::Split {
+        axis,
+        ratio,
+        first: Box::new(tiled_layout(&panes[..first_count], next_axis)),
+        second: Box::new(tiled_layout(&panes[first_count..], next_axis)),
+    }
+}
+
+fn preset_layout(
+    panes: &[PaneId],
+    focused: &PaneId,
+    preset: WindowLayoutPreset,
+    main_ratio: u8,
+) -> Layout {
+    if panes.len() == 1 {
+        return Layout::Pane(panes[0].clone());
+    }
+    match preset {
+        WindowLayoutPreset::Columns => even_layout(panes, SplitAxis::Horizontal),
+        WindowLayoutPreset::Rows => even_layout(panes, SplitAxis::Vertical),
+        WindowLayoutPreset::Tiled => tiled_layout(panes, SplitAxis::Horizontal),
+        WindowLayoutPreset::MainLeft | WindowLayoutPreset::MainTop => {
+            let mut ordered = Vec::with_capacity(panes.len());
+            ordered.push(focused.clone());
+            ordered.extend(panes.iter().filter(|pane| *pane != focused).cloned());
+            let (axis, rest_axis) = if preset == WindowLayoutPreset::MainLeft {
+                (SplitAxis::Horizontal, SplitAxis::Vertical)
+            } else {
+                (SplitAxis::Vertical, SplitAxis::Horizontal)
+            };
+            Layout::Split {
+                axis,
+                ratio: main_ratio,
+                first: Box::new(Layout::Pane(focused.clone())),
+                second: Box::new(even_layout(&ordered[1..], rest_axis)),
+            }
+        }
+    }
+}
+
+fn set_window_layout(
+    state: &Arc<ServerState>,
+    target: Option<&str>,
+    session_target: Option<String>,
+    preset: WindowLayoutPreset,
+    main_ratio: u8,
+) -> Result<()> {
+    if !(1..=99).contains(&main_ratio) {
+        bail!("--main-ratio must be between 1 and 99");
+    }
+    let session_id = resolve_session(state, session_target.as_deref())?;
+    let window_id = {
+        let mut inner = state.inner.write().unwrap();
+        let session = inner
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| eyre!("session not found"))?;
+        let index = resolve_window_in(session, target)?;
+        let window = &mut session.windows[index];
+        let panes = window.layout.pane_ids();
+        window.layout = preset_layout(&panes, &window.focused, preset, main_ratio);
+        session.revision += 1;
+        window.id.clone()
+    };
+    resize_window_panes(state, &session_id, &window_id);
+    state.event_for(
+        "window_layout_changed",
+        Some(&session_id),
+        Some(&window_id),
+        None,
+        serde_json::json!({
+            "layout": preset,
+            "main_ratio": main_ratio,
+        }),
+    );
     Ok(())
 }
 

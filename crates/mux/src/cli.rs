@@ -1,6 +1,6 @@
 use crate::attach;
 use crate::client::MuxClient;
-use crate::model::{CaptureFormat, PaneStatus, SplitDirection};
+use crate::model::{CaptureFormat, PaneStatus, SplitDirection, WindowLayoutPreset};
 use crate::server::{
     read_server_file, run_server, server_executable, server_executable_is_companion, start_detached,
 };
@@ -273,6 +273,19 @@ pub enum WindowCommand {
         target: String,
         #[arg(long, short)]
         session: Option<String>,
+    },
+    #[command(about = "Rearrange a window's live panes with a preset layout")]
+    Layout {
+        preset: WindowLayoutPreset,
+        target: Option<String>,
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 60,
+            help = "Percentage occupied by the main pane"
+        )]
+        main_ratio: u8,
     },
 }
 
@@ -833,6 +846,21 @@ async fn window_command(client: &Arc<MuxClient>, command: WindowCommand) -> Resu
         WindowCommand::Close { target, session } => {
             client
                 .request(Request::CloseWindow { target, session })
+                .await?;
+        }
+        WindowCommand::Layout {
+            target,
+            preset,
+            session,
+            main_ratio,
+        } => {
+            client
+                .request(Request::SetWindowLayout {
+                    target,
+                    session,
+                    layout: preset,
+                    main_ratio,
+                })
                 .await?;
         }
     }

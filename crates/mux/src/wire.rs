@@ -1,6 +1,6 @@
 use crate::model::{
     CaptureFormat, CommandSpec, Event, PaneId, PaneInfo, SessionId, SessionInfo, SessionInspection,
-    SplitDirection, WindowId, WindowInfo,
+    SplitDirection, WindowId, WindowInfo, WindowLayoutPreset,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,12 @@ pub enum Request {
     CloseWindow {
         target: String,
         session: Option<String>,
+    },
+    SetWindowLayout {
+        target: Option<String>,
+        session: Option<String>,
+        layout: WindowLayoutPreset,
+        main_ratio: u8,
     },
     Input {
         pane: String,

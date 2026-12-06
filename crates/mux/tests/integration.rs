@@ -205,3 +205,82 @@ async fn wait_reports_command_exit_status() {
     assert_eq!(result.exit_status, Some(23));
     assert!(!result.timed_out);
 }
+
+#[tokio::test]
+async fn window_layout_presets_resize_live_panes() {
+    let (_temp, client) = server_client().await;
+    let Response::CreatedSession(created) = client
+        .request(Request::NewSession {
+            label: Some("layouts".into()),
+            window_label: None,
+            spawn: shell_spawn(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let session = created.session_id.to_string();
+    let window = created.window_id.to_string();
+    for _ in 0..2 {
+        client
+            .request(Request::CreatePane {
+                session: Some(session.clone()),
+                window: None,
+                anchor: None,
+                direction: Some(hl_mux::model::SplitDirection::Right),
+                ratio: 50,
+                new_window: false,
+                focus: true,
+                spawn: shell_spawn(),
+            })
+            .await
+            .unwrap();
+    }
+    client
+        .request(Request::SetWindowLayout {
+            target: Some(window.clone()),
+            session: Some(session.clone()),
+            layout: hl_mux::model::WindowLayoutPreset::Rows,
+            main_ratio: 60,
+        })
+        .await
+        .unwrap();
+    let Response::Panes(panes) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    assert_eq!(panes.len(), 3);
+    assert!(panes.iter().all(|pane| pane.cols == 80));
+    assert!(panes.iter().all(|pane| (1..=8).contains(&pane.rows)));
+
+    client
+        .request(Request::SetWindowLayout {
+            target: Some(window),
+            session: Some(session.clone()),
+            layout: hl_mux::model::WindowLayoutPreset::MainLeft,
+            main_ratio: 60,
+        })
+        .await
+        .unwrap();
+    let Response::Panes(panes) = client
+        .request(Request::ListPanes {
+            session: Some(session.clone()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    let focused = panes
+        .iter()
+        .max_by_key(|pane| pane.cols)
+        .expect("missing panes");
+    assert!(focused.cols >= 45);
+    assert!(panes.iter().any(|pane| pane.cols < focused.cols));
+}
