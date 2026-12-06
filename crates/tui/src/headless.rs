@@ -25,6 +25,7 @@ pub struct ExecOptions {
     pub attachments: Vec<Attachment>,
     pub session: Option<SessionId>,
     pub context_session: Vec<String>,
+    pub context_query: Option<String>,
     pub last: bool,
     pub fork: Option<SessionId>,
     pub worktree: bool,
@@ -201,8 +202,12 @@ fn context_entries(events: &[AgentEvent]) -> Vec<String> {
     entries
 }
 
-fn context_excerpt(events: &[AgentEvent], max_chars: usize) -> String {
-    let entries = context_entries(events);
+fn context_excerpt(events: &[AgentEvent], max_chars: usize, query: Option<&str>) -> String {
+    let mut entries = context_entries(events);
+    if let Some(query) = query {
+        let query = query.to_lowercase();
+        entries.retain(|entry| entry.to_lowercase().contains(&query));
+    }
     if entries.is_empty() {
         return String::new();
     }
@@ -243,6 +248,7 @@ async fn load_session_context(
     snapshot: &hl_core::Snapshot,
     selector: &str,
     max_chars: usize,
+    query: Option<&str>,
 ) -> Result<(hl_core::SessionMeta, String)> {
     let meta = if selector == "@last" {
         snapshot
@@ -269,8 +275,13 @@ async fn load_session_context(
     while started.elapsed() < Duration::from_secs(10) {
         match timeout(Duration::from_secs(1), engine.events.recv()).await {
             Ok(Some(EngineEvent::History { session, events })) if session == meta.id => {
-                let excerpt = context_excerpt(&events, max_chars);
+                let excerpt = context_excerpt(&events, max_chars, query);
                 if excerpt.is_empty() {
+                    if query.is_some() {
+                        bail!(
+                            "the context session has no transcript text matching --context-query"
+                        );
+                    }
                     bail!("the context session has no reusable transcript text");
                 }
                 return Ok((meta, excerpt));
@@ -358,8 +369,14 @@ async fn execute(
         let count = options.context_session.len();
         for (index, selector) in options.context_session.iter().enumerate() {
             let allowance = (remaining / (count - index)).max(1);
-            let (meta, excerpt) =
-                load_session_context(&mut engine, &snapshot, selector, allowance).await?;
+            let (meta, excerpt) = load_session_context(
+                &mut engine,
+                &snapshot,
+                selector,
+                allowance,
+                options.context_query.as_deref(),
+            )
+            .await?;
             let title = meta.title.as_str().trim();
             let title = if title.is_empty() { "untitled" } else { title };
             let used = excerpt.len().min(allowance);

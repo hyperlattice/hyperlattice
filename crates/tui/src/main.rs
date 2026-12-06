@@ -230,6 +230,12 @@ enum CliCommand {
         context: Vec<String>,
         #[arg(
             long,
+            requires = "context",
+            help = "Only include context entries matching this text"
+        )]
+        context_query: Option<String>,
+        #[arg(
+            long,
             conflicts_with = "session",
             help = "Continue the most recent session"
         )]
@@ -1329,6 +1335,7 @@ async fn run_cli(args: Args) -> Result<()> {
             prompt,
             session,
             context,
+            context_query,
             last,
             fork,
             worktree,
@@ -1414,6 +1421,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     attachments,
                     session,
                     context_session: context,
+                    context_query,
                     last,
                     fork,
                     worktree,

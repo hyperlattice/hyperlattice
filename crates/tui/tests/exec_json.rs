@@ -205,6 +205,43 @@ fn repeated_context_options_combine_prior_sessions() {
 }
 
 #[test]
+fn context_query_filters_prior_session_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed_preview = "00000000-0000-0000-0000-000000000c05";
+    let output = exec(
+        dir.path(),
+        &[
+            "--json",
+            "--context",
+            failed_preview,
+            "--context-query",
+            "preview deploy",
+            "use only matching prior context",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(lines(&output)[0]["type"], "turn_started");
+
+    let output = exec(
+        dir.path(),
+        &[
+            "--context",
+            failed_preview,
+            "--context-query",
+            "not-present-in-the-transcript",
+            "use only matching prior context",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("no transcript text matching --context-query")
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn context_option_rejects_unknown_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let output = exec(
