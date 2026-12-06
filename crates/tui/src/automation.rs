@@ -330,6 +330,20 @@ pub fn parse_env(value: &str) -> Result<(String, String)> {
     Ok((name.to_owned(), text.to_owned()))
 }
 
+pub fn load_variable_file(path: &Path) -> Result<Vec<(String, String)>> {
+    load_env_file(path)?
+        .into_iter()
+        .map(|(name, value)| parse_variable(&format!("{name}={value}")))
+        .collect()
+}
+
+pub fn merge_variables(
+    file_variables: &[(String, String)],
+    cli_variables: &[(String, String)],
+) -> Vec<(String, String)> {
+    merge_env(file_variables, cli_variables)
+}
+
 pub fn parse_variable(value: &str) -> Result<(String, String)> {
     let Some((name, text)) = value.split_once('=') else {
         bail!("automation variables use name=value");

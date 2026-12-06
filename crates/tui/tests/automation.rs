@@ -924,3 +924,46 @@ fn reports_can_filter_to_failed_runs() {
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn run_loads_automation_variables_from_var_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let vars = dir.path().join("vars.env");
+    std::fs::write(
+        &vars,
+        "# config\nworkspace=from-file\nexport channel=stable\n",
+    )
+    .unwrap();
+    let spec = dir.path().join("vars.toml");
+    std::fs::write(
+        &spec,
+        r##"
+name = "vars"
+[[step]]
+name = "write"
+command = "printf '{{workspace}}:{{channel}}' > vars-output.txt"
+"##,
+    )
+    .unwrap();
+    let run = automation(
+        dir.path(),
+        &[
+            "run",
+            spec.to_str().unwrap(),
+            "--var-file",
+            vars.to_str().unwrap(),
+            "--var",
+            "workspace=cli-wins",
+        ],
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("vars-output.txt")).unwrap(),
+        "cli-wins:stable"
+    );
+}

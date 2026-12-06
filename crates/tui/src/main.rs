@@ -276,6 +276,11 @@ enum AutomationCommand {
         json: bool,
         #[arg(long = "var", help = "Set an automation variable as name=value")]
         var: Vec<String>,
+        #[arg(
+            long = "var-file",
+            help = "Read automation variables from a KEY=VALUE file"
+        )]
+        var_file: Vec<PathBuf>,
         #[arg(long, help = "Print the rendered plan without running steps")]
         dry_run: bool,
         #[arg(long = "env", help = "Set a step environment variable as NAME=value")]
@@ -415,6 +420,7 @@ async fn run_cli(args: Args) -> Result<()> {
                     automation: name,
                     json,
                     var,
+                    var_file,
                     dry_run,
                     env,
                     env_file,
@@ -423,10 +429,15 @@ async fn run_cli(args: Args) -> Result<()> {
                     report,
                 } => {
                     let path = automation::automation_path(&paths.config, &name)?;
-                    let variables = var
+                    let cli_variables = var
                         .iter()
                         .map(|value| automation::parse_variable(value))
                         .collect::<Result<Vec<_>>>()?;
+                    let mut file_variables = Vec::new();
+                    for path in &var_file {
+                        file_variables.extend(automation::load_variable_file(path)?);
+                    }
+                    let variables = automation::merge_variables(&file_variables, &cli_variables);
                     let cli_env = env
                         .iter()
                         .map(|value| automation::parse_env(value))
