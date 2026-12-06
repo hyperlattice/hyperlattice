@@ -322,6 +322,8 @@ enum ClipboardCommand {
         input: PathBuf,
         #[arg(long, help = "Report what would import without changing history")]
         dry_run: bool,
+        #[arg(long, help = "Replace existing entries when imported ids match")]
+        replace: bool,
     },
     #[command(about = "Clear shared clipboard history")]
     Clear {
@@ -2214,11 +2216,15 @@ fn run_clipboard(data: PathBuf, command: ClipboardCommand) -> Result<()> {
                 output.display()
             );
         }
-        ClipboardCommand::Import { input, dry_run } => {
+        ClipboardCommand::Import {
+            input,
+            dry_run,
+            replace,
+        } => {
             let (added, skipped) = if dry_run {
                 clipboard::import_counts(&data, &input)
             } else {
-                clipboard::import_history(&data, &input)
+                clipboard::import_history(&data, &input, replace)
             }
             .map_err(|error| eyre!("could not import clipboard history: {error}"))?;
             if dry_run {

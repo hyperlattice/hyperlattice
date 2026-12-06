@@ -159,7 +159,7 @@ pub fn import_counts(data: &Path, input: &Path) -> Result<(usize, usize), String
     Ok((added, imported.len().saturating_sub(added)))
 }
 
-pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), String> {
+pub fn import_history(data: &Path, input: &Path, replace: bool) -> Result<(usize, usize), String> {
     if !input.is_file() {
         return Err(format!("{} is not a clipboard export", input.display()));
     }
@@ -171,7 +171,11 @@ pub fn import_history(data: &Path, input: &Path) -> Result<(usize, usize), Strin
     }
     let before = by_id.len();
     for entry in imported {
-        by_id.entry(entry.id.clone()).or_insert(entry);
+        if replace {
+            by_id.insert(entry.id.clone(), entry);
+        } else {
+            by_id.entry(entry.id.clone()).or_insert(entry);
+        }
     }
     let mut entries: Vec<_> = by_id.into_values().collect();
     entries.sort_by_key(|entry| entry.created_at);

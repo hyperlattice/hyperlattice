@@ -411,3 +411,38 @@ fn clipboard_history_exports_and_imports_portably() {
             .contains("Imported 0")
     );
 }
+
+#[test]
+fn clipboard_import_replace_overwrites_matching_entry_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        clipboard(dir.path(), &["copy", "original entry"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    let backup = dir.path().join("clipboard.jsonl");
+    assert_eq!(
+        clipboard(dir.path(), &["export", backup.to_str().unwrap()], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    std::fs::write(
+        &backup,
+        std::fs::read_to_string(&backup)
+            .unwrap()
+            .replace("original entry", "restored entry"),
+    )
+    .unwrap();
+    let output = clipboard(
+        dir.path(),
+        &["import", backup.to_str().unwrap(), "--replace"],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        clipboard(dir.path(), &["paste"], None).stdout,
+        b"restored entry"
+    );
+}
