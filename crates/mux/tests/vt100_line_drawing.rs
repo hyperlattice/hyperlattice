@@ -20,3 +20,17 @@ fn graphics_translate_long_ascii_fast_path_runs() {
     parser.process(&input);
     assert_eq!(parser.screen().rows(0, 20).next().unwrap(), "────────────");
 }
+
+#[test]
+fn scanline_nine_uses_the_horizontal_line_glyph() {
+    let mut parser = vt100::Parser::new(1, 4, 0);
+    parser.process(b"\x1b(0s");
+    assert_eq!(parser.screen().rows(0, 4).next().unwrap(), "⎽");
+}
+
+#[test]
+fn saving_and_restoring_the_cursor_restores_charsets() {
+    let mut parser = vt100::Parser::new(1, 8, 0);
+    parser.process(b"x\x1b(0\x1b7\x1b(B\x1b8q");
+    assert_eq!(parser.screen().rows(0, 8).next().unwrap(), "x─");
+}

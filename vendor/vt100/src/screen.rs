@@ -71,6 +71,9 @@ pub struct Screen {
     g0_charset: Charset,
     g1_charset: Charset,
     g1_active: bool,
+    saved_g0_charset: Charset,
+    saved_g1_charset: Charset,
+    saved_g1_active: bool,
 }
 
 impl Screen {
@@ -93,6 +96,9 @@ impl Screen {
             g0_charset: Charset::Ascii,
             g1_charset: Charset::Ascii,
             g1_active: false,
+            saved_g0_charset: Charset::Ascii,
+            saved_g1_charset: Charset::Ascii,
+            saved_g1_active: false,
         }
     }
 
@@ -148,7 +154,7 @@ impl Screen {
             0x70 => '⎻',
             0x71 => '─',
             0x72 => '⎼',
-            0x73 => '⎿',
+            0x73 => '⎽',
             0x74 => '├',
             0x75 => '┤',
             0x76 => '┴',
@@ -162,6 +168,24 @@ impl Screen {
             0x7e => '·',
             _ => char::from(byte),
         })
+    }
+
+
+    /// Returns control sequences which restore the terminal's character set
+    /// designations and shift state.
+    #[must_use]
+    pub fn charset_formatted(&self) -> Vec<u8> {
+        let mut contents = Vec::new();
+        if self.g0_charset == Charset::DecGraphics {
+            contents.extend_from_slice(b"\x1b(0");
+        }
+        if self.g1_charset == Charset::DecGraphics {
+            contents.extend_from_slice(b"\x1b)0");
+        }
+        if self.g1_active {
+            contents.push(14);
+        }
+        contents
     }
 
     /// Resizes the terminal.
@@ -814,11 +838,17 @@ impl Screen {
     fn save_cursor(&mut self) {
         self.grid_mut().save_cursor();
         self.saved_attrs = self.attrs;
+        self.saved_g0_charset = self.g0_charset;
+        self.saved_g1_charset = self.g1_charset;
+        self.saved_g1_active = self.g1_active;
     }
 
     fn restore_cursor(&mut self) {
         self.grid_mut().restore_cursor();
         self.attrs = self.saved_attrs;
+        self.g0_charset = self.saved_g0_charset;
+        self.g1_charset = self.saved_g1_charset;
+        self.g1_active = self.saved_g1_active;
     }
 
     fn set_mode(&mut self, mode: u8) {

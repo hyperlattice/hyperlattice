@@ -1357,6 +1357,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 let (cursor_row, cursor_col) = parser.screen().cursor_position();
                 let application_cursor = parser.screen().application_cursor();
                 let bracketed_paste = parser.screen().bracketed_paste();
+                let charsets = parser.screen().charset_formatted();
                 let mut cleared = vt100::Parser::new_with_callbacks(
                     rows,
                     cols,
@@ -1369,6 +1370,7 @@ fn command(state: &mut State, command: &Command, cx: &UpdateCx) -> Vec<Action> {
                 if bracketed_paste {
                     cleared.process(b"\x1b[?2004h");
                 }
+                cleared.process(&charsets);
                 cleared.process(format!("\x1b[{};{}H", cursor_row + 1, cursor_col + 1).as_bytes());
                 *parser = cleared;
             }
@@ -2515,12 +2517,13 @@ mod tests {
         else {
             panic!("splitting with a shell did not spawn one");
         };
+        let modes = b"\x1b[?1h\x1b[?2004h\x1b)0\x0e".to_vec();
         update(
             &mut state,
             Action::Terminal(Msg::Output {
                 pane,
-                len: 14,
-                bytes: b"\x1b[?1h\x1b[?2004h".to_vec(),
+                len: modes.len(),
+                bytes: modes,
             }),
         );
         update(
@@ -2535,6 +2538,21 @@ mod tests {
             .expect("shell parser missing");
         assert!(parser.screen().application_cursor());
         assert!(parser.screen().bracketed_paste());
+        update(
+            &mut state,
+            Action::Terminal(Msg::Output {
+                pane,
+                len: 1,
+                bytes: b"q".to_vec(),
+            }),
+        );
+        let parser = state.terminal.tabs[state.terminal.tab]
+            .panes
+            .iter()
+            .find(|terminal_pane| terminal_pane.id == pane)
+            .and_then(|terminal_pane| terminal_pane.parser.as_ref())
+            .expect("shell parser missing");
+        assert_eq!(parser.screen().rows(0, 10).next().unwrap(), "─");
     }
 
     #[test]
