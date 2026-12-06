@@ -493,7 +493,7 @@ pub fn load_env_file(path: &Path) -> Result<Vec<String>> {
         .with_context(|| format!("could not read environment file {}", path.display()))?;
     let mut env = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        let line = line.trim();
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }

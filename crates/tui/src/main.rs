@@ -433,9 +433,9 @@ fn load_remote_env(files: &[PathBuf], cli_env: Vec<String>) -> Result<Vec<String
     env.extend(cli_env);
     let mut merged = std::collections::BTreeMap::new();
     for value in env {
-        let name = value
-            .split_once('=')
-            .map_or(value.as_str(), |(name, _)| name);
+        let Some((name, _)) = value.split_once('=') else {
+            bail!("remote environment variables use NAME=value");
+        };
         merged.insert(name.to_owned(), value);
     }
     Ok(merged.into_values().collect())

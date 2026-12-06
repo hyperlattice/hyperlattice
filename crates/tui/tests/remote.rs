@@ -657,6 +657,65 @@ fn run_loads_remote_environment_variables_from_files() {
     assert!(ssh_log.contains("SECOND_VALUE='exported'"), "{ssh_log}");
     assert!(ssh_log.contains("TOKEN_VALUE='cli-wins'"), "{ssh_log}");
 
+    std::fs::write(&env_file, "SPACED_VALUE=trailing  \n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "run",
+            "builder",
+            "--env-file",
+            env_file.to_str().unwrap(),
+            "--",
+            "printenv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("SPACED_VALUE='trailing  '")
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), path.to_string_lossy()),
+        )
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .arg("--data-dir")
+        .arg(dir.path().join("data"))
+        .args([
+            "remote",
+            "run",
+            "builder",
+            "--env",
+            "MODE",
+            "--env",
+            "MODE=prod",
+            "--",
+            "printenv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("remote environment variables use NAME=value")
+    );
+
     std::fs::write(&env_file, "not an assignment\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_hyperlattice"))
         .current_dir(dir.path())
