@@ -420,32 +420,38 @@ fn render_vt_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a vt100::C
 
 pub fn capture_vt(screen: &vt100::Screen, trim: bool, unwrap: bool) -> Vec<u8> {
     let (rows, cols) = screen.size();
-    let mut rendered = Vec::new();
-    for row in 0..screen.scrollback_rows() {
-        let mut bytes = Vec::new();
-        if let Some(cells) = screen.scrollback_row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
-        }
-        rendered.push((bytes, screen.scrollback_row_wrapped(row)));
-    }
-    for row in 0..rows {
-        let mut bytes = Vec::new();
-        if let Some(cells) = screen.row_cells(row) {
-            render_vt_row(&mut bytes, cells, cols);
-        }
-        rendered.push((bytes, screen.row_wrapped(row)));
-    }
-    if trim {
-        while rendered.last().is_some_and(|(row, _)| row.is_empty()) {
-            rendered.pop();
-        }
-    }
     let mut out = Vec::new();
-    for (row, wrapped) in rendered {
-        out.extend_from_slice(&row);
-        if !(unwrap && wrapped) {
+    let mut trailing_empty_start = 0;
+
+    for row in 0..screen.scrollback_rows() {
+        let start = out.len();
+        if let Some(cells) = screen.scrollback_row_cells(row) {
+            render_vt_row(&mut out, cells, cols);
+        }
+        let empty = out.len() == start;
+        if !(unwrap && screen.scrollback_row_wrapped(row)) {
             out.extend_from_slice(b"\r\n");
         }
+        if !empty {
+            trailing_empty_start = out.len();
+        }
+    }
+    for row in 0..rows {
+        let start = out.len();
+        if let Some(cells) = screen.row_cells(row) {
+            render_vt_row(&mut out, cells, cols);
+        }
+        let empty = out.len() == start;
+        if !(unwrap && screen.row_wrapped(row)) {
+            out.extend_from_slice(b"\r\n");
+        }
+        if !empty {
+            trailing_empty_start = out.len();
+        }
+    }
+
+    if trim {
+        out.truncate(trailing_empty_start);
     }
     if !out.ends_with(b"\n") {
         out.extend_from_slice(b"\r\n");
