@@ -11,6 +11,7 @@ use hl_engine::live::{self, LiveOptions};
 use hyperlattice::headless::{self, Permission as ExecPermission};
 use hyperlattice::paths::{Launch, Paths, launch_dir};
 use hyperlattice::settings_transfer;
+mod shell_integration;
 use hyperlattice::setup;
 use hyperlattice::{export, runtime};
 use rayon::prelude::*;
@@ -87,6 +88,11 @@ enum CliCommand {
         shell: clap_complete::Shell,
         #[arg(long, help = "Install completions for bash, fish, or zsh")]
         install: bool,
+    },
+    #[command(about = "Print shell integration hooks for multiplexor shells")]
+    ShellIntegration {
+        #[arg(value_enum)]
+        shell: shell_integration::ShellKind,
     },
     #[command(about = "Export machine-independent settings without credentials")]
     ExportSettings {
@@ -320,6 +326,10 @@ async fn run_cli(args: Args) -> Result<()> {
                     &mut stdout(),
                 )?;
             }
+            return Ok(());
+        }
+        Some(CliCommand::ShellIntegration { shell }) => {
+            print!("{}", shell_integration::script(shell));
             return Ok(());
         }
         Some(CliCommand::ExportSettings { output, force }) => {
